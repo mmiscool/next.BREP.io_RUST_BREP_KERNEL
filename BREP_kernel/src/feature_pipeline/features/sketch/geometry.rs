@@ -169,8 +169,6 @@ pub(super) fn ellipse_point(center: [f64; 2], major: [f64; 2], minor: [f64; 2], 
 pub(super) struct Loop {
     /// `(segment, reversed)` in head-to-tail order.
     pub(super) entries: Vec<(Segment, bool)>,
-    /// Sampled UV polygon, for outer-vs-hole containment classification.
-    pub(super) polygon: Vec<[f64; 2]>,
     /// The loop's STABLE identity, resolved by [`super::loop_ids::resolve`] after
     /// assembly. `None` only for a loop whose geometry carries no numeric id at
     /// all (a hand-built test profile).
@@ -212,10 +210,8 @@ pub(super) fn circle_loop(
         name,
         ids,
     };
-    let polygon = sample_circle_polygon(center, radius);
     Loop {
         entries: vec![(lower, false), (upper, false)],
-        polygon,
         loop_id: None,
     }
 }
@@ -255,20 +251,10 @@ pub(super) fn ellipse_loop(
         name,
         ids,
     };
-    let polygon = sample_ellipse_polygon(center, major, minor);
     Loop {
         entries: vec![(lower, false), (upper, false)],
-        polygon,
         loop_id: None,
     }
-}
-
-/// Sampled UV polygon of a whole ellipse for containment classification —
-/// the [`sample_circle_polygon`] convention (16 uniform-angle samples).
-fn sample_ellipse_polygon(center: [f64; 2], major: [f64; 2], minor: [f64; 2]) -> Vec<[f64; 2]> {
-    (0..16)
-        .map(|step| ellipse_point(center, major, minor, TAU * (step as f64 / 16.0)))
-        .collect()
 }
 
 /// Uniform-parameter polyline over a chained cubic Bézier (`3n+1` controls),
@@ -302,16 +288,4 @@ pub(super) fn sample_bezier_polyline(controls: &[[f64; 2]], per_span: usize) -> 
         points.insert(0, controls[0]);
     }
     points
-}
-
-fn sample_circle_polygon(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
-    (0..16)
-        .map(|step| {
-            let angle = TAU * (step as f64 / 16.0);
-            [
-                center[0] + radius * angle.cos(),
-                center[1] + radius * angle.sin(),
-            ]
-        })
-        .collect()
 }

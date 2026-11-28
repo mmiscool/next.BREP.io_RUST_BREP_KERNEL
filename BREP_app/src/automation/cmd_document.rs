@@ -78,6 +78,12 @@ pub enum ExportFormat {
     /// Named for the extension, as the import format is.
     #[serde(rename = "3mf")]
     ThreeMf,
+    /// The same package shaped for Bambu Studio: touching bodies as ONE
+    /// multipart object, each body a part on its own filament number (one per
+    /// document colour) in `Metadata/model_settings.config`. Binary, so
+    /// `base64`.
+    #[serde(rename = "3mf_bambu")]
+    ThreeMfBambu,
     /// Sheet-metal flat pattern.
     Dxf,
     Svg,
@@ -512,6 +518,9 @@ fn doc_export(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
         ExportFormat::ThreeMf => {
             Some(("3mf", ctx.app.docs.engine().export_3mf_bytes(&document_name)?, None))
         }
+        ExportFormat::ThreeMfBambu => {
+            Some(("3mf_bambu", ctx.app.docs.engine().export_3mf_bambu_bytes(&document_name)?, None))
+        }
         ExportFormat::SheetPdf => {
             let engine = ctx.app.docs.engine_mut();
             let pages = engine.sheet_state().sheets.len();
@@ -627,7 +636,7 @@ fn doc_export(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
         ExportFormat::KicadNetlist => {
             ("kicad_netlist", crate::panels::fabrication_export::text(engine, crate::panels::fabrication_export::Output::Netlist, &document_name)?)
         }
-        ExportFormat::Glb | ExportFormat::ParasolidBinary | ExportFormat::ThreeMf | ExportFormat::SheetPdf | ExportFormat::SheetPdf3d | ExportFormat::Fabrication => {
+        ExportFormat::Glb | ExportFormat::ParasolidBinary | ExportFormat::ThreeMf | ExportFormat::ThreeMfBambu | ExportFormat::SheetPdf | ExportFormat::SheetPdf3d | ExportFormat::Fabrication => {
             unreachable!("the binary lane returned above")
         }
     };

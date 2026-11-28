@@ -445,7 +445,12 @@ impl Sketch3dSession {
         }
         for p in &self.doc.points {
             let base = if p.construction {
-                colors.construction_point
+                // Locked construction points take the locked colour, as lines do.
+                if self.diagnostics.point_movable(&p.id) == Some(false) {
+                    colors.locked
+                } else {
+                    colors.construction_point
+                }
             } else {
                 match self.diagnostics.point_movable(&p.id) {
                     Some(true) => colors.movable,

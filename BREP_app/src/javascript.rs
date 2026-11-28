@@ -36,10 +36,10 @@ return { featuresBefore: cad.document.features.length };
 "#;
 
 /// Where Run sends a program when the app has a script runner: the app's
-/// own server's code mode (`crate::mcp::EditorHost`), the same realm, limits
-/// and generated `brep.<group>.<tool>` functions an agent's `run_script`
-/// gets. Without one (the web build, a bare test harness) Run uses the
-/// plugin runner's editor action.
+/// own server's code mode (`crate::mcp::EditorHost`), the same worker, limits
+/// and `sdk.<namespace>.<action>` functions an agent's `run` program gets.
+/// Without one (the web build, a bare test harness) Run uses the plugin
+/// runner's editor action.
 pub trait ScriptHost {
     /// Whether the runner is up; the first call starts it.
     fn ready(&self) -> Result<bool, String>;
@@ -74,43 +74,52 @@ const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 const CLOSE_IDLE_POLLS: u32 = 5;
 const CLOSE_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// An editor script as a program for the [`ScriptHost`]. A module (a line
-/// starting `import` or `export`) runs as written. Anything else is a classic
-/// editor body: it runs with `cad.document` (the history snapshot with
-/// `addFeature(type, params, persistentData)`, `updateFeature(id, params)`
-/// (a merge, as `feature_set_params` merges) and `deleteFeature(id)`),
-/// `cad.selection`, `cad.brep` (every app tool) and `ui.notify`; the document
-/// commands apply in order after it returns, and a returned value prints as
-/// `Result:`. The body may `await`.
+/// An editor script as a program for the [`ScriptHost`]: both are plain
+/// script bodies with top-level `await` and `return`, and `sdk` (every app
+/// command as `await sdk.<namespace>.<action>(args)`) is the runner's global.
+/// The editor adds its own names around the body: `cad.document` (the history
+/// snapshot with `addFeature(type, params, persistentData)`,
+/// `updateFeature(id, params)` (a merge, as `feature_set_params` merges) and
+/// `deleteFeature(id)`), `cad.selection`, `cad.sdk` (the same `sdk`) and
+/// `ui.notify`. The document commands apply in order after the body returns,
+/// and a returned value prints as `Result:`. One leading
+/// `import … from "@brep/cad"` line is dropped, as the runner drops it.
 pub fn program(source: &str) -> String {
-    if source.lines().any(|l| l.starts_with("import ") || l.starts_with("export ")) {
-        return source.to_string();
-    }
+    let source = without_sdk_import(source);
     format!(
-        r#"import {{ brep }} from "@brep/cad";
-export default async function main() {{
-  const commands = [];
-  const stage = c => {{ if (commands.length >= 256) throw Error("too many document commands"); commands.push(c); }};
-  const snapshot = (await brep.document.doc_json({{}})).document;
-  const selection = (await brep.scene.selection({{}})).selection;
-  const document = Object.freeze({{
-    ...snapshot,
-    addFeature: (type, params = {{}}, persistentData = {{}}) => stage(() => brep.features.feature_add(Object.keys(persistentData).length ? {{ type, params, persistent_data: persistentData }} : {{ type, params }})),
-    updateFeature: (id, params) => stage(() => brep.features.feature_set_params({{ id, patch: params }})),
-    deleteFeature: id => stage(() => brep.history.feature_delete({{ id }})),
-  }});
-  const notify = message => console.log(String(message));
-  const cad = Object.freeze({{ document, selection, params: {{}}, notify, brep }});
-  const ui = Object.freeze({{ notify }});
-  const result = await (async function (cad, ui) {{
+        r#"const __commands = [];
+const __stage = c => {{ if (__commands.length >= 256) throw Error("too many document commands"); __commands.push(c); }};
+const __snapshot = (await sdk.document.doc_json({{}})).document;
+const __selection = (await sdk.scene.selection({{}})).selection;
+const __document = Object.freeze({{
+  ...__snapshot,
+  addFeature: (type, params = {{}}, persistentData = {{}}) => __stage(() => sdk.features.feature_add(Object.keys(persistentData).length ? {{ type, params, persistent_data: persistentData }} : {{ type, params }})),
+  updateFeature: (id, params) => __stage(() => sdk.features.feature_set_params({{ id, patch: params }})),
+  deleteFeature: id => __stage(() => sdk.history.feature_delete({{ id }})),
+}});
+const __notify = message => console.log(String(message));
+const __result = await (async function (cad, ui) {{
 {source}
-  }})(cad, ui);
-  for (const command of commands) await command();
-  if (result !== undefined) console.log("Result:", JSON.stringify(result));
-  return null;
-}}
+}})(Object.freeze({{ document: __document, selection: __selection, params: {{}}, notify: __notify, sdk }}), Object.freeze({{ notify: __notify }}));
+for (const command of __commands) await command();
+if (__result !== undefined) console.log("Result:", JSON.stringify(__result));
+return null;
 "#
     )
+}
+
+/// `source` with its first statement blanked when that is an
+/// `import … from "@brep/cad"` line (a script written as an agent's module
+/// would be): the editor's wrapper comes first, so the runner's own strip
+/// never sees it. Its line stays, so the rows below keep their numbers.
+fn without_sdk_import(source: &str) -> String {
+    let Some(first) = source.lines().find(|l| !l.trim().is_empty() && !l.trim_start().starts_with("//")) else { return source.to_string() };
+    let line = first.trim();
+    let import = line.starts_with("import") && (line.ends_with("\"@brep/cad\";") || line.ends_with("\"@brep/cad\"") || line.ends_with("'@brep/cad';") || line.ends_with("'@brep/cad'"));
+    if !import {
+        return source.to_string();
+    }
+    source.replacen(first, "", 1)
 }
 
 /// What a finished execution shows: the outcome, the console lines, and a
@@ -431,7 +440,7 @@ impl JavaScriptEditor {
                 ui.monospace("cad.document.addFeature(type, params)\ncad.document.updateFeature(id, params)\ncad.document.deleteFeature(id)\nconsole.log / info / warn / error(...)\nui.notify(text)\nreturn { any: 'JSON result' };");
                 ui.label("Built-in types include P.CU (sizeX, sizeY, sizeZ), P.S (radius), and P.CY (radius, height). Successful changes form one undo step. Each Run executes the script again.");
                 if self.host.is_some() {
-                    ui.label("Every app tool is a function too: await cad.brep.<group>.<tool>(args), the same functions an agent's run_script gets (typed in the server's brep://cad/sdk.d.ts resource). A program that starts with import { brep } from \"@brep/cad\" and export default async function main() runs as written. A failed or cancelled run is rolled back.");
+                    ui.label("Every app command is a function too: await sdk.<namespace>.<action>(args), the same functions an agent's run program gets (the MCP sdk tool lists and types them). The script is a plain body: await at the top level, and return a value to see it as Result. A failed or cancelled run is rolled back.");
                 }
                 let example = ui.button("Load box example");
                 if example.clicked() { self.source = EXAMPLE.into(); }

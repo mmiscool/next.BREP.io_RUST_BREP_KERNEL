@@ -56,7 +56,7 @@ use super::Mat4;
 use crate::feature_pipeline::features::common::{compose_trs_matrix, vec3_from_value};
 use crate::feature_pipeline::parts_library::{self, PartsLibraryEntry, PartsLibraryMap};
 use crate::feature_pipeline::{Env, HistoryRequest};
-use crate::{is_component_reference, restore_solids, BrepSolid};
+use crate::{restore_solids, BrepSolid};
 
 /// How deep the recursion will go before it refuses. Matches the import side's
 /// own cap (`model_io.rs::MAX_NESTED_DEPTH`): sixty-four levels of embedded
@@ -83,11 +83,12 @@ fn part_number(document: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The component namespace prefix a scene name opens with, if any:
+/// The component namespace prefix a scene name opens with, if any, read
+/// against that level's components (`namespace`):
 /// `ACOMP3:Extrude1` -> `Some("ACOMP3")`, `Extrude1` -> `None`.
-fn component_prefix(name: &str) -> Option<&str> {
+fn component_prefix<'a>(name: &'a str, namespace: &crate::ComponentNamespace) -> Option<&'a str> {
     let (head, _) = name.split_once(':')?;
-    is_component_reference(head).then_some(head)
+    namespace.is_component(head).then_some(head)
 }
 
 /// Build the export tree for a document with components.
@@ -104,9 +105,13 @@ pub fn assembly_export_tree(
     root_bodies: Vec<(String, BrepSolid)>,
     root_components: &[(String, String, Mat4)],
 ) -> Result<StepAssemblyExport, String> {
+    let mut namespace = crate::ComponentNamespace::new();
+    for (id, ..) in root_components {
+        namespace.insert(id.clone(), crate::ComponentNamespace::new());
+    }
     let (own, placed): (Vec<(String, BrepSolid)>, Vec<(String, BrepSolid)>) = root_bodies
         .into_iter()
-        .partition(|(name, _)| component_prefix(name).is_none());
+        .partition(|(name, _)| component_prefix(name, &namespace).is_none());
     let mut assembly = StepAssemblyExport {
         products: vec![StepExportProduct {
             name: document_name.to_string(),
@@ -234,11 +239,12 @@ fn add_part(
     // A sub-assembly whose own groove welds prepare its components in context
     // holds those components as welded, not as the shared parts: it is
     // written flat, every snapshot body its own, with no child products.
-    let flat = prepared_in_context(&restored.solids);
+    let namespace = crate::component_namespace(&entry.document);
+    let flat = prepared_in_context(&restored.solids, &namespace);
     let bodies: Vec<(String, BrepSolid)> = restored
         .solids
         .into_iter()
-        .filter(|solid| flat || component_prefix(&solid.name).is_none())
+        .filter(|solid| flat || component_prefix(&solid.name, &namespace).is_none())
         .map(|solid| (solid.name, solid.solid))
         .collect();
     let index = assembly.products.len();
@@ -276,10 +282,10 @@ fn add_part(
 /// the member's component (`ACOMP2:{weld}:Prep{side}Face{n}`). Read from the
 /// geometry itself, so a groove that cut nothing (a square or flare groove)
 /// keeps the sub-assembly's structure.
-fn prepared_in_context(solids: &[crate::RestoredSolid]) -> bool {
-    solids.iter().filter(|solid| component_prefix(&solid.name).is_some()).any(|solid| {
+fn prepared_in_context(solids: &[crate::RestoredSolid], namespace: &crate::ComponentNamespace) -> bool {
+    solids.iter().filter(|solid| component_prefix(&solid.name, namespace).is_some()).any(|solid| {
         solid.solid.shells.iter().flat_map(|shell| &shell.faces).any(|face| {
-            face.name.as_deref().is_some_and(|name| component_prefix(name).is_some() && name.contains(":Prep"))
+            face.name.as_deref().is_some_and(|name| component_prefix(name, namespace).is_some() && name.contains(":Prep"))
         })
     })
 }

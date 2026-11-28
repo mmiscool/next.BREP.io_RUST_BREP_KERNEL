@@ -1,6 +1,6 @@
 use super::*;
 use super::chain::weld_chain;
-use super::geometry::{ellipse_point, sample_bezier_polyline, Loop, SegKind, Segment};
+use super::geometry::{Loop, Segment};
 
 /// Move segments into their planned closed loops (each index claimed at most
 /// once across the plans; open-chain segments stay behind — their geometry is
@@ -17,112 +17,45 @@ pub(super) fn assemble_loops(segments: Vec<Segment>, plans: Vec<Vec<(usize, bool
                 .expect("each segment is claimed by exactly one loop");
             entries.push((segment, reversed));
         }
-        let polygon = sample_loop_polygon(&entries);
         // `loop_id` is resolved over the whole assembled set once, downstream
         // (`loop_ids::resolve`) — assembly itself decides no identity.
         loops.push(Loop {
             entries,
-            polygon,
             loop_id: None,
         });
     }
     loops
 }
 
-/// Sample a loop's boundary into a UV polygon (arc interiors approximated) for
-/// point-in-polygon containment tests. Uses each directed segment's start plus a
-/// few interior samples on arcs.
-fn sample_loop_polygon(entries: &[(Segment, bool)]) -> Vec<[f64; 2]> {
-    let mut polygon = Vec::new();
-    for (segment, reversed) in entries {
-        let (from, to) = if *reversed {
-            (segment.b, segment.a)
-        } else {
-            (segment.a, segment.b)
-        };
-        polygon.push(from);
-        match &segment.kind {
-            SegKind::Arc { center, radius, .. } => {
-                // A few interior points so a bulging arc's extent is represented.
-                let a0 = (from[1] - center[1]).atan2(from[0] - center[0]);
-                let a1 = (to[1] - center[1]).atan2(to[0] - center[0]);
-                let mut delta = a1 - a0;
-                while delta > PI {
-                    delta -= TAU;
-                }
-                while delta < -PI {
-                    delta += TAU;
-                }
-                for step in 1..4 {
-                    let angle = a0 + delta * (step as f64 / 4.0);
-                    polygon.push([
-                        center[0] + radius * angle.cos(),
-                        center[1] + radius * angle.sin(),
-                    ]);
-                }
-            }
-            SegKind::Bezier { controls } => {
-                // Interior samples (direction-aware) so the spline's bulge is
-                // represented in containment tests.
-                let mut samples = sample_bezier_polyline(controls, 8);
-                samples.remove(0);
-                samples.pop();
-                if *reversed {
-                    samples.reverse();
-                }
-                polygon.extend(samples);
-            }
-            SegKind::EllipseHalf {
-                center,
-                major,
-                minor,
-                upper,
-            } => {
-                // Interior angle samples over the half's span, direction-aware.
-                let base = if *upper { PI } else { 0.0 };
-                let mut samples: Vec<[f64; 2]> = (1..8)
-                    .map(|step| {
-                        ellipse_point(*center, *major, *minor, base + PI * (step as f64 / 8.0))
-                    })
-                    .collect();
-                if *reversed {
-                    samples.reverse();
-                }
-                polygon.extend(samples);
-            }
-            SegKind::Line => {}
-        }
-    }
-    polygon
-}
-
-/// Group the closed loops into disjoint REGIONS by even-odd containment depth:
-/// a depth-EVEN loop is a region's OUTER boundary; a depth-ODD loop is a hole
-/// of the region whose outer directly contains it (so an island inside a hole
-/// becomes its own region — the even-odd material rule). Containment is decided
-/// by one representative point per loop against the other loops' sampled
-/// polygons (valid sketch loops never cross, so one point decides). Regions
-/// come back in original loop order, each `[outer, holes…]` (holes in loop
-/// order too) — the single-outer case is byte-identical to the old outer+holes
-/// classification.
-pub(super) fn classify_regions(loops: Vec<Loop>) -> Result<Vec<Vec<Loop>>, String> {
+/// Group the EMITTED closed loops into disjoint REGIONS by even-odd containment
+/// depth: a depth-EVEN loop is a region's OUTER boundary; a depth-ODD loop is a
+/// hole of the region whose outer directly contains it (so an island inside a
+/// hole becomes its own region — the even-odd material rule). Containment is
+/// decided on the emitted curves themselves — the geometry the solid is built
+/// from — by the shared predicate in [`crate::feature_pipeline::loop_nesting`]
+/// (adaptive exact sampling, a vote of interior points, boundary points
+/// abstain). Regions come back in original loop order, each `[outer, holes…]`
+/// (holes in loop order too).
+pub(super) fn classify_regions(
+    loops: Vec<ProfileLoop>,
+    frame: &Frame,
+) -> Result<Vec<Vec<ProfileLoop>>, String> {
+    use crate::feature_pipeline::loop_nesting::{containment, sample_loops, PlaneFrame};
     let count = loops.len();
     if count == 1 {
         return Ok(vec![loops]);
     }
-    let representative: Vec<[f64; 2]> = loops
-        .iter()
-        .map(|l| l.polygon.first().copied().unwrap_or([0.0, 0.0]))
-        .collect();
+    let curves: Vec<&[NurbsCurve]> = loops.iter().map(|l| l.curves.as_slice()).collect();
+    let sampled = sample_loops(
+        &curves,
+        PlaneFrame {
+            origin: frame.origin,
+            x_axis: frame.x_axis,
+            y_axis: frame.y_axis,
+        },
+    )?;
     // contains[i][j]: loop i lies inside loop j.
-    let mut contains = vec![vec![false; count]; count];
-    for i in 0..count {
-        for j in 0..count {
-            if i != j && point_in_polygon(representative[i], &loops[j].polygon) {
-                contains[i][j] = true;
-            }
-        }
-    }
+    let contains = containment(&sampled);
     let depth: Vec<usize> = (0..count)
         .map(|i| contains[i].iter().filter(|inside| **inside).count())
         .collect();
@@ -148,7 +81,7 @@ pub(super) fn classify_regions(loops: Vec<Loop>) -> Result<Vec<Vec<Loop>>, Strin
             .push(hole);
     }
     // Move the loops into their planned regions.
-    let mut slots: Vec<Option<Loop>> = loops.into_iter().map(Some).collect();
+    let mut slots: Vec<Option<ProfileLoop>> = loops.into_iter().map(Some).collect();
     let mut regions = Vec::with_capacity(plans.len());
     for (outer, holes) in plans {
         let mut region = Vec::with_capacity(holes.len() + 1);
@@ -159,11 +92,6 @@ pub(super) fn classify_regions(loops: Vec<Loop>) -> Result<Vec<Vec<Loop>>, Strin
         regions.push(region);
     }
     Ok(regions)
-}
-
-/// Standard ray-cast point-in-polygon (UV).
-fn point_in_polygon(point: [f64; 2], polygon: &[[f64; 2]]) -> bool {
-    polygon.len() >= 3 && crate::polygon::parity_inside(point, polygon.len(), |i| polygon[i])
 }
 
 /// Emit a loop's curves in the plane frame, head-to-tail and welded exactly

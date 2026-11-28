@@ -223,6 +223,7 @@ pub fn registry() -> Vec<&'static CommandSpec> {
         cmd_settings::COMMANDS,
         cmd_sketch::COMMANDS,
         cmd_shell::COMMANDS,
+        cmd_ui::COMMANDS,
         cmd_plugins::COMMANDS,
         cmd_metadata::COMMANDS,
         cmd_assembly::COMMANDS,

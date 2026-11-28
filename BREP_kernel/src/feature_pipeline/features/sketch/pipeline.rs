@@ -449,14 +449,13 @@ fn build_profile(
     // region grouping — a loop's id must not depend on how the loops happen to
     // nest (see `loop_ids`). The cap/hole names downstream embed it.
     super::loop_ids::resolve(&mut loops);
-    let mut regions: Vec<Vec<ProfileLoop>> = Vec::new();
-    for region in classify_regions(loops)? {
-        let mut emitted = Vec::with_capacity(region.len());
-        for loop_data in &region {
-            emitted.push(emit_loop(loop_data, frame)?);
-        }
-        regions.push(emitted);
-    }
+    // Emit first, then classify the EMITTED curves: containment is decided on
+    // exactly the geometry the solid is built from (`loop_nesting`).
+    let emitted = loops
+        .iter()
+        .map(|loop_data| emit_loop(loop_data, frame))
+        .collect::<Result<Vec<_>, _>>()?;
+    let regions = classify_regions(emitted, frame)?;
     Ok(Some(SketchProfile {
         origin: frame.origin,
         x_axis: frame.x_axis,

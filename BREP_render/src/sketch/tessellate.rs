@@ -120,7 +120,13 @@ pub fn tessellate_with_state(
     for p in &doc.points {
         let mobility = diag.point_movable(&p.id);
         let base = if p.construction {
-            colors.construction_point
+            // A construction point keeps its own colour while it can move, and turns
+            // the locked colour once fully constrained, as construction lines do.
+            if mobility == Some(false) {
+                colors.locked
+            } else {
+                colors.construction_point
+            }
         } else if let Some(movable) = mobility {
             if movable {
                 colors.movable

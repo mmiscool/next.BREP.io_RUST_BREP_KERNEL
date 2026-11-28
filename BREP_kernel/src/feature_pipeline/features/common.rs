@@ -290,6 +290,13 @@ pub(crate) fn implicit_boolean_target(scene: &crate::feature_pipeline::SceneMap)
 /// target entries may be `{ name }` objects; the BOOLEAN feature's `targets`
 /// are its TOOLS, so it never asks.
 pub(crate) fn wants_implicit_target(feature_type: &str, input_params: &serde_json::Value) -> bool {
+    // A sheet-metal feature with no `sheet` works on the sole sheet body
+    // (`sheet_body_name`), which its descriptor never names either: the
+    // history-cache read trace found an auto-targeted cutout replayed against
+    // a sheet that had since changed.
+    if matches!(feature_type, "SM.CUTOUT" | "SM.MIRROR" | "SM.FILLET" | "SM.CHAMFER") {
+        return single_reference_name(input_params.get("sheet")).is_none();
+    }
     let is_hole = matches!(feature_type, "H" | "HOLE");
     if matches!(feature_type, "B" | "BOOLEAN") {
         return false;
@@ -1873,46 +1880,32 @@ pub struct HoleGroup {
     pub children: Vec<HoleGroup>,
 }
 
-/// Classify `region[1..]` into a containment FOREST. Loops are sampled into 2D
-/// polygons in the profile's own plane frame; loop `i` nests inside loop `j`
-/// iff a representative point of `i` lies in `j`'s polygon (valid profiles
-/// never intersect, so one point decides). Returns the depth-0 groups in loop
+/// Classify `region[1..]` into a containment FOREST. Loop `i` nests inside loop
+/// `j` by the shared profile-containment predicate
+/// ([`crate::feature_pipeline::loop_nesting`]: the exact curves sampled
+/// adaptively in the profile's plane frame, a vote of interior points, points
+/// on the other loop's boundary abstaining). Returns the depth-0 groups in loop
 /// order.
 pub fn hole_nesting(
     profile: &SketchProfile,
     region: &[crate::feature_pipeline::ProfileLoop],
 ) -> Result<Vec<HoleGroup>, String> {
+    use crate::feature_pipeline::loop_nesting::{containment, sample_loops, PlaneFrame};
     let count = region.len().saturating_sub(1);
     if count == 0 {
         return Ok(Vec::new());
     }
-    // Sampled UV polygon per inner loop (8 samples per curve).
-    let mut polygons: Vec<Vec<[f64; 2]>> = Vec::with_capacity(count);
-    for hole in &region[1..] {
-        let mut polygon = Vec::new();
-        for curve in &hole.curves {
-            let [t0, t1] = curve.domain()?;
-            for step in 0..8 {
-                let t = t0 + (t1 - t0) * (step as f64 / 8.0);
-                let point = curve.evaluate(t)?;
-                let delta = point.sub(profile.origin);
-                polygon.push([delta.dot(profile.x_axis), delta.dot(profile.y_axis)]);
-            }
-        }
-        polygons.push(polygon);
-    }
+    let curves: Vec<&[NurbsCurve]> = region[1..].iter().map(|l| l.curves.as_slice()).collect();
+    let sampled = sample_loops(
+        &curves,
+        PlaneFrame {
+            origin: profile.origin,
+            x_axis: profile.x_axis,
+            y_axis: profile.y_axis,
+        },
+    )?;
     // Pairwise containment + per-loop depth (# of loops containing it).
-    let mut contains = vec![vec![false; count]; count];
-    for i in 0..count {
-        let Some(representative) = polygons[i].first().copied() else {
-            continue;
-        };
-        for j in 0..count {
-            if i != j && point_in_polygon_uv(representative, &polygons[j]) {
-                contains[i][j] = true;
-            }
-        }
-    }
+    let contains = containment(&sampled);
     let depths: Vec<usize> = (0..count)
         .map(|i| contains[i].iter().filter(|inside| **inside).count())
         .collect();
@@ -1934,11 +1927,6 @@ fn hole_group(i: usize, contains: &[Vec<bool>], depths: &[usize]) -> HoleGroup {
         depth: depths[i],
         children,
     }
-}
-
-/// Standard even-odd ray-cast point-in-polygon in the profile's UV plane.
-fn point_in_polygon_uv(point: [f64; 2], polygon: &[[f64; 2]]) -> bool {
-    polygon.len() >= 3 && crate::polygon::parity_inside(point, polygon.len(), |i| polygon[i])
 }
 
 /// Stamp `{id}:HOLE:{key}` on every still-unnamed face of a hole cutter — the

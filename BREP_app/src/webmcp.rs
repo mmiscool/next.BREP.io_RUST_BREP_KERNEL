@@ -8,7 +8,7 @@
 //! (`brep-app --mcp`, `brep-mcp`): the command registry adapted tool by tool,
 //! plus the server's own compositions — `click_entity`, `drag_widget`,
 //! `hotkey`, the schema-seeded `feature_add`, `document_open` / `document_save`
-//! by path, `screenshot` with its presentation loan and inline image,
+//! by path, `screenshot` with its presentation loan,
 //! `wait_state`, `hit_keys_check`, the session recorder. The browser build has
 //! no server process, but it has the same crate: `brep_mcp_core` without its
 //! `server` feature compiles for wasm32, and this module is its HOST — the
@@ -27,15 +27,15 @@
 //! `document_export {path: "bracket.step"}` lands as a download, where the
 //! Export dialog's would.
 //!
-//! The page registers the server's front door (`FRONT_DOOR`): `run_script`,
-//! `script_result`, `script_halt`, `screenshot`, `input` and `files`. A program runs in
-//! a Web Worker of its own (`web/code-worker.js`, Boa in this same wasm,
-//! `src/code_worker.rs`); its `brep.<group>.<tool>()` calls come back here and
-//! run the tool set's handlers, and the page terminates the worker on a halt
-//! or the wall-clock limit — the browser's counterpart of the native
-//! worker process the server kills. Six tools also sit under every browser
-//! agent's tool-count limit (ChatGPT's browser disabled a page with the full
-//! set, 2026-10-14).
+//! The page registers the server's front door (`FRONT_DOOR`): `sdk`, which
+//! describes what a program can call, and `run`, which runs one, fetches its
+//! result again and halts it. A program runs in a Web Worker of its own
+//! (`web/code-worker.js`, this same wasm, `src/code_worker.rs`); its
+//! `sdk.<namespace>.<action>()` calls come back here and run the tool set's
+//! handlers, and the page terminates the worker on a halt or the wall-clock
+//! limit — the browser's counterpart of the native worker process the server
+//! kills. Two tools also sit under every browser agent's tool-count limit
+//! (ChatGPT's browser disabled a page with the full set, 2026-10-14).
 //!
 //! The split with `web/webmcp.js`: everything about the tools is Rust — the
 //! list (`front_door_list`), the executions, the invocation. The JS file only
@@ -54,9 +54,6 @@ use brep_mcp_core::tools::compose::ServerContext;
 use brep_mcp_core::tools::{ToolSet, ToolSpec};
 use serde_json::{json, Value};
 use std::sync::Arc;
-
-/// The tool whose reply carries pictures the page can also inline.
-pub const SCREENSHOT: &str = "screenshot";
 
 /// The whole tool set the page serves, assembled exactly as the server
 /// assembles it for a live session (`brep_mcp_core::server`): the catalogue
@@ -81,67 +78,52 @@ pub fn compose_tools(cx: Arc<ServerContext>, slot: SessionSlot, describe: &Value
             Ok(brep_mcp_core::tools::ToolOutput::json(reply.result.unwrap_or(Value::Null)))
         })
     });
-    tools.extend(brep_mcp_core::files::script_tools(file_handler.clone()));
-    let mut files = ToolSpec::new("files", "script", "Manage files under named documents/workspace roots in the browser store. Paths are relative; writes settle before success. Overwriting requires overwrite:true; directory copy/delete requires recursive:true. Transfer limit256KiB; list page limit256; tree entry limit1024.", brep_mcp_core::files::input_schema(), brep_mcp_core::tools::Annotations::DESTRUCTIVE, move |args| file_handler(args));
-    files.output_schema = brep_mcp_core::files::output_schema();
-    tools.push(files);
+    // The file functions (`sdk.files.*`) over the page's store: named
+    // documents/workspace roots, relative paths, writes settled before success.
+    tools.extend(brep_mcp_core::files::script_tools(file_handler));
     tools
 }
 
-/// The page's front door, the server's (`brep_mcp_core::cad::tools::FRONT_DOOR`):
-/// the six tools an agent lists. Everything else is a function of the
-/// program `run_script` runs, `await brep.<group>.<tool>(args)`, generated
-/// from this same set (`brep_mcp_core::script_sdk`).
-pub const FRONT_DOOR: &[&str] = &["run_script", "script_result", "script_halt", SCREENSHOT, "input", "files"];
+/// The page's front door, the server's (`brep_mcp_core::script_sdk::FRONT_DOOR`):
+/// the two tools an agent lists. Everything else is a function of the
+/// program `run` runs, `await sdk.<namespace>.<action>(args)`, named from
+/// this same set (`brep_mcp_core::script_sdk::Surface`).
+pub use brep_mcp_core::script_sdk::FRONT_DOOR;
+
+/// What `run` says of itself in a page: the server's program format and
+/// forms, with the page's own runner and limits.
+pub const RUN_DOC: &str = "Run a JavaScript program on the CAD app in this page: a script body with top-level `await` and `return`, e.g. `const r = await sdk.scene.mass_properties({}); return { volume: r.volume };`. `sdk` is a global: every app function is `await sdk.<namespace>.<action>(args)`, one object argument; find them with the `sdk` tool. It runs in a Web Worker the page halts on request. An image a program returns from `sdk.capture.screenshot` comes back with the reply. `{code, key?, wait_ms?}` starts a program and waits up to wait_ms (default 60000) for its result; a longer run answers its executionId and status and keeps going. The same key with the same code answers the same execution. `{executionId, wait_ms?}` fetches that execution's result again (wait_ms defaults to 0). `{executionId, halt: true}` terminates its worker; app commands it had already sent run on. The operation service (sdk.operations.*, sdk.artifacts.*) runs in the native app and brep-mcp.";
+
+/// The catalogue a page's programs call and its `sdk` tool describes: the
+/// set's script-callable tools. A page has no operation service and serves
+/// no guides (the skills ship with the native server).
+pub fn surface(set: &ToolSet) -> brep_mcp_core::script_sdk::Surface<'_> {
+    brep_mcp_core::script_sdk::Surface::new(&set.specs, &[], Vec::new())
+}
 
 /// The tool list the page registers: the [`FRONT_DOOR`], `[{name, title,
-/// description, inputSchema, annotations: {readOnlyHint, consequentialHint}}]`.
-/// [`SCREENSHOT`] is the capture tool's schema with the page's `inline` knob.
-pub fn front_door_list(set: &ToolSet) -> Value {
-    let wait = json!({ "type": "integer", "minimum": 0, "maximum": 600000, "description": "how long to wait for the result, ms (default 60000); a longer run answers its status and keeps going" });
-    let mut shot = set.specs.iter().find(|t| t.name == SCREENSHOT).map(|t| t.input_schema.clone()).unwrap_or_else(|| json!({ "type": "object" }));
-    if let Some(o) = shot.as_object_mut() {
-        o.entry("properties").or_insert_with(|| json!({}));
-    }
-    if let Some(props) = shot.get_mut("properties").and_then(Value::as_object_mut) {
-        props.insert(
-            "inline".into(),
-            json!({ "type": "boolean", "default": false, "description": "carry the inline PNG in the reply as `data_url` (large); the page keeps the full capture as a blob URL either way" }),
-        );
-    }
+/// description, inputSchema, annotations: {readOnlyHint, consequentialHint}}]`,
+/// with the server's own descriptions and schemas.
+pub fn front_door_list() -> Value {
+    use brep_mcp_core::script_sdk::{run_input_schema, sdk_input_schema, SDK_DOC};
     let tool = |name: &str, description: &str, schema: Value, read_only: bool| {
         json!({ "name": name, "title": name, "description": description, "inputSchema": schema, "annotations": { "readOnlyHint": read_only, "consequentialHint": !read_only } })
     };
-    json!([
-        tool(
-            "run_script",
-            "Run a JavaScript program on the CAD app in this page: `export default async function main()` returning JSON. Every app tool is a script function, `await brep.<group>.<tool>(args)` (import { brep } from \"@brep/cad\"). It runs in a Web Worker the page halts on request. Waits up to wait_ms for the result; a longer run answers its executionId and status and keeps going (script_result, script_halt). JavaScript only: TypeScript and the cad.* operation client run in the native app and brep-mcp.",
-            json!({ "type": "object", "properties": { "source": { "type": "string", "minLength": 1, "maxLength": 262144 }, "language": { "enum": ["javascript"], "default": "javascript" }, "wait_ms": wait, "key": { "type": "string", "minLength": 1, "maxLength": 128, "description": "a retry key of your choosing: the same key with the same program answers the SAME execution" } }, "required": ["source"], "additionalProperties": false }),
-            false,
-        ),
-        tool("script_result", "A script's result once it has finished (waiting up to wait_ms, default 0), else its status.", json!({ "type": "object", "properties": { "executionId": { "type": "string" }, "wait_ms": wait }, "required": ["executionId"], "additionalProperties": false }), true),
-        tool("script_halt", "Halt a running script now: its Web Worker is terminated wherever it is. App commands it had already sent run on.", json!({ "type": "object", "properties": { "executionId": { "type": "string" } }, "required": ["executionId"], "additionalProperties": false }), false),
-        tool(SCREENSHOT, "A PNG of the app as it is now (region: full | viewport | {x,y,w,h}, egui points). Optional save_as writes a file.", shot, false),
-        tool(
-            "input",
-            "Inject mouse and keyboard input into the app: `steps`, each `{tool, args}` with tool one of the pointer/keyboard tools (click, drag, hotkey, type_text, key, text, pointer_move, pointer_down, pointer_up, wheel, click_entity, drag_entity, modifiers_set, paste, click_gap, pointer_gone), run in order. Answers each step's result; stops at the first that fails.",
-            json!({ "type": "object", "properties": { "steps": { "type": "array", "maxItems": 256, "items": { "type": "object", "properties": { "tool": { "type": "string" }, "args": { "type": "object" } }, "required": ["tool"], "additionalProperties": false } } }, "required": ["steps"], "additionalProperties": false }),
-            false,
-        ),
-        tool("files", "Bounded file management under named roots in this page's persistent store: list/stat/read/write/mkdir/copy/move/delete. Read-only operations do not mutate; replacement requires overwrite:true and directory copy/delete requires recursive:true.", brep_mcp_core::files::input_schema(), false),
-    ])
+    json!([tool("sdk", SDK_DOC, sdk_input_schema(), true), tool("run", RUN_DOC, run_input_schema(), false)])
 }
 
-/// Take the page's own `inline` knob out of a [`SCREENSHOT`] call's
-/// arguments before the tool sees them (its schema denies unknown fields).
-pub fn take_inline(name: &str, args: &mut Value) -> bool {
-    if name != SCREENSHOT {
-        return false;
+/// Every script-callable tool's path by its registry name
+/// (`{"scene_entities": "scene.entities"}`): what the page's `tool(name)`
+/// shorthand and its verifiers use to call a tool they know by the name the
+/// app's registry gives it.
+pub fn registry_paths(set: &ToolSet) -> Value {
+    let mut paths = serde_json::Map::new();
+    for entry in &surface(set).entries {
+        if let brep_mcp_core::script_sdk::Target::Tool(spec) = entry.target {
+            paths.insert(spec.name.clone(), json!(entry.path()));
+        }
     }
-    args.as_object_mut()
-        .and_then(|o| o.remove("inline"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
+    Value::Object(paths)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -467,8 +449,18 @@ mod web {
     #[wasm_bindgen]
     pub fn webmcp_tools() -> js_sys::Promise {
         future_to_promise(async move {
+            tools().await.map_err(js_err)?;
+            Ok(JsValue::from_str(&front_door_list().to_string()))
+        })
+    }
+
+    /// Every script-callable tool's path by its registry name, as JSON text
+    /// (see [`registry_paths`]).
+    #[wasm_bindgen]
+    pub fn webmcp_paths() -> js_sys::Promise {
+        future_to_promise(async move {
             let set = tools().await.map_err(js_err)?;
-            Ok(JsValue::from_str(&front_door_list(&set).to_string()))
+            Ok(JsValue::from_str(&registry_paths(&set).to_string()))
         })
     }
 
@@ -488,48 +480,35 @@ mod web {
     }
 
     async fn invoke(name: &str, args: JsValue) -> Result<JsValue, String> {
+        use brep_mcp_core::script_sdk::{run_form, validate_front_door, RunForm};
         let set = tools().await?;
-        let mut args = js_to_value(&args)?;
-        if FRONT_DOOR.contains(&name) { brep_mcp_core::script_sdk::validate_front_door(name, &args)?; }
-        let inline = take_inline(name, &mut args);
-        let out = match name {
-            "run_script" => ToolOutput::json(run_script(&set, &args).await),
-            "script_result" => {
-                let id = args.get("executionId").and_then(Value::as_str).unwrap_or_default().to_string();
-                ToolOutput::json(settle(&id, args.get("wait_ms").and_then(Value::as_u64).unwrap_or(0)).await)
-            }
-            "script_halt" => ToolOutput::json(halt(args.get("executionId").and_then(Value::as_str).unwrap_or_default())),
-            "files" => {
-                let spec = set.get("files").ok_or("no files tool")?;
-                (spec.handler)(args).await?
-            }
-            SCREENSHOT => {
-                let spec = set.specs.iter().find(|t| t.name == SCREENSHOT).ok_or("no capture tool")?;
-                (spec.handler)(args).await?
-            }
-            "input" => {
-                let mut results = Vec::new();
-                for step in args.get("steps").and_then(Value::as_array).cloned().unwrap_or_default() {
-                    let tool = step.get("tool").and_then(Value::as_str).unwrap_or_default().to_string();
-                    let spec = set.get(&tool).filter(|s| matches!(s.group, "pointer" | "keyboard")).ok_or_else(|| format!("`{tool}` is not a pointer or keyboard tool"))?;
-                    let out = (spec.handler)(step.get("args").cloned().unwrap_or(json!({}))).await.map_err(|e| format!("{tool}: {e}"))?;
-                    results.push(json!({ "tool": tool, "result": out.json }));
-                }
-                ToolOutput::json(json!({ "steps": results }))
-            }
-            other => {
-                let hint = set
-                    .get(other)
-                    .filter(|t| brep_mcp_core::script_sdk::script_callable(t.group, &t.name))
-                    .map(|t| format!("call it from run_script as `await brep.{}.{}(args)`", brep_mcp_core::script_sdk::ident(t.group), brep_mcp_core::script_sdk::method_name(t.group, &t.name)))
-                    .unwrap_or_else(|| "it is not a tool of this page".into());
-                return Err(format!("`{other}` is not a front-door tool: {hint}"));
-            }
+        let args = js_to_value(&args)?;
+        if !FRONT_DOOR.contains(&name) {
+            let hint = set
+                .get(name)
+                .filter(|t| brep_mcp_core::script_sdk::script_callable(t.group, &t.name))
+                .map(|t| format!("call it from a `run` program as `await sdk.{}(args)`", brep_mcp_core::script_sdk::path_of(t.group, &t.name)))
+                .unwrap_or_else(|| "it is not a tool of this page".into());
+            return Err(format!("`{name}` is not a front-door tool: {hint}"));
+        }
+        validate_front_door(name, &args)?;
+        if name == "sdk" {
+            // Answered from the page's tool set: nothing runs.
+            return to_js(ToolOutput::json(surface(&set).answer(&args)?));
+        }
+        let execution = args.get("executionId").and_then(Value::as_str).unwrap_or_default();
+        let wait_ms = args.get("wait_ms").and_then(Value::as_u64);
+        let reply = match run_form(&args) {
+            RunForm::Halt => return to_js(ToolOutput::json(halt(execution))),
+            RunForm::Result => settle(execution, wait_ms.unwrap_or(0)).await,
+            RunForm::Start => run(&set, &args).await,
         };
-        to_js(out, inline)
+        // The pictures the program returned ride beside the reply.
+        let images = brep_mcp_core::script_sdk::returned_images(&reply, KEEP_IMAGES).iter().filter_map(|id| kept_image(id)).collect();
+        to_js(ToolOutput { json: reply, images })
     }
 
-    // ---- run_script in the browser: one Web Worker per execution ----------
+    // ---- run in the browser: one Web Worker per execution -------------------
 
     /// The limits a browser execution runs under: the native defaults that a
     /// page can enforce (wall clock, sizes, outstanding host calls) — the
@@ -540,7 +519,7 @@ mod web {
     const OUTSTANDING_CALLS: u32 = 8;
     const LOG_BYTES: usize = 64 << 10;
     const RESULT_BYTES: usize = 64 << 10;
-    /// Finished executions kept for `script_result`, newest last.
+    /// Finished executions kept for `run {executionId}`, newest last.
     const RETAINED: usize = 64;
 
     struct WebExec {
@@ -569,11 +548,8 @@ mod web {
         json!({ "ok": false, "error": { "code": code, "message": message.into() } })
     }
 
-    async fn run_script(set: &Arc<ToolSet>, args: &Value) -> Value {
-        let source = args.get("source").and_then(Value::as_str).unwrap_or_default().to_string();
-        if args.get("language").and_then(Value::as_str).is_some_and(|l| l != "javascript") {
-            return fail("compile_failed", "the browser runs JavaScript: TypeScript is type-checked and run by the native app and brep-mcp");
-        }
+    async fn run(set: &Arc<ToolSet>, args: &Value) -> Value {
+        let source = args.get("code").and_then(Value::as_str).unwrap_or_default().to_string();
         if source.len() > SOURCE_BYTES {
             return fail("resource_limit", format!("source is larger than {SOURCE_BYTES} bytes"));
         }
@@ -620,8 +596,8 @@ mod web {
         let timer = web_sys::window()
             .and_then(|w| w.set_timeout_with_callback_and_timeout_and_arguments_0(wall.as_ref().unchecked_ref(), WALL_MS).ok())
             .unwrap_or(0);
-        let module = brep_mcp_core::script_sdk::browser_module(&brep_mcp_core::script_sdk::script_tools(&set.specs));
-        let first = json!({ "source": source, "sdk": module, "manifest": "{}" }).to_string();
+        // The names are all a worker is told of the SDK (no source text).
+        let first = json!({ "names": surface(set).names(), "limits": {}, "source": source }).to_string();
         // The page's own compiled module first: the worker instantiates it
         // instead of fetching and compiling the app's wasm again.
         worker.post_message(&wasm_bindgen::module()).map_err(|e| format!("the code worker refused the module: {e:?}"))?;
@@ -657,10 +633,12 @@ mod web {
             let mut state = if output.is_some() { "succeeded" } else { "failed" };
             if output.as_ref().is_some_and(|o| o.to_string().len() > RESULT_BYTES) {
                 state = "failed";
-                error = Some(json!({ "code": "resource_limit", "message": format!("main's result is larger than {RESULT_BYTES} bytes") }));
+                error = Some(json!({ "code": "resource_limit", "message": format!("the program's result is larger than {RESULT_BYTES} bytes") }));
             }
             finish(id, state, if state == "succeeded" { output } else { None }, error);
-        } else if let (Some(call), Some(method), Some(body)) = (msg.get("call").and_then(Value::as_u64), msg.get("method").and_then(Value::as_str), msg.get("body").and_then(Value::as_str)) {
+        } else if let (Some(call), Some(method)) = (msg.get("call").and_then(Value::as_u64), msg.get("method").and_then(Value::as_str)) {
+            // The call's body is JSON on the wire, not text.
+            let body = msg.get("body").cloned().unwrap_or_else(|| json!({}));
             let admitted = EXECS.with(|e| {
                 let mut execs = e.borrow_mut();
                 let x = execs.iter_mut().find(|x| x.id == id && x.result.is_none())?;
@@ -668,10 +646,10 @@ mod web {
                     x.outstanding += 1;
                 })
             });
-            let (id, method, body) = (id.to_string(), method.to_string(), body.to_string());
+            let (id, method) = (id.to_string(), method.to_string());
             spawn_local(async move {
-                let response = if admitted.is_some() {
-                    host_call(&method, &body).await
+                let mut response = if admitted.is_some() {
+                    host_call(&method, body).await
                 } else {
                     fail("resource_limit", format!("more than {OUTSTANDING_CALLS} host calls outstanding"))
                 };
@@ -682,8 +660,10 @@ mod web {
                             x.outstanding -= 1;
                         }
                         if x.result.is_none() {
-                            let reply = json!({ "reply": call, "body": response.to_string() }).to_string();
-                            let _ = x.worker.post_message(&JsValue::from_str(&reply));
+                            // The reply on the wire: `{call, ok, value}` or
+                            // `{call, ok: false, error}`.
+                            response["call"] = json!(call);
+                            let _ = x.worker.post_message(&JsValue::from_str(&response.to_string()));
                         }
                     }
                 });
@@ -691,28 +671,57 @@ mod web {
         }
     }
 
-    /// A program's bridge call: `tool.<name>` runs that script-callable
-    /// tool's handler, answered as the service's `Response`.
-    async fn host_call(method: &str, body: &str) -> Value {
-        let Some(name) = method.strip_prefix("tool.") else {
-            return fail("method_unknown", format!("`{method}`: the cad.* operation service runs in the native app and brep-mcp; in the browser use brep.<group>.<tool>()"));
-        };
+    /// How many pictures the page keeps for programs to return, newest last.
+    const KEEP_IMAGES: usize = 16;
+
+    thread_local! {
+        /// A tool's pictures, kept page-side under an id: a program holds
+        /// the reference, never the bytes, and `run` attaches the ones it
+        /// returns (the native server's artifacts, in a page).
+        static IMAGES: RefCell<Vec<(String, &'static str, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+        static NEXT_IMAGE: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn keep_image(mime: &'static str, png: Vec<u8>) -> Value {
+        let n = NEXT_IMAGE.with(|c| {
+            c.set(c.get() + 1);
+            c.get()
+        });
+        let id = format!("art_web_{n}");
+        let reference = json!({ "artifactId": id, "mediaType": mime, "byteLength": png.len() });
+        IMAGES.with(|images| {
+            let mut images = images.borrow_mut();
+            images.push((id, mime, png));
+            while images.len() > KEEP_IMAGES {
+                images.remove(0);
+            }
+        });
+        reference
+    }
+
+    fn kept_image(id: &str) -> Option<brep_mcp_core::tools::ToolImage> {
+        IMAGES.with(|images| images.borrow().iter().find(|(kept, _, _)| kept == id).map(|(_, mime, png)| brep_mcp_core::tools::ToolImage { png: png.clone(), mime }))
+    }
+
+    /// A program's bridge call: `<namespace>.<action>` runs that
+    /// script-callable tool's handler, answered as the service's `Response`.
+    async fn host_call(method: &str, args: Value) -> Value {
         let set = match tools().await {
             Ok(set) => set,
             Err(e) => return fail("host_stopped", e),
         };
-        let Some(spec) = set.specs.iter().find(|t| t.name == name && brep_mcp_core::script_sdk::script_callable(t.group, &t.name)) else {
-            return fail("method_unknown", format!("no script function for tool `{name}`"));
+        let surface = surface(&set);
+        let Some(brep_mcp_core::script_sdk::Target::Tool(spec)) = surface.get(method).map(|entry| entry.target) else {
+            return fail("method_unknown", surface.unknown(method));
         };
-        let args: Value = serde_json::from_str(body).unwrap_or(json!({}));
-        if let Some(message) = brep_mcp_core::script_sdk::undeclared_context(name, &spec.input_schema, &args) {
+        if let Some(message) = brep_mcp_core::script_sdk::undeclared_context(&spec.name, &spec.input_schema, &args) {
             return fail("invalid_arguments", message);
         }
         match (spec.handler)(args).await {
             Ok(out) => {
                 let mut value = out.json;
                 if !out.images.is_empty() {
-                    let images: Vec<Value> = out.images.iter().map(|i| json!({ "mediaType": i.mime, "dataUrl": format!("data:{};base64,{}", i.mime, base64(&i.png)) })).collect();
+                    let images: Vec<Value> = out.images.into_iter().map(|i| keep_image(i.mime, i.png)).collect();
                     match value.as_object_mut() {
                         Some(o) => {
                             o.insert("images".into(), Value::Array(images));
@@ -744,7 +753,6 @@ mod web {
             x.result = Some(json!({
                 "executionId": id,
                 "state": state,
-                "typeChecking": "not_applicable",
                 "output": output,
                 "error": error,
                 "operations": [],
@@ -753,13 +761,13 @@ mod web {
         });
     }
 
-    /// `script_halt`: terminate the worker now.
+    /// `run {executionId, halt: true}`: terminate the worker now.
     fn halt(id: &str) -> Value {
         let known = EXECS.with(|e| e.borrow().iter().any(|x| x.id == id));
         if !known {
             return fail("execution_unknown", "no retained execution has that id");
         }
-        finish(id, "cancelled", None, Some(json!({ "code": "cancelled", "message": "halted by script_halt" })));
+        finish(id, "cancelled", None, Some(json!({ "code": "cancelled", "message": "halted by run" })));
         status(id)
     }
 
@@ -774,8 +782,8 @@ mod web {
     }
 
     /// The JavaScript editor's runner in the browser: the page's own
-    /// executions, the same Web Worker runner and `brep.*` functions an
-    /// agent's `run_script` gets.
+    /// executions, the same Web Worker runner and `sdk.*` functions an
+    /// agent's `run` gets.
     pub struct PageScripts;
 
     impl crate::javascript::ScriptHost for PageScripts {
@@ -831,18 +839,11 @@ mod web {
         serde_json::from_str(&text).map_err(|e| format!("arguments: {e}"))
     }
 
-    /// `{result, images}` for the page; with `inline`, the result also
-    /// carries `data_urls` (and `data_url`, the first) for an agent that
-    /// reads the picture from the reply.
-    fn to_js(out: ToolOutput, inline: bool) -> Result<JsValue, String> {
-        let mut result = out.json;
-        if inline && !out.images.is_empty() {
-            let urls: Vec<String> = out.images.iter().map(|i| format!("data:{};base64,{}", i.mime, base64(&i.png))).collect();
-            result["data_url"] = json!(urls[0]);
-            result["data_urls"] = json!(urls);
-        }
+    /// `{result, images}` for the page: the reply and its PNGs, which the
+    /// page's script turns into blob URLs.
+    fn to_js(out: ToolOutput) -> Result<JsValue, String> {
         let obj = js_sys::Object::new();
-        let parsed = js_sys::JSON::parse(&result.to_string()).map_err(|_| "the reply is not JSON".to_string())?;
+        let parsed = js_sys::JSON::parse(&out.json.to_string()).map_err(|_| "the reply is not JSON".to_string())?;
         js_sys::Reflect::set(&obj, &JsValue::from_str("result"), &parsed).map_err(|_| "result")?;
         let images = js_sys::Array::new();
         for image in &out.images {

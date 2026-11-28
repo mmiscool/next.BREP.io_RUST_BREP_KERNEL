@@ -340,7 +340,7 @@ impl Operations {
         // No live app session (stopped, restarting or never started): refused
         // before acceptance, so nothing is queued against a host that is gone.
         if self.slot.try_read().map(|g| g.is_none()).unwrap_or(false) {
-            return Err(ApiError::new("host_stopped", "admission", "no app session is running: run_script starts one, or attach the app"));
+            return Err(ApiError::new("host_stopped", "admission", "no app session is running: the `run` tool starts one, or attach the app"));
         }
         // Capacity: reserve before acceptance, never evict nonterminal work.
         let total = st.nonterminal().count();

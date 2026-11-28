@@ -9,7 +9,14 @@ const PUBLISHER: &str = env!("CARGO_PKG_REPOSITORY");
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SkillFile { name: String, description: String, text: String, sha256: String }
+struct SkillFile {
+    name: String, description: String,
+    /// The skill's own `metadata.version`; absent in bundles from binaries
+    /// that predate per-skill versions, which stay installable and servable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    text: String, sha256: String,
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Bundle { format: String, package: String, publisher: String, version: String, skills: Vec<SkillFile> }
@@ -25,7 +32,7 @@ pub fn bundle() -> Vec<u8> {
     let bundle = Bundle {
         format: FORMAT.into(), package: "BREP_mcp_core".into(), publisher: PUBLISHER.into(), version: env!("CARGO_PKG_VERSION").into(),
         skills: crate::skills::SKILLS.iter().map(|s| SkillFile {
-            name:s.name.into(), description:s.description.into(), text:s.text.into(), sha256:sha256(s.text.as_bytes()),
+            name:s.name.into(), description:s.description.into(), version:Some(s.version.into()), text:s.text.into(), sha256:sha256(s.text.as_bytes()),
         }).collect(),
     };
     serde_json::to_vec(&bundle).expect("embedded skill bundle serializes")
@@ -53,6 +60,11 @@ pub fn read_bundle(path: &Path) -> Result<Vec<u8>, String> {
     if bytes.len() as u64>MAX_BYTES { return Err("skill bundle exceeds 1 MiB".into()); }
     Ok(bytes)
 }
+/// Structural checks only. What makes a bundle reviewed is elsewhere: an
+/// install must equal the bundle embedded in the installing binary byte for
+/// byte, and a stored version must match the digest pin that install
+/// recorded. So a version an earlier binary installed (another skill set)
+/// stays verifiable.
 fn parse(bytes: &[u8], expected: &str) -> Result<Bundle, String> {
     pin(expected)?;
     if bytes.len() as u64>MAX_BYTES || sha256(bytes)!=expected { return Err("skill bundle size or SHA256 mismatch".into()); }
@@ -60,11 +72,14 @@ fn parse(bytes: &[u8], expected: &str) -> Result<Bundle, String> {
     if bundle.format!=FORMAT || bundle.package!="BREP_mcp_core" || bundle.publisher!=PUBLISHER || bundle.version.is_empty() || bundle.version.len()>128 {
         return Err("unsupported skill bundle provenance or format".into());
     }
-    let allow:BTreeSet<_>=crate::skills::SKILLS.iter().map(|s| s.name).collect();
     let names:BTreeSet<_>=bundle.skills.iter().map(|s| s.name.as_str()).collect();
-    if names!=allow || bundle.skills.len()!=allow.len() { return Err("skill catalogue differs from the reviewed allowlist".into()); }
+    if names.len()!=bundle.skills.len() || bundle.skills.is_empty() || bundle.skills.len()>64
+        || !names.iter().all(|n| !n.is_empty() && n.len()<=64 && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b==b'-')) {
+        return Err("installed skill catalogue has invalid or duplicate names".into());
+    }
     for skill in &bundle.skills {
-        let header=format!("---\nname: {}\ndescription: {}\n---\n",skill.name,skill.description);
+        if skill.version.as_deref().is_some_and(|v| !crate::skills::valid_version(v)) { return Err("invalid skill version".into()); }
+        let header=crate::skills::header(&skill.name,&skill.description,skill.version.as_deref());
         if (skill.description.contains('\r') || skill.description.contains('\n')) || !skill.text.starts_with(&header) || sha256(skill.text.as_bytes())!=skill.sha256 {
             return Err("skill frontmatter or content digest mismatch".into());
         }
@@ -200,6 +215,22 @@ fn install_reviewed(bytes: &[u8], expected: &str, root: &Path, reviewed: &[u8]) 
     verify_version(root,expected)?;
     select(root,&next)?;
     receipt(root,next)
+}
+/// The selected installed version, verified, as the catalogue a server
+/// serves (`brep-mcp serve --skills-dir`). Read once at startup: a later
+/// install or rollback takes effect when the server restarts.
+pub fn load_active(root: &Path) -> Result<crate::skills::Catalogue, String> {
+    directory(root)?;
+    let _lock=open_root(root)?;
+    let active=selection(root)?.ok_or("no installed skill selection; run `brep-mcp skills install` first")?.active;
+    let path=verify_version(root,&active)?;
+    let bundle=parse(&read_bundle(&path.join("bundle.json"))?,&active)?;
+    // One bounded catalogue (1 MiB at most), loaded once per server.
+    fn leak(text: String) -> &'static str { Box::leak(text.into_boxed_str()) }
+    let skills=bundle.skills.into_iter().map(|s| &*Box::leak(Box::new(crate::skills::Skill {
+        name:leak(s.name), description:leak(s.description), version:s.version.map_or("",leak), text:leak(s.text),
+    }))).collect();
+    Ok(crate::skills::Catalogue { skills, source:crate::skills::Source::Installed, bundle_version:bundle.version, bundle_sha256:active })
 }
 pub fn rollback(root: &Path, expected: &str) -> Result<Receipt, String> {
     pin(expected)?;

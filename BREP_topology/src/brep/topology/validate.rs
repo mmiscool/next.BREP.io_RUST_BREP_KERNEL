@@ -1,12 +1,13 @@
 pub use super::*;
 
 /// Whether [`BrepSolid::validate`] checks that every loop id and every
-/// coedge id is used once across the solid (`BREP_VALIDATE_WIRE_IDS`, default
-/// off while the census finds what else repeats them). [`crate::TopologyArena`]
-/// already refuses a body that repeats either ("duplicate loop wire id"), so
-/// a body that validates but repeats one fails later, far from its producer.
+/// coedge id is used once across the solid (`BREP_VALIDATE_WIRE_IDS`,
+/// default on since 2026-11-26, once the full kernel suites read clean with
+/// it; `=0` turns it off). [`crate::TopologyArena`] refuses a body that
+/// repeats either ("duplicate loop wire id"), so a body that validated but
+/// repeated one failed later, far from its producer.
 pub fn wire_ids_checked() -> bool {
-    crate::switch!("BREP_VALIDATE_WIRE_IDS", false)
+    crate::switch!("BREP_VALIDATE_WIRE_IDS", true)
 }
 
 impl BrepSolid {

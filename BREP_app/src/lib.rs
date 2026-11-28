@@ -96,9 +96,16 @@ pub mod spacemouse;
 pub mod store;
 /// A template's input marks and its spin-out (`.tbrep`).
 pub mod template;
+/// Theme tokens of the UI refresh; read only by `ui_kit` and its preview so far.
+pub mod theme;
+/// The UI refresh's components and the developer gallery that shows them.
+pub mod ui_kit;
 /// The desktop app's signed updates from next.brep.io (offered, never silent).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod update;
+/// The desktop app's help, downloaded on the first Help press (help_local).
+#[cfg(not(target_arch = "wasm32"))]
+pub mod help_local;
 pub mod viewport;
 /// The browser's tool surface (WebMCP): the MCP server's tool set, served by
 /// the page as the tools it registers with `document.modelContext`, answered
@@ -117,7 +124,7 @@ pub mod javascript;
 #[cfg(target_arch = "wasm32")]
 pub mod worker;
 
-// The browser's code worker: one run_script execution on Boa in a Web Worker
+// The browser's code worker: one `run` execution on Boa in a Web Worker
 // the page can terminate (`web/code-worker.js` → `code_worker_entry`).
 #[cfg(all(target_arch = "wasm32", feature = "scripting"))]
 pub mod code_worker;

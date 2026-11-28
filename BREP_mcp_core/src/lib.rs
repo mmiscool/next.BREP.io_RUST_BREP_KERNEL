@@ -23,8 +23,9 @@
 //! - [`schema`]  — the kernel feature catalogue rendered as JSON Schema.
 //! - [`validate`]— feature-parameter validation against the catalogue.
 //! - [`script`]  — the JSON step-list script format and its `expect` operators.
-//! - [`script_sdk`] — the `brep.<group>.<tool>(args)` functions every host's
-//!   code runner exposes.
+//! - [`script_sdk`] — the `sdk.<namespace>.<action>(args)` catalogue every
+//!   host's code runner exposes, and the `sdk` tool that describes it.
+//! - [`declarations`] — one action's TypeScript signature, from its schemas.
 //! - [`files`]   — bounded file operations under named roots.
 //! - [`image`]   — PNG decode/encode, crop, scale, diff for screenshots.
 //!
@@ -32,13 +33,13 @@
 //! - [`server`]  — the dynamic `rmcp::ServerHandler` over those sets, stdio;
 //!   [`server::BrepServer`] is the entry point a host constructs.
 //! - [`http`]    — the same server over streamable HTTP on a loopback listener.
-//! - [`cad`]     — the CAD operation service: JavaScript/TypeScript code
-//!   execution (`run_script`), the front-door tools, artifacts and journals.
+//! - [`cad`]     — the CAD operation service: code execution (`run`), the
+//!   front-door tools, artifacts and journals.
 //! - [`program`] — JavaScript test programs played through the code runner.
 //! - [`runner`]  — plays a script through a tool set and writes the artefacts.
 //! - [`render_mesh`] — a CPU mesh renderer and silhouette comparison.
 //! - [`generate`]— renders the registries to Markdown/JSON reference docs and
-//!   TypeScript declarations.
+//!   the old-to-new SDK mapping.
 //! - [`launch_state`] — the native launch policy for execution journals.
 //! - [`skills`], [`skill_distribution`], [`prompts`] — the embedded reviewed
 //!   workflows, their offline bundle installer, and MCP prompts.
@@ -50,6 +51,11 @@
 //! does. See the README for the transports, credentials and launch options.
 #[cfg(feature = "server")]
 pub mod cad;
+// One action's TypeScript signature (the `sdk` tool). Target-free, so the
+// browser's page renders the same text; it lives beside the service it was
+// written for and is also `cad::declarations`.
+#[path = "cad/declarations.rs"]
+pub mod declarations;
 #[cfg(feature = "server")]
 pub mod generate;
 pub mod host;

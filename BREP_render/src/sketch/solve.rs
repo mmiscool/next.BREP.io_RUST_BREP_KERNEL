@@ -15,13 +15,12 @@
 use super::doc::{SketchDiagnostics, SketchDoc};
 use brep_kernel::{solve_sketch, solve_sketch_min_change, SolveSketchRequest};
 
-/// Whether a drag frame solves for the smallest change from the previous frame
-/// (`BREP_SKETCH_DRAG_MIN_CHANGE=1`; OFF by default). It was promoted and then set
-/// back to off: dragging a point held on a line whose far end is free, or a line
-/// parallel to a fixed one, the minimum-norm steps move free endpoints across the
-/// line, so over a long drag such a line grows several times its length or
-/// collapses, which is worse than the plain per-frame solve. It stays opt-in until
-/// the step keeps free line lengths and directions.
+/// Whether a drag frame solves for the least motion from the previous frame
+/// (`BREP_SKETCH_DRAG_MIN_CHANGE=1`; OFF by default). The frame meets every
+/// constraint exactly while each line the drag does not hold by an end keeps its
+/// length, so a point held on a line with a free far end, or a line parallel to a
+/// fixed one, turns its line instead of stretching or collapsing it, and geometry
+/// the drag never forces stays where it was.
 pub fn drag_min_change() -> bool {
     brep_kernel::switch!("BREP_SKETCH_DRAG_MIN_CHANGE", false)
 }

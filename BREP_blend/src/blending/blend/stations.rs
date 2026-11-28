@@ -3444,6 +3444,11 @@ pub fn signed_radii(
     second_coedge: &CoedgeRecord,
     radius: f64,
 ) -> Result<(f64, f64), KernelRefusal> {
+    // `BREP_FILLET_ROLLOVER_BUILD`: the consumed-ring lane supplies the radii
+    // of the mates it rewired (`blend/consumed_ring.rs`); `None` otherwise.
+    if let Some(radii) = crate::blend::consumed_ring::signed_radii_override(edge.id, first_face.id, second_face.id) {
+        return Ok(radii);
+    }
     let probe_step = (radius * 0.25).max(1e-4);
     // A closed circle's parameter midpoint can land exactly on a periodic
     // carrier seam even though it is far from the edge's topological seam.

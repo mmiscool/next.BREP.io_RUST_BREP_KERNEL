@@ -1608,15 +1608,18 @@ pub(crate) fn state_json(target: Target, editors: &Editors, sync: &BlockSync, hi
             state["labelText"] = editor.label_text.clone().into();
             state["powerNetText"] = editor.power_net_text.clone().into();
             state["stockPartNumber"] = editor.stock_part_number.clone().into();
-            state["selection"] = match &editor.selected {
-                None => serde_json::Value::Null,
-                Some(brep_ecad_egui::Selection::Component(id)) => {
+            let selection_json = |s: &brep_ecad_egui::Selection| match s {
+                brep_ecad_egui::Selection::Component(id) => {
                     json!({ "kind": "component", "id": id.to_string(), "reference": reference(id) })
                 }
-                Some(brep_ecad_egui::Selection::Wire(id)) => json!({ "kind": "wire", "id": id.to_string() }),
-                Some(brep_ecad_egui::Selection::Label(id)) => json!({ "kind": "label", "id": id.to_string() }),
-                Some(brep_ecad_egui::Selection::Junction(at)) => json!({ "kind": "junction", "at": point(*at) }),
+                brep_ecad_egui::Selection::Wire(id) => json!({ "kind": "wire", "id": id.to_string() }),
+                brep_ecad_egui::Selection::Label(id) => json!({ "kind": "label", "id": id.to_string() }),
+                brep_ecad_egui::Selection::Junction(at) => json!({ "kind": "junction", "at": point(*at) }),
             };
+            state["selection"] = editor.selected.as_ref().map_or(serde_json::Value::Null, selection_json);
+            // Every selected item (the multi-selection), oldest first and the
+            // primary (`selection` above) last.
+            state["selected"] = editor.selected_items().iter().map(selection_json).collect::<Vec<_>>().into();
             state["components"] = document
                 .components
                 .iter()
@@ -1839,6 +1842,11 @@ pub(crate) fn state_json(target: Target, editors: &Editors, sync: &BlockSync, hi
                 // last sync, autoroute or refused edit said — and "" once the
                 // next press on the board has spent it.
                 "message": editor.board_message(),
+                // Every selected board item (the multi-selection), oldest first
+                // and the primary last: {kind, id} (a part by reference, a pad
+                // `J1.2`, a track, via, zone, drawing or cutout by index).
+                "selectedItems": editor.selected_board_items().into_iter()
+                    .map(|(kind, id)| json!({ "kind": kind, "id": id })).collect::<Vec<_>>(),
             });
         }
         Target::Symbol => {
@@ -1861,6 +1869,11 @@ pub(crate) fn state_json(target: Target, editors: &Editors, sync: &BlockSync, hi
                 (None, Some(index)) => json!({ "kind": "graphic", "index": index }),
                 (None, None) => serde_json::Value::Null,
             };
+            // Every selected item (the multi-selection), oldest first and the
+            // primary (`selection` above) last.
+            state["selected"] = editors.symbol.selected_items().into_iter()
+                .map(|(kind, id)| json!({ "kind": kind, "id": id }))
+                .collect::<Vec<_>>().into();
         }
         Target::Pads => {
             state["tool"] = editors.pads.tool_name().into();
@@ -1924,6 +1937,11 @@ pub(crate) fn state_json(target: Target, editors: &Editors, sync: &BlockSync, hi
                 (None, None, Some(index)) => json!({ "kind": "graphic", "index": index }),
                 (None, None, None) => serde_json::Value::Null,
             };
+            // Every selected item (the multi-selection), oldest first and the
+            // primary (`selection` above, which the Inspector edits) last.
+            state["selected"] = editors.pads.selected_items().into_iter()
+                .map(|(kind, id)| json!({ "kind": kind, "id": id }))
+                .collect::<Vec<_>>().into();
         }
     }
     state

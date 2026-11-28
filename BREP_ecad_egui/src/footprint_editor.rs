@@ -229,6 +229,28 @@ pub struct FootprintEditor {
     /// The grab handle of the selected item a drag holds, if the drag is a
     /// resize rather than a move.
     grip: Option<Handle>,
+    /// A box selection being dragged: where it started (screen) and what it
+    /// does to the selection when let go.
+    boxing: Option<(Pos2, BoxMode)>,
+    /// The items Ctrl/Cmd+C copied, and how many times they were pasted (each
+    /// paste lands 1 mm further on).
+    clipboard: Option<(Clip, i32)>,
+}
+
+/// What a box selection does with what it caught.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum BoxMode {
+    Replace,
+    Add,
+    Remove,
+}
+
+/// Copied items, as they were.
+#[derive(Clone, Default)]
+struct Clip {
+    pads: Vec<Pad>,
+    silk: Vec<Vec<Point>>,
+    graphics: Vec<LayerGraphic>,
 }
 impl FootprintEditor {
     pub fn new(footprint: Footprint, target: Option<Uuid>, pins: Vec<String>) -> Self {
@@ -255,6 +277,8 @@ impl FootprintEditor {
             items_height: None,
             pins_height: None,
             grip: None,
+            boxing: None,
+            clipboard: None,
         }
     }
     pub fn blank() -> Self {
@@ -350,7 +374,7 @@ impl FootprintEditor {
     pub fn select_pad(&mut self, number: &str) -> bool {
         match self.footprint.pads.iter().position(|pad| pad.number == number) {
             Some(index) => {
-                self.core.selected = Some(Item::Pad(index));
+                self.core.select_only(Some(Item::Pad(index)));
                 // And bring it into view if it is off the canvas. A host's jump
                 // from a connection point has to SHOW the pad, and the canvas may
                 // be zoomed in on another corner of the footprint; a pad already on
@@ -430,12 +454,22 @@ impl FootprintEditor {
             .handles()
             .into_iter()
             .map(|(h, at)| (format!("handle:{}", h.name()), grips::handle_rect(h, screen(at))));
-        pads.chain(silk).chain(graphics).chain(handles).chain(self.inspector.shown(self.canvas_pass))
+        // The canvas's empty corners, `canvas:corner` (top left) and
+        // `canvas:far` (bottom right): a drag from one to the other draws a
+        // box over everything Fit shows.
+        let corner = [
+            ("canvas:corner".to_string(), Rect::from_min_size(canvas.min + Vec2::splat(4.), Vec2::splat(8.))),
+            ("canvas:far".to_string(), Rect::from_min_size(canvas.max - Vec2::splat(12.), Vec2::splat(8.))),
+        ];
+        pads.chain(silk).chain(graphics).chain(handles).chain(corner).chain(self.inspector.shown(self.canvas_pass))
             .chain(self.toolbar_hits.shown(self.canvas_pass)).collect()
     }
     /// The grab handles the selected item wears, in footprint micrometres: a
     /// pad's or a drawn item's ([`grips`]), a silkscreen line's corners.
     fn handles(&self) -> Vec<(Handle, Point)> {
+        if self.core.count() > 1 {
+            return vec![];
+        }
         match self.core.selected {
             Some(Item::Pad(i)) => self.footprint.pads.get(i).map(grips::pad_handles).unwrap_or_default(),
             Some(Item::Graphic(i)) => {
@@ -449,6 +483,9 @@ impl FootprintEditor {
     /// item that looks different turned (text turns its letters; a circle
     /// looks the same turned).
     fn can_rotate(&self) -> bool {
+        if self.core.count() > 1 {
+            return true;
+        }
         match self.core.selected {
             Some(Item::Pad(i)) => i < self.footprint.pads.len(),
             Some(Item::Silk(i)) => i < self.footprint.silk.len(),
@@ -468,6 +505,14 @@ impl FootprintEditor {
             return;
         }
         let before = self.footprint.clone();
+        if self.core.count() > 1 {
+            if self.rotate_group() {
+                self.record(before);
+            } else {
+                self.footprint = before;
+            }
+            return;
+        }
         let turned = match self.core.selected {
             Some(Item::Pad(i)) => {
                 turn_pad(&mut self.footprint.pads[i]);
@@ -540,6 +585,18 @@ impl FootprintEditor {
             }
         }
     }
+    /// Every selected item, oldest first and the primary last: `("pad", number)`
+    /// (a mechanical pad's `("unnumbered-pad", index)`), `("silk", index)`,
+    /// `("graphic", index)`.
+    pub fn selected_items(&self) -> Vec<(&'static str, String)> {
+        self.core.members().into_iter().filter_map(|item| match item {
+            Item::Pad(i) => self.footprint.pads.get(i).map(|pad| {
+                if pad.number.trim().is_empty() { ("unnumbered-pad", i.to_string()) } else { ("pad", pad.number.clone()) }
+            }),
+            Item::Silk(i) => (i < self.footprint.silk.len()).then(|| ("silk", i.to_string())),
+            Item::Graphic(i) => (i < self.footprint.graphics.len()).then(|| ("graphic", i.to_string())),
+        }).collect()
+    }
     /// The index of the selected silkscreen line, or `None` when the selection
     /// is a pad or empty — [`Self::selected_pad`]'s twin for silk, which has
     /// no number and is named by its place in the list, as `silk:<index>` is.
@@ -562,7 +619,7 @@ impl FootprintEditor {
     pub fn set_footprint(&mut self, footprint: Footprint) {
         self.footprint = footprint;
         self.core.history = History::default();
-        self.core.selected = None;
+        self.core.select_only(None);
         self.core.drag = None;
         self.start = None;
         self.error.clear();
@@ -821,6 +878,17 @@ impl FootprintEditor {
     /// and the menu, which closes on that key, stayed up.
     pub fn run_shortcuts(&mut self, ctx: &egui::Context) {
         if crate::keys_reach_editor(ctx) {
+            // The desktop's Copy and Paste come as clipboard events: Copy puts
+            // a line naming the copy on the system clipboard, so the next
+            // Ctrl/Cmd+V comes back with it, and only that line pastes.
+            let (copy, paste) = crate::actions::clipboard_events(ctx);
+            if copy && self.core.selected.is_some() {
+                self.copy_selection();
+                ctx.copy_text(self.clip_marker());
+            }
+            if paste.is_some_and(|text| text == self.clip_marker()) && self.clipboard.is_some() {
+                self.paste();
+            }
             let actions: Vec<_> = pad_actions().iter().collect();
             crate::actions::run_shortcuts(self, &actions, ctx);
         }
@@ -977,6 +1045,7 @@ impl FootprintEditor {
         // has not shown.
         let reveal = self.core.selected != self.listed;
         let selected = self.core.selected;
+        let members = self.core.members();
         let mut pick = None;
         let keys: Vec<String> = self
             .footprint
@@ -1012,7 +1081,7 @@ impl FootprintEditor {
                     let row = ui
                         .horizontal(|ui| {
                             swatch(ui, *mark);
-                            ui.selectable_label(selected == Some(*item), text)
+                            ui.selectable_label(members.contains(item), text)
                         })
                         .inner;
                     if reveal && selected == Some(*item) {
@@ -1028,13 +1097,26 @@ impl FootprintEditor {
             self.inspector.mark("items_grip", &grip);
         }
         if let Some(item) = pick {
-            self.core.selected = Some(item);
+            // Ctrl/Cmd+click or Shift+click on a row adds or takes out that item.
+            let mods = ui.input(|i| i.modifiers);
+            if mods.command || mods.shift {
+                self.core.toggle(item);
+            } else {
+                self.core.select_only(Some(item));
+            }
         }
         // A row clicked is on screen already: only a selection made elsewhere
         // scrolls the lists.
         self.listed = self.core.selected;
         ui.separator();
         ui.label("Item properties");
+        if self.core.count() > 1 {
+            let words = ui.small(format!(
+                "{} items selected: R turns them about their middle, Delete removes them, a drag moves them. These are the last one picked's.",
+                self.core.count()
+            ));
+            self.inspector.mark("group", &words);
+        }
         match self.core.selected {
             Some(Item::Pad(i)) if i < self.footprint.pads.len() => self.pad_properties(ui, i),
             Some(Item::Silk(i)) if i < self.footprint.silk.len() => self.silk_properties(ui, i),
@@ -1131,7 +1213,7 @@ impl FootprintEditor {
             self.inspector.mark("pins_grip", &grip);
         }
         if let Some(index) = pick {
-            self.core.selected = Some(Item::Pad(index));
+            self.core.select_only(Some(Item::Pad(index)));
         }
         if let Some(pin) = place {
             self.place_pad_for(pin);
@@ -1166,7 +1248,7 @@ impl FootprintEditor {
             let points = self.footprint.silk.remove(i);
             let mut graphic = LayerGraphic::new(layer, GraphicShape::Polyline { points });
             graphic.width = (width != layer.default_width()).then_some(width);
-            self.core.selected = Some(Item::Graphic(self.footprint.graphics.len()));
+            self.core.select_only(Some(Item::Graphic(self.footprint.graphics.len())));
             self.footprint.graphics.push(graphic);
             return;
         }
@@ -1190,7 +1272,7 @@ impl FootprintEditor {
             self.inspector.mark("make_pad", &make);
             if make.clicked() {
                 self.footprint.silk.remove(i);
-                self.core.selected = Some(Item::Pad(self.footprint.pads.len()));
+                self.core.select_only(Some(Item::Pad(self.footprint.pads.len())));
                 self.footprint.pads.push(Pad {
                     number,
                     at,
@@ -1592,9 +1674,164 @@ impl FootprintEditor {
             }
             self.footprint.pads.push(pad);
         }
-        self.core.selected = Some(Item::Pad(self.footprint.pads.len() - 1));
+        self.core.select_only(Some(Item::Pad(self.footprint.pads.len() - 1)));
+    }
+    /// An item's extent on the board, `(min, max)`.
+    fn item_bounds(&self, item: Item) -> Option<(Point, Point)> {
+        let fold = |points: &mut dyn Iterator<Item = Point>| {
+            points.fold(None, |b: Option<(Point, Point)>, p| {
+                Some(match b {
+                    None => (p, p),
+                    Some((lo, hi)) => (Point::new(lo.x.min(p.x), lo.y.min(p.y)), Point::new(hi.x.max(p.x), hi.y.max(p.y))),
+                })
+            })
+        };
+        match item {
+            Item::Pad(i) => self.footprint.pads.get(i).map(|pad| pad.local_shape().bounds()),
+            Item::Silk(i) => fold(&mut self.footprint.silk.get(i)?.iter().copied()),
+            Item::Graphic(i) => {
+                let g = self.footprint.graphics.get(i)?;
+                let strokes = g.strokes(!g.layer.front());
+                fold(&mut strokes.into_iter().flatten())
+            }
+        }
+    }
+    fn all_items(&self) -> Vec<Item> {
+        (0..self.footprint.pads.len()).map(Item::Pad)
+            .chain((0..self.footprint.silk.len()).map(Item::Silk))
+            .chain((0..self.footprint.graphics.len()).map(Item::Graphic))
+            .collect()
+    }
+    /// Apply a box drawn over `area` (screen): a box dragged left to right
+    /// takes the items wholly inside it, right to left those it touches.
+    fn box_select(&mut self, area: Rect, crossing: bool, mode: BoxMode, screen: &impl Fn(Point) -> Pos2) {
+        let caught: Vec<Item> = self.all_items().into_iter().filter(|item| {
+            self.item_bounds(*item).is_some_and(|(lo, hi)| {
+                let extent = Rect::from_two_pos(screen(lo), screen(hi));
+                if crossing { area.intersects(extent) } else { area.contains_rect(extent) }
+            })
+        }).collect();
+        match mode {
+            BoxMode::Replace => self.core.select_all(caught),
+            BoxMode::Add => caught.into_iter().for_each(|item| self.core.add(item)),
+            BoxMode::Remove => caught.into_iter().for_each(|item| self.core.remove(item)),
+        }
+    }
+    /// The middle of the selection's extent, on a whole unit (the pivot R turns a group about).
+    fn group_centre(&self) -> Option<Point> {
+        let points: Vec<Point> = self.core.members().into_iter()
+            .filter_map(|item| self.item_bounds(item))
+            .flat_map(|(lo, hi)| [lo, hi])
+            .collect();
+        let lo = Point::new(points.iter().map(|p| p.x).min()?, points.iter().map(|p| p.y).min()?);
+        let hi = Point::new(points.iter().map(|p| p.x).max()?, points.iter().map(|p| p.y).max()?);
+        Some(Point::new(((i64::from(lo.x) + i64::from(hi.x)) / 2) as i32, ((i64::from(lo.y) + i64::from(hi.y)) / 2) as i32))
+    }
+    /// Turn every selected item a quarter turn about the group's centre: the
+    /// pads turn in place and their positions go round it. Not made when any
+    /// part would leave the drawing area.
+    fn rotate_group(&mut self) -> bool {
+        let Some(about) = self.group_centre() else { return false };
+        for item in self.core.members() {
+            let turned = match item {
+                Item::Pad(i) => {
+                    let pad = &mut self.footprint.pads[i];
+                    let mut at = [pad.at];
+                    let ok = grips::turn_points(&mut at, about);
+                    if ok {
+                        pad.at = at[0];
+                        turn_pad(pad);
+                    }
+                    ok
+                }
+                Item::Silk(i) => grips::turn_points(&mut self.footprint.silk[i], about),
+                Item::Graphic(i) => match &mut self.footprint.graphics[i].shape {
+                    // A circle looks the same turned: only its centre goes round.
+                    GraphicShape::Circle { center, .. } => {
+                        let mut c = [*center];
+                        let ok = grips::turn_points(&mut c, about);
+                        *center = c[0];
+                        ok
+                    }
+                    shape => grips::turn_graphic(shape, about),
+                },
+            };
+            if !turned {
+                return false;
+            }
+        }
+        true
+    }
+    /// The line Copy puts on the system clipboard: what was copied.
+    fn clip_marker(&self) -> String {
+        let n = self.clipboard.as_ref().map_or(0, |(c, _)| c.pads.len() + c.silk.len() + c.graphics.len());
+        format!("BREP pads editor: {}", crate::count(n, "copied item", "copied items"))
+    }
+    /// Ctrl/Cmd+C: copy the selected items.
+    fn copy_selection(&mut self) {
+        let mut clip = Clip::default();
+        for item in self.core.members() {
+            match item {
+                Item::Pad(i) => clip.pads.extend(self.footprint.pads.get(i).cloned()),
+                Item::Silk(i) => clip.silk.extend(self.footprint.silk.get(i).cloned()),
+                Item::Graphic(i) => clip.graphics.extend(self.footprint.graphics.get(i).cloned()),
+            }
+        }
+        if !(clip.pads.is_empty() && clip.silk.is_empty() && clip.graphics.is_empty()) {
+            self.clipboard = Some((clip, 0));
+        }
+    }
+    /// Ctrl/Cmd+V: paste the copied items 1 mm on from the last copy, as one
+    /// undo step, and select them. Pasted pads take the next free numbers (a
+    /// pad with no number keeps none), so no two pads share a pin.
+    fn paste(&mut self) {
+        let Some((clip, times)) = self.clipboard.as_mut() else { return };
+        *times += 1;
+        let step = 1000 * *times;
+        let delta = Point::new(step, -step);
+        let clip = clip.clone();
+        let before = self.footprint.clone();
+        let mut pasted = Vec::new();
+        for pad in clip.pads {
+            let mut pad = pad;
+            pad.at = pad.at.offset(delta);
+            if !pad.number.is_empty() {
+                pad.number = self.next_number();
+            }
+            self.footprint.pads.push(pad);
+            pasted.push(Item::Pad(self.footprint.pads.len() - 1));
+        }
+        for line in clip.silk {
+            self.footprint.silk.push(line.into_iter().map(|p| p.offset(delta)).collect());
+            pasted.push(Item::Silk(self.footprint.silk.len() - 1));
+        }
+        for mut g in clip.graphics {
+            move_graphic(&mut g, delta);
+            self.footprint.graphics.push(g);
+            pasted.push(Item::Graphic(self.footprint.graphics.len() - 1));
+        }
+        self.core.select_all(pasted);
+        self.record(before);
     }
     fn remove_selected(&mut self) {
+        if self.core.count() > 1 {
+            let mut members = self.core.members();
+            // Highest index first, so each removal leaves the others' in place.
+            members.sort_by_key(|item| std::cmp::Reverse(match *item {
+                Item::Pad(i) | Item::Silk(i) | Item::Graphic(i) => i,
+            }));
+            for item in members {
+                match item {
+                    Item::Pad(i) if i < self.footprint.pads.len() => drop(self.footprint.pads.remove(i)),
+                    Item::Silk(i) if i < self.footprint.silk.len() => drop(self.footprint.silk.remove(i)),
+                    Item::Graphic(i) if i < self.footprint.graphics.len() => drop(self.footprint.graphics.remove(i)),
+                    _ => {}
+                }
+            }
+            self.core.select_only(None);
+            return;
+        }
+        self.core.also.clear();
         match self.core.selected.take() {
             Some(Item::Pad(i)) if i < self.footprint.pads.len() => {
                 self.footprint.pads.remove(i);
@@ -1680,6 +1917,7 @@ impl FootprintEditor {
             }
             self.start = None;
             self.grip = None;
+            self.boxing = None;
         }
         let zoom = self.core.zoom;
         let center = rect.center() + self.core.pan;
@@ -1698,11 +1936,33 @@ impl FootprintEditor {
             if self.tool == DrawTool::Select {
                 // A handle of the item ALREADY selected comes first: it sits on
                 // the item's own edge, where a press would otherwise move it.
+                // A group has no handles: it moves and turns whole.
                 self.grip = grips::handle_at(&self.handles(), screen, p);
-                if self.grip.is_none() {
-                    self.core.selected = self.hit(p, screen, raw(p));
+                let mods = ui.input(|i| i.modifiers);
+                let hit = if self.grip.is_none() { self.hit(p, screen, raw(p)) } else { None };
+                match hit {
+                    // Shift+drag, or a drag from empty canvas, draws a box.
+                    _ if self.grip.is_none() && (mods.shift || hit.is_none()) => {
+                        let mode = if mods.alt {
+                            BoxMode::Remove
+                        } else if mods.command {
+                            BoxMode::Add
+                        } else {
+                            BoxMode::Replace
+                        };
+                        self.boxing = Some((p, mode));
+                    }
+                    // On a selected item the whole selection moves, that item primary.
+                    Some(item) if self.core.is_selected(item) => self.core.add(item),
+                    Some(item) if mods.command => self.core.add(item),
+                    Some(item) => self.core.select_only(Some(item)),
+                    None => {}
                 }
-                self.core.drag = self.core.selected.map(|_| (self.footprint.clone(), raw(p)));
+                self.core.drag = if self.boxing.is_some() {
+                    None
+                } else {
+                    self.core.selected.map(|_| (self.footprint.clone(), raw(p)))
+                };
             } else {
                 self.start = Some(self.snap(raw(p)));
             }
@@ -1738,6 +1998,11 @@ impl FootprintEditor {
                     grips::drag_path(&mut self.footprint.silk[i], &before.silk[i], h, q, keep);
                 }
                 (_, Some(_)) => {}
+                (_, None) if self.core.count() > 1 => {
+                    for item in self.core.members() {
+                        move_item(&mut self.footprint, item, delta);
+                    }
+                }
                 (selected, None) => match selected {
                     Some(Item::Pad(i)) => {
                         let pad = &mut self.footprint.pads[i];
@@ -1755,6 +2020,9 @@ impl FootprintEditor {
         }
         if response.drag_stopped_by(PointerButton::Primary) {
             self.grip = None;
+            if let (Some((from, mode)), Some(to)) = (self.boxing.take(), pointer) {
+                self.box_select(Rect::from_two_pos(from, to), to.x < from.x, mode, &screen);
+            }
             if let Some((before, _)) = self.core.drag.take() {
                 self.record(before);
             }
@@ -1777,18 +2045,33 @@ impl FootprintEditor {
                     let at = self.snap(raw(p));
                     self.add_item(at, at);
                 }
-                DrawTool::Select => self.core.selected = self.hit(p, screen, raw(p)),
+                // Ctrl/Cmd+click or Shift+click adds or takes out one item.
+                DrawTool::Select => {
+                    let hit = self.hit(p, screen, raw(p));
+                    let mods = ui.input(|i| i.modifiers);
+                    match hit {
+                        Some(item) if mods.command || mods.shift => self.core.toggle(item),
+                        _ if mods.command || mods.shift => {}
+                        hit => self.core.select_only(hit),
+                    }
+                }
                 _ => {}
             }
         }
         if response.secondary_clicked()
             && let Some(p) = pointer
         {
-            self.core.selected = self.hit(p, screen, raw(p));
+            // A right-click on the selection keeps it, for its menu.
+            match self.hit(p, screen, raw(p)) {
+                Some(item) if self.core.is_selected(item) => {}
+                hit => self.core.select_only(hit),
+            }
         }
+        let count = self.core.count();
         response.context_menu(|ui| {
             menu_ui(ui);
-            if self.core.selected.is_some() && ui.button("Delete item").clicked() {
+            let label = if count > 1 { format!("Delete {count} items") } else { "Delete item".to_string() };
+            if self.core.selected.is_some() && ui.button(label).clicked() {
                 let before = self.footprint.clone();
                 self.remove_selected();
                 self.record(before);
@@ -1798,6 +2081,11 @@ impl FootprintEditor {
 
         painter.rect_filled(rect, 0., BACKGROUND);
         let painter = painter.with_clip_rect(rect);
+        // The box being dragged: solid left to right (takes what it holds
+        // whole), dashed right to left (takes what it touches).
+        if let (Some((from, _)), Some(to)) = (self.boxing, pointer) {
+            paint_box(&painter, from, to, ACCENT);
+        }
         let step = self.grid as f32 * zoom;
         if step > 6. {
             let mut x = rect.left() + (center.x - rect.left()).rem_euclid(step);
@@ -1930,7 +2218,7 @@ impl FootprintEditor {
             if let Some(colour) = link_ring(self.link(pad)) {
                 paint_shape(shape.clone(), None, Some(Stroke::new(RING_WIDTH, colour)), RING_GAP);
             }
-            if self.core.selected == Some(Item::Pad(i)) {
+            if self.core.is_selected(Item::Pad(i)) {
                 paint_shape(shape, None, Some(Stroke::new(2., ACCENT)), 0.);
             }
         }
@@ -1955,7 +2243,7 @@ impl FootprintEditor {
             );
         }
         for (i, line) in self.footprint.silk.iter().enumerate() {
-            let color = if self.core.selected == Some(Item::Silk(i)) {
+            let color = if self.core.is_selected(Item::Silk(i)) {
                 ACCENT
             } else {
                 SILK
@@ -1967,7 +2255,7 @@ impl FootprintEditor {
         }
         // Drawn items with their own pens, the selected one in the accent.
         for (i, g) in self.footprint.graphics.iter().enumerate() {
-            let color = if self.core.selected == Some(Item::Graphic(i)) { ACCENT } else { graphic_color(g.layer) };
+            let color = if self.core.is_selected(Item::Graphic(i)) { ACCENT } else { graphic_color(g.layer) };
             let width = (g.width() as f32 * zoom).max(1.);
             let strokes = g.strokes(!g.layer.front());
             if g.filled
@@ -2092,7 +2380,7 @@ impl FootprintEditor {
                     Some(pin) if !self.footprint.pads.iter().any(|p| p.number == pin) => pin,
                     _ => self.next_number(),
                 };
-                self.core.selected = Some(Item::Pad(self.footprint.pads.len()));
+                self.core.select_only(Some(Item::Pad(self.footprint.pads.len())));
                 self.footprint.pads.push(Pad {
                     number,
                     at,
@@ -2137,7 +2425,7 @@ impl FootprintEditor {
                 if graphic.problem().is_some() {
                     return;
                 }
-                self.core.selected = Some(Item::Graphic(self.footprint.graphics.len()));
+                self.core.select_only(Some(Item::Graphic(self.footprint.graphics.len())));
                 self.footprint.graphics.push(graphic);
             }
             DrawTool::Line | DrawTool::Rectangle | DrawTool::Circle => {
@@ -2159,7 +2447,7 @@ impl FootprintEditor {
                             .collect()
                     }
                 };
-                self.core.selected = Some(Item::Silk(self.footprint.silk.len()));
+                self.core.select_only(Some(Item::Silk(self.footprint.silk.len())));
                 self.footprint.silk.push(line);
             }
             DrawTool::Select | DrawTool::Arc | DrawTool::Text => {}
@@ -2272,6 +2560,36 @@ fn arc_through(a: Point, b: Point) -> Point {
     Point::new(clamp(mx + dy), clamp(my - dx))
 }
 /// Move a drawn item by `delta`.
+/// A box selection from `from` to `to`: solid when dragged left to right
+/// (it takes what it holds whole), dashed right to left (what it touches).
+pub(crate) fn paint_box(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color32) {
+    let area = Rect::from_two_pos(from, to);
+    painter.rect_filled(area, 0., color.gamma_multiply(0.08));
+    if to.x < from.x {
+        for side in [[area.left_top(), area.right_top()], [area.right_top(), area.right_bottom()],
+            [area.right_bottom(), area.left_bottom()], [area.left_bottom(), area.left_top()]] {
+            painter.extend(egui::Shape::dashed_line(&side, Stroke::new(1., color), 5., 4.));
+        }
+    } else {
+        painter.rect_stroke(area, 0., Stroke::new(1., color), egui::StrokeKind::Inside);
+    }
+}
+/// Move one item of `footprint` by `delta`.
+fn move_item(footprint: &mut Footprint, item: Item, delta: Point) {
+    match item {
+        Item::Pad(i) => {
+            if let Some(pad) = footprint.pads.get_mut(i) {
+                pad.at = pad.at.offset(delta);
+            }
+        }
+        Item::Silk(i) => footprint.silk.get_mut(i).into_iter().flatten().for_each(|p| *p = p.offset(delta)),
+        Item::Graphic(i) => {
+            if let Some(g) = footprint.graphics.get_mut(i) {
+                move_graphic(g, delta);
+            }
+        }
+    }
+}
 pub(crate) fn move_graphic(graphic: &mut LayerGraphic, delta: Point) {
     match &mut graphic.shape {
         GraphicShape::Polyline { points } => points.iter_mut().for_each(|p| *p = p.offset(delta)),
@@ -2401,6 +2719,17 @@ static PAD_ACTIONS: &[Action<FootprintEditor>] = &[
     pad_action("pads.rotate", "Rotate 90°", ActionGroup::Selection, FootprintEditor::rotate_selected)
         .keys(&[key(Key::R)])
         .enabled_when(FootprintEditor::can_rotate),
+    pad_action("pads.copy", "Copy", ActionGroup::Selection, FootprintEditor::copy_selection)
+        .keys(&[command(Key::C)])
+        .enabled_when(|e| e.core.selected.is_some()),
+    pad_action("pads.paste", "Paste", ActionGroup::Selection, FootprintEditor::paste)
+        .keys(&[command(Key::V)])
+        .enabled_when(|e| e.clipboard.is_some()),
+    pad_action("pads.select_all", "Select all", ActionGroup::Selection, |e| {
+        let all = e.all_items();
+        e.core.select_all(all);
+    })
+    .keys(&[command(Key::A)]),
 ];
 
 /// A pad turned a quarter turn in place, as Rotate pad 90° and R turn it.

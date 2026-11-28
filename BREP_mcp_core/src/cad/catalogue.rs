@@ -43,11 +43,11 @@ impl Descriptor {
     }
 }
 
-fn obj(props: Value, required: &[&str]) -> Value {
+pub(super) fn obj(props: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
 }
 
-fn context_schema() -> Value {
+pub(super) fn context_schema() -> Value {
     obj(
         json!({
             "documentId": { "type": "string", "pattern": "^doc_[A-Za-z0-9_-]{22}_[A-Za-z0-9_-]{22}$" },
@@ -69,7 +69,7 @@ fn entity_ref(kind: Option<&str>) -> Value {
     )
 }
 
-fn artifact_ref() -> Value {
+pub(super) fn artifact_ref() -> Value {
     obj(
         json!({
             "artifactId": { "type": "string" },
@@ -84,7 +84,7 @@ fn artifact_ref() -> Value {
     )
 }
 
-fn document_info() -> Value {
+pub(super) fn document_info() -> Value {
     obj(
         json!({
             "context": context_schema(),

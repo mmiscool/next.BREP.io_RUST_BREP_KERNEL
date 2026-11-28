@@ -1285,12 +1285,12 @@ fn collapsible_keys(groups: &[Group]) -> HashSet<String> {
     fn owns_component(nodes: &[ChainNode]) -> bool {
         nodes
             .iter()
-            .any(|node| assembly_components::is_acomp_segment(&node.label))
+            .any(|node| node.is_component())
     }
     fn walk(parent: &str, nodes: &[ChainNode], out: &mut HashSet<String>) {
         for node in nodes
             .iter()
-            .filter(|node| assembly_components::is_acomp_segment(&node.label))
+            .filter(|node| node.is_component())
         {
             let id = format!("{parent}:{}", node.label);
             if owns_component(&node.children) {

@@ -5,8 +5,6 @@
 //!                                     the feature catalogue as JSON Schema / the generated docs
 //!   brep-mcp test <scripts…>          run test-mcp scripts headlessly
 //!   brep-mcp shot <doc> <png>         render one document to an image
-//!   brep-mcp typescript status|provision
-//!                                     report, or install, the pinned TypeScript compiler
 //!   brep-mcp render-mesh <mesh.json> <out.png> [--normalize|--frame …]
 //!                                     rasterise a triangle mesh on the CPU and
 //!                                     measure its silhouette
@@ -15,7 +13,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 mod cli;
-use cli::{Command, SkillCommand, TypescriptCommand};
+use cli::{Command, SkillCommand};
 
 // Each script gets its own record, including partial sessions that fail during
 // setup. Stderr only: program replies and artifact contracts stay unchanged.
@@ -127,19 +125,11 @@ fn main() {
     let cli = cli::parse();
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let code = match cli.command {
-        Command::Typescript { command: TypescriptCommand::Status } => match brep_mcp_core::cad::code::typescript_status() {
-            Ok((node, tsc)) => { println!("TypeScript {} available: node {} runs {}", brep_mcp_core::cad::code::TSC_VERSION, node.display(), tsc.display()); 0 }
-            Err(error) => { eprintln!("brep-mcp: typescript: {}", error.message); 1 }
-        },
-        Command::Typescript { command: TypescriptCommand::Provision } => match brep_mcp_core::cad::code::provision_typescript() {
-            Ok(report) => { println!("{report}"); 0 }
-            Err(error) => { eprintln!("brep-mcp: typescript provision: {error}"); 1 }
-        },
         Command::Skills { command } => match skill_command(command) {
             Ok(value) => { println!("{value}"); 0 }
             Err(error) => { eprintln!("brep-mcp: skills: {error}"); 1 }
         },
-        Command::Serve { session_root: root, state_dir, instance, ephemeral, event_journal_dir, http } => {
+        Command::Serve { session_root: root, state_dir, instance, ephemeral, event_journal_dir, no_event_journal, event_webhook, event_webhook_secret_file, skills_dir, http } => {
             use brep_mcp_core::launch_state::{Host, Policy};
             let persistence = match brep_mcp_core::launch_state::resolve(Host::Headless, &Policy { instance, state_dir, ephemeral }) {
                 Ok(configuration) => configuration,
@@ -159,12 +149,38 @@ fn main() {
                 Some(directory) => eprintln!("brep-mcp: execution state {} ({:?})", directory.display(), persistence.source),
                 None => eprintln!("brep-mcp: execution state is ephemeral ({:?})", persistence.source),
             }
-            let server = if let Some(directory) = event_journal_dir {
+            // The diagnostic archive is on wherever execution state persists:
+            // its `events` directory, unless another is named or it is refused.
+            let journal = if no_event_journal { None } else {
+                event_journal_dir.or_else(|| persistence.state_dir.as_ref().map(|directory| directory.join("events")))
+            };
+            let server = if let Some(directory) = journal {
                 match server.with_event_journal(&directory) {
-                    Ok(server) => server,
-                    Err(error) => { eprintln!("brep-mcp: diagnostic archive: {error}"); std::process::exit(1); }
+                    Ok(server) => { eprintln!("brep-mcp: diagnostic archive {}", directory.display()); server }
+                    Err(error) => { eprintln!("brep-mcp: diagnostic archive at {}: {error}. Name another with --event-journal-dir, or pass --no-event-journal.", directory.display()); std::process::exit(1); }
                 }
-            } else { server };
+            } else { eprintln!("brep-mcp: diagnostic archive off"); server };
+            let server = match (event_webhook, event_webhook_secret_file) {
+                (None, None) => server,
+                (Some(url), Some(path)) => {
+                    let secret = match std::fs::read_to_string(&path) {
+                        Ok(text) => text.trim().as_bytes().to_vec(),
+                        Err(error) => { eprintln!("brep-mcp: webhook secret {}: {error}", path.display()); std::process::exit(1); }
+                    };
+                    match server.with_event_webhook(&url, &secret) {
+                        Ok(server) => { eprintln!("brep-mcp: event webhook {url}"); server }
+                        Err(error) => { eprintln!("brep-mcp: event webhook: {error}"); std::process::exit(1); }
+                    }
+                }
+                _ => { eprintln!("brep-mcp: --event-webhook and --event-webhook-secret-file go together"); std::process::exit(2); }
+            };
+            let server = match skills_dir {
+                None => server,
+                Some(directory) => match server.with_skills_dir(&directory) {
+                    Ok(server) => { eprintln!("brep-mcp: skills from {}", directory.display()); server }
+                    Err(error) => { eprintln!("brep-mcp: skills at {}: {error}", directory.display()); std::process::exit(1); }
+                },
+            };
             let result = match http {
                 // Streamable HTTP: bind first, so a busy port is a launch error
                 // rather than a server nobody can reach, then print the URL the

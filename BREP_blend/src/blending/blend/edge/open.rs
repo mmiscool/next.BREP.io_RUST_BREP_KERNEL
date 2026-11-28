@@ -1,6 +1,11 @@
 use crate::{KernelRefusal, KernelStage, OrRefuse};
 use super::*;
 
+// BREP_FILLET_ROLLOVER_BUILD: an open convex edge whose planar strip is consumed whole.
+#[path = "open_consumed.rs"]
+mod consumed;
+pub(crate) use consumed::blend_consumed_open_strip;
+
 /// General OPEN-edge rolling-ball fillet or chamfer: §4.9 march +
 /// §6.9 surgery with transverse edges on the two end faces.
 pub fn blend_open_edge(
@@ -62,6 +67,25 @@ pub(super) fn blend_open_edge_impl(
         loop_index: second_loop,
         rho: rho2,
     };
+    blend_open_edge_mated(solid, edge, &first_mate, &second_mate, radius_at, constant, chamfer, name)
+}
+
+/// [`blend_open_edge_impl`] from its two mates, located and signed: the march,
+/// the ladder and the surgery.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn blend_open_edge_mated(
+    solid: &BrepSolid,
+    edge: &EdgeRecord,
+    first_mate: &BlendMate,
+    second_mate: &BlendMate,
+    radius_at: &dyn Fn(f64) -> f64,
+    constant: Option<f64>,
+    chamfer: bool,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
+    let edge_id = edge.id;
+    let (first_face, second_face) = (first_mate.face, second_mate.face);
+    let (rho1, rho2) = (first_mate.rho, second_mate.rho);
     // End topology: boundary edges of both mates at each end vertex, the
     // single face across the corner, and the support crossings.  When a
     // prior fillet has already consumed one of the end corners, the support
@@ -109,14 +133,14 @@ pub(super) fn blend_open_edge_impl(
                 open_station_parameters(edge, overshoot_fraction, [edge.t0, edge.t1], count, [false, false])
             };
             let (stations, vertex_indices) = crate::blend::setback::march_open(
-                solid, edge, &first_mate, &second_mate, &law, station_count, &parameters, rail_bar,
+                solid, edge, first_mate, second_mate, &law, station_count, &parameters, rail_bar,
             )?;
             let refinement = StationRefinement { exit: StationRefineExit::Converged, ..Default::default() };
             (stations, vertex_indices, refinement, OpenDenseCentres::default())
         } else { march_open_stations_core(
             edge,
-            &first_mate,
-            &second_mate,
+            first_mate,
+            second_mate,
             radius_at,
             overshoot_fraction,
             [edge.t0, edge.t1],
@@ -133,7 +157,7 @@ pub(super) fn blend_open_edge_impl(
             &parameters,
             chamfer,
             Some(vertex_indices),
-            extrusion_direction(edge, &first_mate, &second_mate),
+            extrusion_direction(edge, first_mate, second_mate),
         )?;
         // The fitted wall itself must not double back along a row
         // (`fold::check_rows_loop`); terminal, as the march's fold verdicts.
@@ -146,8 +170,8 @@ pub(super) fn blend_open_edge_impl(
             let (end, side_in_range) = resolve_free_end(
                 solid,
                 edge_id,
-                &first_mate,
-                &second_mate,
+                first_mate,
+                second_mate,
                 &rows,
                 vertex,
                 at_start,
@@ -423,8 +447,8 @@ pub(super) fn blend_open_edge_impl(
         &mut result,
         &mut take_id,
         edge,
-        &first_mate,
-        &second_mate,
+        first_mate,
+        second_mate,
         rows,
         [EndPlan::Free(start_end), EndPlan::Free(finish_end)],
         name,

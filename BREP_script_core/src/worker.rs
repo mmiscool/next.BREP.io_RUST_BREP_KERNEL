@@ -1,27 +1,36 @@
 //! The code-mode worker: one restricted JavaScript execution in a process of
-//! its own, on Boa, unchanged. A host binary becomes this process when it is
-//! started with the hidden worker flag (`BREP_mcp_core` `cad::code::worker_entry`).
+//! its own, on Boa. A host binary becomes this process when it is started
+//! with the hidden worker flag (`BREP_mcp_core` `cad::code::worker_entry`).
 //!
 //! The host that starts this process owns it: it watches the process's CPU
-//! time, memory and age, and KILLS it — on an agent's halt
-//! (`cad_code_cancel`) or a limit — which stops any running script, however
-//! it loops. Nothing in the host's address space is reachable from the
-//! script, and a killed worker leaves nothing behind but the CAD operations
-//! it had already handed to the service.
+//! time, memory and age, and KILLS it — on an agent's halt or a limit — which
+//! stops any running script, however it loops. Nothing in the host's address
+//! space is reachable from the script, and a killed worker leaves nothing
+//! behind but the CAD operations it had already handed to the service.
+//!
+//! A program is a plain script body with top-level `await` and `return`; the
+//! returned value is its result. The worker blanks one leading
+//! `import … from "@brep/cad"` line ([`strip_sdk_import`](crate::worker::strip_sdk_import)) and runs the body
+//! as `export default async function main() { BODY }` ([`module_source`](crate::worker::module_source)).
+//! `sdk` is a global built from the names the host granted: each
+//! `sdk.<namespace>.<action>(body)` is one host call, and a name that is not
+//! there throws saying which names are close.
 //!
 //! Protocol, one JSON object per line:
 //!
-//! - stdin, first line: `{"source", "sdk", "manifest"}` — the program (an ES
-//!   module with `export default async function main()`), the `@brep/cad`
-//!   module source, and the manifest identity as JSON text;
-//! - stdin, then: `{"reply": id, "body": text}` — a host call's answer;
-//! - stdout: `{"call": id, "method": m, "body": text}` — a host call (the
-//!   global `__brep_host(method, body)` the SDK uses, answered by a Promise);
+//! - stdin, first line: `{"names", "limits", "source"}` — the granted
+//!   `<namespace>.<action>` names, the execution's limits (the HOST enforces
+//!   them: Boa has no CPU or heap quota of its own) and the program;
+//! - stdin, then: `{"call": id, "ok": true, "value": json}` or
+//!   `{"call": id, "ok": false, "error": record}` — a host call's answer;
+//! - stdout: `{"call": id, "method": "<namespace>.<action>", "body": json}` —
+//!   a host call, answered by a Promise that resolves with the value or
+//!   rejects with an `ApiFailure` error carrying the record as `.error`;
 //!   `{"log": line}`; and last `{"done": {"ok": json}}` or
 //!   `{"done": {"error": {"code", "message"}}}`.
 //!
-//! The only importable module is `@brep/cad`; there is no filesystem,
-//! network, process, timer or environment binding.
+//! Nothing is importable; there is no filesystem, network, process, timer or
+//! environment binding.
 //!
 //! The same protocol drives the browser's code worker (a Web Worker running
 //! this crate in the app's wasm, messages in place of lines): `Realm` is the
@@ -40,31 +49,159 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::rc::Rc;
 
-struct OnlySdk {
-    sdk: String,
-    parsed: RefCell<Option<Module>>,
-}
+/// A program imports nothing: every dynamic `import()` is refused (a static
+/// `import` cannot be written in a script body at all).
+struct NoImports;
 
-impl ModuleLoader for OnlySdk {
+impl ModuleLoader for NoImports {
     async fn load_imported_module(
         self: Rc<Self>,
         _referrer: Referrer,
         request: boa_engine::module::ModuleRequest,
-        context: &RefCell<&mut Context>,
+        _context: &RefCell<&mut Context>,
     ) -> JsResult<Module> {
         let spec = request.specifier().to_std_string_escaped();
-        if spec != "@brep/cad" {
-            return Err(JsNativeError::typ().with_message(format!("cannot import `{spec}`: the only importable module is @brep/cad")).into());
-        }
-        if let Some(m) = self.parsed.borrow().as_ref() {
-            return Ok(m.clone());
-        }
-        let mut cx = context.borrow_mut();
-        let module = Module::parse(Source::from_bytes(&self.sdk).with_path(std::path::Path::new("@brep/cad")), None, &mut cx)?;
-        *self.parsed.borrow_mut() = Some(module.clone());
-        Ok(module)
+        Err(JsNativeError::typ().with_message(format!("cannot import `{spec}`: a program imports nothing; `sdk` is a global")).into())
     }
 }
+
+/// What a program body is wrapped in. The opening shares the body's first
+/// line, so the rows a parser names are the program's own rows.
+pub const MAIN_OPEN: &str = "export default async function main() { ";
+
+/// The ES module a program body runs as: its top-level `await` and `return`
+/// are those of an async `main`. The closing brace has a line of its own, so
+/// a body that ends in a `//` comment keeps it.
+pub fn module_source(body: &str) -> String {
+    format!("{MAIN_OPEN}{body}\n}}")
+}
+
+/// Blank one leading `import … from "@brep/cad"` statement (the first line
+/// that is not empty or a `//` comment), for clients that write modules:
+/// `sdk` is a global either way. The statement becomes spaces, so every row
+/// and column after it is unchanged. Any other program is returned as it is.
+pub fn strip_sdk_import(source: &str) -> String {
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.trim_end().is_empty() || trimmed.starts_with("//") {
+            offset += line.len();
+            continue;
+        }
+        let start = offset + (line.len() - trimmed.len());
+        let Some(rest) = trimmed.strip_prefix("import") else { break };
+        if !rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '{' | '*' | '"' | '\'')) {
+            break;
+        }
+        let Some((at, quoted)) = ["\"@brep/cad\"", "'@brep/cad'"].iter().filter_map(|q| rest.find(q).map(|at| (at, *q))).min() else { break };
+        // Between `import` and the specifier: a clause and `from`, or nothing.
+        let clause = rest[..at].trim();
+        if !(clause.is_empty() || (clause.ends_with("from") && !clause.contains(['"', '\'', ';', '(', '=']))) {
+            break;
+        }
+        let mut end = "import".len() + at + quoted.len();
+        let tail = &trimmed[end..];
+        let spaces = tail.len() - tail.trim_start_matches([' ', '\t']).len();
+        if tail[spaces..].starts_with(';') {
+            end += spaces + 1;
+        }
+        let blank = " ".repeat(trimmed[..end].chars().count());
+        return format!("{}{blank}{}", &source[..start], &source[start + end..]);
+    }
+    source.to_string()
+}
+
+/// Builds the global `sdk` from the granted names (`__brep_names`, JSON
+/// text) over the host bridge (`__brep_host(method, json) -> Promise<json>`),
+/// then removes both globals. `sdk` and each `sdk.<namespace>` are plain
+/// objects behind a guard: their actions are enumerable and assignable (the
+/// test-mcp prelude wraps them in place), and reading a name that is not
+/// there throws a TypeError naming the closest names.
+const BOOTSTRAP: &str = r#"(() => {
+  const host = globalThis.__brep_host;
+  const names = JSON.parse(globalThis.__brep_names);
+  delete globalThis.__brep_host;
+  delete globalThis.__brep_names;
+  const failure = (error) => {
+    const e = new Error(error && error.message ? error.message : "API failure");
+    e.name = "ApiFailure";
+    e.error = error === undefined ? null : error;
+    return e;
+  };
+  const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+  const tree = {};
+  for (const name of names) {
+    const dot = name.indexOf(".");
+    if (dot <= 0 || dot === name.length - 1) continue;
+    const namespace = name.slice(0, dot);
+    const action = name.slice(dot + 1);
+    if (!own(tree, namespace)) tree[namespace] = {};
+    tree[namespace][action] = async (body) => {
+      const text = JSON.stringify(body === undefined ? {} : body);
+      if (text === undefined) throw new TypeError("sdk." + name + " takes one JSON value (an object of arguments)");
+      const reply = JSON.parse(await host(name, text));
+      if (reply && reply.ok === true) return reply.value;
+      throw failure(reply ? reply.error : null);
+    };
+  }
+  const passThrough = new Set(["then", "toJSON", "constructor", "valueOf", "toString", "inspect", "prototype", "__proto__", "length", "name"]);
+  const squash = (k) => k.toLowerCase().replace(/[^a-z0-9]/g, "");
+  function distance(a, b) {
+    const row = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+      let prev = row[0];
+      row[0] = i;
+      for (let j = 1; j <= b.length; j++) {
+        const next = Math.min(row[j] + 1, row[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+        prev = row[j];
+        row[j] = next;
+      }
+    }
+    return row[b.length];
+  }
+  // The members of `target` closest to `key`: one spelled another way
+  // (`massProperties`) first, then by edit distance.
+  function near(target, key) {
+    const wanted = squash(key);
+    return Object.keys(target)
+      .map((k) => [squash(k) === wanted ? -1 : distance(squash(k), wanted), k])
+      .filter(([d]) => d <= Math.max(2, Math.floor(key.length / 3)))
+      .sort((a, b) => a[0] - b[0])
+      .slice(0, 3)
+      .map(([, k]) => k);
+  }
+  function unknown(namespace, key) {
+    const hints = [];
+    const add = (path) => { if (hints.length < 4 && !hints.includes(path)) hints.push(path); };
+    if (namespace === null) {
+      for (const k of near(tree, key)) add("sdk." + k);
+      // A bare action name: say which namespaces hold it.
+      for (const g of Object.keys(tree)) if (own(tree[g], key)) add("sdk." + g + "." + key);
+    } else {
+      const members = tree[namespace];
+      // The registry's own spelling (`scene_entities`) of `sdk.scene.entities`.
+      const prefix = namespace + "_";
+      if (key.startsWith(prefix) && own(members, key.slice(prefix.length))) add("sdk." + namespace + "." + key.slice(prefix.length));
+      for (const g of Object.keys(tree)) {
+        if (g !== namespace) for (const m of Object.keys(tree[g])) if (squash(m) === squash(key)) add("sdk." + g + "." + m);
+      }
+      for (const k of near(members, key)) add("sdk." + namespace + "." + k);
+    }
+    const path = namespace === null ? "sdk." + key : "sdk." + namespace + "." + key;
+    const listing = namespace === null ? "the `sdk` tool lists the namespaces: sdk({})" : "the `sdk` tool lists this namespace: sdk({topic: \"" + namespace + "\"})";
+    return path + " does not exist, or is not granted to this program" + (hints.length ? "; did you mean " + hints.join(" or ") + "?" : "") + " (" + listing + ")";
+  }
+  const guard = (target, namespace) => new Proxy(target, {
+    get(t, key, receiver) {
+      if (typeof key !== "string" || key in t || passThrough.has(key)) return Reflect.get(t, key, receiver);
+      throw new TypeError(unknown(namespace, key));
+    },
+  });
+  const guarded = {};
+  for (const namespace of Object.keys(tree)) guarded[namespace] = guard(tree[namespace], namespace);
+  Object.defineProperty(globalThis, "sdk", { value: guard(guarded, null), writable: false, enumerable: true, configurable: false });
+})();
+"#;
 
 thread_local! {
     static PENDING: RefCell<HashMap<u64, (JsFunction, JsFunction)>> = RefCell::new(HashMap::new());
@@ -86,11 +223,13 @@ fn done_error(code: &str, message: String) -> Value {
     json!({ "done": { "error": { "code": code, "message": message } } })
 }
 
-/// `__brep_host(method, body)`: send the call to the host and answer a
-/// pending Promise, settled when the host's reply arrives.
+/// `__brep_host(method, body)`: send the call (its body as JSON, not text)
+/// to the host and answer a pending Promise, settled with the reply's JSON
+/// text when the host's reply arrives.
 fn host_call(_: &JsValue, args: &[JsValue], cx: &mut Context) -> JsResult<JsValue> {
     let text = |i: usize| args.get(i).and_then(JsValue::as_string).map(|s| s.to_std_string_escaped()).unwrap_or_default();
-    let (method, body) = (text(0), text(1));
+    let method = text(0);
+    let body: Value = serde_json::from_str(&text(1)).map_err(|e| JsNativeError::typ().with_message(format!("sdk.{method}: the argument is not JSON: {e}")))?;
     let (promise, resolvers) = JsPromise::new_pending(cx);
     let id = NEXT.with(|n| {
         *n.borrow_mut() += 1;
@@ -112,13 +251,17 @@ fn fail(code: &str, e: JsError, cx: &mut Context) -> Value {
 /// A parse error made actionable: the parser's message, the source lines
 /// it points at with a caret, and the fix for the mistakes that produce it
 /// when a program travels inside JSON (a `\n` escape decoded to a real line
-/// break inside a quoted string; a whole program escaped twice).
-pub fn syntax_help(source: &str, message: &str) -> String {
+/// break inside a quoted string; a whole program escaped twice; a module
+/// written where a script body is expected). `source` is the program body
+/// and `first_row_shift` how far the parser's columns on its first row are
+/// from the body's ([`MAIN_OPEN`] shares that row).
+pub fn syntax_help(source: &str, message: &str, first_row_shift: usize) -> String {
     let mut out = message.to_string();
     let unterminated = message.to_ascii_lowercase().contains("unterminated string literal");
     // Boa names no position for an unterminated string: find the quote
     // that opens a string the line ends inside.
-    let (row, col) = position(message).or_else(|| if unterminated { open_quote(source) } else { None }).unwrap_or((0, 0));
+    let named = position(message).map(|(row, col)| (row, if row == 1 { col.saturating_sub(first_row_shift) } else { col }));
+    let (row, col) = named.or_else(|| if unterminated { open_quote(source) } else { None }).unwrap_or((0, 0));
     let lines: Vec<&str> = source.lines().collect();
     if (1..=lines.len()).contains(&row) {
         out.push_str("\n");
@@ -137,6 +280,8 @@ pub fn syntax_help(source: &str, message: &str) -> String {
         if lines.iter().any(|l| l.contains("n't") || l.contains("'s ")) {
             out.push_str(" An apostrophe also ends a '...' string early: use \"...\" or `...` for text containing one.");
         }
+    } else if lines.iter().any(|l| l.starts_with("export ") || l.starts_with("import ")) {
+        out.push_str("\n\nhint: a program is a script body, not a module: write its statements at the top level with `await` and `return` (the returned value is the result). `sdk` is a global, nothing is imported, and `export` is not valid.");
     }
     out
 }
@@ -182,8 +327,7 @@ fn open_quote(source: &str) -> Option<(usize, usize)> {
     quote.map(|(_, r, c)| (r, c))
 }
 
-/// The first source position a parser message names: Boa's `line N, col M`
-/// or the TypeScript checker's `(N,M)`.
+/// The first source position a parser message names (Boa's `line N, col M`).
 fn position(message: &str) -> Option<(usize, usize)> {
     let digits = |s: &str| -> Option<(usize, usize)> {
         let n: String = s.chars().take_while(char::is_ascii_digit).collect();
@@ -194,13 +338,6 @@ fn position(message: &str) -> Option<(usize, usize)> {
         let Some((row, used)) = digits(rest) else { continue };
         let col = rest[used..].find("col").and_then(|c| digits(rest[used + c..].trim_start_matches(|ch: char| !ch.is_ascii_digit()))).map_or(0, |(c, _)| c);
         return Some((row, col));
-    }
-    for (at, _) in message.match_indices('(') {
-        let rest = &message[at + 1..];
-        let Some((row, used)) = digits(rest) else { continue };
-        if !rest[used..].starts_with(',') { continue }
-        let Some((col, used2)) = digits(&rest[used + 1..]) else { continue };
-        if rest[used + 1 + used2..].starts_with(')') { return Some((row, col)); }
     }
     None
 }
@@ -214,8 +351,8 @@ pub struct Realm {
 }
 
 impl Realm {
-    /// Start an execution from its start message (`{source, sdk,
-    /// manifest}`), its protocol messages going to `sink`: run the program
+    /// Start an execution from its start message (`{names, limits,
+    /// source}`), its protocol messages going to `sink`: run the program
     /// until it waits on the host (`Some`) or ends (`None`; its `done` sent).
     pub fn begin(start: &str, sink: Box<dyn Fn(&Value)>) -> Option<Realm> {
         SINK.with(|s| *s.borrow_mut() = Some(sink));
@@ -226,10 +363,12 @@ impl Realm {
                 return None;
             }
         };
-        let field = |k: &str| start.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-        let (source, sdk, manifest) = (field("source"), field("sdk"), field("manifest"));
-        let loader = Rc::new(OnlySdk { sdk, parsed: RefCell::new(None) });
-        let mut cx = match Context::builder().module_loader(loader).build() {
+        let source = strip_sdk_import(start.get("source").and_then(Value::as_str).unwrap_or_default());
+        // The names become functions; the host is the boundary that decides
+        // what a call by one of them may do.
+        let names: Vec<&str> = start.get("names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        let names = Value::from(names).to_string();
+        let mut cx = match Context::builder().module_loader(Rc::new(NoImports)).build() {
             Ok(cx) => cx,
             Err(e) => {
                 emit(&done_error("internal_error", e.to_string()));
@@ -241,8 +380,9 @@ impl Realm {
         let logs: Logs = Rc::new(RefCell::new(Vec::new()));
         let setup = (|| -> JsResult<()> {
             install_console(&mut cx, &logs)?;
-            cx.register_global_property(js_string!("__brep_manifest"), js_string!(manifest), boa_engine::property::Attribute::all())?;
+            cx.register_global_property(js_string!("__brep_names"), js_string!(names), boa_engine::property::Attribute::all())?;
             cx.register_global_builtin_callable(js_string!("__brep_host"), 2, NativeFunction::from_fn_ptr(host_call))?;
+            cx.eval(Source::from_bytes(BOOTSTRAP).with_path(std::path::Path::new("sdk")))?;
             Ok(())
         })();
         if let Err(e) = setup {
@@ -263,13 +403,14 @@ impl Realm {
         }
     }
 
-    /// Evaluate the module and call its `main`: its Promise, or the `done`
-    /// line when it cannot start.
+    /// Wrap the program body as a module, evaluate it and call its `main`:
+    /// its Promise, or the `done` line when it cannot start.
     fn start_main(source: &str, cx: &mut Context) -> Result<JsPromise, Value> {
-        let module = Module::parse(Source::from_bytes(source).with_path(std::path::Path::new("main.js")), None, cx).map_err(|e| {
+        let wrapped = module_source(source);
+        let module = Module::parse(Source::from_bytes(&wrapped).with_path(std::path::Path::new("main.js")), None, cx).map_err(|e| {
             let mut line = fail("compile_failed", e, cx);
             if let Some(message) = line["done"]["error"]["message"].as_str() {
-                line["done"]["error"]["message"] = Value::String(syntax_help(source, message));
+                line["done"]["error"]["message"] = Value::String(syntax_help(source, message, MAIN_OPEN.len()));
             }
             line
         })?;
@@ -278,18 +419,18 @@ impl Realm {
         match evaluated.state() {
             PromiseState::Fulfilled(_) => {}
             PromiseState::Rejected(v) => {
-                // A link failure (a refused import) or a top-level throw.
+                // The wrapper only declares `main`: this is the engine's refusal.
                 let message = describe(JsError::from_opaque(v), cx);
-                let code = if message.contains("cannot import") || message.contains("SyntaxError") { "compile_failed" } else { "script_failed" };
+                let code = if message.contains("SyntaxError") { "compile_failed" } else { "script_failed" };
                 return Err(done_error(code, message));
             }
-            PromiseState::Pending => {
-                return Err(done_error("invalid_arguments", "module evaluation is pending without progress: top-level code may not wait on the host".into()))
-            }
+            PromiseState::Pending => return Err(done_error("internal_error", "the program's module did not evaluate".into())),
         }
         let main = module.namespace(cx).get(js_string!("default"), cx).map_err(|e| fail("script_failed", e, cx))?;
+        // A body that closes the wrapper early (an unbalanced `}`) can leave
+        // something else here.
         let Some(main) = main.as_callable() else {
-            return Err(done_error("invalid_arguments", "the program must `export default async function main()`".into()));
+            return Err(done_error("compile_failed", "the program is not a script body (check for an unbalanced `}`)".into()));
         };
         let returned = main.call(&JsValue::undefined(), &[], cx).map_err(|e| fail("script_failed", e, cx))?;
         returned
@@ -298,11 +439,18 @@ impl Realm {
             .ok_or_else(|| done_error("invalid_arguments", "main() must be async (return a Promise)".into()))
     }
 
-    /// Deliver one host message (`{reply, body}`) and run on: whether the
-    /// execution has ended (its `done` sent).
+    /// Deliver one host message (`{call, ok, value}` or `{call, ok: false,
+    /// error}`) and run on: whether the execution has ended (its `done`
+    /// sent). The `sdk` function that made the call resolves with the value
+    /// or throws the error.
     pub fn answer(&mut self, message: &str) -> bool {
-        let Ok(msg) = serde_json::from_str::<Value>(message) else { return false };
-        let (Some(id), Some(body)) = (msg.get("reply").and_then(Value::as_u64), msg.get("body").and_then(Value::as_str)) else { return false };
+        let Ok(mut msg) = serde_json::from_str::<Value>(message) else { return false };
+        let Some(id) = msg.get("call").and_then(Value::as_u64) else { return false };
+        if !msg.get("ok").is_some_and(Value::is_boolean) { return false }
+        if let Some(reply) = msg.as_object_mut() {
+            reply.remove("call");
+        }
+        let body = msg.to_string();
         if let Some((resolve, _)) = PENDING.with(|p| p.borrow_mut().remove(&id)) {
             if let Err(e) = resolve.call(&JsValue::undefined(), &[js_string!(body).into()], &mut self.cx) {
                 let line = fail("job_failed", e, &mut self.cx);
@@ -330,14 +478,14 @@ impl Realm {
         let line = match self.main.state() {
             PromiseState::Fulfilled(v) => match v.to_json(&mut self.cx) {
                 Ok(json) => json!({ "done": { "ok": json.unwrap_or(Value::Null) } }),
-                Err(e) => done_error("invalid_arguments", format!("main's result is not JSON: {}", describe(e, &mut self.cx))),
+                Err(e) => done_error("invalid_arguments", format!("the program's result is not JSON: {}", describe(e, &mut self.cx))),
             },
             PromiseState::Rejected(v) => {
                 let message = describe(JsError::from_opaque(v), &mut self.cx);
                 done_error(if message.contains("RuntimeLimitError") { "resource_limit" } else { "script_failed" }, message)
             }
             PromiseState::Pending if PENDING.with(|p| p.borrow().is_empty()) => {
-                done_error("invalid_arguments", "main is pending without progress: no host call is outstanding and no job can run".into())
+                done_error("invalid_arguments", "the program is pending without progress: no host call is outstanding and no job can run".into())
             }
             // Park on the host: nothing can run until a reply arrives.
             PromiseState::Pending => return false,

@@ -1,39 +1,41 @@
-//! The CAD operation service: the `cad.*` contract (owner brief 2026-10-28).
+//! The CAD operation service (owner brief 2026-10-28).
 //!
 //! One semantic CAD API, one operation lifecycle and one code-mode executor,
-//! served to MCP clients as the `cad_*` tools and to JavaScript / TypeScript
-//! programs as the `@brep/cad` module. Everything here runs over the host
-//! protocol a live session already speaks, so the headless host and the
-//! attached desktop window get identical semantics.
+//! served to MCP clients as the `sdk` and `run` tools and to programs as the
+//! `sdk` global. Everything here runs over the host protocol a live session
+//! already speaks, so the headless host and the attached desktop window get
+//! identical semantics.
 //!
 //! - [`wire`]      — handles, timestamps, `ApiError`, `Effects`, `Response`.
 //! - [`canon`]     — RFC 8785 canonical JSON and SHA-256.
 //! - [`keys`]      — authenticated, expiring admission keys.
-//! - [`catalogue`] — the command descriptors, the manifest and its hash, search/describe.
+//! - [`catalogue`] — the operation commands' descriptors, their manifest and its hash.
 //! - [`commands`]  — what each semantic command does to the app.
 //! - [`ops`]       — admission, idempotency, the request-independent operation lifetime,
 //!   cancellation, retention and overload.
 //! - [`artifacts`] — opaque, scoped, expiring byte objects (a STEP export, an upload).
-//! - [`code`]      — code mode: Boa in a host-supervised worker process.
-//! - [`sdk`]       — the `@brep/cad` module, generated from the catalogue.
-//! - [`declarations`] — the SDK's TypeScript declarations, generated from the catalogue.
+//! - [`code`]      — code mode: a program in a host-supervised worker process.
+//! - [`surface`]   — the script namespace's native side: the service functions and
+//!   the worker's two hooks (`script_names`, `script_call`).
+//! - [`declarations`] — one action's TypeScript signature, rendered on demand.
 //! - [`diag`]      — bounded, payload-free diagnostic events.
-//! - [`tools`]     — the `cad_*` MCP tools over all of the above.
+//! - [`tools`]     — the two front-door MCP tools over all of the above.
 pub mod artifacts;
 pub mod canon;
 pub mod catalogue;
 pub mod code;
 pub mod commands;
-pub mod declarations;
+pub use crate::declarations;
 pub mod diag;
 pub mod event_journal;
 pub mod event_archive;
+pub mod webhooks;
 pub mod journal;
 pub(crate) mod inputs;
 pub mod keys;
 pub mod ops;
 pub mod output_schema;
-pub mod sdk;
+pub mod surface;
 pub mod tools;
 pub mod wire;
 
@@ -47,14 +49,19 @@ mod files;
 pub struct CadService {
     pub files: files::Files,
     pub event_archive: std::sync::OnceLock<event_archive::Archive>,
+    /// Webhook deliveries of every event, to operator- and client-registered URLs.
+    pub webhooks: webhooks::Webhooks,
     pub ops: ops::Operations,
     pub artifacts: artifacts::Artifacts,
     pub code: code::Executions,
     pub catalogue: catalogue::Catalogue,
-    /// The server whose tool registry scripts call as `brep.<group>.<tool>`
-    /// (set once by `BrepServer::new`).
+    /// This server's own script functions (`sdk.document.list`,
+    /// `sdk.operations.submit`, ...), beside the registry's tools.
+    pub services: Vec<crate::script_sdk::ServiceEntry>,
+    /// The server whose tool registry scripts call as
+    /// `sdk.<namespace>.<action>` (set once by `BrepServer::new`).
     pub server: std::sync::OnceLock<std::sync::Weak<crate::server::ServerState>>,
-    /// `run_script`'s retry keys: a client's key → the issued key it stands
+    /// `run`'s retry keys: a client's key → the issued key it stands
     /// for. Here, not in the tool, because the tool set is rebuilt whenever
     /// a session starts — the first submission's own session among them.
     pub retry_keys: std::sync::Mutex<std::collections::HashMap<String, String>>,
@@ -68,9 +75,11 @@ impl CadService {
         Arc::new_cyclic(|weak| CadService {
             files: files::Files::new(),
             event_archive: Default::default(),
+            webhooks: Default::default(),
             ops: ops::Operations::new(slot, weak.clone()),
             artifacts: artifacts::Artifacts::new(),
             code: code::Executions::new(weak.clone()),
+            services: surface::service_entries(&catalogue),
             catalogue,
             server: std::sync::OnceLock::new(),
             retry_keys: Default::default(),
@@ -79,6 +88,7 @@ impl CadService {
 
     pub fn event(&self, kind: &'static str, id: Option<&str>, state: Option<&str>, code: Option<&str>, sequence: Option<u64>) {
         let value = diag::event(kind, id, state, code, sequence);
+        self.webhooks.publish(&value);
         if let Some(archive) = self.event_archive.get() { archive.publish(value); }
     }
 
@@ -90,7 +100,7 @@ impl CadService {
         }
     }
 
-    fn server_state(&self) -> Option<Arc<crate::server::ServerState>> {
+    pub(crate) fn server_state(&self) -> Option<Arc<crate::server::ServerState>> {
         self.server.get().and_then(std::sync::Weak::upgrade)
     }
 
@@ -102,15 +112,6 @@ impl CadService {
         crate::script_sdk::script_tools(&set.specs)
     }
 
-    /// A `brep://` reference resource's text, as MCP's resources/read
-    /// answers it (`None`: no such resource).
-    pub async fn reference_text(&self, uri: &str) -> Result<Option<String>, wire::ApiError> {
-        let state = self.server_state().ok_or_else(|| wire::ApiError::new("method_unknown", "lookup", "no server: references are unavailable"))?;
-        state.reference_text(uri).await
-            .map(|found| found.map(|(text, _)| text))
-            .map_err(|e| wire::ApiError::new("invalid_arguments", "lookup", format!("{uri}: {}", e.message)))
-    }
-
     /// One script-callable registry tool by name.
     pub async fn script_tool(&self, name: &str) -> Option<crate::tools::ToolSpec> {
         let state = self.server_state()?;
@@ -120,109 +121,40 @@ impl CadService {
         set.specs.iter().find(|t| t.name == name && script_callable(t.group, &t.name)).cloned()
     }
 
-    /// Search both semantic commands and application functions. The cursor
-    /// binds to the exact live metadata and query, so registry changes cannot
-    /// silently mix pages.
-    pub async fn search(&self, req: &serde_json::Value) -> Result<serde_json::Value, wire::ApiError> {
-        use serde_json::{json, Value};
-        let query = req["query"].as_str().ok_or_else(|| wire::ApiError::new("invalid_arguments", "validation", "query must be a string"))?;
-        if query.len() > 512 { return Err(wire::ApiError::new("invalid_arguments", "validation", "query exceeds 512 bytes")); }
-        let limit = req.get("limit").map_or(Some(20), Value::as_u64).filter(|n| *n > 0 && *n <= 50).ok_or_else(|| wire::ApiError::new("invalid_arguments", "validation", "limit must be 1..50"))? as usize;
-        let mut entries: Vec<Value> = self.catalogue.descriptors.iter().map(|d| d.to_json()).collect();
-        if let Some(state) = self.server_state() {
-            let set = state.tools.read().await;
-            for t in &set.specs {
-                if script_callable(t.group, &t.name) { entries.push(json!({"path":format!("brep.{}.{}", sdk::ident(t.group), crate::script_sdk::method_name(t.group, &t.name)),"summary":t.doc,"inputSchema":t.input_schema,"outputSchema":t.output_schema})); }
-            }
-        }
-        entries.sort_by(|a,b| a["path"].as_str().cmp(&b["path"].as_str()));
-        let binding = canon::sha256_hex(json!({"query":query,"entries":entries}).to_string().as_bytes());
-        let start = match req.get("cursor") {
-            None | Some(Value::Null) => 0,
-            Some(Value::String(c)) => c.split_once(':').filter(|(_, hash)| *hash == binding).and_then(|(n,_)| n.parse::<usize>().ok()).ok_or_else(|| wire::ApiError::new("invalid_arguments", "validation", "cursor expired or belongs to another query"))?,
-            _ => return Err(wire::ApiError::new("invalid_arguments", "validation", "cursor must be a string")),
-        };
-        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-        let mut hits: Vec<_> = entries.into_iter().filter(|v| { let text = format!("{} {}",v["path"],v["summary"]).to_lowercase(); words.iter().all(|w| text.contains(w)) }).collect();
-        hits.sort_by_key(|v| {
-            let path = v["path"].as_str().unwrap_or_default().to_string();
-            let lower = path.to_lowercase();
-            let leaf = lower.rsplit('.').next().unwrap_or_default();
-            let rank = if words.iter().all(|w| leaf.contains(w)) { 0 } else if words.iter().all(|w| lower.contains(w)) { 1 } else { 2 };
-            (rank, path)
-        });
-        let methods: Vec<_> = hits.iter().skip(start).take(limit).map(|v| json!({"path":v["path"],"summary":v["summary"]})).collect();
-        let next = start + methods.len();
-        Ok(json!({"manifest":self.catalogue.identity(),"methods":methods,"nextCursor":if next < hits.len() { json!(format!("{next}:{binding}")) } else { Value::Null }}))
-    }
-
-    /// `cad.docs.sdk`: without a group, the groups a script can call and
-    /// how many functions each holds; `cad`, the `cad` client's declarations;
-    /// any other group, that group's `brep.<group>.*` declarations.
-    pub async fn sdk_declarations(&self, group: Option<&str>) -> Result<serde_json::Value, wire::ApiError> {
-        use serde_json::json;
-        let tools = match self.server_state() {
-            Some(state) => crate::script_sdk::script_tools(&state.tools.read().await.specs),
-            None => vec![],
-        };
-        match group {
-            None => {
-                let mut groups: std::collections::BTreeMap<String, usize> = Default::default();
-                for t in &tools { *groups.entry(sdk::ident(&t.group)).or_default() += 1; }
-                Ok(json!({ "groups": groups, "note": "cad.docs.sdk(\"<group>\") gives that group's brep.<group>.* TypeScript declarations; cad.docs.sdk(\"cad\") the cad client's" }))
-            }
-            Some("cad") => Ok(json!({ "group": "cad", "declarations": declarations::module(&self.catalogue, &[]) })),
-            Some(group) => {
-                let picked: Vec<ScriptTool> = tools.into_iter().filter(|t| sdk::ident(&t.group) == group).collect();
-                if picked.is_empty() {
-                    return Err(wire::ApiError::new("invalid_arguments", "lookup", format!("no script group `{group}`; cad.docs.sdk() lists them")));
-                }
-                Ok(json!({ "group": group, "declarations": declarations::group_declarations(&picked) }))
-            }
-        }
-    }
-
+    /// The contracts of 1..8 script functions by path (`scene.entities`,
+    /// with or without `sdk.`), as `brep://api/function/<path>` serves them.
+    /// An old `brep.<group>.<tool>` spelling still names its registry tool.
     pub async fn describe(&self, paths: &[String]) -> Result<serde_json::Value, wire::ApiError> {
         use serde_json::json;
         if paths.is_empty() || paths.len() > 8 { return Err(wire::ApiError::new("invalid_arguments", "validation", "describe takes 1..8 paths")); }
+        let state = self.server_state();
+        let empty = crate::tools::ToolSet::default();
+        let guard = match &state { Some(state) => Some(state.tools.read().await), None => None };
+        let surface = self.surface(guard.as_deref().unwrap_or(&empty), None);
         let mut methods = Vec::new();
         for path in paths {
-            if let Some(d) = self.catalogue.get(path) { methods.push(d.to_json()); continue; }
-            let state = self.server_state().ok_or_else(|| wire::ApiError::new("method_unknown", "lookup", "no application registry"))?;
-            let set = state.tools.read().await;
-            let full = |t: &&crate::tools::ToolSpec| format!("brep.{}.{}", sdk::ident(t.group), crate::script_sdk::method_name(t.group, &t.name));
-            let callable: Vec<&crate::tools::ToolSpec> = set.specs.iter().filter(|t| script_callable(t.group, &t.name)).collect();
-            let exact = callable.iter().find(|t| full(t) == *path);
-            // A shortened path (`feature_add`, `features.feature_add`) or the
-            // registry name names the function when exactly one matches;
-            // the answer carries the full path to call.
-            let loose = || {
-                let suffix = format!(".{path}");
-                let mut hits = callable.iter().filter(|t| full(t).ends_with(&suffix) || t.name == *path);
-                let catalogue = self.catalogue.descriptors.iter().filter(|d| d.path.ends_with(&suffix)).count();
-                match (hits.next(), hits.next(), catalogue) { (Some(t), None, 0) => Some(t), _ => None }
+            let registry = |old: &str| {
+                let (group, tool) = old.split_once('.')?;
+                surface.entries.iter().find(|e| matches!(e.target, crate::script_sdk::Target::Tool(t) if crate::script_sdk::ident(t.group) == group && (t.name == tool || t.name == format!("files_{tool}"))))
             };
-            let Some(t) = exact.or_else(loose) else {
-                if let Some(d) = self.catalogue.descriptors.iter().find(|d| d.path.ends_with(&format!(".{path}"))) { methods.push(d.to_json()); continue; }
-                return Err(wire::ApiError::new("method_unknown", "lookup", format!("no function {path}; paths are exact (brep.<group>.<tool> or cad.<group>.<verb>): find one with cad.discovery.search({{query: \"{}\"}})", path.rsplit('.').next().unwrap_or(path))));
-            };
-            methods.push(json!({"path":full(t),"summary":t.doc,"documentation":t.doc,"inputSchema":t.input_schema,"outputSchema":t.output_schema,"readOnly":t.annotations.read_only,"destructive":t.annotations.destructive}));
+            let entry = surface.get(path).or_else(|| path.strip_prefix("brep.").and_then(registry))
+                .ok_or_else(|| wire::ApiError::new("method_unknown", "lookup", surface.unknown(path)))?;
+            methods.push(entry.to_json());
         }
-        let result = json!({"manifest":self.catalogue.identity(),"methods":methods});
+        let result = json!({"manifest":self.catalogue.identity(),"version":surface.version(),"methods":methods});
         if result.to_string().len() > 64 << 10 { return Err(wire::ApiError::new("resource_limit", "validation", "describe fewer paths")); }
         Ok(result)
     }
 
     /// Run a program for the app itself (its JavaScript editor): the local
-    /// user, trusted as the MCP's `run_script` is — every app tool, no
+    /// user, trusted as the MCP's `run` is — every app tool, no
     /// execution control. Must be called inside the server's tokio runtime
     /// (`Handle::enter`); returns at once with the execution id.
-    pub fn run_local(&self, source: &str, language: &str) -> Result<String, String> {
+    pub fn run_local(&self, source: &str) -> Result<String, String> {
         let caller = tools::caller_of_transport();
         let (key, _) = keys::issue(&caller.scope, keys::Purpose::Execution);
         let req = serde_json::json!({
             "manifest": self.catalogue.identity(),
-            "language": language,
             "source": source,
             "initialDocuments": [],
             "requestedCapabilities": [],
@@ -283,8 +215,8 @@ impl LocalScripts {
         self.cad.upgrade().ok_or_else(|| "the script runner has stopped".to_string())
     }
 
-    /// Whether the app's tools are registered (a program's `brep.*` is
-    /// generated from them at submit). Never blocks.
+    /// Whether the app's tools are registered (a program's `sdk` names are
+    /// read from them at submit). Never blocks.
     pub fn ready(&self) -> Result<bool, String> {
         let state = self.cad()?.server_state().ok_or("the server is stopping")?;
         Ok(state.tools.try_read().is_ok_and(|set| set.specs.iter().any(|t| t.name == "docs_list")))
@@ -292,7 +224,7 @@ impl LocalScripts {
 
     pub fn run(&self, source: &str) -> Result<String, String> {
         let _enter = self.runtime.enter();
-        self.cad()?.run_local(source, "javascript")
+        self.cad()?.run_local(source)
     }
 
     pub fn result(&self, id: &str) -> Result<Option<serde_json::Value>, String> {

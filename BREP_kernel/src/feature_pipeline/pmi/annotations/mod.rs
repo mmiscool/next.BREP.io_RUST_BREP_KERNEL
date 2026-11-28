@@ -84,7 +84,7 @@ pub(super) fn target_solids(targets: &[String], context: &PmiContext<'_>) -> Res
     for target in targets {
         if let Some(handle) = context.scene.resolve_solid(target) {
             solids.push((target.clone(), handle));
-        } else if crate::is_component_reference(crate::split_component_namespace(target).1) {
+        } else if context.scene.namespace.names_component(target) {
             let members = context.scene.occurrence_solids(target);
             if members.is_empty() {
                 return Err(format!("component '{target}' has no solids"));

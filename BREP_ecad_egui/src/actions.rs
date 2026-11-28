@@ -291,6 +291,7 @@ static SHEET: &[Action<Editor>] = &[
     .offered_when(sheet)
     .enabled_when(|e| {
         e.tool == Tool::Place
+            || e.selected_count() > 1
             || matches!(
                 e.selected,
                 Some(Selection::Component(_) | Selection::Label(_))
@@ -333,6 +334,14 @@ static SHEET: &[Action<Editor>] = &[
     .offered_when(sheet)
     .enabled_when(|e| e.selected.is_some()),
     sheet_action(
+        "sheet.select_all",
+        "Select all",
+        ActionGroup::Selection,
+        Editor::select_all,
+    )
+    .keys(&[command(Key::A)])
+    .offered_when(sheet),
+    sheet_action(
         "sheet.cancel",
         "Cancel",
         ActionGroup::Selection,
@@ -365,6 +374,20 @@ pub(crate) fn run_action<T: 'static>(
 }
 
 /// Run the actions whose shortcuts were pressed this frame, most specific first.
+/// The desktop's clipboard shortcuts this frame. egui-winit turns Ctrl/Cmd+C
+/// and Ctrl/Cmd+V into `Event::Copy` and `Event::Paste(text)` and sends NO
+/// key event for them (and a Paste only while the system clipboard holds
+/// text), so an editor's Copy and Paste read these as well as the keys.
+pub(crate) fn clipboard_events(ctx: &egui::Context) -> (bool, Option<String>) {
+    ctx.input(|i| {
+        let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+        let paste = i.events.iter().find_map(|e| match e {
+            egui::Event::Paste(text) => Some(text.clone()),
+            _ => None,
+        });
+        (copy, paste)
+    })
+}
 pub(crate) fn run_shortcuts<T: 'static>(
     editor: &mut T,
     actions: &[&'static Action<T>],

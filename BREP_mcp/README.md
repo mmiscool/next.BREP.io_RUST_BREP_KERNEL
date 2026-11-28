@@ -60,60 +60,34 @@ directory unless `--session-root` or `BREP_MCP_SESSION_ROOT` says otherwise.
 default). `--instance NAME` selects another profile for a second concurrent
 server, `--state-dir DIR` names the journal directory directly, and
 `--ephemeral` keeps execution state in memory for this process only.
-`--event-journal-dir DIR` opts into a private diagnostic metadata archive.
+The diagnostic metadata archive is on wherever execution state persists, in
+its `events` directory; `--event-journal-dir DIR` names another directory and
+`--no-event-journal` turns it off. `--event-webhook URL` with
+`--event-webhook-secret-file PATH` POSTs every diagnostic event to a webhook,
+signed, whether or not a client is connected. `--skills-dir DIR` serves the
+skill version selected by `brep-mcp skills install` / `rollback` there.
 `brep-mcp --help` and `brep-mcp <command> --help` list every option.
 
-## Execution and compiler setup
+## Execution
 
-`run_script` awaits the final result in the same call, including for clients
-that advertise Tasks. Only an explicit `wait_ms` opts into a bounded wait;
-`wait_ms: 0` opts into immediate execution status (a Task for capable clients).
-Use `script_result` to recover after a disconnect, and reuse the same `key`
-with identical input to recover without submitting duplicate work. Conflicting
+`run({code, key?, wait_ms?})` awaits the program's final result in the same
+call, including for clients that advertise Tasks. Only an explicit `wait_ms`
+opts into a bounded wait; `wait_ms: 0` opts into immediate execution status (a
+Task for capable clients). Use `run({executionId})` to wait for or fetch the
+result again after a disconnect, `run({executionId, halt: true})` to stop it
+(accepted CAD operations are not cancelled), and reuse the same `key` with
+identical input to recover without submitting duplicate work. Conflicting
 input under the same key is refused. Execution limits still apply while waiting. Task-based export-option forms also
-require explicit `wait_ms: 0`; ordinary awaited scripts should supply the export
+require explicit `wait_ms: 0`; ordinary awaited programs should supply the export
 format and path directly.
 
-JavaScript is available without an external compiler. TypeScript is unavailable
-until Node and the pinned TypeScript 7.0.2 package are installed. Neither is
-bundled with BREP, and CAD/JavaScript execution needs neither.
-`tools/list` reports availability and a diagnostic in the `run_script` language
-schema (`x-brep-typescript`). Available means the compiler execution would use
-resolved AND its launcher reported the pinned version when run the way
-compilation runs it (probed once per installation), so a wrong Node or a broken
-install is reported as unusable rather than advertised.
-
-Provision it once, outside any tool call (it downloads with npm, from `BREP_NPM`
-or PATH, into the user-local prefix discovery checks first after PATH):
-
-```sh
-brep-mcp typescript provision        # or, from a desktop install: brep-app --provision-typescript
-brep-mcp typescript status           # what run_script will use; exits 1 when unavailable
-```
-
-Provisioning is the equivalent of
-`npm install --prefix "${XDG_DATA_HOME:-$HOME/.local/share}/brep-typescript" --no-audit --no-fund --save-exact --ignore-scripts typescript@7.0.2`
-followed by the status check. A running server picks the compiler up on its next
-`tools/list`; no restart is needed. Node must be discoverable locally, or set
-`BREP_NODE` to its executable path.
-
-`BREP_TSC` and `BREP_NODE` are authoritative overrides, including when invalid;
-set them in the server's launch environment when using another location. Without
-an override, compiler discovery checks absolute PATH directories, then
-`${XDG_DATA_HOME:-$HOME/.local/share}/brep-typescript/node_modules/typescript/bin/tsc`,
-the default `~/.local/share/brep-typescript` prefix, npm prefixes from
-`npm_config_prefix`/`NPM_CONFIG_PREFIX`, `~/.local`,
-`~/.npm-global`, and up to 32 installations under
-`${NVM_DIR:-$HOME/.nvm}/versions/node`. Windows also checks `%APPDATA%/npm`.
-Incompatible automatic candidates are skipped in favor of a compatible one;
-the pinned version policy is unchanged. Node is resolved from PATH or these
-user-local prefixes, preferring the discovered npm-global compiler's Node
-installation when PATH has none. Discovery never searches the current project
-or CAD document directory, sources shell profiles, or runs a package manager.
-Paths containing spaces are supported. No tool call downloads a compiler. TypeScript is strictly checked
-against live generated declarations before any user code runs; missing,
-incompatible or unusable compilers refuse execution. There is no unchecked
-JavaScript fallback.
+A program is a plain JavaScript script body (top-level `await`; its `return`
+value is the result) run on Boa in a killable worker process. There is no
+compile step and nothing external to install. Inside the engine a call frame's
+loop iterations and the call depth are capped, and the log, result and each
+call are size-bounded; outside it the worker's total CPU (Linux), resident
+memory and wall-clock deadline are supervised, and a halt kills the worker. A limit that ends a run is reported as
+`resource_limit` with the limit named.
 
 HTTP uses a local bearer credential, **not OAuth or Dynamic Client Registration**.
 Configure the client's bearer-token environment setting from the credential file;
@@ -122,8 +96,8 @@ uses the local process boundary and needs no HTTP Authorization header. Start
 only one server per port: `brep-mcp serve --http 8765` drives a private headless
 host; `brep-app --mcp` deliberately drives the visible app instead.
 
-Read live discovery and generated declarations before modeling. `cad.*` binds
-operations to document identities and revisions; broader `brep.*` functions
+Read live discovery (the `sdk` tool) before modeling. The `sdk.document.*` service actions bind
+operations to document identities and revisions; broader `sdk.*` app actions
 usually act on the active tab. Check the selected document before each active-tab
 mutation. A waited feature/history response now places the completed report and
 step at the top level as well as in `after`; `wait: false` retains submission
@@ -184,17 +158,23 @@ establish comparative model effectiveness or create an OS sandbox.
 
 ## The tools
 
-An MCP client lists six tools: `run_script`, `script_result`,
-`script_halt`, `screenshot`, `input` and `files`. Everything else the application can
-do is a function a program calls, `await brep.<group>.<tool>(args)`. Those
-functions are generated from the application's own registries, so they are
-exactly what it can do: about 300 tools, typed in the server's
-`brep://cad/sdk.d.ts` resource (`brep-mcp schema --write <dir>` writes the same
-`brep-cad.d.ts`).
+An MCP client lists two tools: `sdk` and `run`. `sdk` is read-only discovery
+from the in-memory catalogue: `sdk({})` lists the namespaces and guides,
+`sdk({topic: "scene"})` one namespace's actions, `sdk({topic: "scene.entities"})`
+one action's generated TypeScript signature, `sdk({topic: "guide.design-part"})`
+a guide, and `sdk({query: "..."})` ranked matches. `run` executes a program.
+Everything the application can do is an action a program calls,
+`await sdk.<namespace>.<action>(args)`, where the action is the command name
+with a leading `<namespace>_` removed (`scene_entities` is `sdk.scene.entities`,
+`document_export` is `sdk.document.export`). Those actions are generated from
+the application's own registries, so they are exactly what it can do: about 300
+of them. `brep-mcp schema --write <dir>` writes the generated reference.
 The `session` group is the server's own (a program runs inside a session).
-File management uses one `files` tool with `op`: `list`, `stat`, `read`,
-`write`, `mkdir`, `copy`, `move`, or `delete`. Scripts use the same operations
-as `await brep.files.read({root: "documents", path: "note.txt"})` (without `op`).
+File management is the `sdk.files.*` actions: `list`, `stat`, `read`,
+`write`, `mkdir`, `copy`, `move` and `delete`, for example
+`await sdk.files.read({root: "documents", path: "note.txt"})`. Screenshots are
+`sdk.capture.screenshot` (a program that returns one gets it attached to the
+`run` reply as an image) and input is `sdk.pointer.*` and `sdk.keyboard.*`.
 `documents` and `workspace` name the app's document store. Native `artifacts`
 is scoped to the running execution; direct tool calls address the parent area
 and can use an execution ID as a path prefix. Native hosts can configure extra
@@ -212,7 +192,7 @@ Replacement requires `overwrite: true`; directory copy and nonempty directory
 deletion require `recursive: true`. The aggregate tool is conservatively
 marked destructive; individual read methods are marked read-only. Browser
 writes report success after persistence settles. File paths are separate from
-opaque `cad.artifacts` handles.
+opaque `sdk.artifacts` handles.
 
 The groups:
 

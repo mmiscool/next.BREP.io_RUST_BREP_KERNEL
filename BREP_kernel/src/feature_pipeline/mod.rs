@@ -35,7 +35,7 @@ use crate::{KernelRefusal, NurbsCurve, Vec3};
 // The scene component concept (assemblies): component records + per-instance
 // entity-name namespacing at the component boundary. See component.rs.
 pub(crate) mod component;
-pub use component::ComponentRecord;
+pub use component::{component_namespace, component_namespace_with_library, ComponentRecord};
 // A family seed's table and its pure functions (rewrite, effective row,
 // fingerprints), shared by the CAD app and the PLM server. See family.rs.
 pub mod family;
@@ -64,13 +64,19 @@ pub mod part_pins;
 /// A part's mount frame: how it sits on its footprint, applied to every
 /// instance (see `part_mount.rs`).
 pub mod part_mount;
+// Rename a feature and every name built from its id, in one document edit.
+pub mod rename;
 pub mod pmi;
 pub mod ports;
 pub use features::import3d::imported_solid_names;
 pub use assembly::{AssemblyState, ConstraintEntry};
 mod expression;
+pub(crate) mod loop_nesting;
 #[path = "features/mod.rs"]
 pub(crate) mod features;
+// Observation only: the shadow early cutoff and the resolver read trace.
+pub(crate) mod early_cutoff;
+pub use early_cutoff::{take_observation_report, ObservationReport};
 pub use features::common::{first_reference_name, reference_names};
 pub use features::weld::is_weld_type;
 pub use features::gear::is_gear_type;
@@ -971,6 +977,11 @@ pub struct SceneMap {
     /// solver moves individually. Not components: the tree and BOM never see
     /// them; their solids stay members of the placing instance too.
     pub occurrences: component::ComponentMap,
+    /// The component ids this run's names may be namespaced by, level by level
+    /// (`component::component_namespace_of`); empty outside a history run,
+    /// where only the `ACOMP<n>` shape is read.
+    #[serde(skip)]
+    pub namespace: crate::ComponentNamespace,
     /// Naming-contract guard (accumulated across `SceneMap::apply` calls): one
     /// message per detected cross-solid name COLLISION — an added solid's face /
     /// edge name that already maps to a DIFFERENT still-resident solid. Two live
@@ -1062,6 +1073,7 @@ impl SceneMap {
     /// Resolve a solid name to its resident handle (exact match, then a
     /// legacy alias of a resident solid — [`Self::solid_aliases`]).
     pub fn resolve_solid(&self, name: &str) -> Option<u32> {
+        early_cutoff::note_read(name);
         self.solids.get(name).copied().or_else(|| {
             self.solid_aliases
                 .get(name)
@@ -1072,6 +1084,7 @@ impl SceneMap {
 
     /// Resolve a face name to its `(handle, face_id)` (exact match).
     pub fn resolve_face(&self, name: &str) -> Option<FaceRef> {
+        early_cutoff::note_read(name);
         if let Some(face) = self.faces.get(name) {
             return Some(*face);
         }
@@ -1094,6 +1107,7 @@ impl SceneMap {
     /// selection-list consumers use — [`Self::resolve_face`] is its single-face
     /// sibling.
     pub fn resolve_face_group(&self, name: &str) -> Vec<FaceRef> {
+        early_cutoff::note_read(name);
         if let Some(face) = self.faces.get(name) {
             return vec![*face];
         }
@@ -1112,6 +1126,7 @@ impl SceneMap {
 
     /// Every edge a name stands for — [`Self::resolve_face_group`] for edges.
     pub fn resolve_edge_group(&self, name: &str) -> Vec<EdgeRef> {
+        early_cutoff::note_read(name);
         if let Some(edge) = self.edges.get(name) {
             return vec![*edge];
         }
@@ -1158,6 +1173,7 @@ impl SceneMap {
     /// implemented feature consumes it yet.
     #[allow(dead_code)]
     pub fn resolve_edge(&self, name: &str) -> Option<EdgeRef> {
+        early_cutoff::note_read(name);
         if let Some(edge) = self.edges.get(name) {
             return Some(*edge);
         }
@@ -1183,23 +1199,29 @@ impl SceneMap {
     /// under — what a consumer names caps by and consumes. One call, so the
     /// resolution and the canonical name can never disagree.
     pub fn resolve_profile_named<'a>(&'a self, name: &str) -> Option<(&'a str, &'a SketchProfile)> {
-        sketch_alias_lookup(&self.profiles, name)
+        let found = sketch_alias_lookup(&self.profiles, name);
+        early_cutoff::note_read(found.map_or(name, |(canonical, _)| canonical));
+        found
     }
 
     /// Resolve a named plane frame (exact match), for sketch/plane resolution.
     pub fn resolve_frame(&self, name: &str) -> Option<Frame> {
+        early_cutoff::note_read(name);
         self.frames.get(name).copied()
     }
 
     /// Resolve a named axis line (exact match), for revolve/sweep.
     pub fn resolve_axis(&self, name: &str) -> Option<Axis> {
+        early_cutoff::note_read(name);
         self.axes.get(name).copied()
     }
 
     /// Resolve a named path chain by THE sketch-name rule ([`sketch_alias_lookup`]),
     /// for sweep/path_sweep/rib trajectories.
     pub fn resolve_path(&self, name: &str) -> Option<&Vec<NurbsCurve>> {
-        sketch_alias_lookup(&self.paths, name).map(|(_, value)| value)
+        let found = sketch_alias_lookup(&self.paths, name);
+        early_cutoff::note_read(found.map_or(name, |(canonical, _)| canonical));
+        found.map(|(_, value)| value)
     }
 
     /// The per-segment SOURCE NAMES of a named path chain, resolved exactly as
@@ -1223,11 +1245,13 @@ impl SceneMap {
     /// yet (mirrors `resolve_edge`).
     #[allow(dead_code)]
     pub fn resolve_point(&self, name: &str) -> Option<Vec3> {
+        early_cutoff::note_read(name);
         self.points.get(name).map(|point| point.position)
     }
 
     /// Resolve a connection point by its address (exact match).
     pub fn resolve_port(&self, name: &str) -> Option<&PortRecord> {
+        early_cutoff::note_read(name);
         self.ports.get(name)
     }
 
@@ -1889,6 +1913,9 @@ struct CachedFeature {
     /// wavefront (below) only sees dirtiness WITHIN one run; this sees it across
     /// runs by comparing the input content directly. See `feature_output_version`.
     output_version: u64,
+    /// The shadow early cutoff's stamps for this entry (only while
+    /// `BREP_HISTORY_EARLY_CUTOFF_SHADOW` is on; `None` otherwise).
+    shadow: Option<early_cutoff::ShadowEntry>,
 }
 
 thread_local! {
@@ -2390,7 +2417,7 @@ pub fn execute_history_observed(
         });
     });
 
-    let mut scene = SceneMap::default();
+    let mut scene = SceneMap { namespace: component::component_namespace_of(&request.features, &request.parts_library), ..SceneMap::default() };
     let mut results = Vec::with_capacity(request.features.len());
     // Per-feature wall-clock timing, in run order (`web_time::Instant` — plain
     // `std::time::Instant` traps 'unreachable' on wasm32).
@@ -2407,6 +2434,14 @@ pub fn execute_history_observed(
     // `feature_output_version` so cross-run reuse is decided by input CONTENT.
     let mut name_version: HashMap<String, u64> = HashMap::new();
     let mut seen_ids: HashMap<String, ()> = HashMap::new();
+    // Observation only (`early_cutoff`): a content-keyed shadow of `changed`
+    // and `name_version`, and which feature last produced each name. They
+    // never feed a decision.
+    let shadow = early_cutoff::shadow_on();
+    let trace = early_cutoff::trace_on();
+    let mut shadow_changed: HashMap<String, ()> = HashMap::new();
+    let mut shadow_version: HashMap<String, u128> = HashMap::new();
+    let mut producer: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
 
     // The declared connection points whose placement nothing the walk builds
     // can move, published BEFORE it so a SPLINE in the same document can
@@ -2416,6 +2451,12 @@ pub fn execute_history_observed(
     // invalidated when the point moves.
     for (name, version) in ports::seed_history_run(request, &mut scene, &env) {
         available.insert(name.clone(), ());
+        if shadow {
+            shadow_version.insert(name.clone(), u128::from(version));
+        }
+        if trace {
+            producer.insert(name.clone(), "(ports)".into());
+        }
         name_version.insert(name, version);
     }
 
@@ -2510,6 +2551,22 @@ pub fn execute_history_observed(
         // Computed for EVERY feature (cacheable or not) so its produced names can
         // publish a version for downstream consumers.
         let output_version = feature_output_version(fingerprint, &consumed, &name_version);
+        // The shadow's own decision: the same clauses, with the consumed names'
+        // CONTENT stamps in place of their producers' versions.
+        let shadow_input = shadow.then(|| early_cutoff::input_version(fingerprint, &consumed, &shadow_version));
+        let shadow_clean = shadow
+            && cacheable
+            && !library_dirty
+            && !request.force_rebuild.iter().any(|forced| forced == &id)
+            && HISTORY_CACHE.with(|cache| {
+                cache.borrow().get(&id).is_some_and(|entry| {
+                    !entry.posed_externally
+                        && entry.fingerprint == fingerprint
+                        && entry.consumed == consumed
+                        && consumed.iter().all(|name| !shadow_changed.contains_key(name))
+                        && entry.shadow.as_ref().is_some_and(|stamps| Some(stamps.input_version) == shadow_input)
+                })
+            });
 
         let clean = cacheable
             && !library_dirty
@@ -2534,8 +2591,22 @@ pub fn execute_history_observed(
                 HISTORY_CACHE.with(|cache| cache.borrow().get(&id).unwrap().result.clone());
             result.reused = true;
             scene.apply(&result);
+            if shadow {
+                if !shadow_clean {
+                    early_cutoff::record(|report| report.shadow_stricter.push(id.clone()));
+                }
+                let stamps = HISTORY_CACHE.with(|cache| {
+                    cache.borrow().get(&id).and_then(|entry| entry.shadow.as_ref().map(|shadow| shadow.stamps.clone()))
+                });
+                for name in produced_names(&result) {
+                    shadow_version.insert(name.clone(), stamps.as_ref().and_then(|stamps| stamps.get(&name).copied()).unwrap_or_default());
+                }
+            }
             for name in produced_names(&result) {
                 available.insert(name.clone(), ());
+                if trace {
+                    producer.insert(name.clone(), id.clone());
+                }
                 // A clean feature's current version equals its cached one; publish
                 // it so downstream consumers hash the SAME value they cached against.
                 name_version.insert(name, output_version);
@@ -2550,8 +2621,10 @@ pub fn execute_history_observed(
         }
 
         // Dirty: the old entry (if any) dies — its blast radius joins `changed`.
+        let mut old_shadow: Option<early_cutoff::ShadowEntry> = None;
         if cacheable {
             if let Some(old) = HISTORY_CACHE.with(|cache| cache.borrow_mut().remove(&id)) {
+                old_shadow = old.shadow.clone();
                 free_entry(&old);
                 changed.extend(old.touched.iter().map(|(name, _)| (name.clone(), ())));
             }
@@ -2577,10 +2650,16 @@ pub fn execute_history_observed(
         // makes: none of them drops another's reports before the consume below.
         let blend_operation = crate::blend::BlendOperation::enter();
         let feature_profile = crate::boolean::profile::Feature::begin();
+        if trace {
+            early_cutoff::begin_trace();
+        }
         let feat_start = web_time::Instant::now();
         let mut result =
             execute_feature_with_later(descriptor, &env, &scene, later_inputs, rejoin_references.as_deref());
         let feature_ms = feat_start.elapsed().as_secs_f64() * 1000.0;
+        if trace {
+            early_cutoff::end_trace(&id, &consumed, &producer);
+        }
         feature_profile.finish(&id, feature_ms);
         timings.push((id.clone(), feature_ms));
         // A result the soundness acceptance REPAIRED rather than returned as
@@ -2660,8 +2739,40 @@ pub fn execute_history_observed(
         }
 
         let produced = produced_names(&result);
+        // The shadow: a name joins its `changed` only when its stamp moved, and
+        // a re-run the shadow would have kept is judged by the truth digest.
+        let shadow_entry = shadow.then(|| {
+            let stamps = early_cutoff::stamps(&result);
+            let truth = early_cutoff::truth(&result);
+            for name in &produced {
+                let stamp = stamps.get(name).copied().unwrap_or_default();
+                if old_shadow.as_ref().and_then(|old| old.stamps.get(name)) != Some(&stamp) {
+                    shadow_changed.insert(name.clone(), ());
+                }
+                shadow_version.insert(name.clone(), stamp);
+            }
+            for name in &result.removed {
+                shadow_changed.insert(name.clone(), ());
+            }
+            if shadow_clean && !halt {
+                let agrees = old_shadow.as_ref().is_some_and(|old| old.truth == truth);
+                early_cutoff::record(|report| {
+                    report.comparisons += 1;
+                    if agrees {
+                        report.agreements += 1;
+                        report.saved_ms += feature_ms;
+                    } else {
+                        report.disagreements.push(format!("{id} ({})", descriptor.feature_type));
+                    }
+                });
+            }
+            early_cutoff::ShadowEntry { stamps, truth, input_version: shadow_input.unwrap_or_default() }
+        });
         for name in &produced {
             available.insert(name.clone(), ());
+            if trace {
+                producer.insert(name.clone(), id.clone());
+            }
             changed.insert(name.clone(), ());
             // Publish this run's version for the name. Runs for cacheable AND
             // non-cacheable (empty/duplicate id) features alike — a non-cacheable
@@ -2678,7 +2789,20 @@ pub fn execute_history_observed(
                 produced.into_iter().map(|name| (name, ())).collect();
             touched.extend(result.removed.iter().map(|name| (name.clone(), ())));
             HISTORY_CACHE.with(|cache| {
-                cache.borrow_mut().insert(
+                let mut cache = cache.borrow_mut();
+                // The cutoff keeps a consumer's entry while its producer's dies:
+                // that is only sound if no two live entries own one handle.
+                if shadow {
+                    for added in &result.added {
+                        if let Some((other, _)) = cache.iter().find(|(other, entry)| {
+                            **other != id && entry.result.added.iter().any(|theirs| theirs.handle == added.handle)
+                        }) {
+                            let shared = format!("{id}:{} also owned by {other}", added.name);
+                            early_cutoff::record(|report| report.shared_handles.push(shared));
+                        }
+                    }
+                }
+                cache.insert(
                     id.clone(),
                     CachedFeature {
                         posed_externally: false,
@@ -2687,6 +2811,7 @@ pub fn execute_history_observed(
                         consumed,
                         touched,
                         output_version,
+                        shadow: shadow_entry,
                     },
                 );
             });

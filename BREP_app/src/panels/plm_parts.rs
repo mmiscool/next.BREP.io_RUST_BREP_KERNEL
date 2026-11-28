@@ -905,6 +905,14 @@ impl PlmPartsPanel {
                 ui.weak(crate::panels::count(self.browser.rows.len(), "part", "parts"));
             }
             if let Some(row) = selected {
+                // A finger has no double click: the selected part inserts here.
+                if crate::viewport::touch::enabled(ui.ctx()) {
+                    let insert = ui.button(format!("Insert {}", row.number));
+                    self.hits.insert("plm_parts:insert".into(), insert.rect);
+                    if insert.clicked() {
+                        outcome.insert = Some(row.clone());
+                    }
+                }
                 let link = ui.button(format!("Link {} to workspace", row.number));
                 self.hits.insert("plm_parts:link".into(), link.rect);
                 if link.clicked() {

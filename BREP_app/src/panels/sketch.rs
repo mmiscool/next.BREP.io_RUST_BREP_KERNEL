@@ -95,10 +95,10 @@ impl SketchPanel {
             // The conflict red is read from the display settings (one editable
             // palette entry drives the dot, the list rows, the glyphs and the
             // dimension text), so it must be taken BEFORE the session borrow.
-            let conflict = conflict_color(state);
+            let colors = status_colors(state);
             if let Some(session) = state.sketch_edit_session() {
                 // The readout is the way into the Issues list: a click opens it.
-                let resp = dof_readout(ui, &session.diagnostics, conflict);
+                let resp = dof_readout(ui, &session.diagnostics, colors);
                 self.status_hits.insert("issues".to_string(), resp.rect);
                 if resp.clicked() {
                     self.issues_collapsed = false;
@@ -596,46 +596,62 @@ fn conflict_color(state: &EngineState) -> egui::Color32 {
     egui::Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
-/// The DOF status readout — a colored dot + label, ported from the previous
-/// sketcher's DOF readout. Red = conflicting, yellow = over-constrained, blue =
-/// under-constrained (`N` DOF), green = fully constrained.
-fn dof_readout(
-    ui: &mut egui::Ui,
-    diag: &brep_render::sketch::SketchDiagnostics,
-    conflict: egui::Color32,
-) -> egui::Response {
-    let (color, label): (egui::Color32, String) = if diag.conflicting {
+/// The readout's state (`conflicting` / `over` / `under` / `full`) and wording, as
+/// the status bar shows them; the automation `sketch.freedom` answers the same pair.
+pub(crate) fn readout(diag: &brep_render::sketch::SketchDiagnostics) -> (&'static str, String) {
+    if diag.conflicting {
         // Name HOW MANY constraints the solver implicated, so the readout and the
         // red rows/glyphs are visibly the same statement. The solver never raises
         // the flag without naming something, so the bare label is only a fallback
         // for a diagnostics blob that predates that guarantee.
         let n = diag.conflicting_constraints.len();
-        let label = if n > 0 {
-            format!("Conflicting constraints ({n})")
-        } else {
-            "Conflicting constraints".to_string()
-        };
-        (conflict, label)
+        let label = if n > 0 { format!("Conflicting constraints ({n})") } else { "Conflicting constraints".to_string() };
+        ("conflicting", label)
     } else if diag.status == "over" || diag.redundant > 0 {
         let label = if diag.dof > 0 {
-            format!(
-                "Over-constrained ({} redundant, {} DOF)",
-                diag.redundant, diag.dof
-            )
+            format!("Over-constrained ({} redundant, {} DOF)", diag.redundant, diag.dof)
         } else {
             format!("Over-constrained ({} redundant)", diag.redundant)
         };
-        (egui::Color32::from_rgb(0xff, 0xcf, 0x5c), label)
+        ("over", label)
     } else if diag.status == "under" || diag.dof > 0 {
-        (
-            egui::Color32::from_rgb(0x4a, 0xa3, 0xff),
-            format!("Under-constrained — {} DOF", diag.dof),
-        )
+        ("under", format!("Under-constrained — {} DOF", diag.dof))
     } else {
-        (
-            egui::Color32::from_rgb(0x7e, 0xe0, 0xa6),
-            "Fully constrained".to_string(),
-        )
+        ("full", "Fully constrained".to_string())
+    }
+}
+
+/// The display-setting colours the status readout shares with the canvas, so the
+/// dot says "fully constrained" in the colour fully constrained geometry is drawn in
+/// (and "under-constrained" in the movable colour), whatever the user sets them to.
+#[derive(Clone, Copy)]
+pub(crate) struct StatusColors {
+    pub conflict: egui::Color32,
+    pub movable: egui::Color32,
+    pub locked: egui::Color32,
+}
+
+pub(crate) fn status_colors(state: &EngineState) -> StatusColors {
+    let c = state.settings.sketch_colors();
+    let rgb = |v: u32| egui::Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+    StatusColors { conflict: rgb(c.conflict), movable: rgb(c.movable), locked: rgb(c.locked) }
+}
+
+/// The DOF status readout — a colored dot + label, ported from the previous
+/// sketcher's DOF readout. Conflict red = conflicting, yellow = over-constrained,
+/// the movable colour = under-constrained (`N` DOF), the locked colour = fully
+/// constrained: each the colour the canvas draws that state's entities in.
+fn dof_readout(
+    ui: &mut egui::Ui,
+    diag: &brep_render::sketch::SketchDiagnostics,
+    colors: StatusColors,
+) -> egui::Response {
+    let (state, label) = readout(diag);
+    let color = match state {
+        "conflicting" => colors.conflict,
+        "over" => egui::Color32::from_rgb(0xff, 0xcf, 0x5c),
+        "under" => colors.movable,
+        _ => colors.locked,
     };
 
     let row = ui.horizontal(|ui| {

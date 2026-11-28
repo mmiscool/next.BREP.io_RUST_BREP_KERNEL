@@ -76,9 +76,10 @@ This prints `{"ok":true,"revision":2} (log: ["checking P-100"])`. Without a
   module to a callback. `modules::synchronous` rejects a Promise result from a
   callback that must answer synchronously.
 - `worker` is a restricted execution protocol, one JSON message per line: a
-  program (an ES module with a default `main`) that can import only the SDK
-  module it is started with and reaches its host only through calls the host
-  answers. `worker::Realm` is the event-driven core (`begin`, `answer`,
+  program (a plain script body with top-level `await` and `return`) that
+  imports nothing and reaches its host only through the functions of a global
+  `sdk`, built from the `<namespace>.<action>` names it is started with; each
+  call is a message the host answers. `worker::Realm` is the event-driven core (`begin`, `answer`,
   `abandon`) a host drives with messages, for example from a browser Web
   Worker; on native targets `worker::main` runs it over stdin and stdout, for
   a host that starts it as a separate process and enforces CPU, memory and

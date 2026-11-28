@@ -489,19 +489,22 @@ pub(crate) fn displays_pierce(a: &crate::scene::SolidDisplay, ma: &[f64; 16], b:
 /// component-id segments (`ACOMP2:ACOMP1:ACOMP1` of
 /// `ACOMP2:ACOMP1:ACOMP1:Part`), never shorter than the top component `top`.
 /// A solid's own name may hold `::` (a union), so it is not the last `:`.
-fn part_occurrence(solid: &str, top: &str) -> String {
+fn part_occurrence(solid: &str, top: &str, namespace: &brep_kernel::ComponentNamespace) -> String {
     let rest = solid.strip_prefix(top).and_then(|r| r.strip_prefix(':')).unwrap_or("");
     let mut leaf = top.to_string();
     let segments: Vec<&str> = rest.split(':').collect();
     // The last segment is the solid's own name; the ones before it that are
-    // component ids are the nested occurrences.
+    // component ids of the level they sit at (`top`'s part, then each nested
+    // part's) are the nested occurrences.
+    let empty = brep_kernel::ComponentNamespace::new();
+    let mut level = namespace.inner(top).unwrap_or(&empty);
     for segment in segments.iter().take(segments.len().saturating_sub(1)) {
-        let id = segment.strip_prefix("ACOMP").is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
-        if !id {
+        if !level.is_component(segment) {
             break;
         }
         leaf.push(':');
         leaf.push_str(segment);
+        level = level.inner(segment).unwrap_or(&empty);
     }
     leaf
 }
@@ -520,6 +523,7 @@ impl EngineState {
         let mut tops = self.component_ids();
         tops.extend(self.pattern_instance_ids());
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        let namespace = self.component_namespace();
         for top in &tops {
             let members = self.component_members(top);
             if members.is_empty() {
@@ -528,7 +532,7 @@ impl EngineState {
                 out.push((top.clone(), Vec::new()));
             }
             for name in members {
-                let leaf = part_occurrence(&name, top);
+                let leaf = part_occurrence(&name, top, &namespace);
                 match out.iter_mut().find(|(id, _)| *id == leaf) {
                     Some((_, solids)) => solids.push(name),
                     None => out.push((leaf, vec![name])),

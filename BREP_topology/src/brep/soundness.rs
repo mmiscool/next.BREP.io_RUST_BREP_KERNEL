@@ -483,6 +483,56 @@ fn fold_analytic_exempt_enabled() -> bool {
     crate::switch!("BREP_FOLD_ANALYTIC_EXEMPT", true)
 }
 
+/// The least share of their joining arc two feet on ONE sheet keep as 3D
+/// distance: see ONE SHEET BENT INSIDE THE BAND in [`confirm_fold`].
+const FOLD_SHEET_CHORD_FRACTION: f64 = 0.5;
+/// The largest share of the coincidence band the surface joining two feet on
+/// ONE sheet may span: see ONE SHEET BENT INSIDE THE BAND in [`confirm_fold`].
+const FOLD_SHEET_ARC_FRACTION: f64 = 0.45;
+
+/// `BREP_FOLD_SHORT_ARC_EXEMPT` (default on; `=0` restores): see ONE SHEET
+/// BENT INSIDE THE BAND in [`confirm_fold`].
+fn fold_short_arc_exempt_enabled() -> bool {
+    crate::switch!("BREP_FOLD_SHORT_ARC_EXEMPT", true)
+}
+
+/// The surface arc joining feet `a` and `b` along the straight parameter
+/// segment between them (the short way round every closed direction), or
+/// `f64::INFINITY` once it exceeds `limit`. `None` when a sample cannot be
+/// evaluated: the caller then decides nothing from it.
+fn joining_arc(
+    surface: &NurbsSurface,
+    a: Vec2,
+    b: Vec2,
+    period: [Option<f64>; 2],
+    domain_u: [f64; 2],
+    domain_v: [f64; 2],
+    limit: f64,
+) -> Option<f64> {
+    const SAMPLES: usize = 16;
+    let b = b.add(period_shift(b, a, period));
+    let wrap = |value: f64, low: f64, period: Option<f64>| match period {
+        Some(period) if period > 0.0 => value - ((value - low) / period).floor() * period,
+        _ => value,
+    };
+    let at = |s: f64| {
+        let u = wrap(a.x + (b.x - a.x) * s, domain_u[0], period[0]);
+        let v = wrap(a.y + (b.y - a.y) * s, domain_v[0], period[1]);
+        surface.evaluate(u, v).ok()
+    };
+    let mut previous = at(0.0)?;
+    let mut arc = 0.0;
+    for index in 1..=SAMPLES {
+        let next = at(index as f64 / SAMPLES as f64)?;
+        arc += next.sub(previous).length();
+        if arc > limit {
+            return Some(f64::INFINITY);
+        }
+        previous = next;
+    }
+    Some(arc)
+}
+
 /// `BREP_FOLD_TRACE=1` prints why each same-face candidate was confirmed,
 /// rejected or left undecided, with the numbers behind the verdict. The
 /// attribution a population sweep needs — "which rule turned this hit away,
@@ -1934,6 +1984,7 @@ pub fn confirm_fold(
     let mut worst_sine = 0.0f64;
     let mut identified = 0usize;
     let mut trim_pairs = 0usize;
+    let mut short_arc_pairs = 0usize;
     for first in 0..inside.len() {
         for second in (first + 1)..inside.len() {
             if inside[first].2 && inside[second].2 {
@@ -1968,6 +2019,51 @@ pub fn confirm_fold(
             if sine <= FOLD_TRANSVERSAL_SINE {
                 continue;
             }
+            // ONE SHEET BENT INSIDE THE BAND (`BREP_FOLD_SHORT_ARC_EXEMPT`,
+            // default on, `=0` restores): the general form of the analytic
+            // exemption above. A crease tighter than the coincidence band
+            // passes two feet on ONE sheet off as both reaching the crossing
+            // point. Such feet are exempt when the surface between them meets
+            // both conditions:
+            // * the face joins them, along the parameter segment between
+            //   them, by less than FOLD_SHEET_ARC_FRACTION of the band: the
+            //   crease is well inside what the mesh resolves;
+            // * that path does not double back: the feet stay at least half
+            //   the arc apart in 3D (a hairpin keeps 2/pi of it).
+            // This is a SCALE rule. At the feet, a band-sized fold and a
+            // crease tighter than the band look alike: the planted seam fold
+            // in `blend_patch_tests` has normals turning 90-112 degrees over
+            // arcs of 0.008 to 0.030 in a 0.030 band. The scan confirms that
+            // fold through pairs joined by 0.50 to 0.99 of the band, and those
+            // still convict it. Its one pair at 0.26 is exempt.
+            // A sculpted dish's lip crease
+            // (radius ~0.1, band 1.05) minus its shifted copy. Feet 0.118
+            // apart in 3D joined by 0.128 of surface (0.12 of the band), and
+            // feet 0.380 apart joined by 0.382 (0.36), were read as folds 69
+            // and 64 degrees across.
+            if fold_short_arc_exempt_enabled() {
+                let (a, b) = (inside[first].0, inside[second].0);
+                let residual = a.point.sub(b.point).length();
+                let joined = joining_arc(
+                    surface,
+                    Vec2 { x: a.u, y: a.v },
+                    Vec2 { x: b.u, y: b.v },
+                    period,
+                    domain_u,
+                    domain_v,
+                    coincidence,
+                );
+                fold_trace!(
+                    "fold face {}: feet ({:.6}, {:.6}) and ({:.6}, {:.6}) joined by arc {joined:?} (band {coincidence:.3e}), 3D residual {residual:.3e}",
+                    face.id, a.u, a.v, b.u, b.v
+                );
+                if joined.is_some_and(|arc| {
+                    arc <= FOLD_SHEET_ARC_FRACTION * coincidence && residual >= FOLD_SHEET_CHORD_FRACTION * arc
+                }) {
+                    short_arc_pairs += 1;
+                    continue;
+                }
+            }
             // A SEAM the surface does not declare. `closed_directions()` is an
             // exact test, and an imported carrier whose two boundary isocurves
             // are 2.5e-2 apart fails it while still being one locus reached
@@ -1999,7 +2095,7 @@ pub fn confirm_fold(
     }
     let Some((separation, first, second, sine)) = chosen else {
         fold_trace!(
-            "fold face {}: no pair of feet is a fold (widest sine {worst_sine:.3e}, {identified} pair(s) are one locus across an undeclared seam, {trim_pairs} pair(s) both on the trim's own boundary, {pole_pairs} pair(s) at a pole of the trim) — a degenerate parameterization or the trim's own seam, not a fold",
+            "fold face {}: no pair of feet is a fold (widest sine {worst_sine:.3e}, {identified} pair(s) are one locus across an undeclared seam, {trim_pairs} pair(s) both on the trim's own boundary, {pole_pairs} pair(s) at a pole of the trim, {short_arc_pairs} pair(s) joined by surface inside the band) — a degenerate parameterization or the trim's own seam, not a fold",
             face.id
         );
         return FoldVerdict::Rejected;

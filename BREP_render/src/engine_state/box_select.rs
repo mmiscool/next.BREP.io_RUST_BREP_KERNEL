@@ -16,8 +16,9 @@ pub enum BoxSelectMode {
 }
 
 impl EngineState {
-    /// The candidates a box from `start` to `end` (viewport CSS px) takes,
-    /// filter applied: WINDOW (left to right, fully inside) or CROSSING
+    /// The candidates a box from `start` to `end` (viewport CSS px) takes —
+    /// all of ONE kind, the coarsest it caught among those the filter admits
+    /// (component > solid > face > edge > vertex) — WINDOW (left to right, fully inside) or CROSSING
     /// (right to left, touching), visible entities only. With the filter's
     /// COMPONENT lane on, an entity of an assembly component is taken as its
     /// component (window: every member solid inside).
@@ -57,13 +58,27 @@ impl EngineState {
             };
             out.extend(components);
         }
-        out
+        // ONE KIND per box (master/owner 2026-11-27): with several kinds
+        // admitted, only the COARSEST the box caught — the Ctrl/Cmd+A rule —
+        // so a crossing over a cube is the solid, not the solid with its
+        // faces, edges and vertices. A held letter or a narrowed bottom
+        // filter picks a finer kind.
+        match SELECT_ALL_ORDER.iter().copied().find(|k| out.iter().any(|c| c.kind == *k)) {
+            Some(kind) => out.into_iter().filter(|c| c.kind == kind).collect(),
+            None => out,
+        }
     }
 
     /// Apply a box drag to the selection (see [`BoxSelectMode`]). Returns how
     /// many entities the box took.
     pub fn box_select(&mut self, start: (f64, f64), end: (f64, f64), mode: BoxSelectMode) -> usize {
         let candidates = self.box_candidates(start, end);
+        // Say what it took (as select-all does). Nothing caught says nothing.
+        if let Some(first) = candidates.first() {
+            let verb = if mode == BoxSelectMode::Remove { "Removed" } else { "Selected" };
+            let what = kind_count_phrase(first.kind, candidates.len());
+            self.push_notice_as(NoticeSeverity::Info, format!("{verb} {what}"));
+        }
         if mode == BoxSelectMode::Replace {
             self.clear_selection();
         }
@@ -119,20 +134,8 @@ impl EngineState {
             }
         }
         self.dirty = true;
-        let noun = match kind {
-            pick::PickKind::Component => "component",
-            pick::PickKind::Solid => "solid",
-            pick::PickKind::Face => "face",
-            pick::PickKind::Edge => "edge",
-            _ => "vertex",
-        };
-        let plural = match (count, kind) {
-            (1, _) => noun.to_string(),
-            (_, pick::PickKind::Vertex) => "vertices".to_string(),
-            _ => format!("{noun}s"),
-        };
         // Say what it took (master 2026-11-26): the status readout.
-        self.push_notice_as(NoticeSeverity::Info, format!("Selected {count} {plural}"));
+        self.push_notice_as(NoticeSeverity::Info, format!("Selected {}", kind_count_phrase(kind, count)));
         count
     }
 }
@@ -207,3 +210,17 @@ impl EngineState {
         candidates.len()
     }
 }
+
+/// "1 solid", "3 faces", "8 vertices": the count of one pick kind in words.
+pub(crate) fn kind_count_phrase(kind: pick::PickKind, count: usize) -> String {
+    let (one, many) = match kind {
+        pick::PickKind::Component => ("component", "components"),
+        pick::PickKind::Solid => ("solid", "solids"),
+        pick::PickKind::Face => ("face", "faces"),
+        pick::PickKind::Edge => ("edge", "edges"),
+        pick::PickKind::Vertex => ("vertex", "vertices"),
+        pick::PickKind::Plane => ("plane", "planes"),
+    };
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+

@@ -445,7 +445,9 @@ pub(in crate::blend) fn finish_split_end(
             id: take_id(),
             surface,
             same_sense: area > 0.0,
-            loops: vec![LoopRecord { id: 1, coedges }],
+            // A fresh loop id like every other id here: a fixed 1 repeats the
+            // body's first loop, and the topology arena refuses a repeat.
+            loops: vec![LoopRecord { id: take_id(), coedges }],
             name: name.map(|name| format!("{name}:STEP")),
         };
         let shell = result.shells.iter_mut().find(|shell| shell.faces.iter().any(|f| f.id == plan.second_face)).ok_or_else(|| refuse("the floor's shell is lost"))?;

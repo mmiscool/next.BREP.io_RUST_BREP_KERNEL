@@ -95,6 +95,26 @@ impl MetadataStore {
             .insert(key.to_string(), value.to_string());
     }
 
+    /// Rename every record keyed by a name built from `old` (the id renamed to
+    /// `new`, [`brep_kernel::rename_name`]). A renamed record merges over one
+    /// already at the new name.
+    pub fn rename_names(&mut self, old: &str, new: &str, namespace: &brep_kernel::ComponentNamespace) {
+        let moved: Vec<(String, String)> = self
+            .entries
+            .keys()
+            .filter_map(|name| brep_kernel::rename_name_in(name, old, new, namespace).map(|to| (name.clone(), to)))
+            .collect();
+        if moved.is_empty() {
+            return;
+        }
+        self.touch();
+        for (from, to) in moved {
+            if let Some(record) = self.entries.remove(&from) {
+                self.entries.entry(to).or_default().extend(record);
+            }
+        }
+    }
+
     /// Remove one attribute of `name`'s record, dropping the record if it becomes
     /// empty. Returns whether the attribute existed.
     pub fn remove_attribute(&mut self, name: &str, key: &str) -> bool {

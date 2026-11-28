@@ -224,7 +224,7 @@ fn instructions_naming(url: &str, session_root: &Path, token: &Path) -> String {
          \x20   url = \"{url}\"\n\
          \x20   bearer_token_env_var = \"BREP_MCP_TOKEN\"\n\
          \n\
-         Then ask the agent to use run_script; screenshots and call logs land under\n\
+         Then ask the agent to use the run tool; screenshots and call logs land under\n\
          \x20 {root}\n",
         token = token.display(),
         root = session_root.display(),
@@ -384,6 +384,15 @@ pub fn embedded(queue: &Arc<AutomationQueue>, adapter: &str, record: bool) -> Re
                 Some(path) => server.with_state_dir(path).map_err(fail)?,
                 None => server,
             };
+            // The diagnostic archive is on wherever execution state persists,
+            // as with `brep-mcp serve`. Losing it never stops the server.
+            let server = match &policy.state_dir {
+                Some(path) => match server.clone().with_event_journal(&path.join("events")) {
+                    Ok(server) => server,
+                    Err(error) => { log::warn!("brep-app: MCP diagnostic archive at {}: {error}; events stay in memory only", path.join("events").display()); server }
+                },
+                None => server,
+            };
             let attached = Arc::new(std::sync::OnceLock::new());
             let attached_signal = Arc::new(tokio::sync::Notify::new());
             let (s, done, signal) = (server.clone(), attached.clone(), attached_signal.clone());
@@ -476,7 +485,7 @@ pub fn start(queue: Arc<AutomationQueue>, adapter: String, launch: Launch) -> Re
 }
 
 /// The JavaScript editor's runner: the app's server's code mode, the same
-/// realm, limits and `brep.*` functions an agent's `run_script` gets.
+/// worker, limits and `sdk.*` functions an agent's `run` program gets.
 pub struct EditorHost {
     queue: Arc<AutomationQueue>,
     adapter: String,
@@ -501,7 +510,7 @@ impl crate::javascript::ScriptHost for EditorHost {
     fn run(&self, source: &str) -> Result<String, String> {
         let (e, cad) = self.service()?;
         let _enter = e.runtime.enter();
-        cad.run_local(source, "javascript")
+        cad.run_local(source)
     }
     fn result(&self, id: &str) -> Result<Option<Value>, String> {
         self.service()?.1.result_local(id)

@@ -34,6 +34,10 @@ struct Snapshot {
     /// took is still the newest one ([`History::undo_top`]). Drawn from one
     /// process-wide counter; a redo entry keeps no serial of its own.
     serial: u64,
+    /// The rename (`old`, `new`) the step FROM this snapshot made, if it was an
+    /// entity rename ([`History::note_rename`]): undo and redo report it, so the
+    /// engine moves the name-keyed records it holds outside the document.
+    renamed: Option<(String, String)>,
 }
 
 /// Hands out every [`Snapshot::serial`] in this process.
@@ -82,6 +86,9 @@ pub struct History {
     /// triggers `undo()` / `redo()`.
     undo_stack: Vec<Snapshot>,
     redo_stack: Vec<Snapshot>,
+    /// The rename the last undo, redo or retract crossed, as it applies to the
+    /// state now restored (`old` -> `new`); taken by [`Self::take_travel_rename`].
+    travel_rename: Option<(String, String)>,
     /// The coalescing token of the most recently recorded edit (see `checkpoint`).
     last_edit_key: Option<String>,
     /// The persistent GLOBAL feature counter: bumped by one on every new-feature
@@ -171,6 +178,7 @@ impl Default for History {
             rollback: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            travel_rename: None,
             last_edit_key: None,
             group: None,
             feature_counter: 0,
@@ -754,6 +762,7 @@ impl History {
             rollback: self.rollback,
             parts_library: self.parts_library.clone(),
             serial: next_step(),
+            renamed: None,
         }
     }
 
@@ -871,7 +880,10 @@ impl History {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
-        self.redo_stack.push(self.snapshot());
+        let mut redo = self.snapshot();
+        redo.renamed = prev.renamed.clone();
+        self.travel_rename = prev.renamed.clone().map(|(old, new)| (new, old));
+        self.redo_stack.push(redo);
         self.restore(prev);
         // A distinct undo breaks any coalescing run so the next edit is fresh.
         self.last_edit_key = None;
@@ -886,7 +898,10 @@ impl History {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(self.snapshot());
+        let mut undo = self.snapshot();
+        undo.renamed = next.renamed.clone();
+        self.travel_rename = next.renamed.clone();
+        self.undo_stack.push(undo);
         self.restore(next);
         self.last_edit_key = None;
         true
@@ -1025,6 +1040,12 @@ impl History {
     }
 
     /// The `partsLibrary` block (`Value::Null` when the document has none).
+    /// The component namespace of this document ([`brep_kernel::component_namespace`]):
+    /// its components and, below each, its part's. Built from the document and
+    /// the library block as they stand; callers cache it by [`Self::revision`].
+    pub fn component_namespace(&self) -> brep_kernel::ComponentNamespace {
+        brep_kernel::component_namespace_with_library(self.document(), self.parts_library())
+    }
     pub fn parts_library(&self) -> &Value {
         &self.parts_library
     }
@@ -1413,9 +1434,25 @@ impl History {
         let Some(snapshot) = self.undo_stack.pop() else {
             return false;
         };
+        self.travel_rename = snapshot.renamed.clone().map(|(old, new)| (new, old));
         self.restore(snapshot);
         self.last_edit_key = None;
         true
+    }
+
+    /// Mark the newest undo step as the rename `old` -> `new` (called straight
+    /// after the edit that made it). Undo, redo and retract then report the
+    /// rename to apply through [`Self::take_travel_rename`].
+    pub fn note_rename(&mut self, old: &str, new: &str) {
+        if let Some(top) = self.undo_stack.last_mut() {
+            top.renamed = Some((old.to_string(), new.to_string()));
+        }
+    }
+
+    /// The rename the last undo, redo or retract crossed (`old` -> `new` as it
+    /// applies now), once.
+    pub fn take_travel_rename(&mut self) -> Option<(String, String)> {
+        self.travel_rename.take()
     }
 
     /// [`Self::set_feature_persistent_fields`] as part of undo step `step`,

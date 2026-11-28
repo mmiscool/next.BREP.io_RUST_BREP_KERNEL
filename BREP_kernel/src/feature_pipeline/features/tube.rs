@@ -1284,10 +1284,18 @@ fn stitch_faces(pieces: &[BrepSolid], dropped: &dyn Fn(&BrepSolid, &crate::FaceR
     out.shells.truncate(1);
     out.shells[0].faces.clear();
     out.genus = 0;
+    // Each piece numbers its own topology from 1, so every id kind is offset
+    // by the running maximum of that same kind: a loop or coedge offset by the
+    // face base can land on a loop or coedge of an earlier piece (the topology
+    // arena refuses a repeated wire id).
     let (mut vertex_base, mut edge_base, mut face_base) = (1u64, 1u64, 1u64);
+    let (mut loop_base, mut coedge_base) = (1u64, 1u64);
     for piece in pieces {
         let vertex_max = piece.vertices.iter().map(|v| v.id).max().unwrap_or(0);
         let edge_max = piece.edges.iter().map(|e| e.id).max().unwrap_or(0);
+        let wires = || piece.shells.iter().flat_map(|shell| &shell.faces).flat_map(|face| &face.loops);
+        let loop_max = wires().map(|entry| entry.id).max().unwrap_or(0);
+        let coedge_max = wires().flat_map(|entry| &entry.coedges).map(|coedge| coedge.id).max().unwrap_or(0);
         let mut face_max = 0u64;
         for vertex in &piece.vertices {
             let mut copy = vertex.clone();
@@ -1309,9 +1317,9 @@ fn stitch_faces(pieces: &[BrepSolid], dropped: &dyn Fn(&BrepSolid, &crate::FaceR
             let mut copy = face.clone();
             copy.id += face_base;
             for entry in &mut copy.loops {
-                entry.id += face_base;
+                entry.id += loop_base;
                 for coedge in &mut entry.coedges {
-                    coedge.id += face_base;
+                    coedge.id += coedge_base;
                     coedge.edge_id += edge_base;
                 }
             }
@@ -1320,6 +1328,8 @@ fn stitch_faces(pieces: &[BrepSolid], dropped: &dyn Fn(&BrepSolid, &crate::FaceR
         vertex_base += vertex_max + 1;
         edge_base += edge_max + 1;
         face_base += face_max + 1;
+        loop_base += loop_max + 1;
+        coedge_base += coedge_max + 1;
     }
     out
 }

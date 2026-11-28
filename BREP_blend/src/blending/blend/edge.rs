@@ -13,6 +13,8 @@ mod split_floor;
 pub use closed::{blend_closed_edge, blend_closed_edge_knot_aware, blend_edge_variable, is_pcurve_floor_refusal, with_pcurve_knot_retry};
 pub(crate) use closed::{blend_closed_edge_reusing, remember_closed_refusal, ClosedRefusalScope};
 pub use open::blend_open_edge;
+pub(crate) use open::blend_consumed_open_strip;
+pub(in crate::blend) use closed::{consumed_clears_strip, consumed_pad_rho, support_exits_at};
 
 pub use keep::{blend_closed_edge_keep, fit_preserved_pcurve, KeepStation};
 pub use support::{

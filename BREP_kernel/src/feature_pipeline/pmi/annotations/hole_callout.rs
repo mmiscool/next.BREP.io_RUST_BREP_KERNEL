@@ -64,8 +64,8 @@ fn wall_face_name(target: &str) -> Option<String> {
 }
 
 /// `{prefix}{sketch}:P{pid}_Hole_S` → (component prefix chain, sketch id, point id).
-fn parse_wall(name: &str) -> Option<(String, String, String)> {
-    let (chain, local) = crate::split_component_namespace(name);
+fn parse_wall(name: &str, namespace: &crate::ComponentNamespace) -> Option<(String, String, String)> {
+    let (chain, local) = namespace.split(name);
     let stem = local.strip_suffix("_Hole_S")?;
     let (sketch, point) = stem.rsplit_once(':')?;
     let prefix = if chain.is_empty() {
@@ -170,7 +170,7 @@ fn resolve(annotation: &PmiAnnotation, context: &PmiContext<'_>) -> Result<Resol
     };
     let decimals = 2;
     let wall = wall_face_name(target);
-    let parsed = wall.as_deref().and_then(parse_wall);
+    let parsed = wall.as_deref().and_then(|wall| parse_wall(wall, &context.scene.namespace));
     let feature = parsed
         .as_ref()
         .filter(|(prefix, _, _)| prefix.is_empty())

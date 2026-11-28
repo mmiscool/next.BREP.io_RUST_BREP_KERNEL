@@ -165,8 +165,7 @@ fn resolve_world_geometry(
     // Whole-component ref: the bare id, or a nested `ACOMP3:ACOMP1` chain
     // (representative point over the OUTER record's members under that
     // prefix). `owning_component` already proved the outermost segment.
-    let (_, local_name) = crate::split_component_namespace(name);
-    if crate::is_component_reference(local_name) {
+    if scene.namespace.names_component(name) {
         let prefix = format!("{name}:");
         let members: Vec<(String, u32)> = scene
             .component_solids(&record.id)

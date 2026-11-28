@@ -15,7 +15,7 @@
 //!   (never blank).
 use super::{FLAGS_KEY, ITEM_KEY, QUANTITY_KEY, VISIBLE_KEY};
 use crate::column_tree::RowNode;
-use crate::panels::assembly_components::{is_acomp_segment, ChainNode};
+use crate::panels::assembly_components::ChainNode;
 use crate::panels::bom_columns::{BomColumn, Scope};
 use brep_render::engine_state::EngineState;
 use serde_json::Value;
@@ -222,7 +222,7 @@ pub(crate) fn rows(
     let owner_uses = ctx.uses.get(names, source);
     nodes
         .iter()
-        .filter(|node| is_acomp_segment(&node.label))
+        .filter(|node| node.is_component())
         .map(|node| {
             let id = format!("{row_key}:{}", node.label);
             let child_paths: Vec<String> = paths.iter().map(|p| format!("{p}:{}", node.label)).collect();

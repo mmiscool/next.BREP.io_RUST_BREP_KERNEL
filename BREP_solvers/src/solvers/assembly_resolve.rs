@@ -320,6 +320,74 @@ pub fn is_component_reference(name: &str) -> bool {
         || crate::assembly_ids::parse_instance_id(name).is_some()
 }
 
+/// The component ids a document's names may be namespaced by, level by level
+/// (owner 2026-11-27): the document's own components, and under each the
+/// components of THAT component's part document, so a nested chain
+/// `Motor:Shaft:F1_PZ` is read one level at a time. A segment is a component
+/// when it is registered at its level or has the `ACOMP<n>` / pattern-instance
+/// shape ([`is_component_reference`]), so every name that split before splits
+/// exactly as it did; a registered id frees a component from the shape.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComponentNamespace {
+    children: std::collections::BTreeMap<String, ComponentNamespace>,
+}
+
+impl ComponentNamespace {
+    /// An empty namespace: only the shape rule applies.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Register component `id` at this level, its part's own components as `inner`.
+    pub fn insert(&mut self, id: impl Into<String>, inner: ComponentNamespace) {
+        self.children.insert(id.into(), inner);
+    }
+    /// The components registered at this level.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.children.keys().map(String::as_str)
+    }
+    /// The namespace of component `id`'s part, when `id` is registered here.
+    pub fn inner(&self, id: &str) -> Option<&ComponentNamespace> {
+        self.children.get(id)
+    }
+    /// Whether `name` is a component at this level: registered, or of the shape.
+    pub fn is_component(&self, name: &str) -> bool {
+        self.children.contains_key(name) || is_component_reference(name)
+    }
+    /// [`split_component_namespace`] read against this namespace: each segment
+    /// is checked at its own level (a registered component's part's ids below
+    /// it; past a shape-only segment, the shape rule alone).
+    pub fn split<'a>(&self, name: &'a str) -> (Vec<&'a str>, &'a str) {
+        static EMPTY: std::sync::OnceLock<ComponentNamespace> = std::sync::OnceLock::new();
+        let empty = EMPTY.get_or_init(ComponentNamespace::default);
+        let mut level = self;
+        let mut chain = Vec::new();
+        let mut local = name;
+        while let Some((head, tail)) = local.split_once(':') {
+            if !level.is_component(head) {
+                break;
+            }
+            chain.push(head);
+            level = level.children.get(head).unwrap_or(empty);
+            local = tail;
+        }
+        (chain, local)
+    }
+    /// Whether `name` names a whole component (a bare id, or a nested chain
+    /// ending in one): what [`is_component_reference`] answers for the local
+    /// part of a split by shape.
+    pub fn names_component(&self, name: &str) -> bool {
+        let (chain, local) = self.split(name);
+        let mut level = self;
+        for head in chain {
+            match level.children.get(head) {
+                Some(inner) => level = inner,
+                None => return is_component_reference(local),
+            }
+        }
+        level.is_component(local)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Entity resolution
 // ---------------------------------------------------------------------------

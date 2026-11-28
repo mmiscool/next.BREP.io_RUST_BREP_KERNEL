@@ -1024,8 +1024,9 @@ impl ReplaceDialog {
     }
 
     /// Replace with candidate `index` (the chooser's Replace button, and the
-    /// automation door). Opens the summary. A candidate still loading is
-    /// asked for and waited on (`waiting`), not refused.
+    /// automation door). Opens the summary. A candidate still loading, or an
+    /// assembly session still on its way from a background runner, is asked
+    /// for and waited on (`waiting`), not refused.
     pub fn apply(&mut self, engine: &mut EngineState, store: &dyn ModelStore, index: usize) -> Result<(), String> {
         let target = self.target.clone().ok_or("no component to replace")?;
         let candidate = self.candidates.get(index).cloned().ok_or("no such candidate")?;
@@ -1036,9 +1037,22 @@ impl ReplaceDialog {
                 return Ok(());
             }
         }
-        self.waiting = None;
         let ids = if self.all { self.instances.clone() } else { vec![target] };
-        replace(engine, store, &ids, &candidate.source)?;
+        // A background runner (the browser's worker) hands the assembly
+        // session over asynchronously: the first replace only asks for it and
+        // is refused with nothing read or moved. Wait for it like a loading
+        // candidate rather than dropping the user's Enter.
+        match replace(engine, store, &ids, &candidate.source) {
+            Err(error) if error == brep_render::engine_state::ASSEMBLY_SESSION_PENDING => {
+                self.waiting = Some(index);
+                self.status = format!("Preparing the assembly for {}\u{2026}", candidate.label);
+                return Ok(());
+            }
+            result => {
+                self.waiting = None;
+                result?;
+            }
+        }
         self.target = None;
         self.summary = true;
         Ok(())

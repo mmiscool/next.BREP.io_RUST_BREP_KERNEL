@@ -199,6 +199,9 @@ pub struct BrepApp {
     interference: crate::panels::interference::InterferenceWindow,
     /// The Draft Analysis window (its state is the engine's: per document).
     draft_analysis: crate::panels::draft_analysis::DraftAnalysisWindow,
+    /// The developer gallery of the UI refresh and its whole-app preview
+    /// (`ui.gallery`); closed and idle unless a developer opens it.
+    pub(crate) ui_gallery: crate::ui_kit::gallery::Gallery,
     /// Auto Constraints window (Assembly workbench): opened by the `⚿` toolbar
     /// button, it lists the constraint types the kernel's inference lane can
     /// read out of the components' current placement, with what a scan found
@@ -336,6 +339,11 @@ pub struct BrepApp {
     /// binary's `main` starts it, so a harness or a test never checks.
     #[cfg(not(target_arch = "wasm32"))]
     updater: crate::update::Updater,
+    /// The desktop help, downloaded on the first Help press. Inert (the
+    /// relative help URL, as in the browser) until the desktop `main` turns
+    /// the site on or a script points it at a test server.
+    #[cfg(not(target_arch = "wasm32"))]
+    help: crate::help_local::HelpDownloader,
     /// The reports this user submitted, checked for resolution
     /// (`crate::report_followup`). Inert until the entry point starts it.
     report_followup: crate::report_followup::ReportFollowup,
@@ -906,6 +914,7 @@ impl BrepApp {
             info_windows: InfoWindows::new(),
             interference: crate::panels::interference::InterferenceWindow::new(),
             draft_analysis: crate::panels::draft_analysis::DraftAnalysisWindow::new(),
+            ui_gallery: crate::ui_kit::gallery::Gallery::from_launch(),
             auto_constraints: crate::panels::auto_constraints::AutoConstraintsWindow::new(),
             step_parts: crate::panels::step_parts::StepPartsPanel::new(),
             selection: SelectionPanel::new(),
@@ -939,6 +948,8 @@ impl BrepApp {
             recovery,
             #[cfg(not(target_arch = "wasm32"))]
             updater: crate::update::Updater::inert(),
+            #[cfg(not(target_arch = "wasm32"))]
+            help: crate::help_local::HelpDownloader::inert(),
             report_followup: crate::report_followup::ReportFollowup::new(),
             applied_ui_scale,
             #[cfg(feature = "automation")]
@@ -955,6 +966,37 @@ impl BrepApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn start_update_check(&mut self, ctx: &egui::Context) {
         self.updater = crate::update::Updater::start(ctx);
+    }
+
+    /// Fetch the help from the site on the first Help press
+    /// (`crate::help_local`). Called by the desktop binary's `main` only.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_help_download(&mut self) {
+        self.help.start_site();
+    }
+
+    /// The Help button, and the `help_open` command that presses it. In the
+    /// browser it opens the help site served beside the page. On the desktop
+    /// it opens this version's downloaded copy, downloading it first (with a
+    /// notice) when there is none. Answers `{url}`: the URL opened at once,
+    /// `null` while a download runs; natively also `help` (`__brepHelp`).
+    pub fn open_help(&mut self, ctx: &egui::Context) -> serde_json::Value {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let url = self.help.press(ctx);
+            serde_json::json!({ "url": url, "help": self.help.state_json() })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            ctx.open_url(egui::OpenUrl::new_tab(crate::automation::HELP_URL));
+            serde_json::json!({ "url": crate::automation::HELP_URL })
+        }
+    }
+
+    /// `help_fixture` (automation): the help download's local test server.
+    #[cfg(all(feature = "automation", not(target_arch = "wasm32")))]
+    pub fn help_fixture(&mut self, action: &str, variant: Option<&str>, keep_dir: bool) -> Result<serde_json::Value, String> {
+        self.help.fixture_action(action, variant, keep_dir)
     }
 
     /// Remember submitted problem reports and check them for resolution
@@ -1598,6 +1640,10 @@ impl BrepApp {
             "__brepToasts" => self.toasts.state_json(),
             "__brepBug" => self.bug_report.state_json(),
             "__brepDiagnostics" => self.diagnostics.json().to_string(),
+            #[cfg(not(target_arch = "wasm32"))]
+            "__brepHelp" => self.help.state_json().to_string(),
+            #[cfg(target_arch = "wasm32")]
+            "__brepHelp" => serde_json::json!({ "state": "web", "url": crate::automation::HELP_URL }).to_string(),
             // Where the last ~120 frames' milliseconds went. `__brepDiagnostics`
             // says WHICH renderer is drawing; this says what it costs, in the
             // same split the Info window's Performance rows show.
@@ -2278,6 +2324,9 @@ impl eframe::App for BrepApp {
             ThemeMode::Light => egui::ThemePreference::Light,
             ThemeMode::Dark => egui::ThemePreference::Dark,
         });
+        // The UI refresh's developer preview: nothing unless the gallery is
+        // open or its preview is on (it returns at once otherwise).
+        self.ui_gallery.sync(&ctx);
 
         // --- global UI size scale --------------------------------------------
         // Apply the user's "UI scale" to the whole egui chrome every frame. This
@@ -2585,6 +2634,9 @@ impl eframe::App for BrepApp {
         // it must run THIS frame while the shot is still dialog-free.
         if toolbar_outcome.bug_report {
             self.bug_report.request(&ctx, self.docs.engine(), &self.diagnostics);
+        }
+        if toolbar_outcome.help {
+            self.open_help(&ctx);
         }
         // A workbench toolbar button click surfaces its id here; the dispatch
         // itself is a METHOD so the `workbench_button` command runs the very
@@ -3049,6 +3101,8 @@ impl eframe::App for BrepApp {
         if self.updater.show(&ctx) {
             self.close_asked = true;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.help.show(&ctx);
         self.close_when_written(&ctx);
 
         if let Some((format, name, bytes)) = self.file.take_stl_import() {
@@ -3289,6 +3343,9 @@ impl eframe::App for BrepApp {
         // --- Draft Analysis window: shown while the engine's analysis is on.
         self.draft_analysis.show(&ctx, self.docs.engine_mut());
 
+        // --- UI refresh gallery (developer only; drawn only while open).
+        self.ui_gallery.show(&ctx);
+
         // --- auto-constraints window: the inference scan + its Create button.
         self.auto_constraints.show(&ctx, self.docs.engine_mut());
         self.step_parts
@@ -3387,9 +3444,15 @@ impl eframe::App for BrepApp {
             crate::automation::registry::publish("__brepInfoWindowsHit", "info window widget rects", &self.info_windows.hits_json());
             crate::automation::registry::publish("__brepInterferenceHit", "interference panel widget rects", &self.interference.hits_json());
             crate::automation::registry::publish("__brepDraftAnalysisHit", "Draft Analysis window widget rects (draftAnalysis:*)", &self.draft_analysis.hits_json());
+            // Only while the developer gallery is open (and once after it closes,
+            // to empty the blob): a session that never opens it publishes nothing new.
+            if self.ui_gallery.publishes() {
+                crate::automation::registry::publish("__brepUiGalleryHit", "UI refresh gallery widget rects (uigallery/*; developer only, published while the gallery is open)", &self.ui_gallery.hits_json());
+            }
             crate::automation::registry::publish("__brepAutoConstraintsHit", "auto-constraints widget rects", &self.auto_constraints.hits_json());
             crate::automation::registry::publish("__brepStepPartsHit", "STEP parts library widget rects", &self.step_parts.hits_json());
             crate::automation::registry::publish("__brepSelectionHit", "selection bar widget rects (filter:kind, clear, hide)", &self.selection.hits_json());
+            crate::automation::registry::publish("__brepRename", "the selection's in-place rename", &self.selection.rename_json(self.docs.engine()));
             crate::automation::registry::publish("__brepContextHit", "context action bar widget rects", &self.context_bar.hits_json());
             crate::automation::registry::publish("__brepPickBarHit", "focused pick bar widget rects (bar, finish, cancel, x<i>)", &self.pick_bar.hits_json());
             crate::automation::registry::publish("__brepModeBarHit", "mode bar widget rects (refsel:*, Sketch:*)", &self.mode_bar.hits_json());
@@ -3405,6 +3468,8 @@ impl eframe::App for BrepApp {
             );
             // The boot-time recovery prompt: its entries and its two buttons.
             crate::automation::registry::publish("__brepRecoveryHit", "recovery prompt widget rects", &self.recovery.hits_json());
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::automation::registry::publish("__brepHelpHit", "desktop help download notice widget rects (help:cancel help:online help:close)", &self.help.hits_json());
             #[cfg(target_arch = "wasm32")]
             crate::automation::registry::publish("__brepMobileDock", "compact dock drawer controls", &self.dock.mobile_state_json());
             #[cfg(target_arch = "wasm32")]

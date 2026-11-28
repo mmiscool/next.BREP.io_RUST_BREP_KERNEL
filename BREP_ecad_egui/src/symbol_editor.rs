@@ -18,6 +18,23 @@ fn text_down(angle: i32) -> (f64, f64) {
 /// turned with it: as wide as its letters are drawn, `size` tall.
 /// Worked in `i64`: a long text at the edge of the drawing area reaches past
 /// the `i32` range, and is held at its edge rather than wrapping round.
+/// Move one item of `symbol` by `delta`.
+fn move_symbol_item(symbol: &mut Symbol, item: Item, delta: Point) {
+    match item {
+        Item::Pin(i) => {
+            if let Some(pin) = symbol.pins.get_mut(i) {
+                pin.at = pin.at.offset(delta);
+                pin.end = pin.end.offset(delta);
+            }
+        }
+        Item::Graphic(i) => match symbol.graphics.get_mut(i) {
+            Some(Graphic::Path(points)) => points.iter_mut().for_each(|p| *p = p.offset(delta)),
+            Some(Graphic::Circle { center, .. }) => *center = center.offset(delta),
+            Some(Graphic::Text { at, .. }) => *at = at.offset(delta),
+            None => {}
+        },
+    }
+}
 fn text_corners(at: Point, text: &str, size: i32, angle: i32) -> [Point; 4] {
     let w = (text.chars().count() as f64 * f64::from(size) * 0.65).round() as i64;
     let clamp = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
@@ -254,6 +271,18 @@ pub struct SymbolEditor {
     /// The Items list's height as the user dragged it, or `None` for the
     /// height it takes from the pane.
     list_height: Option<f32>,
+    /// A box selection being dragged: where it started (screen) and what it
+    /// does to the selection when let go.
+    boxing: Option<(Pos2, crate::footprint_editor::BoxMode)>,
+    /// The items Ctrl/Cmd+C copied, and how many times they were pasted.
+    clipboard: Option<(SymbolClip, i32)>,
+}
+
+/// Copied symbol items: pins, and drawn items with the gate each is drawn with.
+#[derive(Clone, Default)]
+struct SymbolClip {
+    pins: Vec<Pin>,
+    graphics: Vec<(Graphic, Option<u32>)>,
 }
 impl SymbolEditor {
     pub fn new(symbol: Symbol, target: Option<Uuid>) -> Self {
@@ -271,6 +300,8 @@ impl SymbolEditor {
             inspector: InspectorHits::default(),
             canvas_pass: 0,
             list_height: None,
+            boxing: None,
+            clipboard: None,
         }
     }
     pub fn blank() -> Self {
@@ -356,7 +387,7 @@ impl SymbolEditor {
     pub fn select_pin(&mut self, number: &str) -> bool {
         match self.symbol.pins.iter().position(|pin| pin.number == number) {
             Some(index) => {
-                self.core.selected = Some(Item::Pin(index));
+                self.core.select_only(Some(Item::Pin(index)));
                 true
             }
             None => false,
@@ -420,7 +451,7 @@ impl SymbolEditor {
             .map(|k| (after + k) % count)
             .find(|&i| self.unbound(&self.symbol.pins[i].number))
         {
-            self.core.selected = Some(Item::Pin(next));
+            self.core.select_only(Some(Item::Pin(next)));
         }
     }
     /// Where each pin is drawn, `pin:<number>` (`pin_key`), in screen points
@@ -445,7 +476,7 @@ impl SymbolEditor {
         // the hit test are one reading): a drag from `pin:<n>:tip` aims and
         // lengthens the pin from its body end, one from `pin:<n>:root` does it
         // from the tip. No pin selected, no handles, exactly as on screen.
-        if let Some(Item::Pin(index)) = self.core.selected
+        if let Some(Item::Pin(index)) = self.core.selected.filter(|_| self.core.count() == 1)
             && let Some(pin) = self.symbol.pins.get(index)
         {
             let (tip, root) = (screen(pin.at), screen(pin.end));
@@ -458,6 +489,10 @@ impl SymbolEditor {
         for (h, at) in self.graphic_handles() {
             hits.push((format!("handle:{}", h.name()), grips::handle_rect(h, screen(at))));
         }
+        // The canvas's empty corners, `canvas:corner` and `canvas:far`: a drag
+        // from one to the other draws a box over everything Fit shows.
+        hits.push(("canvas:corner".into(), Rect::from_min_size(canvas.min + Vec2::splat(4.), Vec2::splat(8.))));
+        hits.push(("canvas:far".into(), Rect::from_min_size(canvas.max - Vec2::splat(12.), Vec2::splat(8.))));
         hits.extend(self.inspector.shown(self.canvas_pass));
         hits
     }
@@ -466,7 +501,7 @@ impl SymbolEditor {
     pub fn set_symbol(&mut self, symbol: Symbol) {
         self.symbol = symbol;
         self.core.history = History::default();
-        self.core.selected = None;
+        self.core.select_only(None);
         self.core.drag = None;
         self.start = None;
         self.error.clear();
@@ -535,6 +570,16 @@ impl SymbolEditor {
     /// and the menu, which closes on that key, stayed up.
     pub fn run_shortcuts(&mut self, ctx: &egui::Context) {
         if crate::keys_reach_editor(ctx) {
+            // The desktop's Copy and Paste come as clipboard events: see the
+            // Pads editor's `run_shortcuts`.
+            let (copy, paste) = crate::actions::clipboard_events(ctx);
+            if copy && self.core.selected.is_some() {
+                self.copy_selection();
+                ctx.copy_text(self.clip_marker());
+            }
+            if paste.is_some_and(|text| text == self.clip_marker()) && self.clipboard.is_some() {
+                self.paste();
+            }
             let actions: Vec<_> = symbol_actions().iter().collect();
             crate::actions::run_shortcuts(self, &actions, ctx);
         }
@@ -631,6 +676,7 @@ impl SymbolEditor {
         }
         // The selection came from elsewhere since the list was last drawn.
         let reveal = self.core.selected != self.listed;
+        let mut pick = None;
         // A share of the pane, never less than the nine rows it always had, or
         // the height the user dragged it to.
         let height = list_height(self.list_height, pane, LIST_SHARE, LIST_HEIGHT);
@@ -646,7 +692,7 @@ impl SymbolEditor {
                         Graphic::Text { .. } => "Text",
                     };
                     let response = ui.selectable_label(
-                        self.core.selected == Some(Item::Graphic(i)),
+                        self.core.is_selected(Item::Graphic(i)),
                         format!("{name} {}", i + 1),
                     );
                     if reveal && self.core.selected == Some(Item::Graphic(i)) {
@@ -654,7 +700,7 @@ impl SymbolEditor {
                     }
                     hits.mark(format!("row:graphic:{i}"), &response);
                     if response.clicked() {
-                        self.core.selected = Some(Item::Graphic(i));
+                        pick = Some(Item::Graphic(i));
                     }
                 }
                 for (i, p) in self.symbol.pins.iter().enumerate() {
@@ -677,7 +723,7 @@ impl SymbolEditor {
                         egui::RichText::new(row)
                     };
                     let response =
-                        ui.selectable_label(self.core.selected == Some(Item::Pin(i)), row);
+                        ui.selectable_label(self.core.is_selected(Item::Pin(i)), row);
                     if reveal && self.core.selected == Some(Item::Pin(i)) {
                         response.scroll_to_me(Some(egui::Align::Center));
                     }
@@ -690,18 +736,34 @@ impl SymbolEditor {
                         response
                     };
                     if response.clicked() {
-                        self.core.selected = Some(Item::Pin(i));
+                        pick = Some(Item::Pin(i));
                     }
                 }
             });
         if let Some(grip) = grip_under(ui, &list, &mut self.list_height) {
             self.inspector.mark("items_grip", &grip);
         }
+        if let Some(item) = pick {
+            // Ctrl/Cmd+click or Shift+click on a row adds or takes out that item.
+            let mods = ui.input(|i| i.modifiers);
+            if mods.command || mods.shift {
+                self.core.toggle(item);
+            } else {
+                self.core.select_only(Some(item));
+            }
+        }
         // A row clicked is on screen already: only a selection made elsewhere
         // scrolls the list.
         self.listed = self.core.selected;
         ui.separator();
         ui.label("Item properties");
+        if self.core.count() > 1 {
+            let words = ui.small(format!(
+                "{} items selected: R turns them about their middle, Delete removes them, a drag moves them. These are the last one picked's.",
+                self.core.count()
+            ));
+            self.inspector.mark("group", &words);
+        }
         // Set by a button that must reach past the borrow of the pin it was
         // pressed under, so it is carried out below.
         let mut level: Option<i32> = None;
@@ -991,6 +1053,9 @@ impl SymbolEditor {
     /// Whether R turns the selection: a pin, a drawn line or outline, or text
     /// (its letters). A circle looks the same turned.
     fn can_rotate(&self) -> bool {
+        if self.core.count() > 1 {
+            return true;
+        }
         match self.core.selected {
             Some(Item::Pin(_)) => self.pin_selected(),
             Some(Item::Graphic(i)) => matches!(self.symbol.graphics.get(i), Some(Graphic::Path(_) | Graphic::Text { .. })),
@@ -1003,6 +1068,15 @@ impl SymbolEditor {
     /// it back), text about its anchor. A turn past the drawing area is not
     /// made.
     fn rotate_selected(&mut self) {
+        if self.core.count() > 1 {
+            let before = self.symbol.clone();
+            if self.rotate_group() {
+                self.record(before);
+            } else {
+                self.symbol = before;
+            }
+            return;
+        }
         match self.core.selected {
             Some(Item::Pin(_)) => self.rotate_pin(),
             Some(Item::Graphic(i)) => {
@@ -1047,7 +1121,171 @@ impl SymbolEditor {
             .min()
             .map_or(0, |(_, gate)| gate)
     }
+    /// An item's extent in symbol units, `(min, max)`.
+    fn item_bounds(&self, item: Item) -> Option<(Point, Point)> {
+        let points: Vec<Point> = match item {
+            Item::Pin(i) => self.symbol.pins.get(i).map(|pin| vec![pin.at, pin.end])?,
+            Item::Graphic(i) => match self.symbol.graphics.get(i)? {
+                Graphic::Path(points) => points.clone(),
+                Graphic::Circle { center, radius } => {
+                    vec![center.offset(Point::new(-radius, -radius)), center.offset(Point::new(*radius, *radius))]
+                }
+                Graphic::Text { at, text, size, angle } => text_corners(*at, text, *size, *angle).to_vec(),
+            },
+        };
+        let lo = Point::new(points.iter().map(|p| p.x).min()?, points.iter().map(|p| p.y).min()?);
+        let hi = Point::new(points.iter().map(|p| p.x).max()?, points.iter().map(|p| p.y).max()?);
+        Some((lo, hi))
+    }
+    fn all_items(&self) -> Vec<Item> {
+        (0..self.symbol.graphics.len()).map(Item::Graphic).chain((0..self.symbol.pins.len()).map(Item::Pin)).collect()
+    }
+    /// Apply a box drawn over `area` (screen): left to right takes the items
+    /// wholly inside it, right to left those it touches.
+    fn box_select(&mut self, area: Rect, crossing: bool, mode: crate::footprint_editor::BoxMode, screen: &impl Fn(Point) -> Pos2) {
+        use crate::footprint_editor::BoxMode;
+        let caught: Vec<Item> = self.all_items().into_iter().filter(|item| {
+            self.item_bounds(*item).is_some_and(|(lo, hi)| {
+                let extent = Rect::from_two_pos(screen(lo), screen(hi));
+                if crossing { area.intersects(extent) } else { area.contains_rect(extent) }
+            })
+        }).collect();
+        match mode {
+            BoxMode::Replace => self.core.select_all(caught),
+            BoxMode::Add => caught.into_iter().for_each(|item| self.core.add(item)),
+            BoxMode::Remove => caught.into_iter().for_each(|item| self.core.remove(item)),
+        }
+    }
+    /// The middle of the selection's extent, on the grid (pins must stay on it).
+    fn group_centre(&self) -> Option<Point> {
+        let points: Vec<Point> = self.core.members().into_iter()
+            .filter_map(|item| self.item_bounds(item)).flat_map(|(lo, hi)| [lo, hi]).collect();
+        let lo = Point::new(points.iter().map(|p| p.x).min()?, points.iter().map(|p| p.y).min()?);
+        let hi = Point::new(points.iter().map(|p| p.x).max()?, points.iter().map(|p| p.y).max()?);
+        let mid = |a: i32, b: i32| (((i64::from(a) + i64::from(b)) / 2) as f64 / f64::from(GRID)).round() as i32 * GRID;
+        Some(Point::new(mid(lo.x, hi.x), mid(lo.y, hi.y)))
+    }
+    /// Turn every selected item a quarter turn about the group's middle: pins
+    /// keep their length and go round it, text turns its letters.
+    fn rotate_group(&mut self) -> bool {
+        let Some(about) = self.group_centre() else { return false };
+        for item in self.core.members() {
+            let turned = match item {
+                Item::Pin(i) => {
+                    let pin = &mut self.symbol.pins[i];
+                    let mut ends = [pin.at, pin.end];
+                    let ok = grips::turn_points(&mut ends, about);
+                    if ok {
+                        [pin.at, pin.end] = ends;
+                    }
+                    ok
+                }
+                Item::Graphic(i) => match &mut self.symbol.graphics[i] {
+                    Graphic::Path(points) => grips::turn_points(points, about),
+                    Graphic::Circle { center, .. } => {
+                        let mut c = [*center];
+                        let ok = grips::turn_points(&mut c, about);
+                        *center = c[0];
+                        ok
+                    }
+                    Graphic::Text { at, angle, .. } => {
+                        let mut a = [*at];
+                        let ok = grips::turn_points(&mut a, about);
+                        if ok {
+                            *at = a[0];
+                            *angle = grips::turned_angle(*angle);
+                        }
+                        ok
+                    }
+                },
+            };
+            if !turned {
+                return false;
+            }
+        }
+        true
+    }
+    /// The line Copy puts on the system clipboard: what was copied.
+    fn clip_marker(&self) -> String {
+        let n = self.clipboard.as_ref().map_or(0, |(c, _)| c.pins.len() + c.graphics.len());
+        format!("BREP symbol editor: {}", crate::count(n, "copied item", "copied items"))
+    }
+    /// Ctrl/Cmd+C: copy the selected items.
+    fn copy_selection(&mut self) {
+        let mut clip = SymbolClip::default();
+        for item in self.core.members() {
+            match item {
+                Item::Pin(i) => clip.pins.extend(self.symbol.pins.get(i).cloned()),
+                Item::Graphic(i) => clip.graphics.extend(
+                    self.symbol.graphics.get(i).cloned().map(|g| (g, self.symbol.graphic_gates.get(i).copied())),
+                ),
+            }
+        }
+        if !(clip.pins.is_empty() && clip.graphics.is_empty()) {
+            self.clipboard = Some((clip, 0));
+        }
+    }
+    /// Ctrl/Cmd+V: paste the copied items two grid steps on per paste, as one
+    /// undo step, and select them. Pasted pins take the next free numbers.
+    fn paste(&mut self) {
+        let Some((clip, times)) = self.clipboard.as_mut() else { return };
+        *times += 1;
+        let step = 2 * GRID * *times;
+        let delta = Point::new(step, -step);
+        let clip = clip.clone();
+        let before = self.symbol.clone();
+        let mut pasted = Vec::new();
+        for (g, gate) in clip.graphics {
+            let i = self.symbol.graphics.len();
+            // A symbol split into gates keeps one gate per drawn item.
+            if !self.symbol.graphic_gates.is_empty() || gate.is_some_and(|g| g != 0) {
+                self.symbol.graphic_gates.resize(i, 0);
+                self.symbol.graphic_gates.push(gate.unwrap_or(0));
+            }
+            self.symbol.graphics.push(g);
+            move_symbol_item(&mut self.symbol, Item::Graphic(i), delta);
+            pasted.push(Item::Graphic(i));
+        }
+        for mut pin in clip.pins {
+            pin.number = self.free_number();
+            self.symbol.pins.push(pin);
+            let i = self.symbol.pins.len() - 1;
+            move_symbol_item(&mut self.symbol, Item::Pin(i), delta);
+            pasted.push(Item::Pin(i));
+        }
+        self.core.select_all(pasted);
+        self.record(before);
+    }
+    /// Every selected item, the primary last: `("pin", number)` (a pin with no
+    /// number, `("pin-index", index)`) or `("graphic", index)`.
+    pub fn selected_items(&self) -> Vec<(&'static str, String)> {
+        self.core.members().into_iter().filter_map(|item| match item {
+            Item::Pin(i) => self.symbol.pins.get(i).map(|pin| {
+                if pin.number.trim().is_empty() { ("pin-index", i.to_string()) } else { ("pin", pin.number.clone()) }
+            }),
+            Item::Graphic(i) => (i < self.symbol.graphics.len()).then(|| ("graphic", i.to_string())),
+        }).collect()
+    }
     fn remove_selected(&mut self) {
+        if self.core.count() > 1 {
+            let mut members = self.core.members();
+            members.sort_by_key(|item| std::cmp::Reverse(match *item { Item::Graphic(i) | Item::Pin(i) => i }));
+            for item in members {
+                match item {
+                    Item::Graphic(i) if i < self.symbol.graphics.len() => {
+                        self.symbol.graphics.remove(i);
+                        if i < self.symbol.graphic_gates.len() {
+                            self.symbol.graphic_gates.remove(i);
+                        }
+                    }
+                    Item::Pin(i) if i < self.symbol.pins.len() => drop(self.symbol.pins.remove(i)),
+                    _ => {}
+                }
+            }
+            self.core.select_only(None);
+            return;
+        }
+        self.core.also.clear();
         match self.core.selected.take() {
             Some(Item::Graphic(i)) if i < self.symbol.graphics.len() => {
                 self.symbol.graphics.remove(i);
@@ -1069,7 +1307,7 @@ impl SymbolEditor {
     /// the foot of its letters, which hang from `at`, their top-left corner,
     /// as the canvas draws them).
     fn graphic_handles(&self) -> Vec<(Handle, Point)> {
-        let Some(Item::Graphic(i)) = self.core.selected else {
+        let Some(Item::Graphic(i)) = self.core.selected.filter(|_| self.core.count() == 1) else {
             return vec![];
         };
         match self.symbol.graphics.get(i) {
@@ -1175,6 +1413,7 @@ impl SymbolEditor {
                 self.symbol = drag.before;
             }
             self.start = None;
+            self.boxing = None;
         }
         let zoom = self.core.zoom;
         let center = rect.center() + self.core.pan;
@@ -1194,12 +1433,24 @@ impl SymbolEditor {
             if self.tool == DrawTool::Select {
                 // A handle of the pin ALREADY selected comes first: it lies on
                 // the pin's own body, so hit-testing the body first would move
-                // the pin every time the user reached for its end.
-                let grab = self.grab_at(p, screen);
-                if grab.is_none() {
-                    self.core.selected = self.hit(p, screen);
+                // the pin every time the user reached for its end. A group has
+                // no handles: it moves and turns whole.
+                let grab = if self.core.count() > 1 { None } else { self.grab_at(p, screen) };
+                let mods = ui.input(|i| i.modifiers);
+                let hit = if grab.is_none() { self.hit(p, screen) } else { None };
+                use crate::footprint_editor::BoxMode;
+                match hit {
+                    // Shift+drag, or a drag from empty canvas, draws a box.
+                    _ if grab.is_none() && (mods.shift || hit.is_none()) => {
+                        let mode = if mods.alt { BoxMode::Remove } else if mods.command { BoxMode::Add } else { BoxMode::Replace };
+                        self.boxing = Some((p, mode));
+                    }
+                    Some(item) if self.core.is_selected(item) => self.core.add(item),
+                    Some(item) if mods.command => self.core.add(item),
+                    Some(item) => self.core.select_only(Some(item)),
+                    None => {}
                 }
-                self.core.drag = (grab.is_some() || self.core.selected.is_some()).then(|| Drag {
+                self.core.drag = (self.boxing.is_none() && (grab.is_some() || self.core.selected.is_some())).then(|| Drag {
                     before: self.symbol.clone(),
                     from: world(p),
                     grab: grab.unwrap_or(Grab::Move),
@@ -1213,7 +1464,13 @@ impl SymbolEditor {
             self.symbol = drag.before.clone();
             let q = world(p);
             let delta = Point::new(q.x - from.x, q.y - from.y);
+            let group = self.core.count() > 1;
             match (grab, self.core.selected) {
+                (Grab::Move, Some(_)) if group => {
+                    for item in self.core.members() {
+                        move_symbol_item(&mut self.symbol, item, delta);
+                    }
+                }
                 (Grab::Move, Some(Item::Pin(i))) => {
                     let pin = &mut self.symbol.pins[i];
                     pin.at = pin.at.offset(delta);
@@ -1268,6 +1525,9 @@ impl SymbolEditor {
         // could double.
         let mut placed = false;
         if response.drag_stopped_by(PointerButton::Primary) {
+            if let (Some((from, mode)), Some(to)) = (self.boxing.take(), pointer) {
+                self.box_select(Rect::from_two_pos(from, to), to.x < from.x, mode, &screen);
+            }
             if let Some(drag) = self.core.drag.take() {
                 self.record(drag.before);
             }
@@ -1286,17 +1546,30 @@ impl SymbolEditor {
                     self.add_item(world(p), world(p));
                 }
             } else if self.tool == DrawTool::Select {
-                self.core.selected = self.hit(p, screen);
+                // Ctrl/Cmd+click or Shift+click adds or takes out one item.
+                let hit = self.hit(p, screen);
+                let mods = ui.input(|i| i.modifiers);
+                match hit {
+                    Some(item) if mods.command || mods.shift => self.core.toggle(item),
+                    _ if mods.command || mods.shift => {}
+                    hit => self.core.select_only(hit),
+                }
             }
         }
         if response.secondary_clicked()
             && let Some(p) = pointer
         {
-            self.core.selected = self.hit(p, screen);
+            // A right-click on the selection keeps it, for its menu.
+            match self.hit(p, screen) {
+                Some(item) if self.core.is_selected(item) => {}
+                hit => self.core.select_only(hit),
+            }
         }
+        let count = self.core.count();
         response.context_menu(|ui| {
             menu_ui(ui);
-            if self.core.selected.is_some() && ui.button("Delete item").clicked() {
+            let label = if count > 1 { format!("Delete {count} items") } else { "Delete item".to_string() };
+            if self.core.selected.is_some() && ui.button(label).clicked() {
                 let before = self.symbol.clone();
                 self.remove_selected();
                 self.record(before);
@@ -1304,6 +1577,9 @@ impl SymbolEditor {
             }
         });
         painter.rect_filled(rect, 0., Color32::from_rgb(14, 22, 32));
+        if let (Some((from, _)), Some(to)) = (self.boxing, pointer) {
+            crate::footprint_editor::paint_box(&painter, from, to, ACCENT);
+        }
         let grid = 1270. * zoom;
         if grid > 5. {
             let mut x = rect.left() + (center.x - rect.left()).rem_euclid(grid);
@@ -1325,7 +1601,7 @@ impl SymbolEditor {
             Stroke::new(1., Color32::GRAY),
         );
         for (i, g) in self.symbol.graphics.iter().enumerate() {
-            let color = if self.core.selected == Some(Item::Graphic(i)) {
+            let color = if self.core.is_selected(Item::Graphic(i)) {
                 ACCENT
             } else {
                 INK
@@ -1372,7 +1648,7 @@ impl SymbolEditor {
             }
         }
         for (i, p) in self.symbol.pins.iter().enumerate() {
-            let selected = self.core.selected == Some(Item::Pin(i));
+            let selected = self.core.is_selected(Item::Pin(i));
             let color = if selected { ACCENT } else { WIRE };
             // A pin that is the connection point of nothing is marked at its
             // TIP, which is the end that would have been one.
@@ -1506,7 +1782,7 @@ impl SymbolEditor {
                     )
                 };
                 self.pin_length = length;
-                self.core.selected = Some(Item::Pin(self.symbol.pins.len()));
+                self.core.select_only(Some(Item::Pin(self.symbol.pins.len())));
                 let gate = self.gate_at(a);
                 self.symbol.pins.push(Pin {
                     hidden: false,
@@ -1526,7 +1802,7 @@ impl SymbolEditor {
             DrawTool::Select => None,
         };
         if let Some(g) = graphic {
-            self.core.selected = Some(Item::Graphic(self.symbol.graphics.len()));
+            self.core.select_only(Some(Item::Graphic(self.symbol.graphics.len())));
             // In a symbol split into gates, a new graphic is drawn with the gate
             // it was drawn over, so a sheet moves it with that gate.
             if !self.symbol.graphic_gates.is_empty() {
@@ -1662,6 +1938,17 @@ static SYMBOL_ACTIONS: &[Action<SymbolEditor>] = &[
         SymbolEditor::rotate_pin,
     )
     .enabled_when(SymbolEditor::pin_selected),
+    symbol_action("symbol.copy", "Copy", ActionGroup::Selection, SymbolEditor::copy_selection)
+        .keys(&[command(Key::C)])
+        .enabled_when(|e| e.core.selected.is_some()),
+    symbol_action("symbol.paste", "Paste", ActionGroup::Selection, SymbolEditor::paste)
+        .keys(&[command(Key::V)])
+        .enabled_when(|e| e.clipboard.is_some()),
+    symbol_action("symbol.select_all", "Select all", ActionGroup::Selection, |e| {
+        let all = e.all_items();
+        e.core.select_all(all);
+    })
+    .keys(&[command(Key::A)]),
     // Length without a pointer. Two stepped commands rather than one taking a
     // value: every action in these tables takes none, a host runs them by id
     // alone, and a schematic pin's length moves in whole grid steps anyway —

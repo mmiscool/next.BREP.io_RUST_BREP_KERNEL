@@ -57,6 +57,9 @@ pub fn event(kind: &'static str, id: Option<&str>, state: Option<&str>, code: Op
     e
 }
 
+/// The sequence the next event will take.
+pub fn head() -> u64 { EVENT_SEQUENCE.load(Ordering::Relaxed) }
+
 /// The kept events, oldest first.
 pub fn recent() -> Vec<Value> {
     ring().lock().unwrap().iter().cloned().collect()

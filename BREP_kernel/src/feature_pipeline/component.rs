@@ -192,6 +192,75 @@ pub type ComponentMap = BTreeMap<String, ComponentRecord>;
 // ===========================================================================
 
 /// Wrap one entity name with a component prefix: `{component_id}:{name}`.
+/// The component namespace of a history document (owner 2026-11-27): its
+/// own components (`ACOMP` features), each with the namespace of its part's
+/// document below it, found in the document's own `partsLibrary` or else in
+/// the installed library. Nesting deeper than 16 levels (a cycle) is cut off.
+pub fn component_namespace(document: &serde_json::Value) -> crate::ComponentNamespace {
+    namespace_level(document, document.get("partsLibrary"), 0)
+}
+
+/// [`component_namespace`] for a document whose parts library is held apart
+/// from it (the app's history keeps the block in its own field).
+pub fn component_namespace_with_library(document: &serde_json::Value, library: &serde_json::Value) -> crate::ComponentNamespace {
+    namespace_level(document, Some(library), 0)
+}
+
+/// [`component_namespace`] for a run's parsed request: its components, each
+/// part's document found in the request's library or else the installed one.
+pub(crate) fn component_namespace_of(
+    features: &[FeatureDescriptor],
+    library: &crate::feature_pipeline::parts_library::PartsLibraryMap,
+) -> crate::ComponentNamespace {
+    let mut namespace = crate::ComponentNamespace::new();
+    for feature in features.iter().filter(|f| crate::feature_pipeline::parts_library::is_acomp_type(&f.feature_type)) {
+        let text = |key: &str| feature.input_params.get(key).and_then(serde_json::Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+        let Some(id) = text("id") else { continue };
+        let inner = text("partName")
+            .and_then(|part| {
+                library.get(part).map(|e| e.document.clone())
+                    .or_else(|| crate::feature_pipeline::parts_library::active_entry(part).map(|e| e.document))
+            })
+            .map(|part| namespace_level(&part, part.get("partsLibrary"), 1))
+            .unwrap_or_default();
+        namespace.insert(id, inner);
+    }
+    namespace
+}
+
+fn namespace_level(document: &serde_json::Value, library: Option<&serde_json::Value>, depth: usize) -> crate::ComponentNamespace {
+    let mut namespace = crate::ComponentNamespace::new();
+    if depth > 16 {
+        return namespace;
+    }
+    let Some(features) = document.get("features").and_then(serde_json::Value::as_array) else {
+        return namespace;
+    };
+    for feature in features {
+        let is_component = feature
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(crate::feature_pipeline::parts_library::is_acomp_type);
+        let params = feature.get("inputParams");
+        let text = |key: &str| {
+            params.and_then(|p| p.get(key)).and_then(serde_json::Value::as_str).map(str::trim).filter(|t| !t.is_empty())
+        };
+        let (true, Some(id)) = (is_component, text("id")) else { continue };
+        let inner = text("partName")
+            .and_then(|part| {
+                library
+                    .and_then(|library| library.get(part))
+                    .and_then(|entry| entry.get("document"))
+                    .cloned()
+                    .or_else(|| crate::feature_pipeline::parts_library::active_entry(part).map(|e| e.document))
+            })
+            .map(|part| namespace_level(&part, part.get("partsLibrary"), depth + 1))
+            .unwrap_or_default();
+        namespace.insert(id, inner);
+    }
+    namespace
+}
+
 pub fn namespaced(component_id: &str, name: &str) -> String {
     format!("{component_id}:{name}")
 }
@@ -601,6 +670,7 @@ impl SceneMap {
     /// Contract surface for the Wave-2 constraint/selection lanes.
     #[allow(dead_code)]
     pub fn resolve_component(&self, id: &str) -> Option<&ComponentRecord> {
+        super::early_cutoff::note_read(id);
         self.components.get(id).or_else(|| self.occurrences.get(id))
     }
 

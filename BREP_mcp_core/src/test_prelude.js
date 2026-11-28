@@ -1,12 +1,12 @@
 // test-mcp's script-mode PRELUDE: what `brep-mcp test` puts in front of a
 // `BREP_mcp/tests/scripts/*.js` program before it runs it through code mode.
 //
-// It makes every `await brep.<group>.<tool>(args)` call ONE STEP of the
+// It makes every `await sdk.<namespace>.<action>(args)` call ONE STEP of the
 // script, numbered in call order, exactly as one entry of the old JSON
 // `steps` list was: the call's result (or error), the expectations made on
 // it, its image, its elapsed time — reported to the runner by
-// `brep.runner.step_record` when the next step starts, so the per-step
-// artefacts (`NNNN-<tool>.json`, the images, `result.json`) are written as
+// `sdk.runner.step_record` when the next step starts, so the per-step
+// artefacts (`NNNN-<action>.json`, the images, `result.json`) are written as
 // the script goes and survive a killed worker. A step that fails stops the
 // script, as the JSON runner's stop-on-fail did.
 //
@@ -16,14 +16,18 @@
 // characters, the `*`/`?` glob of `matches` and `test.fails`.
 //
 // `__TEST_OUT__` is replaced by the runner with the run's output directory.
-import { brep as __brep } from "@brep/cad";
+//
+// The prelude and the program are one script body: `sdk` is the global the
+// engine provides, and the prelude wraps its actions in place, so it needs
+// each `sdk.<namespace>` to be a plain object whose actions are enumerable
+// and assignable. No `#` private members and no `Proxy` here (contract §2).
 
 const test = (() => {
   // The SDK's own functions, before they are wrapped: the runner's
   // bookkeeping calls must not count as steps.
   const raw = {};
-  for (const group of Object.keys(__brep)) {
-    raw[group] = Object.assign({}, __brep[group]);
+  for (const group of Object.keys(sdk)) {
+    raw[group] = Object.assign({}, sdk[group]);
   }
   const runner = raw.runner || {};
 
@@ -91,7 +95,7 @@ const test = (() => {
 
   // ---- the step lifecycle ---------------------------------------------------
   function current() {
-    if (!cur) throw new Error("an expectation needs a step: call a brep.<group>.<tool> function first");
+    if (!cur) throw new Error("an expectation needs a step: call an sdk.<namespace>.<action> function first");
     return cur;
   }
 
@@ -153,12 +157,12 @@ const test = (() => {
     return text !== undefined && (text.includes("${plm:") || text.includes("${out}"));
   }
 
-  // Every SDK tool function becomes a step.
+  // Every SDK action becomes a step.
   for (const group of Object.keys(raw)) {
     for (const name of Object.keys(raw[group])) {
       const call = raw[group][name];
       if (typeof call !== "function") continue;
-      __brep[group][name] = async (args) => {
+      sdk[group][name] = async (args) => {
         if (stopped) throw new Stop("the script already stopped");
         await close();
         const step = open(name);

@@ -25,6 +25,8 @@ pub const STATE_BLOBS: &[(&str, &str)] = &[
     ("__brepNotices", "queued toast texts"),
     ("__brepToasts", "toast cards {cards: [{text, severity (error|warning|info), count, shown, superseded}], shown, folded}"),
     ("__brepBug", "bug report panel state"),
+    ("__brepRename", "the selection's in-place rename {target: {kind: feature|solid|sketch|datum|component, id} the one selected entity a rename would rename (null when none), open: the field is open, text: its text, error: the refusal shown in it, last: {ok, old, new, error} the last rename from the field}"),
+    ("__brepHelp", "the Help button's copy {state: none|downloading|ready|failed (web in the browser build), source, appVersion, dir, path: the opened index.html, version: the copy's version (another than appVersion when the server only had the latest), received, total, error, note, notice, opened: the last URL opened}"),
     ("__brepDiagnostics", "what this session is running on: renderer, adapter, texture ceiling, version, platform"),
     ("__brepPerf", "rolling per-frame timings in ms {frames, window, dt, ui, publish, sync, fit, overlays, draw} each {avg,p95,max}; staleFrames: frames whose render inputs changed without a render (automation check, never reset)"),
     ("__brepWireHarness", "wire harness connections and the last routing report"),

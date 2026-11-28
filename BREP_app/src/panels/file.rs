@@ -1981,6 +1981,16 @@ impl FileDialog {
                 if three_mf.clicked() {
                     chosen = Some("3mf");
                 }
+                // The same package shaped for Bambu Studio: touching bodies
+                // as one multipart object, each body a part on its own
+                // filament number (model_settings.config).
+                let bambu = ui
+                    .button("3MF for Bambu Studio (.3mf)")
+                    .on_hover_text("Touching bodies as one multipart object, a filament per colour that the slicer's part list can change");
+                self.hit("export:3mfbambu", &bambu);
+                if bambu.clicked() {
+                    chosen = Some("3mfbambu");
+                }
                 // The full model RECIPE (`.nbrep`) — for saving a document to
                 // disk / sharing a failing model for a bug report. Re-openable via
                 // Open / Import.
@@ -3142,7 +3152,7 @@ impl FileDialog {
     }
 
     /// Serialize the current model in `format` (`"step"` | `"iges"` | `"stl"` |
-    /// `"obj"` | `"glb"` | `"3mf"` | `"json"`) and
+    /// `"obj"` | `"glb"` | `"3mf"` | `"3mfbambu"` | `"json"`) and
     /// write it through the store's format-typed interchange under `<name>.<ext>`.
     /// `"json"` is the full model RECIPE (`.nbrep`, `history_request_json`) —
     /// the exact document Open/Import consume, for sharing a failing model. Returns
@@ -3276,18 +3286,22 @@ impl FileDialog {
                 }
             };
         }
-        if format == "glb" || format == "3mf" {
+        if format == "glb" || format == "3mf" || format == "3mfbambu" {
             // The document's name becomes the root NODE's (GLB) or the model's
             // Title (3MF), as it becomes the root PRODUCT's on a STEP export.
-            let written = if format == "glb" {
-                docs.engine().export_glb_bytes(&name)
-            } else {
-                docs.engine().export_3mf_bytes(&name)
+            let written = match format {
+                "glb" => docs.engine().export_glb_bytes(&name),
+                "3mf" => docs.engine().export_3mf_bytes(&name),
+                _ => docs.engine().export_3mf_bambu_bytes(&name),
             };
             return match written {
                 Ok(bytes) => {
-                    let title = if format == "glb" { "Export GLB" } else { "Export 3MF" };
-                    let request = SaveRequest::bytes(title, format!("{name}.{format}"), bytes);
+                    let (title, extension) = match format {
+                        "glb" => ("Export GLB", "glb"),
+                        "3mf" => ("Export 3MF", "3mf"),
+                        _ => ("Export 3MF for Bambu Studio", "3mf"),
+                    };
+                    let request = SaveRequest::bytes(title, format!("{name}.{extension}"), bytes);
                     self.deliver(docs, store, export(request)) != Delivery::Failed
                 }
                 Err(e) => {
@@ -5045,7 +5059,7 @@ pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "file", prefix: "cancel", meaning: "close the modal", command: None },
     HitKeyDoc { panel: "file", prefix: "confirm:cancel", meaning: "keep the dirty document open", command: None },
     HitKeyDoc { panel: "file", prefix: "confirm:discard", meaning: "discard the dirty document", command: None },
-    HitKeyDoc { panel: "file", prefix: "export:", meaning: "export in a format (export:step, export:iges, Parasolid as export:parasolid (.x_t) and export:parasolidbinary (.x_b), export:stl, export:obj, export:glb, export:3mf, export:json, export:bomcsv, export:bomjson, the open DRAWING SHEET as export:sheetsvg, every drawing sheet as ONE multi-page PDF as export:sheetpdf, and the same drawing set with the live 3D model as export:sheetpdf3d; for a document whose PCB board has parts, its manufacturing files: the Gerber/drill/pick-and-place/BOM zip as export:fabrication, the pick-and-place CSV as export:pickplace, the electronics BOM CSV as export:ecadbom; for manufacturing instructions, the printed PDF as export:instructionspdf, every step's PNG and SVG as one zip as export:instructionsimages, and the self-contained offline player as export:instructionshtml)", command: None },
+    HitKeyDoc { panel: "file", prefix: "export:", meaning: "export in a format (export:step, export:iges, Parasolid as export:parasolid (.x_t) and export:parasolidbinary (.x_b), export:stl, export:obj, export:glb, export:3mf, the Bambu Studio-shaped 3MF (touching bodies as one multipart object, a filament per colour) as export:3mfbambu, export:json, export:bomcsv, export:bomjson, the open DRAWING SHEET as export:sheetsvg, every drawing sheet as ONE multi-page PDF as export:sheetpdf, and the same drawing set with the live 3D model as export:sheetpdf3d; for a document whose PCB board has parts, its manufacturing files: the Gerber/drill/pick-and-place/BOM zip as export:fabrication, the pick-and-place CSV as export:pickplace, the electronics BOM CSV as export:ecadbom; for manufacturing instructions, the printed PDF as export:instructionspdf, every step's PNG and SVG as one zip as export:instructionsimages, and the self-contained offline player as export:instructionshtml)", command: None },
     HitKeyDoc { panel: "file", prefix: "flat:", meaning: "export the flat pattern (flat:dxf, flat:svg)", command: None },
     HitKeyDoc { panel: "file", prefix: "savefile:", meaning: "the Save-file chooser a desktop export opens after its format click, for WHERE the file goes: savefile:name is the file name field, and its explorer over this machine's files publishes the explorer's key set under the `savefile` prefix (savefile:<file name> a row to overwrite, savefile:crumb:<i>, savefile:place:<label>, savefile:up, savefile:path-edit, …); `save` writes the file where the explorer is, `cancel` drops it. In the browser an export is a download and the chooser never opens", command: None },
     HitKeyDoc { panel: "file", prefix: "stepassembly:", meaning: "a STEP-with-structure import choice (assembly, bodies, flatten, cancel)", command: None },

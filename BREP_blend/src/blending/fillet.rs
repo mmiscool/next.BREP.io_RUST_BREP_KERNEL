@@ -82,6 +82,8 @@ mod pivot_chain;
 mod outline_extend;
 #[path = "fillet/vanishing.rs"]
 mod vanishing;
+#[path = "fillet/g1_support.rs"]
+mod g1_support;
 #[path = "fillet/spine_first.rs"]
 mod spine_first;
 

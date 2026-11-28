@@ -43,7 +43,8 @@ impl EngineState {
     /// `None` for ordinary modeling solids (no prefix) and for sketch-child
     /// names (`S1:G20` — `S1` is not an ACOMP segment).
     pub fn component_of_solid(&self, solid_name: &str) -> Option<String> {
-        let (chain, _local) = brep_kernel::split_component_namespace(solid_name);
+        let namespace = self.component_namespace();
+        let (chain, _local) = namespace.split(solid_name);
         let head = *chain.first()?;
         // A Pattern Component instance is a component its pattern emits.
         if brep_kernel::pattern_component_instance(head).is_some() {
@@ -209,8 +210,9 @@ impl EngineState {
 /// A nested chain's inner segments belong to the sub-assembly's own document,
 /// exactly as [`EngineState::component_of_solid`] reads them.
 pub(super) fn owned_by(solid_name: &str, feature_id: &str) -> bool {
-    let (chain, _local) = brep_kernel::split_component_namespace(solid_name);
-    chain.first().copied() == Some(feature_id)
+    // `feature_id` is a component of this document, so the name's first
+    // segment is it exactly when the name opens with `{feature_id}:`.
+    solid_name.split_once(':').is_some_and(|(head, _)| head == feature_id)
 }
 
 

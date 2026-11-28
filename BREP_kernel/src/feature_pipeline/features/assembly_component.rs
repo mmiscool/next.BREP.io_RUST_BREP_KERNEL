@@ -136,13 +136,14 @@ pub fn execute(ctx: &FeatureContext) -> FeatureResult {
 }
 
 fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
-    // The feature id is the namespace prefix AND the syntactic component
-    // reference the resolver/constraint lanes parse (`ACOMP<digits>`), so an
-    // off-pattern id must fail loudly here — `split_component_namespace` would
-    // silently fail to strip it later.
-    if !crate::is_component_reference(&ctx.id) {
+    // The feature id is the namespace prefix of every member name. Names are
+    // read against the document's components ([`crate::ComponentNamespace`],
+    // owner 2026-11-27), so an id is any `ACOMP<digits>` or a name a feature
+    // may have (a letter, then letters, digits and `-`: no separator of the
+    // names built from it), as a rename gives it.
+    if !crate::is_component_reference(&ctx.id) && crate::validate_feature_name(&ctx.id).is_err() {
         return Err(format!(
-            "component feature id '{}' must have the form ACOMP<digits>",
+            "component feature id '{}' must be ACOMP<digits> or a name of letters, digits and `-` starting with a letter",
             ctx.id
         ));
     }

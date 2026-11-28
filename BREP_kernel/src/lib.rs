@@ -77,7 +77,7 @@ pub use brep_solvers::sketch3d_solver::{
 pub use brep_solvers::assembly_resolve::{
     is_component_reference, resolve_component_point, resolve_edge_selection,
     resolve_face_selection, resolve_named_selection, resolve_vertex_selection,
-    split_component_namespace, ResolveError, SelectionGeometry,
+    split_component_namespace, ComponentNamespace, ResolveError, SelectionGeometry,
 };
 
 
@@ -441,6 +441,8 @@ pub use draft_roof::{extrude_profile_brep_draft_roof, DRAFT_ROOF_REFUSAL};
 pub mod feature_pipeline;
 pub use feature_pipeline::execute_history_json;
 pub use feature_pipeline::{first_reference_name, imported_solid_names, is_gear_type, is_weld_type, reference_names};
+pub use feature_pipeline::rename::{rename_feature_in_document, rename_name, rename_name_in, validate_name as validate_feature_name, RenameOutcome};
+pub use feature_pipeline::{component_namespace, component_namespace_with_library};
 // Transform Face's default pivot (the selection's boundary centre) over the
 // results of a replayed prefix, so the gizmo and the stored `pivot` agree with
 // the feature by construction.
@@ -518,6 +520,8 @@ pub use feature_pipeline::features::sketch3d::{
 pub use feature_pipeline::{flat_pattern_dxf, flat_pattern_svg, is_sheet_metal_handle};
 // The part Pattern's per-instance suppression list.
 pub use feature_pipeline::{is_pattern_component_id, pattern_component_instance, pattern_parse_suppressed};
+// Observation only: the history cache's shadow early cutoff and read trace (`feature_pipeline::early_cutoff`).
+pub use feature_pipeline::{take_observation_report, ObservationReport};
 // Native IMPORT3D payload: finished solids → the `io/snapshot` container with
 // IMPORT3D's naming stamped on, i.e. the `inputParams.nativeBrep` an import lane
 // bakes into a part document (`features/import3d.rs` reads it back verbatim).
@@ -674,7 +678,7 @@ pub use mesh_io::{
 #[path = "io/three_mf/mod.rs"]
 mod three_mf;
 pub use three_mf::{
-    read_3mf, write_3mf, write_3mf_meshes, ThreeMfBeam, ThreeMfBeamLattice, ThreeMfAppearance, ThreeMfTexture, ThreeMfError, ThreeMfInstance, ThreeMfMesh, ThreeMfReadResult,
+    read_3mf, write_3mf, write_3mf_bambu, write_3mf_meshes, ThreeMfBambuReport, BAMBU_MODEL_SETTINGS_PART, ThreeMfBeam, ThreeMfBeamLattice, ThreeMfAppearance, ThreeMfTexture, ThreeMfError, ThreeMfInstance, ThreeMfMesh, ThreeMfReadResult,
     ThreeMfSolid, ThreeMfUnit, ThreeMfWriteReport,
 };
 // Binary glTF 2.0 of the DISPLAY mesh — tessellated exchange for viewers, with

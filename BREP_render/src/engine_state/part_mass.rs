@@ -277,7 +277,8 @@ impl EngineState {
     /// inside the part ACOMP1 places), or the open document's own record for
     /// a solid with no chain. `None` when the chain cannot be resolved.
     pub(crate) fn owning_part_attributes(&self, solid: &str) -> Option<Value> {
-        let (chain, _local) = brep_kernel::split_component_namespace(solid);
+        let namespace = self.component_namespace();
+        let (chain, _local) = namespace.split(solid);
         let Some((&head, rest)) = chain.split_first() else {
             return Some(self.document_part_attributes());
         };

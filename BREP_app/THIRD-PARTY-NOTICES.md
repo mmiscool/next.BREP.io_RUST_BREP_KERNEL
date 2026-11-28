@@ -103,6 +103,11 @@ added `hidapi` (MIT), `nix` (MIT) and `basic-udev` (MIT OR Apache-2.0): no
 (`web/spacemouse.js`) is project code; it was written from the HID report
 layout, not copied from any example.
 
+The desktop help download (2026-11-27, `src/help_local.rs`, native only) added
+`tar` (MIT OR Apache-2.0) and its `filetime` (MIT/Apache-2.0), with tar's
+`xattr` default off; `flate2` was already in the graph. No `AND` expression and
+nothing in the wasm bundle.
+
 To regenerate the inventory after a dependency change:
 
 ```sh
@@ -128,3 +133,6 @@ credential and neither is contacted unless the user acts:
   user opens the Assembly workbench's library panel (`src/panels/step_parts.rs`).
 - `https://next.brep.io/api/report` — the reports endpoint, POSTed to only when the
   user submits the in-app "Submit Bug" form (`src/panels/bug_report.rs`).
+- `https://next.brep.io/public/app/master/web/help-bundle/` — the desktop app's help
+  bundle, fetched only when the user presses Help and this version's copy is not yet
+  on the machine (`src/help_local.rs`; `BREP_UPDATE_URL` points it elsewhere).

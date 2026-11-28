@@ -49,9 +49,9 @@ impl Sketch3dPanel {
             let id = state.sketch3d_edit_feature_id().unwrap_or("").to_string();
             ui.label(egui::RichText::new(format!("3D sketch: {id}")).strong());
             ui.separator();
-            let conflict = conflict_color(state);
+            let colors = super::sketch::status_colors(state);
             if let Some(session) = state.sketch3d_edit_session() {
-                dof_readout(ui, &session.diagnostics, conflict);
+                dof_readout(ui, &session.diagnostics, colors);
             }
             ui.separator();
             ui.label(
@@ -296,11 +296,11 @@ fn conflict_color(state: &EngineState) -> egui::Color32 {
 }
 
 /// The DOF readout — the planar sketch's, over the 3D diagnostics (the same
-/// contract: conflicting / over / under / well).
-fn dof_readout(ui: &mut egui::Ui, diag: &brep_render::brep_kernel::Sketch3dDiagnostics, conflict: egui::Color32) {
+/// contract: conflicting / over / under / well, in the same canvas colours).
+fn dof_readout(ui: &mut egui::Ui, diag: &brep_render::brep_kernel::Sketch3dDiagnostics, colors: super::sketch::StatusColors) {
     let (color, label): (egui::Color32, String) = if diag.conflicting {
         let n = diag.conflicting_constraints.len();
-        (conflict, format!("Conflicting constraints ({n})"))
+        (colors.conflict, format!("Conflicting constraints ({n})"))
     } else if diag.status == "over" || diag.redundant > 0 {
         let label = if diag.dof > 0 {
             format!("Over-constrained ({} redundant, {} DOF)", diag.redundant, diag.dof)
@@ -309,9 +309,9 @@ fn dof_readout(ui: &mut egui::Ui, diag: &brep_render::brep_kernel::Sketch3dDiagn
         };
         (egui::Color32::from_rgb(0xff, 0xcf, 0x5c), label)
     } else if diag.status == "under" || diag.dof > 0 {
-        (egui::Color32::from_rgb(0x4a, 0xa3, 0xff), format!("Under-constrained \u{2014} {} DOF", diag.dof))
+        (colors.movable, format!("Under-constrained \u{2014} {} DOF", diag.dof))
     } else {
-        (egui::Color32::from_rgb(0x7e, 0xe0, 0xa6), "Fully constrained".to_string())
+        (colors.locked, "Fully constrained".to_string())
     };
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());

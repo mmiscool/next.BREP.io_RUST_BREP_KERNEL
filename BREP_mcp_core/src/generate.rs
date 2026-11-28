@@ -3,7 +3,8 @@
 //! against. Nobody edits these.
 //!
 //! Only the tool half exists until the app's state and hit-key registries land;
-//! the same writer will take their sections then.
+//! the same writer will take their sections then. `sdk-mapping.json` is the
+//! old-to-new spelling of every script function ([`mapping_json`]).
 use crate::tools::ToolSet;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -154,14 +155,77 @@ pub fn widgets_md(reg: &Registries) -> String {
     out
 }
 
-/// The tools a script may call, from a tool set (what `brep-cad.d.ts` types).
-fn script_tools(tools: &ToolSet) -> Vec<crate::cad::ScriptTool> {
-    tools
-        .specs
-        .iter()
-        .filter(|t| crate::cad::script_callable(t.group, &t.name))
-        .map(|t| crate::cad::ScriptTool { name: t.name.clone(), group: t.group.to_string(), doc: t.doc.clone(), input_schema: t.input_schema.clone(), output_schema: t.output_schema.clone() })
-        .collect()
+/// `sdk-mapping.json`: every old spelling a program could write and what it
+/// is now. A registry tool was `brep.<group>.<tool>` and is
+/// `sdk.<group>.<action>`, the action being the tool name with a leading
+/// `<group>_` removed (`script_sdk::method_name`); a `cad.*` function moved
+/// into the one namespace or is gone, with the reason
+/// (`cad::surface::LEGACY`); the test-mcp runner's tools moved with the rest.
+/// Generated, never hand-kept: the script converter applies the same rule on
+/// its own, and this file is the check. Two tools on one path would make the
+/// rule ambiguous, so that is an error here, not a row.
+pub fn mapping_json(tools: &ToolSet) -> Result<Value, String> {
+    use crate::script_sdk::{ident, method_name, path_of, script_callable};
+    let services = crate::cad::surface::service_entries(&crate::cad::catalogue::Catalogue::new());
+    let surface = crate::script_sdk::Surface::new(&tools.specs, &services, vec![]);
+    if !surface.duplicates.is_empty() {
+        return Err(format!("two registry tools share a script path: {}", surface.duplicates.join(", ")));
+    }
+    // What the old SDK called a tool: its registry name, `files_` aside.
+    let old_name = |group: &str, name: &str| ident(if group == "files" { name.strip_prefix("files_").unwrap_or(name) } else { name });
+    let mut rows: Vec<Value> = Vec::new();
+    let (mut functions, mut renamed) = (0, 0);
+    for t in tools.specs.iter().filter(|t| script_callable(t.group, &t.name) && t.group != crate::program::RUNNER_GROUP) {
+        functions += 1;
+        let old = old_name(t.group, &t.name);
+        if old != method_name(t.group, &t.name) { renamed += 1; }
+        rows.push(json!({ "old": format!("brep.{}.{old}", ident(t.group)), "new": format!("sdk.{}", path_of(t.group, &t.name)) }));
+    }
+    for name in crate::program::RUNNER_TOOL_NAMES {
+        rows.push(json!({ "old": format!("brep.runner.{name}"), "new": format!("sdk.{}", path_of(crate::program::RUNNER_GROUP, name)), "scope": "test-mcp" }));
+    }
+    let (mut moved, mut removed) = (0, 0);
+    for legacy in crate::cad::surface::LEGACY {
+        let mut olds = vec![legacy.old.to_string()];
+        // The low-level `service` export carried the same method.
+        if legacy.service { olds.push(legacy.old.replacen("cad.", "service.", 1)); }
+        for old in olds {
+            let envelope = old.starts_with("service.");
+            if legacy.new.is_empty() {
+                removed += 1;
+                rows.push(json!({ "old": old, "removed": legacy.reason }));
+            } else if surface.clashes.iter().any(|c| format!("sdk.{c}") == legacy.new) {
+                removed += 1;
+                rows.push(json!({ "old": old, "removed": format!("the registry tool {} keeps that path", legacy.new) }));
+            } else if envelope {
+                moved += 1;
+                rows.push(json!({ "old": old, "new": legacy.new, "note": "it answered {ok, value} | {ok: false, error}; the new function answers the value and throws the error" }));
+            } else {
+                moved += 1;
+                rows.push(json!({ "old": old, "new": legacy.new }));
+            }
+        }
+    }
+    rows.sort_by(|a, b| a["old"].as_str().cmp(&b["old"].as_str()));
+    for pair in rows.windows(2) {
+        if pair[0]["old"] == pair[1]["old"] { return Err(format!("{} is mapped twice", pair[0]["old"])); }
+    }
+    Ok(json!({
+        "generated": "by `brep-mcp schema --write <output-directory>`; do not edit",
+        "rule": "brep.<group>.<tool> -> sdk.<group>.<action>: the action is the tool name with a leading `<group>_` removed, and nothing else. cad.* and service.* functions move as their `mappings` rows list; a row with `removed` names a function that is gone, with the reason.",
+        "counts": {
+            "registryTools": tools.specs.len(),
+            "scriptFunctions": functions,
+            "scriptFunctionsRenamed": renamed,
+            "scriptFunctionsUnchanged": functions - renamed,
+            "runnerFunctions": crate::program::RUNNER_TOOL_NAMES.len(),
+            "serviceMoved": moved,
+            "serviceRemoved": removed,
+            "clashes": surface.clashes.len(),
+        },
+        "clashes": surface.clashes,
+        "mappings": rows,
+    }))
 }
 
 /// Every generated file as `(relative path, content)`.
@@ -176,7 +240,7 @@ pub fn all_with(tools: &ToolSet, reg: &Registries) -> Vec<(String, String)> {
         ("commands.json".into(), serde_json::to_string_pretty(&commands_json(tools)).unwrap_or_default() + "\n"),
         ("features.md".into(), features_md()),
         ("features.json".into(), serde_json::to_string_pretty(&crate::schema::all()).unwrap_or_default() + "\n"),
-        ("brep-cad.d.ts".into(), crate::cad::declarations::module(&crate::cad::catalogue::Catalogue::new(), &script_tools(tools))),
+        ("sdk-mapping.json".into(), serde_json::to_string_pretty(&mapping_json(tools).unwrap_or_else(|e| panic!("sdk-mapping.json: {e}"))).unwrap_or_default() + "\n"),
     ];
     if !reg.state.is_null() {
         files.push(("state.md".into(), state_md(reg)));

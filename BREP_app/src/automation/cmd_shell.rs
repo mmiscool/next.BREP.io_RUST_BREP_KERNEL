@@ -6,7 +6,6 @@
 //! toolbar button that names none. A widget an agent can only click is a widget
 //! it cannot use the moment something scrolls or covers the rect.
 use crate::automation::command::{app_command, parse_args, CommandSpec, Ctx, NoArgs, Outcome};
-use crate::automation::HELP_URL;
 use crate::panels::dock::PaneKind;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -16,6 +15,24 @@ use serde_json::{json, Value};
 pub struct OpenArgs {
     /// Open (true) or close the window.
     pub open: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HelpFixtureArgs {
+    /// `start` (or restart, on the same port) the server and point Help at it
+    /// and at a fresh folder; `stop` it (Help stays pointed at it, now
+    /// unreachable); `hold` the archive halfway until `release`.
+    pub action: String,
+    /// With `start`: `ok` (this version, the default), `bad_hash` (the
+    /// manifest's sha256 is not the archive's), `latest_only` (only
+    /// brep-help-latest.json, for version 99.0.0), `missing` (no manifest).
+    #[serde(default)]
+    pub variant: Option<String>,
+    /// With `start`: keep the folder Help used before (its copies stay)
+    /// instead of a fresh one.
+    #[serde(default)]
+    pub keep_dir: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -67,7 +84,16 @@ fn file_picked_result_schema() -> Value {
     ]})
 }
 fn help_open_result_schema() -> Value {
-    json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"],"additionalProperties":false})
+    json!({"type":"object","properties":{
+        "url":{"type":["string","null"]},
+        "help":{"type":"object"}
+    },"required":["url"],"additionalProperties":false})
+}
+fn help_fixture_result_schema() -> Value {
+    json!({"type":"object","properties":{
+        "url":{"type":"string"},"dir":{"type":"string"},"stopped":{"type":"boolean"},
+        "hold":{"type":"boolean"},"requests":{"type":"array","items":{"type":"string"}}
+    },"additionalProperties":false})
 }
 fn diagnostics_result_schema() -> Value {
     // Empty rows are omitted, notably the driver in browser builds.
@@ -119,10 +145,22 @@ fn part_properties_window(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, Str
 
 fn help_open(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let _: NoArgs = parse_args(args)?;
-    // In a window this opens the help site in a browser tab; headless there is
-    // no browser to open it in, so the URL in the reply is the whole answer.
-    ctx.egui.open_url(egui::OpenUrl::new_tab(HELP_URL));
-    Ok(Outcome::Done(json!({ "url": HELP_URL })))
+    // The very press the toolbar's button makes. Headless there is no browser
+    // to open it in, so the reply (the URL, the help state) is the answer.
+    Ok(Outcome::Done(ctx.app.open_help(ctx.egui)))
+}
+
+fn help_fixture(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: HelpFixtureArgs = parse_args(args)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(Outcome::Done(ctx.app.help_fixture(&a.action, a.variant.as_deref(), a.keep_dir)?))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (ctx, a);
+        Err("help_fixture: the browser build serves its help beside the page; there is no download".into())
+    }
 }
 
 fn info_window(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
@@ -285,7 +323,8 @@ pub static COMMANDS: &[CommandSpec] = &[
     app_command!("shell", "file_picked", "Take the file the chooser delivered for `tag`, once: `{picked, name, path, size, text}` (`text` when it is UTF-8 and at most 4 KB), or `{picked: false, picking}` while the chooser is still open or after a cancel.", PickedArgs, file_picked, Mutate, MUTATE_NOWAIT, file_picked_result_schema),
     app_command!("shell", "settings_window", "Open or close the floating Settings window (the toolbar's gear). The settings themselves are read and written with `settings_get` / `settings_set`, no window needed.", OpenArgs, settings_window, Mutate, MUTATE_NOWAIT, window_result_schema),
     app_command!("shell", "part_properties_window", "Open or close the floating Part Properties window (the toolbar's tag button), which edits the active document's own BOM attributes. The attributes themselves are read and written with `part_attributes_get` / `part_attribute_set`, no window needed.", OpenArgs, part_properties_window, Mutate, MUTATE_NOWAIT, window_result_schema),
-    app_command!("shell", "help_open", "Open the generated help site in a browser tab (the toolbar's Help button) and return its URL. Headless there is no browser, so the URL is the answer.", NoArgs, help_open, Mutate, MUTATE_NOWAIT, help_open_result_schema),
+    app_command!("shell", "help_open", "Press the toolbar's Help button. In the browser it opens the help site served beside the page and answers its URL. On the desktop it opens this version's downloaded copy (file:// URL), and on the first press downloads it first with a progress notice; `url` is null while the download runs and `help` is the `__brepHelp` state (none|downloading|ready|failed, path, version, progress, error). A harness app has no help source until `help_fixture` gives it one, so it answers the relative help URL as the browser does. Headless there is no browser, so the reply is the answer.", NoArgs, help_open, Mutate, MUTATE_NOWAIT, help_open_result_schema),
+    app_command!("shell", "help_fixture", "TEST SERVER for the desktop help download: a tiny help bundle served on 127.0.0.1, never the real site. `start` (variant ok | bad_hash | latest_only | missing) points Help at it and at a fresh folder (`keep_dir`: the one it had) and answers `{url, dir}`; `stop` makes it unreachable; `hold` stops the archive halfway until `release` (so `downloading` and Cancel can be read without a race), answering the paths asked for so far. Native only.", HelpFixtureArgs, help_fixture, Mutate, MUTATE_NOWAIT, help_fixture_result_schema),
     app_command!("shell", "info_window", "Open or close the floating Info window (the toolbar's \u{2139} button): the project + third-party licences, and this session's renderer diagnostics. Read the diagnostics themselves with `diagnostics`, no window needed.", OpenArgs, info_window, Mutate, MUTATE_NOWAIT, window_result_schema),
     app_command!("shell", "diagnostics", "What this session is running on: the renderer actually in use (WebGPU or the WebGL2 fallback in a browser; Vulkan/Metal/Direct3D 12 natively), the adapter, the texture ceiling that bounds the viewport, the app version and the platform. Captured at startup from the adapter that is drawing, never re-probed \u{2014} the same rows the Info window shows and every problem report carries.", NoArgs, diagnostics, Read, READ, diagnostics_result_schema),
     app_command!("shell", "bug_report_open", "Begin the in-app problem report (the toolbar's Submit Bug button): captures the current frame, then opens the description form.", NoArgs, bug_report_open, Mutate, MUTATE_NOWAIT),

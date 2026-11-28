@@ -1292,11 +1292,21 @@ fn support_extent_pass(
             return None;
         }
         *ball_side.get_or_init(|| {
-            scan_dihedral(solid, edge_id).ok().and_then(|profile| match (profile.any_convex, profile.any_concave) {
+            let scanned = scan_dihedral(solid, edge_id).ok();
+            let read = scanned.as_ref().and_then(|profile| match (profile.any_convex, profile.any_concave) {
                 (false, true) => Some(true),
                 (true, false) => Some(false),
                 _ => None,
-            })
+            });
+            // `BREP_FILLET_ROLLOVER_BUILD`: a scan that read NO sample (its
+            // sign probe jumped a support narrower than its step: a lip's
+            // 0.25-wide underside strip, probed 0.5 out) takes the side from
+            // the cross-section `analyze_edge` already read. A mixed reading
+            // stays unknown; only this pass reads the fallback.
+            match read {
+                None if rollover_build_on() && scanned.as_ref().is_none_or(|profile| profile.samples == 0) => Some(!cross.convex),
+                read => read,
+            }
         })
     };
     let mut first_refusal: Option<KernelRefusal> = None;
@@ -3680,6 +3690,9 @@ impl PlanarRegion {
 /// crossing is read as tangent at its foot on the crossed edge
 /// (`blend/rollover.rs`), and a crossed mate whose rim is its OUTER loop is
 /// re-traced round its one remaining boundary (`blend/rollover_surgery.rs`).
+/// A planar strip narrower than the reach, whose far edge is one closed edge
+/// with a tangent round beyond it, is consumed whole: the ball rides the
+/// wall and that round (`blend/edge/closed_consumed.rs`).
 pub(crate) fn rollover_build_on() -> bool {
     switch!("BREP_FILLET_ROLLOVER_BUILD", false)
 }

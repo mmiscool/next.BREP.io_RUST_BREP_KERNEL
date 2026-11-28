@@ -94,6 +94,9 @@ pub(super) fn ecad_state() -> Value {
     symbol["selection"]=nullable(json!({"oneOf":[
         closed_object_optional(json!({"kind":{"const":"pin"},"number":text}),&[]),
         closed_object_optional(json!({"kind":{"const":"graphic"},"index":count}),&[])]}));
+    // The multi-selection, oldest first and the primary last.
+    let item=|kinds: &[&str]| array(closed_object_optional(json!({"kind":{"enum":kinds},"id":text}),&[]));
+    symbol["selected"]=item(&["pin","pin-index","graphic"]);
     let mut pads=common.clone();pads["target"]=json!({"const":"pads"});pads["pads"]=array(pad.clone());
     pads["pinsWithoutPads"]=strings.clone();pads["silk"]=array(array(point.clone()));
     let graphic=closed_object_optional(json!({"layer":{"enum":["F.SilkS","B.SilkS","F.Fab","B.Fab","F.CrtYd","B.CrtYd"]},
@@ -103,9 +106,14 @@ pub(super) fn ecad_state() -> Value {
     pads["selection"]=nullable(json!({"oneOf":[
         closed_object_optional(json!({"kind":{"const":"pad"},"number":text}),&[]),closed_object_optional(json!({"kind":{"const":"silk"},"index":count}),&[]),
         closed_object_optional(json!({"kind":{"const":"graphic"},"index":count}),&[])]}));
+    pads["selected"]=item(&["pad","unnumbered-pad","silk","graphic"]);
     let mut sheet=common;sheet["target"]=json!({"enum":["diagram","schematic","pcb"]});
     for key in ["view","kind","labelText","powerNetText","stockPartNumber"] { sheet[key]=text.clone(); }
     sheet["selection"]=nullable(json!({"oneOf":[
+        closed_object_optional(json!({"kind":{"const":"component"},"id":text,"reference":maybe}),&[]),
+        closed_object_optional(json!({"kind":{"enum":["wire","label"]},"id":text}),&[]),
+        closed_object_optional(json!({"kind":{"const":"junction"},"at":point}),&[])]}));
+    sheet["selected"]=array(json!({"oneOf":[
         closed_object_optional(json!({"kind":{"const":"component"},"id":text,"reference":maybe}),&[]),
         closed_object_optional(json!({"kind":{"enum":["wire","label"]},"id":text}),&[]),
         closed_object_optional(json!({"kind":{"const":"junction"},"at":point}),&[])]}));
@@ -128,6 +136,7 @@ pub(super) fn ecad_state() -> Value {
         "netClassOf":dictionary,"netClassAssigned":dictionary,"netClassNet":maybe,
         "findings":nullable(array(closed_object_optional(json!({"kind":text,"message":text,"at":point}),&[]))),"selectedZone":nullable(count.clone()),"drawings":array(graphic),"selectedDrawing":nullable(count.clone()),"cutouts":array(array(point.clone())),"selectedCutout":nullable(count.clone()),
         "selectedPad":nullable(closed_object_optional(json!({"reference":maybe,"number":text}),&[])),
-        "selectedSilk":nullable(closed_object_optional(json!({"reference":maybe,"index":count}),&[])),"message":text}),&[]);
+        "selectedSilk":nullable(closed_object_optional(json!({"reference":maybe,"index":count}),&[])),"message":text,
+        "selectedItems":item(&["part","pad","silk","track","via","zone","drawing","cutout"])}),&[]);
     json!({"type":"object","oneOf":[closed_object_optional(json!({"target":{"type":"null"}}),&[]),closed_object_optional(symbol,&[]),closed_object_optional(pads,&[]),closed_object_optional(sheet,&[])]})
 }

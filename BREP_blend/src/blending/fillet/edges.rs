@@ -929,6 +929,17 @@ pub fn fillet_edges(
             return fillet_edges(solid, &points, names.as_deref(), radius, chamfer, name);
         }
     }
+    // Two G1 extrusion supports at a flush join of the selection are one
+    // support (`g1_support.rs`, `BREP_FILLET_G1_SUPPORT_MERGE`, default off).
+    let merged_supports = if outer { super::g1_support::merge_g1_supports(solid, edge_points, radius) } else { None };
+    let solid = merged_supports.as_ref().unwrap_or(solid);
+    // The merge joins the two selected edges at a flush join into one: their
+    // picks then name one edge, which is selected once.
+    let deduped = merged_supports.as_ref().map(|body| super::g1_support::dedup_picks(body, edge_points, edge_names));
+    let (edge_points, edge_names): (&[Vec3], Option<&[String]>) = match &deduped {
+        Some((points, names)) => (points.as_slice(), names.as_deref()),
+        None => (edge_points, edge_names),
+    };
     // Closed tangent chains whose round is as tight as a corner they turn:
     // per-edge exact cutters (`pivot_chain.rs`, `BREP_FILLET_PIVOT_CHAIN`).
     if let Some(built) = super::pivot_chain::pivot_chain(solid, edge_points, edge_names, radius, chamfer, name) {
@@ -1155,6 +1166,16 @@ fn fillet_edges_prepared(
     };
     if selection.is_complete() {
         return Ok(result);
+    }
+    // `BREP_FILLET_ROLLOVER_BUILD`: a dropped edge the support check recorded
+    // rollover-only (its side read from the cross-section where the dihedral
+    // scan could not read it) is refused by that name: no lane followed its
+    // ball over the tangent round.
+    if super::analyze::rollover_build_on() {
+        let dropped: Vec<u64> = selection.rejected.iter().filter_map(|index| resolve_edge_by_point(solid, edge_points[*index]).ok()).collect();
+        if let Some(refusal) = super::analyze::rollover_only_refusal(&dropped) {
+            return Err(refusal);
+        }
     }
     // Every dropped edge BY NAME: the caller's own per-edge name when it gave
     // one, and always its index and the point it was selected by.
@@ -4222,14 +4243,6 @@ fn fillet_edges_group_lanes(
                 wrap_concave,
             )
         };
-        let network_result = group_network().or_else(|first| {
-            if crate::blend::is_pcurve_floor_refusal(&first) {
-                crate::blend::with_pcurve_knot_retry(group_network).map_err(|_| first)
-            } else {
-                Err(first)
-            }
-        });
-        // BREP lane L: end lcount229_knot_aware_group_network_20261016
         // The network's result under its acceptance: `Ok(Some)` accepted,
         // `Ok(None)` rejected (the ladder goes on), `Err` terminal.
         let accept_network = |mut network: BrepSolid, built_radius: f64| -> Result<Option<GroupBody>, KernelRefusal> {
@@ -4274,6 +4287,43 @@ fn fillet_edges_group_lanes(
                 }
                 Ok(None)
         };
+        // BREP lane L: end lcount229_knot_aware_group_network_20261016
+        // `BREP_FILLET_ROLLOVER_BUILD`: a ring of lip edges recorded
+        // rollover-only may stand over a planar strip the ball consumes whole,
+        // riding the tangent rounds beyond it (`blend/consumed_ring.rs`). The
+        // network would ride the strip's extension, so the ring is tried
+        // first; anything but an accepted body leaves the ladder unchanged.
+        let consumed_ring = if !chamfer
+            && selected_edge_ids.len() > 1
+            && super::analyze::rollover_build_on()
+            && super::analyze::rollover_only_refusal(&selected_edge_ids).is_some()
+        {
+            match crate::blend::blend_consumed_ring(solid, &selected_edge_ids, radius, &network_names, &network_corner_name, wrap_concave) {
+                Ok(built) => built,
+                Err(error) => {
+                    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                        eprintln!("consumed ring: {error}");
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(built) = consumed_ring {
+            if let Some(body) = accept_network(built, radius)? {
+                return Ok(body);
+            }
+        }
+        // BREP lane L: begin lcount229_knot_aware_group_network_20261016
+        let network_result = group_network().or_else(|first| {
+            if crate::blend::is_pcurve_floor_refusal(&first) {
+                crate::blend::with_pcurve_knot_retry(group_network).map_err(|_| first)
+            } else {
+                Err(first)
+            }
+        });
+        // BREP lane L: end lcount229_knot_aware_group_network_20261016
         match network_result {
             Ok(network) => {
                 if let Some(body) = accept_network(network, radius)? {
@@ -4283,6 +4333,31 @@ fn fillet_edges_group_lanes(
             Err(refusal) => {
                 if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!("network refused: {refusal}");
+                }
+                // `BREP_FILLET_ROLLOVER_BUILD`: one open edge recorded
+                // rollover-only may stand over a planar strip the ball
+                // consumes whole, riding the tangent round beyond it
+                // (`blend/edge/open_consumed.rs`). Anything but an accepted
+                // body leaves the ladder below unchanged.
+                if !chamfer
+                    && selected_edge_ids.len() == 1
+                    && super::analyze::rollover_build_on()
+                    && super::analyze::rollover_only_refusal(&selected_edge_ids).is_some()
+                {
+                    let edge_name = network_names.first().and_then(|name| name.as_deref());
+                    match crate::blend::blend_consumed_open_strip(solid, selected_edge_ids[0], radius, edge_name) {
+                        Ok(Some(built)) => {
+                            if let Some(body) = accept_network(built, radius)? {
+                                return Ok(body);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                                eprintln!("consumed open strip: edge {}: {error}", selected_edge_ids[0]);
+                            }
+                        }
+                    }
                 }
                 // A mixed-convexity refusal over a selection whose concave
                 // edges also miter each other: build them first, then the

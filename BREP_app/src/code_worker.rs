@@ -1,13 +1,17 @@
-//! The browser's code worker: one `run_script` execution in a Web Worker of
-//! its own (`web/code-worker.js`, loading this same wasm bundle), on Boa, the
-//! way the native app runs one in a process of its own. The page owns the
-//! worker: it answers the program's host calls with the app's tools
-//! (`webmcp.rs`) and TERMINATES the worker on a halt or a limit, which stops
-//! the program wherever it is.
+//! The browser's code worker: one `run` execution in a Web Worker of its own
+//! (`web/code-worker.js`, loading this same wasm bundle), on Boa, the way the
+//! native app runs one in a process of its own. The page owns the worker: it
+//! answers the program's host calls with the app's tools (`webmcp.rs`) and
+//! TERMINATES the worker on a halt or a limit, which stops the program
+//! wherever it is.
 //!
 //! The protocol is the native worker's (`brep_script_core::worker`), a
-//! message per line: the first message starts the execution, each later one
-//! answers a host call; the worker posts `{call}`, `{log}` and last `{done}`.
+//! message per line. The first message starts the execution: `{names,
+//! limits, source}`, the `<namespace>.<action>` names the page grants (no SDK
+//! source: the worker builds the global `sdk` from them) and a plain script
+//! body. Each later one answers a host call, `{call, ok, value}` or
+//! `{call, ok: false, error}`. The worker posts `{call, method, body}`,
+//! `{log}` and last `{done}`.
 #![cfg(all(target_arch = "wasm32", feature = "scripting"))]
 
 use brep_script_core::worker::Realm;

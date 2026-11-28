@@ -75,7 +75,7 @@ impl<'a> FileExplorerOptions<'a> {
 /// `session_start`'s `document` or `document_open`, both of which bypass the
 /// interface entirely.
 pub static HIT_KEYS: &[HitKeyDoc] = &[
-    HitKeyDoc { panel: "file", prefix: "open:", meaning: "the Open modal's explorer: open:<file or folder name> (a row's name cell; one click selects, a double click opens the file or enters the folder), open:cell:<column>:<name> (the type, size or date cell of the same row, which selects it the same way), open:confirm, open:filter, open:back / forward / up, open:path-edit, open:path-edit-toggle, open:crumb:<i>, open:place:<label>, open:pin:<label>, open:unpin:<label>, open:pin-current, open:new-folder, open:new-folder-name, open:hidden-toggle, open:sort:<column>", command: Some("doc_load") },
+    HitKeyDoc { panel: "file", prefix: "open:", meaning: "the Open modal's explorer: open:<file or folder name> (a row's name cell; one click selects, a double click opens the file or enters the folder; under a finger one tap enters a folder and selects a file, which open:confirm opens), open:cell:<column>:<name> (the type, size or date cell of the same row, which selects it the same way), open:confirm, open:filter, open:back / forward / up, open:path-edit, open:path-edit-toggle, open:crumb:<i>, open:place:<label>, open:pin:<label>, open:unpin:<label>, open:pin-current, open:new-folder, open:new-folder-name, open:hidden-toggle, open:sort:<column>", command: Some("doc_load") },
     HitKeyDoc { panel: "file", prefix: "import:", meaning: "the Import modal's explorer, same key set under the `import` prefix, plus import:upload", command: Some("doc_import") },
     HitKeyDoc { panel: "file", prefix: "saveas:", meaning: "the Save As modal's destination explorer (saveas:file:<key>) and saveas:upload", command: Some("doc_json") },
     HitKeyDoc { panel: "file", prefix: "insert:", meaning: "the Insert-component modal: insert:lib:<name> for a parts-library entry, insert:model:<key> for the store explorer, insert:upload", command: None },
@@ -127,7 +127,8 @@ pub struct FileExplorer {
     /// different directory. At most one of `selected` / `selected_dir` is set.
     selected: Option<String>,
     /// The highlighted FOLDER identity: one click on a folder row selects it,
-    /// and only a double click, Enter or the footer confirm walks into it. Kept
+    /// and only a double click, Enter or the footer confirm walks into it (a
+    /// finger's one tap walks in: [`Self::row_clicked`]). Kept
     /// apart from `selected` so no caller ever receives a folder as a file
     /// choice (`selected()`, `picked`, `activated` are files only).
     selected_dir: Option<String>,
@@ -148,6 +149,14 @@ pub struct FileExplorer {
     /// The visible rows (identity, is-folder) in display order — the
     /// keyboard-nav target set, refreshed every frame by [`Self::show_list`].
     nav_rows: Vec<(String, bool)>,
+    /// When (egui input time) a finger's tap last changed the folder. A row tap
+    /// PRESSED within egui's double-click delay after it is ignored: the second
+    /// tap of a double tap on a folder lands on whatever row the folder it
+    /// opened draws under the finger, and must not select or open that.
+    touch_nav_at: Option<f64>,
+    /// When the pointer was last pressed. egui forgets a press's start by the
+    /// release frame that reports the click, so it is kept here.
+    last_press_at: Option<f64>,
     /// Which column the file table sorts by, and its direction (`false` = asc).
     sort_key: SortKey,
     sort_desc: bool,
@@ -226,6 +235,9 @@ impl FileExplorer {
         let mut out = FileExplorerOutput::default();
 
         let selected_before = (self.selected.clone(), self.selected_dir.clone());
+        if let Some(now) = ui.input(|i| i.pointer.any_pressed().then_some(i.time)) {
+            self.last_press_at = Some(now);
+        }
         let compact = crate::viewport::touch::compact(ui.ctx());
         if compact {
             ui.horizontal_wrapped(|ui| {
@@ -509,6 +521,7 @@ impl FileExplorer {
                     if resp.clicked() {
                         let loc = place.location.clone();
                         self.nav(store, || store.browser_navigate(&loc));
+                        self.after_touch_place(ui);
                     }
                 }
                 if !pins.is_empty() {
@@ -524,6 +537,7 @@ impl FileExplorer {
                             if resp.clicked() {
                                 let loc = pin.clone();
                                 self.nav(store, || store.browser_navigate(&loc));
+                                self.after_touch_place(ui);
                             }
                             let x = {
                                 let b = crate::icon_text::icon_button(ui, "\u{2715}").small();
@@ -547,6 +561,19 @@ impl FileExplorer {
                     Self::set_pin(store, location, !pinned_now);
                 }
             });
+    }
+
+    /// A finger tapped a place or a pin: on a phone the sidebar is the Places
+    /// MENU, which a navigation must close (it stayed open over the folder it
+    /// had just opened), and the tap's double-tap twin must not land on the
+    /// list row behind it.
+    fn after_touch_place(&mut self, ui: &egui::Ui) {
+        if crate::viewport::touch::enabled(ui.ctx()) {
+            self.touch_nav_at = Some(ui.input(|i| i.time));
+            if crate::viewport::touch::compact(ui.ctx()) {
+                ui.close();
+            }
+        }
     }
 
     /// Read the pinned-locations list (a JSON array under the reserved key).
@@ -799,7 +826,33 @@ impl FileExplorer {
     /// A row's click: a double click activates (opens a file, enters a
     /// folder), a single click only selects. The double-click test comes
     /// first because its second press also reports `clicked()`.
+    ///
+    /// Under a finger (on a phone, tapping the home folder did not open it)
+    /// a double TAP rarely reads as a double click (time and
+    /// travel limits), so one tap on a folder enters it, and one tap on a file
+    /// selects it for the footer's Open; a double tap opens a file only once it
+    /// is the selected one. Row taps within a double tap's span of a tap that
+    /// changed the folder are ignored ([`Self::touch_nav_at`]).
     fn row_clicked(&mut self, response: &egui::Response, entry: &BrowserEntry, out: &mut FileExplorerOutput) {
+        if crate::viewport::touch::enabled(&response.ctx) {
+            if !response.clicked() {
+                return;
+            }
+            let now = response.ctx.input(|i| i.time);
+            if double_tap_twin(&response.ctx, self.touch_nav_at, self.last_press_at) {
+                return;
+            }
+            if entry.is_dir {
+                self.activate(&entry.identity, true, out);
+                self.touch_nav_at = Some(now);
+            } else if response.double_clicked() && self.selected.as_deref() == Some(entry.identity.as_str()) {
+                self.activate(&entry.identity, false, out);
+            } else {
+                self.select(&entry.identity, false);
+                out.picked = Some(entry.identity.clone());
+            }
+            return;
+        }
         if response.double_clicked() {
             self.activate(&entry.identity, entry.is_dir, out);
         } else if response.clicked() {
@@ -869,7 +922,16 @@ impl FileExplorer {
         ui.horizontal(|ui| {
             if let Some(label) = options.confirm_label {
                 let any = self.selected.is_some() || self.selected_dir.is_some();
-                let confirm = ui.add_enabled(any, egui::Button::new(label));
+                // Under a finger the confirm is how a tapped file opens (a tap
+                // only selects it), so it is drawn as the primary action.
+                let touch = crate::viewport::touch::enabled(ui.ctx());
+                let button = if touch && any {
+                    egui::Button::new(egui::RichText::new(label).strong().color(ui.visuals().selection.stroke.color))
+                        .fill(ui.visuals().selection.bg_fill)
+                } else {
+                    egui::Button::new(label)
+                };
+                let confirm = ui.add_enabled(any, button.min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO)));
                 out.hits
                     .push((format!("{}:confirm", options.hit_prefix), confirm.rect));
                 if confirm.clicked() {
@@ -1049,6 +1111,18 @@ fn breadcrumb_segments(location: &str) -> Vec<(String, String)> {
         out.push((comp.to_string(), acc.clone()));
     }
     out
+}
+
+/// Whether the tap being reported is the second half of a double tap whose
+/// first tap changed the folder at `nav_at`: it was pressed (`pressed_at`)
+/// after that change and within egui's double-click delay of it, exactly what
+/// egui would have counted as a double click. A later, deliberate tap is a tap.
+pub(crate) fn double_tap_twin(ctx: &egui::Context, nav_at: Option<f64>, pressed_at: Option<f64>) -> bool {
+    let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+    match (nav_at, pressed_at) {
+        (Some(nav), Some(press)) => press >= nav && press - nav <= delay,
+        _ => false,
+    }
 }
 
 /// The glyph a pinned folder's row draws: the Open command's folder artwork.

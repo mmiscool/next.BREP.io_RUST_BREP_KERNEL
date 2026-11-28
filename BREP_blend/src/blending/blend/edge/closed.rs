@@ -1,6 +1,11 @@
 use crate::{KernelRefusal, KernelStage, OrRefuse};
 use super::*;
 
+// BREP_FILLET_ROLLOVER_BUILD: a convex rim whose planar strip is consumed whole.
+#[path = "closed_consumed.rs"]
+mod consumed;
+pub(in crate::blend) use consumed::{abreast as consumed_abreast, clears_strip as consumed_clears_strip, pad_rho as consumed_pad_rho};
+
 /// General closed-edge rolling-ball fillet or chamfer by direct §6.9 topology
 /// surgery. The refusal class of a concave closed rim whose fill overruns the
 /// plane it stands on (lane L, 2026-10-16).
@@ -761,6 +766,26 @@ fn blend_closed_edge_impl(
                 march_timing.stop();
                 return Ok(built);
             }
+            // No crossing: a strip narrower than the reach may be consumed
+            // whole, the ball riding the tangent round beyond it
+            // (`BREP_FILLET_ROLLOVER_BUILD`). Anything but a built body
+            // leaves the route below unchanged.
+            Ok(None) if !chamfer && crate::fillet::analyze::rollover_build_on() => {
+                if let Some(radius) = constant.filter(|radius| radius.is_finite() && *radius > 0.0) {
+                    match consumed::blend_consumed_strip(solid, edge, [&first_mate, &second_mate], radius_at, radius, rail_bar, wall_check, name) {
+                        Ok(Some(built)) => {
+                            march_timing.stop();
+                            return Ok(built);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                                eprintln!("consumed strip: edge {}: {error}", edge.id);
+                            }
+                        }
+                    }
+                }
+            }
             Ok(None) => {}
             Err(error) => {
                 if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
@@ -897,79 +922,7 @@ fn blend_closed_edge_impl(
     // Both mates seam-structured: the second support crosses ITS carrier's
     // seam meridian somewhere mid-loop; split cs there so face2's loop can
     // keep its seam-in-one-loop structure.
-    let second_split = if second_seam {
-        let seam2 = second_face.surface.domain_u().or_refuse(KernelStage::Refine, "domain_u")?[0];
-        let period2 = {
-            let [d0, d1] = second_face.surface.domain_u().or_refuse(KernelStage::Refine, "domain_u")?;
-            d1 - d0
-        };
-        // Bracket: unwrapped uv2 track crossing seam2 + k·period.
-        let u2_first = stations[0].uv2[0];
-        let u2_last = stations[stations.len() - 1].uv2[0];
-        let direction = (u2_last - u2_first).signum();
-        let mut k = ((u2_first - seam2) / period2).ceil();
-        if direction < 0.0 {
-            k = ((u2_first - seam2) / period2).floor();
-        }
-        let target = seam2 + k * period2;
-        let inside =
-            (target - u2_first) * direction > 1e-6 && (u2_last - target) * direction > 1e-6;
-        // ALIGNED seams (both carriers' meridians meet at the shared
-        // vertex — the natural coaxial construction): the crossing sits
-        // at the march boundary and no mid-loop split is needed; the
-        // blend seam vertex already lies on both meridians.
-        let aligned = (target - u2_first).abs() <= 1e-6
-            || (target - u2_last).abs() <= 1e-6
-            || ((u2_first - seam2) / period2).fract().abs() <= 1e-9;
-        if !inside && aligned {
-            None
-        } else if !inside {
-            return Err(KernelRefusal::internal(KernelStage::Refine, "seam_crossing_bracket", "blend: second seam crossing not bracketed by the march"));
-        } else {
-            // Fit-space crossing parameter on the fitted cs (Newton via the
-            // fitted pcurve so the split lands exactly where the FITTED track
-            // crosses the meridian).
-            let [fit_low, fit_high] = rows.u_domain;
-            let mut p = fit_low
-                + (fit_high - fit_low) * {
-                    // Seed from the bracketing stations.
-                    let mut seed = 0.5;
-                    for pair in 0..stations.len() - 1 {
-                        let a = stations[pair].uv2[0];
-                        let b = stations[pair + 1].uv2[0];
-                        if (target - a) * (target - b) <= 0.0 {
-                            let local = (target - a) / (b - a);
-                            seed = (parameters[pair]
-                                + (parameters[pair + 1] - parameters[pair]) * local)
-                                .clamp(0.0, 1.0);
-                            break;
-                        }
-                    }
-                    seed
-                };
-            for _ in 0..NEWTON_ITERATIONS {
-                let value = rows.cs_pcurve.evaluate(p).or_refuse(KernelStage::Refine, "evaluate")?.x - target;
-                if value.abs() <= 1e-12 {
-                    break;
-                }
-                let step = 1e-8;
-                let probed = rows.cs_pcurve.evaluate(p + step).or_refuse(KernelStage::Refine, "evaluate")?.x - target;
-                let derivative = (probed - value) / step;
-                if derivative.abs() <= 1e-14 {
-                    return Err(KernelRefusal::non_convergence(KernelStage::Refine, "seam_crossing_newton", "blend: second seam crossing Newton stalled"));
-                }
-                p -= value / derivative;
-            }
-            let crossing_v = rows.cs_pcurve.evaluate(p).or_refuse(KernelStage::Refine, "evaluate")?.y;
-            Some(SecondSeamSplit {
-                fit_parameter: p,
-                crossing_v,
-                period: period2 * direction,
-            })
-        }
-    } else {
-        None
-    };
+    let second_split = if second_seam { second_seam_split(second_face, &stations, &parameters, &rows)? } else { None };
 
     // A wall that SHIPS short of its construction request says so, typed, on
     // the blend face it built (exact name and surface); a carved wall or a
@@ -985,6 +938,7 @@ fn blend_closed_edge_impl(
         second_split,
         name,
         crease,
+        None,
     )?;
     surgery_timing.stop();
     if let (Some((declared, reason, round, stations, ceiling)), Some(surface)) = (model_unmet, wall_surface) {
@@ -1467,6 +1421,96 @@ fn remove_retraced_cuts(
     Ok(Some(result))
 }
 
+
+/// Where the second support (`rows.cs`) crosses its seam-structured carrier's
+/// seam meridian mid-loop, so the surgery can split it there; `None` when the
+/// seams are aligned (the crossing sits at the march boundary).
+fn second_seam_split(
+    second_face: &FaceRecord,
+    stations: &[Station],
+    parameters: &[f64],
+    rows: &FittedRows,
+) -> Result<Option<SecondSeamSplit>, KernelRefusal> {
+    let seam2 = second_face.surface.domain_u().or_refuse(KernelStage::Refine, "domain_u")?[0];
+    let period2 = {
+        let [d0, d1] = second_face.surface.domain_u().or_refuse(KernelStage::Refine, "domain_u")?;
+        d1 - d0
+    };
+    // Bracket: unwrapped uv2 track crossing seam2 + k·period.
+    let u2_first = stations[0].uv2[0];
+    let u2_last = stations[stations.len() - 1].uv2[0];
+    let direction = (u2_last - u2_first).signum();
+    let mut k = ((u2_first - seam2) / period2).ceil();
+    if direction < 0.0 {
+        k = ((u2_first - seam2) / period2).floor();
+    }
+    let target = seam2 + k * period2;
+    let inside =
+        (target - u2_first) * direction > 1e-6 && (u2_last - target) * direction > 1e-6;
+    // ALIGNED seams (both carriers' meridians meet at the shared
+    // vertex — the natural coaxial construction): the crossing sits
+    // at the march boundary and no mid-loop split is needed; the
+    // blend seam vertex already lies on both meridians.
+    let aligned = (target - u2_first).abs() <= 1e-6
+        || (target - u2_last).abs() <= 1e-6
+        || ((u2_first - seam2) / period2).fract().abs() <= 1e-9;
+    if !inside && aligned {
+        Ok(None)
+    } else if !inside {
+        Err(KernelRefusal::internal(KernelStage::Refine, "seam_crossing_bracket", "blend: second seam crossing not bracketed by the march"))
+    } else {
+        // Fit-space crossing parameter on the fitted cs (Newton via the
+        // fitted pcurve so the split lands exactly where the FITTED track
+        // crosses the meridian).
+        let [fit_low, fit_high] = rows.u_domain;
+        let mut p = fit_low
+            + (fit_high - fit_low) * {
+                // Seed from the bracketing stations.
+                let mut seed = 0.5;
+                for pair in 0..stations.len() - 1 {
+                    let a = stations[pair].uv2[0];
+                    let b = stations[pair + 1].uv2[0];
+                    if (target - a) * (target - b) <= 0.0 {
+                        let local = (target - a) / (b - a);
+                        seed = (parameters[pair]
+                            + (parameters[pair + 1] - parameters[pair]) * local)
+                            .clamp(0.0, 1.0);
+                        break;
+                    }
+                }
+                seed
+            };
+        for _ in 0..NEWTON_ITERATIONS {
+            let value = rows.cs_pcurve.evaluate(p).or_refuse(KernelStage::Refine, "evaluate")?.x - target;
+            if value.abs() <= 1e-12 {
+                break;
+            }
+            let step = 1e-8;
+            let probed = rows.cs_pcurve.evaluate(p + step).or_refuse(KernelStage::Refine, "evaluate")?.x - target;
+            let derivative = (probed - value) / step;
+            if derivative.abs() <= 1e-14 {
+                return Err(KernelRefusal::non_convergence(KernelStage::Refine, "seam_crossing_newton", "blend: second seam crossing Newton stalled"));
+            }
+            p -= value / derivative;
+        }
+        let crossing_v = rows.cs_pcurve.evaluate(p).or_refuse(KernelStage::Refine, "evaluate")?.y;
+        Ok(Some(SecondSeamSplit {
+            fit_parameter: p,
+            crossing_v,
+            period: period2 * direction,
+        }))
+    }
+}
+
+/// A strip consumed whole by the blend (`BREP_FILLET_ROLLOVER_BUILD`,
+/// `consumed` below): the pad mate `pad_face` is trimmed at the strip's other
+/// edge `pad_rim`, and the strip face `strip_face` is deleted.
+struct ConsumedStrip {
+    pad_face: u64,
+    pad_rim: EdgeRecord,
+    strip_face: u64,
+}
+
 /// Where the second support crosses ITS seam-structured carrier's seam
 /// meridian (both-seam closed edges).
 struct SecondSeamSplit {
@@ -1815,7 +1859,7 @@ fn fit_and_read_support(
 /// One exit probe: whether a support station's `uv` (wrapped into a closed
 /// carrier's domain) classifies OUTSIDE `face`'s trims, an unreadable class
 /// counting as outside.
-fn support_exits_at(face: &FaceRecord, mut uv: [f64; 2]) -> bool {
+pub(in crate::blend) fn support_exits_at(face: &FaceRecord, mut uv: [f64; 2]) -> bool {
     if let Ok((closed_u, closed_v)) = face.surface.closed_directions() {
         if closed_u {
             if let Ok([low, high]) = face.surface.domain_u() {
@@ -1929,6 +1973,7 @@ fn build_surgery(
     second_split: Option<SecondSeamSplit>,
     name: Option<&str>,
     crease: Option<crate::blend::carve::CarvedCrease>,
+    consumed: Option<&ConsumedStrip>,
 ) -> Result<BrepSolid, KernelRefusal> {
     let mut result = solid.clone();
     let mut take_id = crate::blend::edge::fresh_id_source(solid);
@@ -2034,8 +2079,16 @@ fn build_surgery(
         name: None,
     });
 
+    // A consumed strip's pad mate is bounded by the strip's OTHER edge, not
+    // by the blended one: its rim there is that edge.
+    let rim_of = |mate: &BlendMate| -> &EdgeRecord {
+        match consumed {
+            Some(strip) if strip.pad_face == mate.face.id => &strip.pad_rim,
+            _ => edge,
+        }
+    };
     let replace_in_face = |result: &mut BrepSolid, mate: &BlendMate, pieces: &[(u64, [f64; 2], NurbsCurve)], uv_new: [f64; 2]| -> Result<bool, KernelRefusal> {
-        replace_rim_in_face(result, edge, mate, pieces, uv_new)
+        replace_rim_in_face(result, rim_of(mate), mate, pieces, uv_new)
     };
     let uv1_new = rows.cr_pcurve.evaluate(u_start).or_refuse(KernelStage::Refine, "evaluate")?;
     let v1_new = uv1_new.y;
@@ -2171,6 +2224,20 @@ fn build_surgery(
         (vertex1_id, v1_new, cr_start),
         (second_seam_vertex, v2_new, second_seam_point),
     )?;
+    if let Some(strip) = consumed {
+        // The pad's seam ends on the strip's other edge's vertex.
+        repaired |= trim_seam_edges(
+            &mut result,
+            &strip.pad_rim,
+            &new_edge_ids,
+            &first_face_edges,
+            (vertex1_id, v1_new, cr_start),
+            (second_seam_vertex, v2_new, second_seam_point),
+        )?;
+        for shell in &mut result.shells {
+            shell.faces.retain(|face| face.id != strip.strip_face);
+        }
+    }
 
     // Blend face: outward orientation matches F1's outward at the v=0 rim.
     let mid_u = (u_start + u_end) * 0.5;
@@ -2328,8 +2395,9 @@ fn build_surgery(
     // check does not run), so this cannot slow or change anything that already
     // works — and the new branch can never ship a plausible-looking wrong solid
     // the way the un-repaired trim did.
+    let consumed_strip = consumed.is_some();
     let consumed = SEAM_CONSUMED.with(|flag| flag.take());
-    if repaired {
+    if repaired || consumed_strip {
         let problems = result.validate_memoised();
         if !problems.is_empty() {
             // A setback that consumed a whole face and left a body that does

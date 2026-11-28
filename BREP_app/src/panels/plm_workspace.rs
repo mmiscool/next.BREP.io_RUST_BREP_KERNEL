@@ -475,6 +475,13 @@ pub struct WorkspaceBrowser {
     pub promote: Option<PromoteTo>,
     /// Delete was pressed once on the selected entry; the second press deletes.
     pub delete_armed: bool,
+    /// When (egui input time) a finger's tap last walked into a folder, and
+    /// when the pointer was last pressed: a row tap pressed within egui's
+    /// double-click delay after the walk is ignored, so the second tap of a
+    /// double tap never acts on the row the new folder draws under it
+    /// (`file_explorer::double_tap_twin`).
+    touch_nav_at: Option<f64>,
+    last_press_at: Option<f64>,
     /// The user's pinned folders (`@pinned`), once the host has read them.
     pub pins: Option<Vec<Pin>>,
     list_pending: Option<Pending<Vec<Entry>>>,
@@ -501,6 +508,8 @@ impl WorkspaceBrowser {
     /// The signed-in user's own workspace, at the top.
     pub fn new() -> Self {
         WorkspaceBrowser {
+            touch_nav_at: None,
+            last_press_at: None,
             session: None,
             thumbnails: Default::default(),
             can_pick_files: false,
@@ -1001,13 +1010,16 @@ impl WorkspaceBrowser {
         }
         self.poll(&waker, plm, &mut outcome);
         self.hits.clear();
+        if let Some(now) = ui.input(|i| i.pointer.any_pressed().then_some(i.time)) {
+            self.last_press_at = Some(now);
+        }
 
         self.owner_row(ui, plm, prefix);
         self.open_row(ui, plm, prefix, &mut outcome);
         ui.separator();
         self.crumbs(ui, plm, prefix);
         self.rows(ui, plm, prefix, &mut outcome);
-        self.selection_verbs(ui, plm, prefix);
+        self.selection_verbs(ui, plm, prefix, &mut outcome);
         if !self.read_only() {
             ui.separator();
             self.make_row(ui, plm, prefix);
@@ -1205,11 +1217,27 @@ impl WorkspaceBrowser {
                 }).inner;
                 self.hit(prefix, &format!("entry:{}", entry.name), &row);
                 // Click selects, double click opens (every tree in this app).
-                if row.clicked() {
-                    clicked = Some(entry.name.clone());
-                }
-                if row.double_clicked() {
-                    activated = Some(entry.clone());
+                // Under a finger a double tap rarely reads as a double click,
+                // so one tap walks into a folder; anything else is selected
+                // and opened by the selection's Open verb.
+                if crate::viewport::touch::enabled(ui.ctx()) {
+                    let now = ui.input(|i| i.time);
+                    let settling = crate::panels::file_explorer::double_tap_twin(ui.ctx(), self.touch_nav_at, self.last_press_at);
+                    if row.clicked() && !settling {
+                        if entry.is_folder() {
+                            activated = Some(entry.clone());
+                            self.touch_nav_at = Some(now);
+                        } else {
+                            clicked = Some(entry.name.clone());
+                        }
+                    }
+                } else {
+                    if row.clicked() {
+                        clicked = Some(entry.name.clone());
+                    }
+                    if row.double_clicked() {
+                        activated = Some(entry.clone());
+                    }
                 }
                 });
             }
@@ -1225,12 +1253,20 @@ impl WorkspaceBrowser {
         }
     }
 
-    fn selection_verbs(&mut self, ui: &mut egui::Ui, plm: &dyn Workspaces, prefix: &str) {
+    fn selection_verbs(&mut self, ui: &mut egui::Ui, plm: &dyn Workspaces, prefix: &str, outcome: &mut WorkspaceOutcome) {
         let Some(entry) = self.selection().cloned() else { return };
         let writable = !self.read_only();
         ui.separator();
         ui.label(egui::RichText::new(format!("{} {}", icon(&entry), entry.name)).strong());
         ui.horizontal_wrapped(|ui| {
+            // A finger has no double click: a selected link opens here.
+            if entry.kind == "link" && crate::viewport::touch::enabled(ui.ctx()) {
+                let open = ui.button("Open");
+                self.hit(prefix, "sel:open", &open);
+                if open.clicked() {
+                    self.activate(plm, &entry, outcome);
+                }
+            }
             if writable {
                 let rename = ui.small_button("Rename");
                 self.hit(prefix, "sel:rename", &rename);

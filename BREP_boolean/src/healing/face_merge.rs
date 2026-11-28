@@ -938,7 +938,11 @@ fn reproject_loops(
     edges: &HashMap<u64, &EdgeRecord>,
 ) -> Result<Vec<LoopRecord>, KernelRefusal> {
     let mut projected_loops = Vec::new();
-    for (loop_index, loop_record) in loops.into_iter().enumerate() {
+    for loop_record in loops {
+        // The loop keeps its id: the body's ids are already unique, and a
+        // fresh `index + 1` repeats another face's loop (a recarried cone
+        // apex face took loop id 1, which the topology arena refuses).
+        let id = loop_record.id;
         let mut projected = Vec::new();
         for mut coedge in loop_record.coedges {
             let edge = edges[&coedge.edge_id];
@@ -950,10 +954,7 @@ fn reproject_loops(
                 .or_refuse(KernelStage::Sew, "build_pcurve_on_surface")?;
             projected.push(coedge);
         }
-        projected_loops.push(LoopRecord {
-            id: loop_index as u64 + 1,
-            coedges: projected,
-        });
+        projected_loops.push(LoopRecord { id, coedges: projected });
     }
     Ok(projected_loops)
 }

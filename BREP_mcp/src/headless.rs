@@ -33,7 +33,7 @@ pub struct HeadlessConfig {
 }
 
 /// The editor's runner in a headless session: the serving `brep-mcp`'s own
-/// code mode, as an agent's `run_script` reaches it.
+/// code mode, as an agent's `run` reaches it.
 struct EditorScripts(brep_mcp_core::cad::LocalScripts);
 
 impl brep_app::javascript::ScriptHost for EditorScripts {

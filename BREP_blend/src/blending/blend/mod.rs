@@ -456,6 +456,10 @@ pub use corner::round_convex_corner;
 pub use corner::{is_n_sided_undercut_refusal, N_SIDED_FOLD_WHAT, N_SIDED_UNDERCUT_WHAT};
 pub use edge::{blend_closed_edge, blend_closed_edge_knot_aware, blend_edge_variable, blend_open_edge, is_pcurve_floor_refusal, with_pcurve_knot_retry};
 pub(crate) use edge::{blend_closed_edge_reusing, remember_closed_refusal, ClosedRefusalScope};
+pub(crate) use edge::blend_consumed_open_strip;
+// BREP_FILLET_ROLLOVER_BUILD: a lip ring whose planar strip is consumed whole.
+mod consumed_ring;
+pub(crate) use consumed_ring::blend_consumed_ring;
 pub use collapse::is_full_width_collapse;
 pub use planar_chart::{
     chart_fitted_for_gate, fit_planar_charts_to_trims, is_planar_chart_refusal, planar_chart_overrun,

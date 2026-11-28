@@ -30,6 +30,10 @@ pub(crate) enum Command {
         instance: Option<String>,
         ephemeral: bool,
         event_journal_dir: Option<PathBuf>,
+        no_event_journal: bool,
+        event_webhook: Option<String>,
+        event_webhook_secret_file: Option<PathBuf>,
+        skills_dir: Option<PathBuf>,
         http: Option<u16>,
     },
     Schema { feature_type: Option<String>, all: bool, write: Option<PathBuf> },
@@ -44,13 +48,7 @@ pub(crate) enum Command {
     },
     /// Everything after `render-mesh` (a leading `--` dropped), unparsed.
     RenderMesh { args: Vec<String> },
-    Typescript { command: TypescriptCommand },
     Shot { doc: PathBuf, png: PathBuf, view: String, size: String, ppp: f32, session_root: Option<PathBuf> },
-}
-
-pub(crate) enum TypescriptCommand {
-    Status,
-    Provision,
 }
 
 pub(crate) enum SkillCommand {
@@ -133,7 +131,11 @@ const SERVE: Leaf = Leaf {
         Opt { conflicts: &["instance", "ephemeral"], ..opt("state-dir", "STATE_DIR", Kind::Path) },
         Opt { conflicts: &["state-dir", "ephemeral"], ..opt("instance", "INSTANCE", Kind::Text) },
         Opt { conflicts: &["state-dir", "instance"], ..opt("ephemeral", "", Kind::Flag) },
-        opt("event-journal-dir", "EVENT_JOURNAL_DIR", Kind::Path),
+        Opt { conflicts: &["no-event-journal"], ..opt("event-journal-dir", "EVENT_JOURNAL_DIR", Kind::Path) },
+        Opt { conflicts: &["event-journal-dir"], ..opt("no-event-journal", "", Kind::Flag) },
+        opt("event-webhook", "URL", Kind::Text),
+        opt("event-webhook-secret-file", "PATH", Kind::Path),
+        opt("skills-dir", "SKILLS_DIR", Kind::Path),
         opt("http", "PORT", Kind::Port),
         HELP_FLAG,
     ],
@@ -211,22 +213,8 @@ const ROLLBACK: Leaf = Leaf {
     help: text::SKILLS_ROLLBACK,
     usage: "brep-mcp skills rollback --directory <DIRECTORY> --sha256 <SHA256>",
 };
-const STATUS: Leaf = Leaf {
-    path: "typescript status",
-    opts: &[HELP_FLAG],
-    pos: &[],
-    help: text::TYPESCRIPT_STATUS,
-    usage: "brep-mcp typescript status",
-};
-const PROVISION: Leaf = Leaf {
-    path: "typescript provision",
-    opts: &[HELP_FLAG],
-    pos: &[],
-    help: text::TYPESCRIPT_PROVISION,
-    usage: "brep-mcp typescript provision",
-};
 
-/// A command made of subcommands: the top level, `skills`, `typescript`.
+/// A command made of subcommands: the top level and `skills`.
 struct Group {
     /// The words after `brep-mcp`; empty at the top.
     path: &'static str,
@@ -251,7 +239,6 @@ static TOP: Group = Group {
         ("schema", &[], Node::Leaf(&SCHEMA)),
         ("test", &[], Node::Leaf(&TEST)),
         ("render-mesh", &[], Node::Leaf(&RENDER_MESH)),
-        ("typescript", &[], Node::Group(&TYPESCRIPT)),
         ("shot", &[], Node::Leaf(&SHOT)),
     ],
     help: text::TOP,
@@ -266,12 +253,6 @@ static SKILLS: Group = Group {
         ("rollback", &[], Node::Leaf(&ROLLBACK)),
     ],
     help: text::SKILLS,
-    version: false,
-};
-static TYPESCRIPT: Group = Group {
-    path: "typescript",
-    subs: &[("status", &[], Node::Leaf(&STATUS)), ("provision", &[], Node::Leaf(&PROVISION))],
-    help: text::TYPESCRIPT,
     version: false,
 };
 
@@ -577,6 +558,10 @@ fn command(leaf: &'static Leaf, args: &[String], raw: &[OsString]) -> Result<Com
             instance: s("instance"),
             ephemeral: f("ephemeral"),
             event_journal_dir: p("event-journal-dir"),
+            no_event_journal: f("no-event-journal"),
+            event_webhook: s("event-webhook"),
+            event_webhook_secret_file: p("event-webhook-secret-file"),
+            skills_dir: p("skills-dir"),
             http: s("http").map(|v| v.parse::<i64>().expect("checked") as u16),
         },
         "schema" => Command::Schema { feature_type: s("type"), all: f("all"), write: p("write") },
@@ -609,8 +594,6 @@ fn command(leaf: &'static Leaf, args: &[String], raw: &[OsString]) -> Result<Com
         "skills rollback" => Command::Skills {
             command: SkillCommand::Rollback { directory: p("directory").expect("required"), sha256: s("sha256").expect("required") },
         },
-        "typescript status" => Command::Typescript { command: TypescriptCommand::Status },
-        "typescript provision" => Command::Typescript { command: TypescriptCommand::Provision },
         other => unreachable!("no command {other}"),
     })
 }
@@ -849,7 +832,6 @@ pub(crate) const TOP: &str = concat!(
     "  schema       Print the kernel feature catalogue rendered as JSON Schema\n",
     "  test         Run test-mcp scripts through a headless session each\n",
     "  render-mesh  Rasterise a triangle mesh `{positions, indices}` to a PNG on the CPU and report its silhouette — the native STEP-validation renderer. No host, no GPU, no window; `--help` prints the full option list. The same command is `BREP_mcp_core`'s `render_mesh` example, which step-validation calls directly so it need not build this binary's app host\n",
-    "  typescript   The TypeScript toolchain `run_script` checks TypeScript with\n",
     "  shot         Render a document to a PNG through the headless host\n",
     "  help         Print this message or the help of the given subcommand(s)\n",
     "\n",
@@ -887,7 +869,15 @@ pub(crate) const SERVE: &str = concat!(
     "      --ephemeral\n",
     "          Keep execution state only in memory for this process\n",
     "      --event-journal-dir <EVENT_JOURNAL_DIR>\n",
-    "          Opt-in private diagnostic metadata archive. Independent of execution state; bounded history and gaps, never automatic mutation replay\n",
+    "          Private diagnostic metadata archive (default: `events` inside the execution-state directory; none when ephemeral). Bounded history and gaps, never automatic mutation replay\n",
+    "      --no-event-journal\n",
+    "          Keep diagnostic events only in the in-memory ring\n",
+    "      --event-webhook <URL>\n",
+    "          POST every diagnostic event to this URL (https://, or http:// to this machine), signed with --event-webhook-secret-file, whether or not a client is connected\n",
+    "      --event-webhook-secret-file <PATH>\n",
+    "          File holding the webhook signing secret (at least 16 bytes; surrounding whitespace ignored)\n",
+    "      --skills-dir <SKILLS_DIR>\n",
+    "          Serve the skill version selected in this `brep-mcp skills install` directory instead of the embedded one\n",
     "      --http <PORT>\n",
     "          Serve the streamable-HTTP transport on this loopback port instead of stdio — the same transport `brep-app --mcp` exposes, with no window. 0 picks a free port; the URL is printed on stderr\n",
     "  -h, --help\n",
@@ -928,19 +918,6 @@ pub(crate) const RENDER_MESH: &str = concat!(
     "\n",
     "Arguments:\n",
     "  [ARGS]...  Everything after `render-mesh`, passed through unparsed\n",
-);
-pub(crate) const TYPESCRIPT: &str = concat!(
-    "The TypeScript toolchain `run_script` checks TypeScript with\n",
-    "\n",
-    "Usage: brep-mcp typescript <COMMAND>\n",
-    "\n",
-    "Commands:\n",
-    "  status     Report the compiler `run_script` would check TypeScript with: the same discovery and launcher probe `tools/list` advertises. Exits 1 when TypeScript is unavailable\n",
-    "  provision  Install the pinned TypeScript into the user-local prefix discovery checks, with npm (`BREP_NPM` or PATH). Downloads; never run by a tool call\n",
-    "  help       Print this message or the help of the given subcommand(s)\n",
-    "\n",
-    "Options:\n",
-    "  -h, --help  Print help\n",
 );
 pub(crate) const SHOT: &str = concat!(
     "Render a document to a PNG through the headless host\n",
@@ -996,21 +973,5 @@ pub(crate) const SKILLS_ROLLBACK: &str = concat!(
     "      --directory <DIRECTORY>\x20\x20\n",
     "      --sha256 <SHA256>\x20\x20\x20\x20\x20\x20\x20\x20\n",
     "  -h, --help                   Print help\n",
-);
-pub(crate) const TYPESCRIPT_STATUS: &str = concat!(
-    "Report the compiler `run_script` would check TypeScript with: the same discovery and launcher probe `tools/list` advertises. Exits 1 when TypeScript is unavailable\n",
-    "\n",
-    "Usage: brep-mcp typescript status\n",
-    "\n",
-    "Options:\n",
-    "  -h, --help  Print help\n",
-);
-pub(crate) const TYPESCRIPT_PROVISION: &str = concat!(
-    "Install the pinned TypeScript into the user-local prefix discovery checks, with npm (`BREP_NPM` or PATH). Downloads; never run by a tool call\n",
-    "\n",
-    "Usage: brep-mcp typescript provision\n",
-    "\n",
-    "Options:\n",
-    "  -h, --help  Print help\n",
 );
 }

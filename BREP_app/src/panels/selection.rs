@@ -30,6 +30,7 @@
 
 use crate::automation::hit_keys::HitKeyDoc;
 use brep_render::engine_state::{EngineState, SelectionFilter};
+use brep_render::engine_state::rename_ops::RenameKind;
 use crate::icon_text::IconTextUi as _;
 use eframe::egui;
 use std::collections::HashMap;
@@ -67,6 +68,20 @@ pub struct SelectionPanel {
     /// The compact filter button's caption as last drawn, `None` while the
     /// full row is drawn instead (published as `__brepFilterButton`).
     button: Option<String>,
+    /// The in-place rename of the one selected entity, while it is open.
+    rename: Option<RenameEdit>,
+    /// The last rename's outcome (`{ok, old, new, error}`), for the status
+    /// line and the `__brepRename` blob.
+    rename_note: Option<serde_json::Value>,
+}
+
+/// An open in-place rename: what it renames and the text typed so far.
+struct RenameEdit {
+    kind: RenameKind,
+    id: String,
+    text: String,
+    error: Option<String>,
+    focus: bool,
 }
 
 impl SelectionPanel {
@@ -80,6 +95,7 @@ impl SelectionPanel {
     /// `hits` as it draws. Called by the bottom bar in modeling mode.
     pub fn show_status_bar(&mut self, ui: &mut egui::Ui, state: &mut EngineState, document: u64) {
         let inspection = self.inspection.read(state, document);
+        let mut rename_hits = Vec::new();
         // `Align::Min` for the same reason as the bar's own row: centring
         // against the unbounded height below would double the bar.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
@@ -92,12 +108,90 @@ impl SelectionPanel {
                     ui.add(egui::Label::new(text).truncate());
                 });
             }
+            self.show_rename(ui, state, &mut rename_hits);
             // The filter becomes a popup when the measurements leave too
             // little room for all its checkboxes.
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.horizontal_wrapped(|ui| self.show_filter_bar(ui, state));
             });
         });
+        self.hits.extend(rename_hits);
+    }
+
+    /// The one selected feature, solid, sketch or datum's name, renamed in
+    /// place: the name button (or F2, or Return on macOS with a feature
+    /// selected in the tree) opens a field, Enter renames through the engine
+    /// (one undo step, every reference followed), Esc or leaving the field
+    /// cancels. A refusal keeps the field open with the reason.
+    fn show_rename(&mut self, ui: &mut egui::Ui, state: &mut EngineState, hits: &mut Vec<(String, egui::Rect)>) {
+        let candidate = if state.any_sketch_mode() || state.ref_select_active() { None } else { state.rename_candidate() };
+        let Some((kind, id)) = candidate else {
+            self.rename = None;
+            return;
+        };
+        if self.rename.as_ref().is_some_and(|edit| edit.id != id || edit.kind != kind) {
+            self.rename = None;
+        }
+        if self.rename.is_none() && rename_key_pressed(ui.ctx(), state.selected_feature().is_some()) {
+            self.start_rename(kind, &id);
+        }
+        let Some(edit) = self.rename.as_mut() else {
+            let button = ui.add(egui::Button::new(format!("\u{270E} {id}")).small())
+                .on_hover_text(format!("Rename this {} (F2)", kind.as_str()));
+            hits.push(("selection:rename".into(), button.rect));
+            if button.clicked() {
+                self.start_rename(kind, &id);
+            }
+            return;
+        };
+        if let Some(error) = &edit.error {
+            ui.colored_label(ui.visuals().error_fg_color, error).on_hover_text(error);
+        }
+        let field = ui.add(egui::TextEdit::singleline(&mut edit.text).desired_width(140.0).id_salt("selection:rename:field"));
+        hits.push(("selection:rename:field".into(), field.rect));
+        if edit.focus {
+            field.request_focus();
+            edit.focus = false;
+        }
+        let (enter, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+        if field.lost_focus() && enter {
+            let new = edit.text.trim().to_string();
+            if new == id {
+                self.rename = None;
+                return;
+            }
+            match state.rename_entity(kind, &id, &new) {
+                Ok((rename, _)) => {
+                    self.rename_note = Some(serde_json::json!({"ok": true, "old": rename["old"], "new": rename["new"], "error": null}));
+                    self.rename = None;
+                }
+                Err(error) => {
+                    self.rename_note = Some(serde_json::json!({"ok": false, "old": id, "new": new, "error": error}));
+                    edit.error = Some(error);
+                    edit.focus = true;
+                }
+            }
+        } else if escape || field.lost_focus() {
+            self.rename = None;
+        }
+    }
+
+    fn start_rename(&mut self, kind: RenameKind, id: &str) {
+        self.rename = Some(RenameEdit { kind, id: id.to_string(), text: id.to_string(), error: None, focus: true });
+    }
+
+    /// The `__brepRename` blob: the rename target the selection offers, whether
+    /// the field is open (its text and refusal), and the last outcome.
+    pub fn rename_json(&self, state: &EngineState) -> String {
+        let candidate = if state.any_sketch_mode() || state.ref_select_active() { None } else { state.rename_candidate() };
+        serde_json::json!({
+            "target": candidate.map(|(kind, id)| serde_json::json!({"kind": kind.as_str(), "id": id})),
+            "open": self.rename.is_some(),
+            "text": self.rename.as_ref().map(|e| e.text.clone()),
+            "error": self.rename.as_ref().and_then(|e| e.error.clone()),
+            "last": self.rename_note,
+        })
+        .to_string()
     }
 
     pub fn show_filter_bar(&mut self, ui: &mut egui::Ui, state: &mut EngineState) {
@@ -230,6 +324,19 @@ impl SelectionPanel {
 /// shows without opening the popup. "All" and "None" for the two ends, the
 /// kind names for one or two, a count beyond that; a reference pick's
 /// constraint is marked locked (the popup cannot change it).
+/// F2 starts a rename; on macOS so does Return while a feature is selected in
+/// the tree, as Finder does. Never while a text field has the keyboard.
+fn rename_key_pressed(ctx: &egui::Context, tree_feature: bool) -> bool {
+    if ctx.egui_wants_keyboard_input() {
+        return false;
+    }
+    let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+    ctx.input(|i| {
+        let plain = !i.modifiers.any();
+        plain && (i.key_pressed(egui::Key::F2) || (mac && tree_feature && i.key_pressed(egui::Key::Enter)))
+    })
+}
+
 fn button_caption(filter: &SelectionFilter, locked: bool) -> String {
     let on: Vec<&str> = KINDS.iter().filter(|(k, _)| filter.get(k)).map(|(_, label)| *label).collect();
     let what = match on.len() {
@@ -251,6 +358,7 @@ fn toggle_all_target(filter: &SelectionFilter) -> bool {
 
 /// The hit keys this panel publishes (see `automation::hit_keys`).
 pub static HIT_KEYS: &[HitKeyDoc] = &[
+    HitKeyDoc { panel: "selection", prefix: "selection:rename", meaning: "rename the one selected feature, solid, sketch or datum in place (F2; Return on macOS with a feature selected in the tree): selection:rename opens the field, selection:rename:field is the field (Enter renames everywhere, one undo step; Esc cancels)", command: Some("entity_rename") },
     HitKeyDoc { panel: "selection", prefix: "filters:toggle", meaning: "show or hide pickable filters when the status bar is compact", command: None },
     HitKeyDoc { panel: "selection", prefix: "filter:", meaning: "toggle which entity kinds a click may pick (filter:ALL, filter:kind); filter:override is the note shown while a held letter (S/F/E/V/C/P, D for faces in PCB) overrides the row", command: None },
 ];

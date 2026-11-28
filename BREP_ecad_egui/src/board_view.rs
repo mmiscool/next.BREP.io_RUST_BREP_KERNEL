@@ -1,7 +1,7 @@
 //! PCB layout view: footprint placement, manual routing, autorouting, and checks.
 use crate::grips::{self, Handle};
 use super::*;
-use crate::actions::{Action, ActionGroup, key, sheet_action};
+use crate::actions::{Action, ActionGroup, command, key, sheet_action};
 use brep_ecad_core::autoroute::RouteJob;
 use brep_ecad_core::board::{
     Airwire, Board, BoardSync, ClassReason, Connectivity, CopperRef, DEFAULT_CLASS, DesignRules, NetClass, Pad, Placement, Shape, Track,
@@ -353,7 +353,7 @@ pub(crate) static BOARD_ACTIONS: &[Action<Editor>] = &[
     )
     .keys(&[key(Key::R)])
     .offered_when(board)
-    .enabled_when(|e| part_of(e.board_view.selected).is_some() || e.turnable_drawing_or_cutout()),
+    .enabled_when(|e| e.board_view.count() > 1 || part_of(e.board_view.selected).is_some() || e.turnable_drawing_or_cutout()),
     sheet_action(
         "board.delete",
         "Delete selection",
@@ -363,6 +363,9 @@ pub(crate) static BOARD_ACTIONS: &[Action<Editor>] = &[
     .keys(&[key(Key::Delete), key(Key::Backspace)])
     .offered_when(board)
     .enabled_when(|e| e.board_view.selected.is_some()),
+    sheet_action("board.select_all", "Select all", ActionGroup::Selection, Editor::select_all_board)
+        .keys(&[command(Key::A)])
+        .offered_when(board),
     sheet_action("board.cancel", "Cancel", ActionGroup::Selection, |e| {
         e.cancel_board();
         e.board_view.selected = None;
@@ -458,6 +461,8 @@ impl Landfall {
 /// What a board drag moves. A pad is never one — pressing a pad drags its part.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Subject {
+    /// The whole multi-selection, moved together.
+    Group,
     Part(Uuid),
     Via(Uuid),
     Track(Uuid, Grip),
@@ -603,6 +608,14 @@ enum Anchor {
 pub(crate) struct BoardView {
     pub tool: BoardTool,
     pub selected: Option<BoardSelection>,
+    /// The other selected items, oldest first (owner 2026-11-27: one shared
+    /// multi-selection, a set plus its primary `selected`). They count only
+    /// while `selected` is still `also_primary`, so whatever sets `selected`
+    /// itself selects that alone.
+    also: Vec<BoardSelection>,
+    also_primary: Option<BoardSelection>,
+    /// A box selection being dragged: where it started and what it does.
+    boxing: Option<(Pos2, crate::footprint_editor::BoxMode)>,
     pan: Vec2,
     zoom: f32,
     fitted: bool,
@@ -680,6 +693,9 @@ impl Default for BoardView {
         Self {
             tool: BoardTool::Select,
             selected: None,
+            also: vec![],
+            also_primary: None,
+            boxing: None,
             pan: Vec2::ZERO,
             zoom: 0.012,
             fitted: false,
@@ -726,6 +742,38 @@ impl BoardView {
     }
     fn screen(&self, p: Point) -> Pos2 {
         self.canvas.center() + self.pan + Vec2::new(p.x as f32, p.y as f32) * self.zoom
+    }
+    /// Every selected item, oldest first and the primary last.
+    pub(crate) fn members(&self) -> Vec<BoardSelection> {
+        let mut all = if self.selected.is_some() && self.selected == self.also_primary { self.also.clone() } else { vec![] };
+        all.extend(self.selected);
+        all
+    }
+    pub(crate) fn count(&self) -> usize {
+        self.members().len()
+    }
+    fn is_member(&self, item: BoardSelection) -> bool {
+        self.selected == Some(item) || self.selected == self.also_primary && self.also.contains(&item)
+    }
+    fn set_members(&mut self, mut items: Vec<BoardSelection>) {
+        self.selected = items.pop();
+        self.also = items;
+        self.also_primary = self.selected;
+    }
+    fn add_member(&mut self, item: BoardSelection) {
+        let mut items = self.members();
+        items.retain(|i| *i != item);
+        items.push(item);
+        self.set_members(items);
+    }
+    fn toggle_member(&mut self, item: BoardSelection) {
+        let mut items = self.members();
+        if items.contains(&item) {
+            items.retain(|i| *i != item);
+        } else {
+            items.push(item);
+        }
+        self.set_members(items);
     }
     fn world(&self, p: Pos2) -> Point {
         let v = (p - self.canvas.center() - self.pan) / self.zoom;
@@ -1729,6 +1777,23 @@ impl Editor {
     /// pad shares with its pin and with a part's connection point, so it is the
     /// whole answer. A MECHANICAL pad answers with an empty number, which is
     /// what it has.
+    /// Every selected board item, oldest first and the primary last, by kind
+    /// and identity: `("part", reference)`, `("pad", "J1.2")`, `("silk", "J1.0")`,
+    /// and a track, via, zone, drawing or cutout by its index on the board.
+    pub fn selected_board_items(&self) -> Vec<(&'static str, String)> {
+        let b = &self.document.board;
+        let index = |found: Option<usize>| found.map(|i| i.to_string());
+        self.board_view.members().into_iter().filter_map(|m| match m {
+            BoardSelection::Part(id) => Some(("part", self.reference_of(id).to_owned())),
+            BoardSelection::Pad(id, i) => self.pad_at(id, i).map(|(r, pad)| ("pad", format!("{r}.{}", pad.number))),
+            BoardSelection::Silk(id, i) => Some(("silk", format!("{}.{i}", self.reference_of(id)))),
+            BoardSelection::Track(id) => index(b.tracks.iter().position(|t| t.id == id)).map(|i| ("track", i)),
+            BoardSelection::Via(id) => index(b.vias.iter().position(|v| v.id == id)).map(|i| ("via", i)),
+            BoardSelection::Zone(id) => index(b.zones.iter().position(|z| z.id == id)).map(|i| ("zone", i)),
+            BoardSelection::Drawing(id) => index(b.graphics.iter().position(|g| g.id == id)).map(|i| ("drawing", i)),
+            BoardSelection::Cutout(id) => index(b.cutouts.iter().position(|c| c.id == id)).map(|i| ("cutout", i)),
+        }).collect()
+    }
     pub fn selected_board_pad(&self) -> Option<(Uuid, &str)> {
         match self.board_view.selected {
             Some(BoardSelection::Pad(id, index)) => self
@@ -1929,6 +1994,242 @@ impl Editor {
             }
         });
     }
+    /// Every item a box can take: parts, tracks, vias, zones, drawings, cutouts.
+    fn board_items(&self) -> Vec<BoardSelection> {
+        let b = &self.document.board;
+        b.placements.iter().map(|p| BoardSelection::Part(p.component))
+            .chain(b.tracks.iter().map(|t| BoardSelection::Track(t.id)))
+            .chain(b.vias.iter().map(|v| BoardSelection::Via(v.id)))
+            .chain(b.zones.iter().map(|z| BoardSelection::Zone(z.id)))
+            .chain(b.graphics.iter().map(|g| BoardSelection::Drawing(g.id)))
+            .chain(b.cutouts.iter().map(|c| BoardSelection::Cutout(c.id)))
+            .collect()
+    }
+    /// The board points an item covers: a part's origin and pads, a track's
+    /// corners, a via, a zone's or cutout's corners, a drawing's points.
+    fn board_item_points(&self, item: BoardSelection) -> Vec<Point> {
+        let b = &self.document.board;
+        match item {
+            BoardSelection::Part(id) | BoardSelection::Pad(id, _) | BoardSelection::Silk(id, _) => b.placement(id).map(|p| {
+                p.footprint.pads.iter().map(|pad| p.transform(pad.at)).chain(std::iter::once(p.at)).collect()
+            }).unwrap_or_default(),
+            BoardSelection::Track(id) => b.tracks.iter().find(|t| t.id == id).map(|t| t.points.clone()).unwrap_or_default(),
+            BoardSelection::Via(id) => b.vias.iter().find(|v| v.id == id).map(|v| vec![v.at]).unwrap_or_default(),
+            BoardSelection::Zone(id) => b.zones.iter().find(|z| z.id == id).map(|z| z.outline.clone()).unwrap_or_default(),
+            BoardSelection::Drawing(id) => b.graphics.iter().find(|g| g.id == id).map(|g| grips::graphic_points(&g.graphic.shape)).unwrap_or_default(),
+            BoardSelection::Cutout(id) => b.cutouts.iter().find(|c| c.id == id).map(|c| c.points.clone()).unwrap_or_default(),
+        }
+    }
+    /// Apply a box drawn over `area` (screen): left to right takes the items
+    /// wholly inside it, right to left those it touches.
+    fn board_box_select(&mut self, area: Rect, crossing: bool, mode: crate::footprint_editor::BoxMode) {
+        use crate::footprint_editor::BoxMode;
+        let caught: Vec<BoardSelection> = self.board_items().into_iter().filter(|item| {
+            let points: Vec<Pos2> = self.board_item_points(*item).into_iter().map(|p| self.board_view.screen(p)).collect();
+            !points.is_empty() && if crossing {
+                area.intersects(Rect::from_points(&points).expand(1.))
+            } else {
+                points.iter().all(|p| area.contains(*p))
+            }
+        }).collect();
+        let mut items = if mode == BoxMode::Replace { vec![] } else { self.board_view.members() };
+        for item in caught {
+            items.retain(|i| *i != item);
+            if mode != BoxMode::Remove {
+                items.push(item);
+            }
+        }
+        self.board_view.set_members(items);
+    }
+    /// The distinct parts of a multi-selection (a pad or a silk line counts as its part).
+    fn group_parts(members: &[BoardSelection]) -> Vec<Uuid> {
+        let mut parts: Vec<Uuid> = members.iter().filter_map(|m| part_of(Some(*m))).collect();
+        parts.dedup();
+        parts.sort();
+        parts.dedup();
+        parts
+    }
+    /// Move every selected item by `delta`: tracks first, then vias (whose
+    /// track ends follow, as a via's do), parts, zones, drawings, cutouts.
+    fn move_board_group(board: &mut Board, members: &[BoardSelection], delta: Point) {
+        for m in members {
+            if let BoardSelection::Track(id) = m
+                && let Some(t) = board.tracks.iter_mut().find(|t| t.id == *id)
+            {
+                t.points.iter_mut().for_each(|p| *p = p.offset(delta));
+            }
+        }
+        for m in members {
+            match *m {
+                BoardSelection::Via(id) => move_via(board, id, delta),
+                BoardSelection::Zone(id) => {
+                    if let Some(z) = board.zones.iter_mut().find(|z| z.id == id) {
+                        z.outline.iter_mut().for_each(|p| *p = p.offset(delta));
+                        z.fill.clear();
+                    }
+                }
+                BoardSelection::Drawing(id) => {
+                    if let Some(g) = board.graphics.iter_mut().find(|g| g.id == id) {
+                        move_graphic(&mut g.graphic, delta);
+                    }
+                }
+                BoardSelection::Cutout(id) => {
+                    if let Some(c) = board.cutouts.iter_mut().find(|c| c.id == id) {
+                        c.points.iter_mut().for_each(|p| *p = p.offset(delta));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for id in Self::group_parts(members) {
+            if let Some(p) = board.placements.iter_mut().find(|p| p.component == id) {
+                p.at = p.at.offset(delta);
+            }
+        }
+    }
+    /// The placement-grid point nearest the middle of the selection's extent.
+    fn group_centre(&self) -> Option<Point> {
+        let points: Vec<Point> = self.board_view.members().into_iter().flat_map(|m| self.board_item_points(m)).collect();
+        let lo = Point::new(points.iter().map(|p| p.x).min()?, points.iter().map(|p| p.y).min()?);
+        let hi = Point::new(points.iter().map(|p| p.x).max()?, points.iter().map(|p| p.y).max()?);
+        Some(snap(Point::new(((i64::from(lo.x) + i64::from(hi.x)) / 2) as i32, ((i64::from(lo.y) + i64::from(hi.y)) / 2) as i32), PLACE_GRID))
+    }
+    /// R with several items selected: turn them all a quarter turn about the
+    /// group's middle, one undo step: parts go round it and turn, tracks, vias,
+    /// zones, drawings and cutouts go round it. Not made, and said, when a
+    /// cutout would leave the board or meet another.
+    fn rotate_board_group(&mut self) {
+        let members = self.board_view.members();
+        let Some(about) = self.group_centre() else { return };
+        let turn = |p: Point| Point::new(p.x - about.x, p.y - about.y).rotate(1).offset(about);
+        let before = self.document.clone();
+        let board = &mut self.document.board;
+        for m in &members {
+            match *m {
+                BoardSelection::Track(id) => if let Some(t) = board.tracks.iter_mut().find(|t| t.id == id) {
+                    t.points.iter_mut().for_each(|p| *p = turn(*p));
+                },
+                BoardSelection::Via(id) => if let Some(v) = board.vias.iter_mut().find(|v| v.id == id) {
+                    v.at = turn(v.at);
+                },
+                BoardSelection::Zone(id) => if let Some(z) = board.zones.iter_mut().find(|z| z.id == id) {
+                    z.outline.iter_mut().for_each(|p| *p = turn(*p));
+                    z.fill.clear();
+                },
+                BoardSelection::Drawing(id) => if let Some(g) = board.graphics.iter_mut().find(|g| g.id == id) {
+                    match &mut g.graphic.shape {
+                        GraphicShape::Circle { center, .. } => *center = turn(*center),
+                        shape => {
+                            grips::turn_graphic(shape, about);
+                        }
+                    }
+                },
+                BoardSelection::Cutout(id) => if let Some(c) = board.cutouts.iter_mut().find(|c| c.id == id) {
+                    c.points.iter_mut().for_each(|p| *p = turn(*p));
+                },
+                _ => {}
+            }
+        }
+        for id in Self::group_parts(&members) {
+            if let Some(p) = board.placements.iter_mut().find(|p| p.component == id) {
+                p.at = turn(p.at);
+                p.rotation = (p.rotation + 1) % 4;
+            }
+        }
+        if let Some(words) = self.group_cutout_refusal("turned") {
+            self.document = before;
+            self.board_view.message = words;
+            return;
+        }
+        self.refill_after_group(&before, &members);
+        self.commit(before, None);
+        self.board_view.set_members(members);
+    }
+    /// A cutout the group edit left off the board or on another, in words.
+    fn group_cutout_refusal(&self, what: &str) -> Option<String> {
+        let board = &self.document.board;
+        board.cutouts.iter().enumerate().find_map(|(n, c)| {
+            board.cutout_problem(&c.points, Some(n)).map(|why| format!("Not {what}: cutout {} {why}.", n + 1))
+        })
+    }
+    /// Refill the zones, inside the same undo step, when a zone or cutout of the group moved.
+    fn refill_after_group(&mut self, before: &Document, members: &[BoardSelection]) {
+        let moved = members.iter().any(|m| matches!(m, BoardSelection::Zone(_) | BoardSelection::Cutout(_)));
+        if moved && !self.document.board.zones.is_empty() && before.board != self.document.board {
+            let reports = self.document.fill_zones();
+            self.note_filled();
+            self.zone_reports_words(&reports);
+        }
+    }
+    /// F with several items selected: every selected part turns over to the
+    /// other side, mirrored across the group's middle, one undo step. Tracks,
+    /// vias and drawings stay where they are, and the status says so.
+    fn flip_group(&mut self) {
+        let members = self.board_view.members();
+        let parts = Self::group_parts(&members);
+        if parts.is_empty() {
+            self.board_view.message = "Flip side turns parts over: select a part.".into();
+            return;
+        }
+        if self.document.board.layer_count < 2 {
+            self.board_view.message = "Add a second copper layer to mount parts on the bottom.".into();
+            return;
+        }
+        let Some(about) = self.group_centre() else { return };
+        self.transaction(|d| {
+            for id in &parts {
+                if let Some(p) = d.board.placements.iter_mut().find(|p| p.component == *id) {
+                    // A pad lies at R(rotation)·mirror?·local + at; mirrored across
+                    // the line x = about.x that is R(-rotation)·(other side)·local
+                    // + the mirrored origin, so the turn reverses with the side.
+                    p.bottom = !p.bottom;
+                    p.rotation = (4 - p.rotation % 4) % 4;
+                    p.at = Point::new(2 * about.x - p.at.x, p.at.y);
+                }
+            }
+        });
+        if parts.len() < members.len() {
+            self.board_view.message = format!(
+                "{} turned over; the tracks, vias, zones and drawings selected with them stay where they are.",
+                crate::count(parts.len(), "part", "parts")
+            );
+        }
+        self.board_view.set_members(members);
+    }
+    /// Delete with several items selected: every track, via, zone, drawing,
+    /// cutout and part of it, one undo step. A selected pad or silk line is its
+    /// part's footprint's and is left.
+    fn delete_group(&mut self) {
+        let members = self.board_view.members();
+        let refill = members.iter().any(|m| matches!(m, BoardSelection::Zone(_) | BoardSelection::Cutout(_)))
+            && !self.document.board.zones.is_empty();
+        self.transaction(|d| {
+            for m in &members {
+                match *m {
+                    BoardSelection::Track(id) => d.board.tracks.retain(|t| t.id != id),
+                    BoardSelection::Via(id) => d.board.vias.retain(|v| v.id != id),
+                    BoardSelection::Zone(id) => d.board.zones.retain(|z| z.id != id),
+                    BoardSelection::Drawing(id) => d.board.graphics.retain(|g| g.id != id),
+                    BoardSelection::Cutout(id) => d.board.cutouts.retain(|c| c.id != id),
+                    BoardSelection::Part(id) => d.delete_component(id),
+                    BoardSelection::Pad(..) | BoardSelection::Silk(..) => {}
+                }
+            }
+            if refill {
+                d.fill_zones();
+            }
+        });
+        if refill {
+            self.note_filled();
+        }
+        self.board_view.selected = None;
+        self.board_view.also.clear();
+    }
+    /// Ctrl/Cmd+A on the board: select every part, track, via, zone, drawing and cutout.
+    pub(crate) fn select_all_board(&mut self) {
+        let all = self.board_items();
+        self.board_view.set_members(all);
+    }
     fn rotate_part(&mut self) {
         if let Some(id) = part_of(self.board_view.selected) {
             self.edit_part(id, |p| p.rotation = (p.rotation + 1) % 4);
@@ -1951,6 +2252,9 @@ impl Editor {
     /// cutout that would leave the board or meet another is not turned, and
     /// says so, as a moved one is put back.
     fn rotate_selection(&mut self) {
+        if self.board_view.count() > 1 {
+            return self.rotate_board_group();
+        }
         let board = &self.document.board;
         match self.board_view.selected {
             Some(BoardSelection::Drawing(id)) => {
@@ -1993,6 +2297,9 @@ impl Editor {
         }
     }
     fn flip_part(&mut self) {
+        if self.board_view.count() > 1 {
+            return self.flip_group();
+        }
         if let Some(id) = part_of(self.board_view.selected) {
             if self.document.board.layer_count < 2 {
                 self.board_view.message =
@@ -2003,6 +2310,9 @@ impl Editor {
         }
     }
     fn delete_board_selection(&mut self) {
+        if self.board_view.count() > 1 {
+            return self.delete_group();
+        }
         match self.board_view.selected {
             Some(BoardSelection::Track(id)) => {
                 self.transaction(|d| d.board.tracks.retain(|t| t.id != id));
@@ -2420,6 +2730,13 @@ impl Editor {
         ui.add_space(12.);
         ui.heading("Properties");
         ui.add_space(8.);
+        if self.board_view.count() > 1 {
+            let words = ui.small(format!(
+                "{} items selected: R turns them about their middle, F turns their parts over, Delete removes them, a drag moves them. These are the last one picked's.",
+                self.board_view.count()
+            ));
+            self.board_view.inspector.mark("group", &words);
+        }
         match self.board_view.selected {
             Some(BoardSelection::Part(id)) => self.part_inspector(ui, id),
             Some(BoardSelection::Pad(id, index)) => self.pad_inspector(ui, id, index),
@@ -4165,7 +4482,12 @@ impl Editor {
         let view = &self.board_view;
         let board = &self.document.board;
         let (_, zoom) = view.pan_zoom();
-        let mut out = Vec::new();
+        // The board canvas's empty corners, `canvas:corner` and `canvas:far`:
+        // a drag from one to the other draws a box over everything Fit shows.
+        let mut out = vec![
+            ("canvas:corner".to_string(), Rect::from_min_size(view.canvas.min + Vec2::splat(4.), Vec2::splat(8.))),
+            ("canvas:far".to_string(), Rect::from_min_size(view.canvas.max - Vec2::splat(12.), Vec2::splat(8.))),
+        ];
         for p in &board.placements {
             let reference = self
                 .document
@@ -4574,6 +4896,9 @@ impl Editor {
             _ => None,
         };
         self.paint_board(&painter, &airwires, pointer, leg.as_ref());
+        if let (Some((from, _)), Some(to)) = (self.board_view.boxing, pointer) {
+            crate::footprint_editor::paint_box(&painter, from, to, ACCENT);
+        }
         if let Some(p) = pointer {
             let q = self.board_view.world(p);
             // Say which pad is under the pointer BEFORE a click commits to it,
@@ -4664,6 +4989,9 @@ impl Editor {
             self.board_view.zoom_about(factor, p);
         }
         let pinch = crate::pinching(ui);
+        if pinch {
+            self.board_view.boxing = None;
+        }
         if pinch && let Some((before, ..)) = self.board_view.drag.take() {
             self.document = before;
             self.board_view.placing = None;
@@ -4677,7 +5005,9 @@ impl Editor {
         {
             self.board_view.pan += ui.input(|i| i.pointer.delta());
         }
-        if response.secondary_clicked() {
+        if response.secondary_clicked()
+            && !pointer.and_then(|p| self.hit_board(p)).is_some_and(|h| self.board_view.count() > 1 && self.board_view.is_member(h))
+        {
             self.board_view.draft = None;
             self.board_view.selected = pointer.and_then(|p| self.hit_board(p));
         }
@@ -4784,8 +5114,31 @@ impl Editor {
                     && let Some(p) = ui.input(|i| i.pointer.press_origin())
                 {
                     let previous = self.board_view.selected;
-                    self.board_view.selected = self.hit_board(p);
-                    let handle = (previous == self.board_view.selected).then(|| self.board_handle_at(p)).flatten();
+                    // A pad or silk line of a part in a multi-selection stands
+                    // for its part: pressing one moves the group.
+                    let hit = self.hit_board(p).map(|h| match part_of(Some(h)) {
+                        Some(id) if self.board_view.count() > 1 && self.board_view.is_member(BoardSelection::Part(id)) => {
+                            BoardSelection::Part(id)
+                        }
+                        _ => h,
+                    });
+                    let mods = ui.input(|i| i.modifiers);
+                    // A drag from empty board draws a box: Ctrl/Cmd adds, Alt
+                    // removes. On a member of a multi-selection, or with
+                    // Ctrl/Cmd held, the whole selection moves.
+                    let group = hit.is_some_and(|h| {
+                        self.board_view.count() > 1 && self.board_view.is_member(h) || mods.command
+                    });
+                    if hit.is_none() {
+                        use crate::footprint_editor::BoxMode;
+                        let mode = if mods.alt { BoxMode::Remove } else if mods.command { BoxMode::Add } else { BoxMode::Replace };
+                        self.board_view.boxing = Some((p, mode));
+                    } else if let Some(h) = hit.filter(|_| group) {
+                        self.board_view.add_member(h);
+                    } else {
+                        self.board_view.selected = hit;
+                    }
+                    let handle = (previous == self.board_view.selected && !group).then(|| self.board_handle_at(p)).flatten();
                     // An edge's middle puts a corner in only on a zone already
                     // selected, whose middles are drawn; on any other it drags it.
                     let zone_grip = match self.board_view.selected {
@@ -4804,6 +5157,8 @@ impl Editor {
                     let q = self.board_view.world(p);
                     let board = &self.document.board;
                     let grabbed = match self.board_view.selected {
+                        _ if self.board_view.boxing.is_some() => None,
+                        _ if group => Some((Subject::Group, q)),
                         Some(
                             BoardSelection::Part(id)
                             | BoardSelection::Pad(id, _)
@@ -4872,6 +5227,10 @@ impl Editor {
                     self.document = before.clone();
                     let board = &mut self.document.board;
                     match what {
+                        Subject::Group => {
+                            let members = self.board_view.members();
+                            Self::move_board_group(board, &members, delta);
+                        }
                         Subject::Part(id) => {
                             if let Some(p) = board.placements.iter_mut().find(|p| p.component == id)
                             {
@@ -4938,8 +5297,14 @@ impl Editor {
                     }
                 }
                 if response.drag_stopped_by(PointerButton::Primary)
+                    && let (Some((from, mode)), Some(to)) = (self.board_view.boxing.take(), pointer)
+                {
+                    self.board_box_select(Rect::from_two_pos(from, to), to.x < from.x, mode);
+                }
+                if response.drag_stopped_by(PointerButton::Primary)
                     && let Some((before, ..)) = self.board_view.drag.take()
                 {
+                    let members = self.board_view.members();
                     // An end left on another net's pad is not snapped, and says why.
                     if let Some(landing) = self.board_view.landing.take()
                         && !landing.joins
@@ -5008,11 +5373,24 @@ impl Editor {
                         }
                         self.commit(before, None);
                     }
+                    // A group drag keeps the group.
+                    if members.len() > 1 {
+                        self.board_view.set_members(members);
+                    }
                 }
                 if response.clicked_by(PointerButton::Primary)
                     && let Some(p) = pointer
                 {
-                    self.board_view.selected = self.hit_board(p);
+                    // Ctrl/Cmd+click adds or takes out one item (a pad or silk
+                    // line, its part).
+                    let hit = self.hit_board(p);
+                    match hit {
+                        Some(h) if ui.input(|i| i.modifiers.command) => {
+                            self.board_view.toggle_member(part_of(Some(h)).map_or(h, BoardSelection::Part));
+                        }
+                        _ if ui.input(|i| i.modifiers.command) => {}
+                        hit => self.board_view.selected = hit,
+                    }
                 }
             }
             BoardTool::Zone => {
@@ -5173,7 +5551,7 @@ impl Editor {
                 }
             }
             for track in board.tracks.iter().filter(|t| t.layer == layer) {
-                let selected = view.selected == Some(BoardSelection::Track(track.id));
+                let selected = view.is_member(BoardSelection::Track(track.id));
                 paint_track(
                     track,
                     if selected {
@@ -5213,7 +5591,7 @@ impl Editor {
             }
         }
         for via in &board.vias {
-            paint_via(via, view.selected == Some(BoardSelection::Via(via.id)));
+            paint_via(via, view.is_member(BoardSelection::Via(via.id)));
         }
         // A pad's own vias: the part's, selected and moved with it.
         for (via, _, _) in board.pad_vias() {
@@ -5297,7 +5675,7 @@ impl Editor {
         // accent.
         for c in &board.cutouts {
             let ring: Vec<Pos2> = c.points.iter().map(|p| view.screen(*p)).collect();
-            let chosen = view.selected == Some(BoardSelection::Cutout(c.id));
+            let chosen = view.is_member(BoardSelection::Cutout(c.id));
             painter.add(egui::Shape::closed_line(ring, Stroke::new(if chosen { 2.5 } else { 1.5 }, if chosen { ACCENT } else { EDGE })));
         }
         if view.tool == BoardTool::Cutout && !view.cutout_draft.is_empty() {
@@ -5378,7 +5756,7 @@ impl Editor {
         // What is drawn on the board itself, each item with its pen, the
         // selected one in the accent.
         for g in &board.graphics {
-            let chosen = view.selected == Some(BoardSelection::Drawing(g.id));
+            let chosen = view.is_member(BoardSelection::Drawing(g.id));
             let color = if chosen { ACCENT } else { graphic_color(g.graphic.layer) };
             let width = (g.graphic.width() as f32 * view.zoom).max(if chosen { 2. } else { 1. });
             let strokes = g.graphic.strokes(!g.graphic.layer.front());
@@ -5473,7 +5851,7 @@ impl Editor {
                     Color32::WHITE,
                 );
             }
-            if view.selected == Some(BoardSelection::Part(placement.component)) {
+            if view.is_member(BoardSelection::Part(placement.component)) {
                 painter.rect_stroke(
                     bounds,
                     2.,

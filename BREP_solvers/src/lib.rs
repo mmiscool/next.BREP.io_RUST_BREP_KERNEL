@@ -81,7 +81,7 @@ pub mod assembly_resolve;
 pub use assembly_resolve::{
     is_component_reference, resolve_component_point, resolve_edge_selection,
     resolve_face_selection, resolve_named_selection, resolve_vertex_selection,
-    split_component_namespace, ResolveError, SelectionGeometry,
+    split_component_namespace, ComponentNamespace, ResolveError, SelectionGeometry,
 };
 
 /// Hash of this crate's source (`build.rs`), one part of the kernel's source stamp.

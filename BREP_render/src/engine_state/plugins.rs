@@ -726,6 +726,7 @@ impl EngineState {
         pending.generation = self.run_generation;
         pending.staged = Some(staged);
         self.plugins.status = json!({"state":"pending","id":pending.id});
+        self.revive_runner_if_down();
         // Full delta means discarding an unsuccessful candidate cannot poison the display baseline.
         self.runner.reset();
         // A reset drops any answer still on its way.

@@ -8,8 +8,13 @@ const MAX_UPDATES: usize = 600;
 
 pub(crate) fn waits(name: &str, args: &Value) -> bool {
     match name {
-        "run_script" => args.get("wait_ms").and_then(Value::as_u64).unwrap_or(60_000) > 0,
-        "script_result" => args.get("wait_ms").and_then(Value::as_u64).unwrap_or(0) > 0,
+        // Starting a program awaits it unless told otherwise; fetching a
+        // result again waits only as long as it is told; a halt never waits.
+        "run" => match crate::script_sdk::run_form(args) {
+            crate::script_sdk::RunForm::Start => args.get("wait_ms").and_then(Value::as_u64).unwrap_or(60_000) > 0,
+            crate::script_sdk::RunForm::Result => args.get("wait_ms").and_then(Value::as_u64).unwrap_or(0) > 0,
+            crate::script_sdk::RunForm::Halt => false,
+        },
         _ => false,
     }
 }

@@ -411,7 +411,7 @@ pub fn decode_solid(data: &[f64], names: &SolidNames) -> Result<BrepSolid, Strin
     if reader.cursor != data.len() {
         return Err("solid codec: trailing data".into());
     }
-    Ok(BrepSolid {
+    let mut solid = BrepSolid {
         mass_properties_cache: Default::default(),
         id,
         vertices,
@@ -420,5 +420,10 @@ pub fn decode_solid(data: &[f64], names: &SolidNames) -> Result<BrepSolid, Strin
         genus,
         kind,
         cells,
-    })
+    };
+    // A body saved while a producer repeated loop or coedge ids (the
+    // coplanar face merge did until 2026-11-26) comes back with them, and
+    // the topology arena refuses it: each repeat gets a fresh id on decode.
+    solid.renumber_repeated_wire_ids();
+    Ok(solid)
 }

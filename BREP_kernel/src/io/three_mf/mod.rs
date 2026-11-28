@@ -85,12 +85,14 @@
 
 pub(crate) mod inflate;
 mod model;
+mod bambu_write;
 mod mesh_write;
 pub use mesh_write::write_3mf_meshes;
 mod write;
 mod xml;
 mod zip;
 
+pub use bambu_write::{write_3mf_bambu, ThreeMfBambuReport, BAMBU_MODEL_SETTINGS_PART};
 pub use write::{write_3mf, ThreeMfSolid, ThreeMfWriteReport};
 
 

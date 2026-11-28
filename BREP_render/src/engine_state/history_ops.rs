@@ -69,6 +69,9 @@ impl EngineState {
                 self.run_generation += 1;
                 // A new run supersedes a cancelled one's notice.
                 self.cancelled_run = None;
+                // A worker left down after a failed restart is replaced
+                // first: the library and the run go to the live one.
+                self.revive_runner_if_down();
                 // The PARTS-LIBRARY CHANNEL. A background runner (native
                 // thread / browser worker) owns its own kernel store, so it
                 // needs the library — but sending it WITH every run meant
@@ -525,24 +528,49 @@ impl EngineState {
     /// rebuild the document on the new one; a second failure in a row stops
     /// retrying and says so, rather than restarting a worker that dies on
     /// this document every time (the next edit tries again, with one restart).
+    ///
+    /// Giving up spawns NOTHING: the dead agent is left down until the next
+    /// run needs one ([`revive_runner_if_down`](Self::revive_runner_if_down)).
+    /// Replacing it here as well made a worker that dies on start die again
+    /// by itself, with the counter just
+    /// reset, so the restart and the give-up alternated without end.
     fn recover_from_runner_failure(&mut self, error: String) {
+        if self.runner_down {
+            // Already said; a late death report of the agent left down.
+            return;
+        }
         self.runner_failures += 1;
         let stalled_on = self.run_progress.as_ref().map(|progress| progress.feature_id.clone());
         let was_running = self.run_pending();
-        self.runner.cancel();
+        let restart = self.runner_failures <= MAX_RUNNER_RESTARTS;
+        if restart {
+            self.runner.cancel();
+        }
         let (_, dropped_imports, dropped_probes) = self.forget_runner_work();
         self.notice_dropped_runner_work(dropped_imports, dropped_probes);
-        if self.runner_failures <= MAX_RUNNER_RESTARTS {
+        if restart {
             self.push_notice(format!("The model's background worker stopped ({error}); restarted it and rebuilding."));
             self.rerun_history();
         } else {
             // Said; the user's next edit is a fresh try with one restart of its own.
             self.runner_failures = 0;
+            self.runner_down = true;
             self.cancelled_run = was_running.then(|| stalled_on.unwrap_or_default());
             self.push_notice(format!(
                 "The model's background worker stopped again ({error}). The model shows the last \
                  completed result; reload the page to try again."
             ));
+        }
+    }
+
+    /// Before a run is submitted: an agent left down after a failed restart
+    /// (see [`recover_from_runner_failure`](Self::recover_from_runner_failure))
+    /// is replaced now, so the run goes to a live one and not into the dead
+    /// one where it would wait forever.
+    pub(super) fn revive_runner_if_down(&mut self) {
+        if std::mem::take(&mut self.runner_down) {
+            // (`cancel` also drops a death report the dead agent left queued.)
+            self.runner.cancel();
         }
     }
 
@@ -1646,6 +1674,9 @@ impl EngineState {
         let library = serde_json::from_value(self.history.parts_library().clone())
             .unwrap_or_default();
         brep_kernel::install_parts_library(&library);
+        // Every time-travel path comes through here: a rename crossed moves
+        // the name-keyed records held outside the document with it.
+        self.apply_travel_rename();
     }
 
     // --- Selection (Esc clears / viewport click selects) ------------------

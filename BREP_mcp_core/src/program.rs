@@ -1,13 +1,14 @@
 //! test-mcp's SCRIPT MODE: a `BREP_mcp/tests/scripts/*.js` program played
-//! through code mode, the way an agent drives the app through `run_script`.
+//! through code mode, the way an agent drives the app through `run`.
 //!
-//! A program is a module whose `export const meta = {…}` carries the JSON
-//! format's session keys (name, note, document, seed, size, ppp, fixtures,
-//! plm, timeout_ms) and whose `main` drives the app with
-//! `await brep.<group>.<tool>(args)` and checks with the `test` assertion
-//! library. The runner puts [`PRELUDE`] in front of it, which makes every tool
-//! call one STEP: each step is reported back through `brep.runner.step_record`
-//! as it ends, so the per-step artefacts (`NNNN-<tool>.json`, images,
+//! A program is a script body whose first statement `const meta = {…}`
+//! carries the JSON format's session keys (name, note, document, seed, size,
+//! ppp, fixtures, plm, timeout_ms) and which drives the app with
+//! `await sdk.<namespace>.<action>(args)`, checks with the `test` assertion
+//! library and returns `test.run(…)`'s report. The runner puts [`PRELUDE`] in
+//! front of it, which makes every action call one STEP: each step is reported
+//! back through `sdk.runner.step_record` as it ends, so the per-step
+//! artefacts (`NNNN-<action>.json`, images,
 //! `result.json`) are those of the JSON runner and survive a killed worker.
 //!
 //! The `runner` group exists only while a program runs: the step record, the
@@ -29,6 +30,10 @@ pub const PRELUDE: &str = include_str!("test_prelude.js");
 /// The group of the tools the runner serves a program.
 pub const RUNNER_GROUP: &str = "runner";
 
+/// The names of `runner_tools`, in its order (the generated SDK mapping
+/// lists them: a headless registry does not hold them).
+pub const RUNNER_TOOL_NAMES: &[&str] = &["step_output_chunk", "step_record", "substitute", "bind", "plm_request", "plm_server", "resource_read", "session_restart"];
+
 /// Catalogue tools: a program that calls only these (and the runner's own)
 /// needs no app session, as with the JSON runner.
 const SESSIONLESS: &[&str] = &["feature_catalogue", "feature_schema"];
@@ -43,8 +48,8 @@ pub struct Program {
 
 impl Program {
     pub fn parse(text: &str) -> Result<Program, String> {
-        const MARK: &str = "export const meta = ";
-        let at = text.find(MARK).ok_or("a test-mcp program declares `export const meta = {…}` (its name and session)")?;
+        const MARK: &str = "const meta = ";
+        let at = text.find(MARK).ok_or("a test-mcp program declares `const meta = {…}` (its name and session)")?;
         let mut values = serde_json::Deserializer::from_str(&text[at + MARK.len()..]).into_iter::<Value>();
         let mut meta = match values.next() {
             Some(Ok(v @ Value::Object(_))) => v,
@@ -57,20 +62,17 @@ impl Program {
         if script.video.is_some() {
             return Err("a walkthrough (`video`) records frames between steps; it stays a JSON script under tests/videos".into());
         }
-        if !text.contains("export default") {
-            return Err("a test-mcp program has `export default async function main()`".into());
-        }
         Ok(Program { script, source: text.to_string() })
     }
 
-    /// Every `brep.<group>.<tool>` the program names.
+    /// Every `sdk.<namespace>.<action>` the program names.
     pub fn calls(&self) -> Vec<(String, String)> {
         let ident = |s: &str| s.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>();
         let mut out = Vec::new();
         let mut rest = self.source.as_str();
-        while let Some(i) = rest.find("brep.") {
+        while let Some(i) = rest.find("sdk.") {
             let preceded = rest[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
-            rest = &rest[i + 5..];
+            rest = &rest[i + 4..];
             if preceded {
                 continue;
             }
@@ -268,7 +270,6 @@ pub async fn run(program: &Program, state: &Arc<ServerState>, opts: &RunOptions)
     let (key, _) = crate::cad::keys::issue(&caller.scope, crate::cad::keys::Purpose::Execution);
     let req = json!({
         "manifest": state.cad.catalogue.identity(),
-        "language": "javascript",
         "source": source,
         "initialDocuments": [],
         "requestedCapabilities": [],
@@ -288,7 +289,7 @@ pub async fn run(program: &Program, state: &Arc<ServerState>, opts: &RunOptions)
         ..Default::default()
     };
     match state.cad.code.submit_with_limits(&caller, &req, limits) {
-        Err(e) => extra_steps.push(error_step(0, "run_script", format!("{}: {}", e.code, e.message), Outcome::ToolError)),
+        Err(e) => extra_steps.push(error_step(0, "run", format!("{}: {}", e.code, e.message), Outcome::ToolError)),
         Ok(status) => {
             let id = status["executionId"].as_str().unwrap_or_default().to_string();
             let deadline = Instant::now() + Duration::from_millis(script.timeout_ms);
@@ -316,7 +317,7 @@ pub async fn run(program: &Program, state: &Arc<ServerState>, opts: &RunOptions)
                 let message = format!("{}: {}", error["code"].as_str().unwrap_or("error"), error["message"].as_str().unwrap_or_default());
                 extra_steps.push(error_step(next(&cx), "script", message, Outcome::ToolError));
             } else if result["output"]["steps"].is_null() {
-                extra_steps.push(error_step(next(&cx), "script", "main did not return test.run(…)'s report".into(), Outcome::ToolError));
+                extra_steps.push(error_step(next(&cx), "script", "the program did not return test.run(…)'s report".into(), Outcome::ToolError));
             }
             state.cad.code.forget(&id);
         }
@@ -364,4 +365,6 @@ pub async fn run(program: &Program, state: &Arc<ServerState>, opts: &RunOptions)
 fn error_step(index: usize, tool: &str, why: String, outcome: Outcome) -> StepResult {
     StepResult { group: None, expected_error: None, index, tool: tool.into(), outcome, elapsed_ms: 0, failures: vec![why], image: None, diff_ratio: None }
 }
+
+
 

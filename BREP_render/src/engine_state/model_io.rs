@@ -887,11 +887,28 @@ impl EngineState {
     /// Errs when the scene has no triangles.
     pub fn export_3mf_bytes(&self, document_name: &str) -> Result<Vec<u8>, String> {
         self.plugin_export_ready()?;
+        brep_kernel::write_3mf(&self.three_mf_solids(), document_name).map(|(bytes, _report)| bytes)
+    }
+
+    /// The same scene as [`Self::export_3mf_bytes`], shaped for Bambu Studio
+    /// through [`brep_kernel::write_3mf_bambu`]. Touching bodies become ONE
+    /// multipart object, so a part keeps its place relative to the bodies it
+    /// touches. Each body is a part with its own filament number in
+    /// `Metadata/model_settings.config`, one number per document colour, and
+    /// that assignment can be edited in the slicer's part list. Same colours,
+    /// same triangles.
+    pub fn export_3mf_bambu_bytes(&self, document_name: &str) -> Result<Vec<u8>, String> {
+        self.plugin_export_ready()?;
+        brep_kernel::write_3mf_bambu(&self.three_mf_solids(), document_name).map(|(bytes, _report)| bytes)
+    }
+
+    /// The scene's solids as the 3MF writers take them, coloured by the rule
+    /// [`Self::export_3mf_bytes`] documents.
+    fn three_mf_solids(&self) -> Vec<brep_kernel::ThreeMfSolid> {
         let colors: std::collections::BTreeMap<String, [u8; 3]> =
             self.persisted_export_colors().into_iter().collect();
         let hashed = self.settings.face_color_mode == crate::style::FaceColorMode::HashedBySolid;
-        let solids: Vec<brep_kernel::ThreeMfSolid> = self
-            .scene
+        self.scene
             .solids()
             .iter()
             .map(|solid| {
@@ -915,8 +932,7 @@ impl EngineState {
                 });
                 brep_kernel::ThreeMfSolid { name: solid.name.clone(), mesh, color, face_colors }
             })
-            .collect();
-        brep_kernel::write_3mf(&solids, document_name).map(|(bytes, _report)| bytes)
+            .collect()
     }
 
     /// The solids a 3D PDF shows ([`crate::sheets::pdf3d::Body`]): every

@@ -59,7 +59,7 @@ pub struct SketchColors {
     pub geometry: u32,
     /// No-mobility point fallback.
     pub point: u32,
-    /// Construction point (orange).
+    /// Construction point (orange) while it can move; a locked one takes `locked`.
     pub construction_point: u32,
     /// Heuristic under-constrained point.
     pub under_constrained_point: u32,

@@ -238,7 +238,7 @@ pub fn power_symbol(name: &str) -> Symbol {
         hide_pin_numbers: true,
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Selection {
     Component(Uuid),
     Wire(Uuid),
@@ -342,6 +342,16 @@ pub struct Editor {
     placing_part: Option<Part>,
     pub tool: Tool,
     pub selected: Option<Selection>,
+    /// The other selected items, oldest first (owner 2026-11-27: one shared
+    /// multi-selection, a set plus its primary `selected`). They count only
+    /// while `selected` is still `also_primary`, so a host that sets
+    /// `selected` itself selects that alone.
+    also: Vec<Selection>,
+    also_primary: Option<Selection>,
+    /// A box selection being dragged: where it started and what it does.
+    boxing: Option<(Pos2, footprint_editor::BoxMode)>,
+    /// A drag of a multi-selection: the document before it and where it began.
+    group_drag: Option<(Document, Point)>,
     /// Which gate of the selected component the pointer picked, for a
     /// component whose gates are placed apart; see [`Editor::selected_gate`].
     selected_gate: Option<(Uuid, u32)>,
@@ -434,6 +444,10 @@ impl Default for Editor {
             placing_part: None,
             tool: Tool::Select,
             selected: None,
+            also: vec![],
+            also_primary: None,
+            boxing: None,
+            group_drag: None,
             selected_gate: None,
             label_text: "SIGNAL".into(),
             power_net_text: "GND".into(),
@@ -476,7 +490,7 @@ impl Editor {
     pub fn replace_document(&mut self, document: Document) {
         self.document = document;
         self.history = History::default();
-        self.selected = None;
+        self.select_only(None);
         self.drag = None;
         self.terminal_drag = None;
         self.path_drag = None;
@@ -506,7 +520,7 @@ impl Editor {
         self.reset_board_gestures();
         self.document = document;
         self.history = History::default();
-        self.selected = None;
+        self.select_only(None);
         self.net_flag_edit = None;
         self.context_terminal = None;
         self.notice = None;
@@ -960,7 +974,7 @@ impl Editor {
         self.cancel();
         if self.history.can_undo() {
             self.history.undo(&mut self.document);
-            self.selected = None;
+            self.select_only(None);
             self.changed = true;
             self.note_change(None);
         }
@@ -969,7 +983,7 @@ impl Editor {
         self.cancel();
         if self.history.can_redo() {
             self.history.redo(&mut self.document);
-            self.selected = None;
+            self.select_only(None);
             self.changed = true;
             self.note_change(None);
         }
@@ -1121,7 +1135,7 @@ impl Editor {
                 }
             }
             if let Some(id) = chosen {
-                self.selected = Some(Selection::Component(id));
+                self.select_only(Some(Selection::Component(id)));
             }
             ui.separator();
         }
@@ -1580,6 +1594,8 @@ impl Editor {
     fn rotate(&mut self) {
         if self.tool == Tool::Place {
             self.rotation = (self.rotation + 1) % 4;
+        } else if self.selected_count() > 1 {
+            self.rotate_group();
         } else if let Some(Selection::Component(id)) = self.selected {
             let gate = self.selected_gate();
             self.transaction(|d| Self::move_component(d, id, gate, None, Some(1)));
@@ -1692,7 +1708,210 @@ impl Editor {
     pub fn cancel_pending_duplicate(&mut self) {
         self.pending_duplicate = None;
     }
+    /// Every selected item, oldest first and the primary last.
+    pub fn selected_items(&self) -> Vec<Selection> {
+        let mut all = if self.selected.is_some() && self.selected == self.also_primary { self.also.clone() } else { vec![] };
+        all.extend(self.selected);
+        all
+    }
+    /// How many items are selected.
+    pub fn selected_count(&self) -> usize {
+        self.selected_items().len()
+    }
+    fn is_selected(&self, item: Selection) -> bool {
+        self.selected_items().contains(&item)
+    }
+    fn set_selection(&mut self, items: Vec<Selection>) {
+        let mut items = items;
+        self.selected = items.pop();
+        self.also = items;
+        self.also_primary = self.selected;
+        self.selected_gate = None;
+    }
+    /// Select `item` alone (or nothing).
+    fn select_only(&mut self, item: Option<Selection>) {
+        self.selected = item;
+        self.also.clear();
+        self.also_primary = None;
+    }
+    /// Add `item` as the primary (one already selected becomes primary).
+    fn add_selected(&mut self, item: Selection) {
+        let mut items = self.selected_items();
+        items.retain(|i| *i != item);
+        items.push(item);
+        self.set_selection(items);
+    }
+    /// Ctrl/Cmd+click: add `item`, or take it out when it is selected.
+    fn toggle_selected(&mut self, item: Selection) {
+        let mut items = self.selected_items();
+        if items.contains(&item) {
+            items.retain(|i| *i != item);
+        } else {
+            items.push(item);
+        }
+        self.set_selection(items);
+    }
+    /// Ctrl/Cmd+A: select every item of the sheet.
+    pub(crate) fn select_all(&mut self) {
+        let all = self.all_items();
+        self.set_selection(all);
+    }
+    /// Every item of the sheet: parts, wires, labels a click can pick, junctions.
+    fn all_items(&self) -> Vec<Selection> {
+        let d = &self.document;
+        d.components.iter().map(|c| Selection::Component(c.id))
+            .chain(d.wires.iter().map(|w| Selection::Wire(w.id)))
+            .chain(d.labels.iter().filter(|l| !self.names_power_symbol(l)).map(|l| Selection::Label(l.id)))
+            .chain(d.junctions.iter().map(|p| Selection::Junction(*p)))
+            .collect()
+    }
+    /// The points an item covers on the sheet: a part's origin, gates and pin
+    /// ends, a wire's corners, a label's point, a junction.
+    fn item_points(&self, item: Selection) -> Vec<Point> {
+        let d = &self.document;
+        match item {
+            Selection::Component(id) => d.components.iter().find(|c| c.id == id).map(|c| {
+                c.symbol.pins.iter().map(|p| c.pin_at(p)).chain(std::iter::once(c.at)).chain(c.gates.iter().map(|g| g.at)).collect()
+            }).unwrap_or_default(),
+            Selection::Wire(id) => d.wires.iter().find(|w| w.id == id).map(|w| w.points()).unwrap_or_default(),
+            Selection::Label(id) => d.labels.iter().find(|l| l.id == id).map(|l| vec![l.at]).unwrap_or_default(),
+            Selection::Junction(p) => vec![p],
+        }
+    }
+    /// Apply a box drawn over `area` (screen): left to right takes the items
+    /// wholly inside it, right to left those it touches.
+    fn box_select(&mut self, area: Rect, crossing: bool, mode: footprint_editor::BoxMode, rect: Rect) {
+        use footprint_editor::BoxMode;
+        let caught: Vec<Selection> = self.all_items().into_iter().filter(|item| {
+            let points: Vec<Pos2> = self.item_points(*item).into_iter().map(|p| self.screen(p, rect)).collect();
+            !points.is_empty() && if crossing {
+                area.intersects(Rect::from_points(&points).expand(1.))
+            } else {
+                points.iter().all(|p| area.contains(*p))
+            }
+        }).collect();
+        let mut items = match mode {
+            BoxMode::Replace => vec![],
+            _ => self.selected_items(),
+        };
+        for item in caught {
+            items.retain(|i| *i != item);
+            if mode != BoxMode::Remove {
+                items.push(item);
+            }
+        }
+        self.set_selection(items);
+    }
+    /// Move every selected item by `delta`: parts (their wires and flags
+    /// follow), then the free ends and corners of selected wires, free labels
+    /// and junctions.
+    fn move_group(d: &mut Document, items: &[Selection], delta: Point) {
+        Self::transform_group(d, items, |p| p.offset(delta), 0);
+    }
+    /// Apply `map` to every selected item's position, turning parts and labels
+    /// `turn` more quarter turns, as ONE rigid motion: the selected parts and
+    /// their gates; a wire whose ends are all on moved parts, or free and the
+    /// wire selected, whole (corners included, once); a wire with one end on a
+    /// moved part and the other held, by that end (it follows, as it does for
+    /// one part); the flags on moved pins; selected free labels and junctions.
+    fn transform_group(d: &mut Document, items: &[Selection], map: impl Fn(Point) -> Point, turn: u8) {
+        let moved: Vec<Uuid> = items.iter().filter_map(|i| match i { Selection::Component(id) => Some(*id), _ => None }).collect();
+        // Where the moved parts' pins are before the move: a wire end left
+        // unbound on one is on that pin, as a part's own move reads it.
+        let moved_pins: Vec<Point> = d.components.iter().filter(|c| moved.contains(&c.id))
+            .flat_map(|c| c.symbol.pins.iter().map(|p| c.pin_at(p)).collect::<Vec<_>>()).collect();
+        for c in d.components.iter_mut().filter(|c| moved.contains(&c.id)) {
+            c.at = map(c.at);
+            c.rotation = (c.rotation + turn) % 4;
+            for g in &mut c.gates {
+                g.at = map(g.at);
+                g.rotation = (g.rotation + turn) % 4;
+            }
+        }
+        for w in &mut d.wires {
+            let selected = items.contains(&Selection::Wire(w.id));
+            let on_moved = |t: &Option<Terminal>, p: Point| match t {
+                Some(t) => moved.contains(&t.component),
+                None => moved_pins.contains(&p),
+            };
+            // An end goes with the group when it is on a moved part, or free on a selected wire.
+            let goes = |t: &Option<Terminal>, p: Point| on_moved(t, p) || selected && t.is_none();
+            match (goes(&w.start, w.a), goes(&w.end, w.b)) {
+                (true, true) => {
+                    w.a = map(w.a);
+                    w.b = map(w.b);
+                    for p in &mut w.bends {
+                        *p = map(*p);
+                    }
+                }
+                (true, false) => {
+                    let (a, b) = (map(w.a), w.b);
+                    w.follow(a, b);
+                }
+                (false, true) => {
+                    let (a, b) = (w.a, map(w.b));
+                    w.follow(a, b);
+                }
+                (false, false) => {}
+            }
+        }
+        for l in &mut d.labels {
+            if l.terminal.as_ref().is_some_and(|t| moved.contains(&t.component)) {
+                l.at = map(l.at);
+                l.rotation = (l.rotation + turn) % 4;
+            }
+        }
+        for item in items {
+            match *item {
+                Selection::Label(id) => {
+                    let free = d.labels.iter().find(|l| l.id == id).filter(|l| l.terminal.as_ref().is_none_or(|t| !moved.contains(&t.component)));
+                    if let Some((at, rotation)) = free.map(|l| (map(l.at), (l.rotation + turn) % 4)) {
+                        d.transform_label(id, at, rotation);
+                    }
+                }
+                Selection::Junction(p) => {
+                    if d.junctions.remove(&p) {
+                        d.junctions.insert(map(p));
+                    }
+                }
+                Selection::Component(_) | Selection::Wire(_) => {}
+            }
+        }
+    }
+    /// R with several items selected: turn them all a quarter turn about the
+    /// grid point nearest the middle of their extent, one undo step.
+    fn rotate_group(&mut self) {
+        let items = self.selected_items();
+        let points: Vec<Point> = items.iter().flat_map(|i| self.item_points(*i)).collect();
+        let (Some(x0), Some(x1), Some(y0), Some(y1)) = (
+            points.iter().map(|p| p.x).min(), points.iter().map(|p| p.x).max(),
+            points.iter().map(|p| p.y).min(), points.iter().map(|p| p.y).max(),
+        ) else { return };
+        let about = Point::new(((i64::from(x0) + i64::from(x1)) / 2) as i32, ((i64::from(y0) + i64::from(y1)) / 2) as i32).snapped();
+        let turned = |p: Point| Point::new(p.x - about.x, p.y - about.y).rotate(1).offset(about);
+        let selection = self.selected_items();
+        self.transaction(|d| Self::transform_group(d, &items, turned, 1));
+        self.set_selection(selection);
+    }
     fn delete(&mut self) {
+        if self.selected_count() > 1 {
+            let items = self.selected_items();
+            self.select_only(None);
+            self.transaction(|d| {
+                for s in items {
+                    match s {
+                        Selection::Component(id) => d.delete_component(id),
+                        Selection::Wire(id) => d.wires.retain(|w| w.id != id),
+                        Selection::Label(id) => d.labels.retain(|l| l.id != id),
+                        Selection::Junction(p) => {
+                            d.junctions.remove(&p);
+                        }
+                    }
+                }
+            });
+            return;
+        }
+        self.also.clear();
         if let Some(s) = self.selected.take() {
             self.transaction(|d| match s {
                 Selection::Component(id) => d.delete_component(id),
@@ -1997,7 +2216,7 @@ impl Editor {
         let joined = self.label_joins("Power symbol", &name, q);
         let mut id = None;
         self.transaction(|d| id = d.place_power_symbol(power_symbol(&name), q, 0).ok());
-        self.selected = id.map(Selection::Component);
+        self.select_only(id.map(Selection::Component));
         match joined {
             Some((line, true)) => self.notice = Some(line),
             Some((line, false)) => self.note = Some(line),
@@ -2184,7 +2403,8 @@ impl Editor {
     /// With Shift held no gate is remembered: the whole part is picked, and a
     /// drag, Move or Rotate then acts on every gate of it together.
     fn pick(&mut self, p: Pos2, rect: Rect, ctx: &egui::Context) {
-        self.selected = self.hit(p, rect, ctx);
+        let hit = self.hit(p, rect, ctx);
+        self.select_only(hit);
         let whole = ctx.input(|i| i.modifiers.shift);
         self.selected_gate = match self.selected {
             Some(Selection::Component(id)) if !whole => self.hit_gate(id, p, rect).map(|g| (id, g)),
@@ -2217,7 +2437,12 @@ impl Editor {
         if self.view == View::Board {
             return self.board_hits();
         }
-        let mut out = Vec::new();
+        // The canvas's empty corners, `canvas:corner` and `canvas:far`: a drag
+        // from one to the other draws a box over everything Fit shows.
+        let mut out = vec![
+            ("canvas:corner".to_string(), Rect::from_min_size(canvas.min + Vec2::splat(4.), Vec2::splat(8.))),
+            ("canvas:far".to_string(), Rect::from_min_size(canvas.max - Vec2::splat(12.), Vec2::splat(8.))),
+        ];
         for c in &self.document.components {
             // A component whose gates are placed apart is one rect per gate, by
             // the name the sheet gives it (`component:U1B`), and `component:U1`
@@ -2291,7 +2516,7 @@ impl Editor {
             let at = self.snap(p, rect);
             self.placing_part = Some(payload.0.clone());
             let id = self.place_here(payload.0.symbol.clone(), at, 0);
-            self.selected = id.map(Selection::Component);
+            self.select_only(id.map(Selection::Component));
             self.set_tool(Tool::Select);
         }
         // The wheel zooms about the pointer, so it needs the pointer here. The keys
@@ -2305,6 +2530,10 @@ impl Editor {
         let pinch = pinching(ui);
         if pinch {
             self.terminal_drag = None;
+            self.boxing = None;
+            if let Some((before, _)) = self.group_drag.take() {
+                self.document = before;
+            }
             if let Some((before, ..)) = self.path_drag.take() {
                 self.document = before;
             }
@@ -2323,9 +2552,11 @@ impl Editor {
         if response.secondary_clicked() {
             self.cancel();
             self.context_terminal = pointer.and_then(|p| self.hit_terminal(p, rect));
+            // A right-click on the selection keeps it, for its menu.
             match pointer {
+                Some(p) if self.hit(p, rect, ui.ctx()).is_some_and(|hit| self.is_selected(hit)) => {}
                 Some(p) => self.pick(p, rect, ui.ctx()),
-                None => self.selected = None,
+                None => self.select_only(None),
             }
         }
         response.context_menu(|ui| {
@@ -2385,6 +2616,26 @@ impl Editor {
                     self.wire_start = None;
                     self.terminal_drag = Some(terminal);
                 }
+            } else if self.tool == Tool::Select
+                && let Some(mode) = {
+                    // A drag from empty canvas draws a box: Ctrl/Cmd adds, Alt
+                    // removes. (Shift keeps its meaning here: the whole part.)
+                    let mods = ui.input(|i| i.modifiers);
+                    self.hit(p, rect, ui.ctx()).is_none().then(|| {
+                        use footprint_editor::BoxMode;
+                        if mods.alt { BoxMode::Remove } else if mods.command { BoxMode::Add } else { BoxMode::Replace }
+                    })
+                }
+            {
+                self.boxing = Some((p, mode));
+            } else if self.tool == Tool::Select
+                && let Some(hit) = self.hit(p, rect, ui.ctx())
+                && (self.selected_count() > 1 && self.is_selected(hit) || ui.input(|i| i.modifiers.command))
+            {
+                // On a member of the selection, or with Ctrl/Cmd held, the
+                // whole selection moves, that item primary.
+                self.add_selected(hit);
+                self.group_drag = Some((self.document.clone(), self.world(p, rect)));
             } else if self.tool == Tool::Select {
                 self.pick(p, rect, ui.ctx());
                 match self.selected {
@@ -2442,6 +2693,13 @@ impl Editor {
                 .map_or(0, |l| l.rotation);
             self.document.transform_label(id, target, rotation);
         }
+        if let (Some((before, start)), Some(p)) = (&self.group_drag, pointer) {
+            let q = self.world(p, rect);
+            let delta = Point::new(q.x - start.x, q.y - start.y).snapped();
+            let items = self.selected_items();
+            self.document = before.clone();
+            Self::move_group(&mut self.document, &items, delta);
+        }
         if let (Some((before, id, index, start)), Some(p)) = (&self.path_drag, pointer) {
             let q = self.world(p, rect);
             let delta = Point::new(q.x - start.x, q.y - start.y).snapped();
@@ -2471,7 +2729,7 @@ impl Editor {
                         }
                     });
                     if let Some(id) = id {
-                        self.selected = Some(Selection::Wire(id));
+                        self.select_only(Some(Selection::Wire(id)));
                         self.selected_segment = 0;
                     }
                 }
@@ -2490,6 +2748,14 @@ impl Editor {
             if let Some((before, _, _, _)) = self.path_drag.take() {
                 self.commit(before, None);
             }
+            if let Some((before, _)) = self.group_drag.take() {
+                let selection = self.selected_items();
+                self.commit(before, None);
+                self.set_selection(selection);
+            }
+            if let (Some((from, mode)), Some(to)) = (self.boxing.take(), pointer) {
+                self.box_select(Rect::from_two_pos(from, to), to.x < from.x, mode, rect);
+            }
         }
         // A double click on a board of its own's part edits that board.
         if response.double_clicked_by(PointerButton::Primary)
@@ -2504,6 +2770,12 @@ impl Editor {
         {
             let q = self.snap(p, rect);
             match self.tool {
+                // Ctrl/Cmd+click adds or takes out one item.
+                Tool::Select if ui.input(|i| i.modifiers.command) => {
+                    if let Some(hit) = self.hit(p, rect, ui.ctx()) {
+                        self.toggle_selected(hit);
+                    }
+                }
                 Tool::Select => {
                     self.pick(p, rect, ui.ctx());
                     if let Some((_, index)) = self.hit_segment(p, rect) {
@@ -2529,7 +2801,7 @@ impl Editor {
                     if let Some(s) = self.placing.clone() {
                         let rotation = self.rotation;
                         let id = self.place_here(s, q, rotation);
-                        self.selected = id.map(Selection::Component);
+                        self.select_only(id.map(Selection::Component));
                     }
                 }
                 Tool::Junction => {
@@ -2601,6 +2873,11 @@ impl Editor {
             }
         }
         painter.rect_filled(rect, 0., Color32::from_rgb(17, 23, 32));
+        if let (Some((from, _)), Some(to)) = (self.boxing, pointer) {
+            footprint_editor::paint_box(&painter, from, to, ui.visuals().selection.stroke.color);
+        }
+        // Every selected item is drawn selected.
+        let members = self.selected_items();
         let spacing = grid_spacing(self.zoom);
         let origin = rect.center() + self.pan;
         let mut x = rect.left() + (origin.x - rect.left()).rem_euclid(spacing);
@@ -2613,7 +2890,7 @@ impl Editor {
             x += spacing;
         }
         for w in &self.document.wires {
-            let color = if self.selected == Some(Selection::Wire(w.id)) {
+            let color = if members.contains(&Selection::Wire(w.id)) {
                 ACCENT
             } else {
                 WIRE
@@ -2638,7 +2915,7 @@ impl Editor {
                     color,
                 );
             }
-            if self.selected == Some(Selection::Wire(w.id)) {
+            if self.selected == Some(Selection::Wire(w.id)) && members.len() == 1 {
                 for (i, s) in points.windows(2).enumerate() {
                     let center = self.screen(s[0], rect).lerp(self.screen(s[1], rect), 0.5);
                     painter.rect_filled(
@@ -2690,7 +2967,7 @@ impl Editor {
                 false => INK,
             };
             self.paint_component(&painter, c, rect, color);
-            if self.selected == Some(Selection::Component(c.id)) {
+            if members.contains(&Selection::Component(c.id)) {
                 // Every gate of the part is ringed; the one a drag or Rotate acts
                 // on more strongly.
                 let picked = self.selected_gate();
@@ -2716,7 +2993,7 @@ impl Editor {
             if l.flag || l.terminal.is_some() {
                 let (galley, outline, text_origin) =
                     net_flag_layout(ui.ctx(), &l.name, tip, self.zoom / 0.012, l.rotation);
-                let width = if self.selected == Some(Selection::Label(l.id)) {
+                let width = if members.contains(&Selection::Label(l.id)) {
                     2.5
                 } else {
                     1.5

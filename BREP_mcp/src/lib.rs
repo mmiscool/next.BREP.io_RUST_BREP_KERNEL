@@ -13,7 +13,7 @@
 //! - [`command_descriptions`], the application's static command metadata;
 //! - the [`annotate`] overlay the documentation walkthroughs are drawn with;
 //! - the `brep-mcp` binary (`serve`, `schema`, `test`, `shot`, `render-mesh`,
-//!   `typescript`, `skills`).
+//!   `skills`).
 //!
 //! See the README for installation, client configuration and the tool groups.
 pub use brep_mcp_core::{

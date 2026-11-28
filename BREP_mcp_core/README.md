@@ -27,9 +27,10 @@ which is how a page serves the same tools over WebMCP.
   `expect` assertions and image capture or comparison) and the runner that
   plays a script against a session and writes per-step artefacts.
 - `program` — JavaScript test programs played through the code runner the
-  way an agent's `run_script` is, with the same per-step artefacts.
-- `script_sdk` — the `brep.<group>.<tool>(args)` functions every host's code
-  runner exposes.
+  way an agent's `run` is, with the same per-step artefacts.
+- `script_sdk` — the `sdk.<namespace>.<action>(args)` functions every host's
+  code runner exposes (the action is the registry command's name with a leading
+  `<namespace>_` removed).
 - `files` — bounded file operations under named roots, shared by MCP, the
   code runner and the browser store.
 - `launch_state` — the native launch policy for execution journals (instance,
@@ -37,8 +38,8 @@ which is how a page serves the same tools over WebMCP.
 - `image` — screenshot processing and comparison.
 - `render_mesh` — a CPU mesh rasteriser and silhouette comparison that need no
   GPU, window or browser; the `render_mesh` example is its command line.
-- `generate` — registry input/output schemas and TypeScript declarations.
-- `cad` — bounded JavaScript/TypeScript workers, semantic CAD operations,
+- `generate` — registry input/output schemas and the generated reference.
+- `cad` — bounded Boa (JavaScript) workers, semantic CAD operations,
   scoped artifacts, selective function discovery and process-scoped task handles.
 - `prompts` — the same eight workflows via `prompts/list` and `prompts/get`.
   Each takes a required `request` string and optional workflow context listed in
@@ -52,19 +53,24 @@ which is how a page serves the same tools over WebMCP.
 - `skill_distribution` — offline bundle export, explicitly pinned installation,
   verified version selection and rollback for those reviewed Markdown workflows.
 
-The public tool list stays at six entries (`run_script`, `script_result`, `script_halt`,
-`screenshot`, `input`, `files`). Scripts discover other functions as
-needed. Resources expose function contracts, execution/document snapshots and
+The public tool list is two entries: `sdk` (read-only discovery from the
+in-memory catalogue: `sdk({})`, `sdk({topic})` for a namespace, an action's
+generated TypeScript signature or a guide, `sdk({query})` for ranked matches)
+and `run` (`run({code, key?, wait_ms?})` starts a program and awaits it,
+`run({executionId})` waits for or fetches its result again,
+`run({executionId, halt: true})` stops it). Programs call
+`sdk.<namespace>.<action>`; screenshots, input and files are actions too
+(`sdk.capture.screenshot`, `sdk.pointer.*`, `sdk.keyboard.*`, `sdk.files.*`). Resources expose function contracts, execution/document snapshots and
 bounded artifact chunks. Resource notifications invalidate snapshots and clients
 reread them after changes or reconnects. The server supports MCP 2026-07-28
 cache metadata, the Skills extension and polling through the Tasks extension;
-legacy clients continue using `script_result` and `script_halt`.
+other clients use `run({executionId})` and `run({executionId, halt: true})`.
 
-Clients can opt into request progress with a `progressToken` when `run_script`
-or `script_result` waits for execution. Updates report elapsed request-wait
+Clients can opt into request progress with a `progressToken` when `run`
+waits for execution. Updates report elapsed request-wait
 seconds, once per second, with at most 600 updates and no completion percentage.
 They stop when the request finishes or is cancelled; cancelling the wait does
-not cancel accepted execution. Use `script_halt` to stop execution. Legacy HTTP
+not cancel accepted execution. Use `run({executionId, halt: true})` to stop execution. Legacy HTTP
 reconnection can replay an identical cached SSE progress event; clients should
 deduplicate by event ID. Task polling remains available independently.
 
@@ -96,23 +102,6 @@ are not persisted by the execution journal.
 It depends on [`BREP_render`](https://crates.io/crates/BREP_render), on
 [`BREP_script_core`](https://crates.io/crates/BREP_script_core) for the code
 runner (with `server`), and on `rmcp` and `tokio`.
-
-## Native TypeScript toolchain
-
-User JavaScript runs in Boa. TypeScript additionally needs Node and exactly
-TypeScript 7.0.2. Set `BREP_NODE` to the Node executable and `BREP_TSC` to the
-TypeScript package's JavaScript `bin/tsc` launcher, or expose `node` and that
-`tsc` on PATH. If an installation exposes a shell shim, point `BREP_TSC`
-directly at the package launcher. Nothing is installed automatically:
-`cad::code::provision_typescript` (the `brep-mcp typescript provision` and
-`brep-app --provision-typescript` commands) installs the pinned package with
-npm into `cad::code::typescript_prefix`, and `cad::code::typescript_status` is the
-discovery-plus-launcher-probe check the server advertises.
-
-Node starts the compiler launcher (which may start its native compiler), with
-one strict check-and-emit invocation using `--noEmitOnError`. Compiler time,
-memory and output limits still apply. Only successfully checked JavaScript
-is passed to Boa; Node never runs user programs. Bun is not required.
 
 ## Feature flags
 

@@ -1205,6 +1205,80 @@ fn normal_turn_step(
     best
 }
 
+/// The §4.12 normal-turn ceiling measured along the MARCH itself: the step
+/// over which either unit normal turns by `budget` radians when the trace
+/// moves along `tangent`, |dN/ds| read from the Weingarten map on the
+/// tangent's own parameter direction (`t = a·Su + b·Sv`). Unlike
+/// [`normal_turn_step`], which charges every parameter line's curvature
+/// projected onto the tangent, it does not depend on the chart: on a skewed
+/// chart a march running ALONG a tight crease is not charged for the
+/// curvature ACROSS it. A sculpted dish's
+/// lip (v-radius 0.50 on a 960-unit part) against its 2.161-shifted copy —
+/// `normal_turn_step` held every step at 0.006–0.027 where the normals
+/// turned 6e-4 rad per step against the 0.1 budget, so 4000 steps reached 40
+/// of the rim's ~2100 units of section. None when neither surface limits the
+/// step (flat along the march, or no usable normal): the reactive step holds.
+fn normal_turn_rate_step(
+    first: SurfaceInfo<'_>,
+    second: SurfaceInfo<'_>,
+    point: IntersectionPoint,
+    tangent: Vec3,
+    budget: f64,
+) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for (surface, u, v) in [
+        (first.surface, point.ua, point.va),
+        (second.surface, point.ub, point.vb),
+    ] {
+        let derivatives = surface.derivatives(u, v, 2).ok()?;
+        let su = derivatives[1][0];
+        let sv = derivatives[0][1];
+        let normal = su.cross(sv);
+        let length = normal.length();
+        if length <= 1e-12 {
+            continue;
+        }
+        let unit = normal.scale(1.0 / length);
+        let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
+        let determinant = e * g - f * f;
+        if !(determinant > 1e-24) {
+            continue;
+        }
+        let (tu, tv) = (tangent.dot(su), tangent.dot(sv));
+        let a = (g * tu - f * tv) / determinant;
+        let b = (e * tv - f * tu) / determinant;
+        let (suu, suv, svv) = (derivatives[2][0], derivatives[1][1], derivatives[0][2]);
+        let raw = suu.cross(sv).add(su.cross(suv)).scale(a).add(suv.cross(sv).add(su.cross(svv)).scale(b));
+        let turn = raw.sub(unit.scale(unit.dot(raw))).scale(1.0 / length);
+        let rate = turn.length();
+        if !rate.is_finite() || rate <= 1e-12 {
+            continue; // flat along the march: no limit from this surface
+        }
+        let along = budget / rate;
+        if best.map(|value| along < value).unwrap_or(true) {
+            best = Some(along);
+        }
+    }
+    best
+}
+
+/// The ceiling in force: [`normal_turn_step`], or on a turn-rate retrace
+/// [`normal_turn_rate_step`].
+fn ceiling_step(
+    first: SurfaceInfo<'_>,
+    second: SurfaceInfo<'_>,
+    point: IntersectionPoint,
+    tangent: Vec3,
+    budget: f64,
+    switches: TraceSwitches,
+) -> Option<f64> {
+    if switches.turn_rate_ceiling {
+        normal_turn_rate_step(first, second, point, tangent, budget)
+    } else {
+        normal_turn_step(first, second, point, tangent, budget)
+    }
+}
+
 /// The switches a trace reads, taken from the environment once per
 /// intersection call rather than once per trace.
 #[derive(Clone, Copy)]
@@ -1216,6 +1290,13 @@ struct TraceSwitches {
     oriented_continuation: bool,
     /// `BREP_DEBUG_SSI_TRACE=1`: every start and every accepted station.
     debug: bool,
+    /// `BREP_SSI_TURN_RATE_RETRACE` (default on): a trace that exhausts its
+    /// step budget is marched again with [`normal_turn_rate_step`] as its
+    /// ceiling (see [`trace`]). `=0` keeps the exhaustion refusal.
+    turn_rate_retrace: bool,
+    /// Set only on that retrace: the ceiling is the normal's measured turn
+    /// along the march instead of [`normal_turn_step`]'s per-parameter one.
+    turn_rate_ceiling: bool,
 }
 
 impl TraceSwitches {
@@ -1224,6 +1305,8 @@ impl TraceSwitches {
             first_step_ceiling: std::env::var("BREP_SSI_FIRST_STEP_BUDGET").as_deref() != Ok("0"),
             oriented_continuation: crate::switch!(live "BREP_SSI_ORIENTED_CONTINUATION", true),
             debug: std::env::var_os("BREP_DEBUG_SSI_TRACE").is_some(),
+            turn_rate_retrace: crate::switch!(live "BREP_SSI_TURN_RATE_RETRACE", true),
+            turn_rate_ceiling: false,
         }
     }
 }
@@ -1245,8 +1328,57 @@ fn chord_in_carrier_bands(
     Ok(true)
 }
 
+/// Prefix of the step-budget exhaustion error [`trace_once`] returns.
+const TRACE_EXHAUSTED: &str = "surface intersection trace exhausted";
+
+/// One branch from `start` in `direction`. A branch that exhausts its step
+/// budget under the default ceiling ([`normal_turn_step`]) is marched once
+/// more, with the same budget, under the normal's measured turn rate
+/// ([`normal_turn_rate_step`]); only a branch that also exhausts that refuses.
+/// Every branch that completes under the default ceiling is unchanged, station
+/// for station. `BREP_SSI_TURN_RATE_RETRACE=0` restores the refusal.
 #[allow(clippy::too_many_arguments)]
 fn trace(
+    first: SurfaceInfo<'_>,
+    second: SurfaceInfo<'_>,
+    start: IntersectionPoint,
+    direction: f64,
+    tolerance: f64,
+    initial_step: f64,
+    minimum_step: f64,
+    maximum_step: f64,
+    maximum_steps: usize,
+    switches: TraceSwitches,
+    span_budget: Option<f64>,
+) -> Result<Trace, String> {
+    let traced = trace_once(
+        first, second, start, direction, tolerance, initial_step, minimum_step, maximum_step, maximum_steps,
+        switches, span_budget,
+    );
+    match traced {
+        Err(error) if switches.turn_rate_retrace && !switches.turn_rate_ceiling && error.starts_with(TRACE_EXHAUSTED) => {
+            let retrace = TraceSwitches { turn_rate_ceiling: true, ..switches };
+            if switches.debug {
+                eprintln!("SSI-RETRACE turn-rate ceiling after: {error}");
+            }
+            trace_once(
+                first, second, start, direction, tolerance, initial_step, minimum_step, maximum_step, maximum_steps,
+                retrace, span_budget,
+            )
+            .map_err(|again| {
+                if again.starts_with(TRACE_EXHAUSTED) {
+                    format!("{error}; retraced under the measured normal-turn ceiling: {again}")
+                } else {
+                    again
+                }
+            })
+        }
+        traced => traced,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_once(
     first: SurfaceInfo<'_>,
     second: SurfaceInfo<'_>,
     start: IntersectionPoint,
@@ -1285,7 +1417,7 @@ fn trace(
     // hatch: BREP_SSI_FIRST_STEP_BUDGET=0.
     let mut step_size = initial_step.min(maximum_step);
     if switches.first_step_ceiling {
-        if let Some(budget) = normal_turn_step(first, second, start, tangent, 0.1) {
+        if let Some(budget) = ceiling_step(first, second, start, tangent, 0.1, switches) {
             step_size = step_size.min(budget).clamp(minimum_step, maximum_step);
         }
     }
@@ -1345,7 +1477,7 @@ fn trace(
                 .flatten()
                 .map(|next| vector_angle(tangent, if next.dot(tangent) < 0.0 { next.scale(-1.0) } else { next }))
                 .unwrap_or(f64::NAN);
-            let budget = normal_turn_step(first, second, current, tangent, 0.1).unwrap_or(f64::NAN);
+            let budget = ceiling_step(first, second, current, tangent, 0.1, switches).unwrap_or(f64::NAN);
             let at = candidate.point;
             eprintln!(
                 "SSI-TRACE dir {direction} step {step_size:.4e} jump {:.4e} turn {turn:.4} ceiling {budget:.4e} boundary {boundary} p ({:.6},{:.6},{:.6})",
@@ -1412,7 +1544,7 @@ fn trace(
         } else {
             step_size
         };
-        step_size = match normal_turn_step(first, second, candidate, next_tangent, 0.1) {
+        step_size = match ceiling_step(first, second, candidate, next_tangent, 0.1, switches) {
             Some(budget) => reactive.min(budget),
             None => reactive,
         }
@@ -2028,7 +2160,11 @@ pub fn intersect_surfaces_supplemental(
         }
     });
 
-    let switches = TraceSwitches::from_env();
+    // No turn-rate retrace here: this detector reads an exhausted branch as a
+    // seed on a tangency band and drops it, and its caller refuses the pair
+    // when branches DO come back, so a retrace would only march every
+    // fruitless seed twice or turn a skipped pair into a refusal.
+    let switches = TraceSwitches { turn_rate_retrace: false, ..TraceSwitches::from_env() };
     let mut curves: Vec<SurfaceIntersectionCurve> = Vec::new();
     for start in starts {
         let claimed = curves.iter().any(|curve| {

@@ -73,6 +73,9 @@ pub struct EngineState {
     /// A single feature staged by [`EngineState::stage_feature_begin`] whose
     /// run has not landed yet (an agent's write; `batch.rs`).
     staged_feature: Option<batch::StagedFeature>,
+    /// A structured batch started by [`EngineState::author_batch_begin`]
+    /// that has not finished yet; the app steps it once per frame.
+    batch_job: Option<Box<batch::BatchJob>>,
     /// `History::busy_refused` already reported to the user.
     busy_refused_seen: u64,
     /// The build report (`{featureErrors, unresolved, displayErrors}`) of the
@@ -84,6 +87,9 @@ pub struct EngineState {
     /// model (a top-level `metadata` field in the history document); see the
     /// [`crate::metadata`] module for the store + the object-info/measurement API.
     pub metadata: crate::metadata::MetadataStore,
+    /// The document's component namespace, built once per history revision
+    /// ([`EngineState::component_namespace`]).
+    component_namespace: std::cell::RefCell<Option<(u64, std::rc::Rc<brep_kernel::ComponentNamespace>)>>,
     /// Derived preview data stays outside the recipe and undo history: the
     /// document's own picture at a history edit serial (opened with it, or the
     /// last one a save rendered), and the last picture a save produced by key.
@@ -407,6 +413,13 @@ pub struct EngineState {
     /// the first is restarted and rebuilt, the next is reported instead. Back
     /// to 0 when a run lands or the failure has been reported.
     runner_failures: u32,
+    /// The runner's agent died again after its one restart and was LEFT
+    /// DOWN: no replacement is spawned until the next run is submitted
+    /// (`revive_runner_if_down`), and a failure heard meanwhile is ignored.
+    /// A browser worker that can never start
+    /// (the page's wasm no longer matched the redeployed glue) was respawned by
+    /// the give-up itself, died, was restarted and given up on again, forever.
+    runner_down: bool,
     /// A TRANSIENT expressions source the runs evaluate instead of the
     /// document's own (the family table's row preview). Never written into
     /// the history: not saved, not undone, not dirty. See
@@ -840,6 +853,7 @@ impl Default for EngineState {
             history: History::default(),
             history_report: String::new(),
             metadata: crate::metadata::MetadataStore::new(),
+            component_namespace: std::cell::RefCell::new(None),
             document_thumbnail: std::cell::RefCell::new(None),
             thumbnail_cache: std::cell::RefCell::new(None),
             settings_generation: 1,
@@ -916,12 +930,14 @@ impl Default for EngineState {
             illustration_snapshot: None,
             geometry_diagnostics: Default::default(),
             staged_feature: None,
+            batch_job: None,
             busy_refused_seen: 0,
             run_generation: 0,
             applied_generation: 0,
             run_progress: None,
             cancelled_run: None,
             runner_failures: 0,
+            runner_down: false,
             expression_preview: None,
             runs_replied: 0,
             superseded_displays: HashMap::new(),
@@ -1095,6 +1111,8 @@ mod illustration;
 /// reorder, engine undo/redo, `load_model_and_fit`,
 /// and the history-cache rollback tests.
 mod history_ops;
+// Rename a feature/solid/sketch/datum and every name built from it.
+pub mod rename_ops;
 /// Model I/O: `import_step_feature`, `export_step_text`, `export_stl_text`,
 /// `triangle_normal`, and the io tests.
 mod model_io;

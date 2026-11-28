@@ -53,11 +53,14 @@ impl ResourceSet {
 
 /// Resources that need no app session: the feature catalogue as JSON Schema
 /// and the script format. Everything else arrives with a session's registries.
-pub fn engine_resources() -> ResourceSet {
+pub fn engine_resources() -> ResourceSet { engine_resources_with(crate::skills::Catalogue::embedded()) }
+
+/// The engine resources, serving `skills`' SKILL.md texts.
+pub fn engine_resources_with(skills: &crate::skills::Catalogue) -> ResourceSet {
     let mut specs = vec![
         ResourceSpec {
             uri: "brep://api/commands".into(), name: "application-functions".into(),
-            description: "Live application functions: groups, descriptions, argument and result schemas. Read sdk.d.ts for typed bindings.".into(),
+            description: "Every script function, sdk.<namespace>.<action>, with its description, argument and result schemas (large; the sdk tool answers one at a time).".into(),
             mime: "application/json", read: Arc::new(|| Ok("{}".into())),
         },
         ResourceSpec {
@@ -96,20 +99,12 @@ pub fn engine_resources() -> ResourceSet {
     specs.push(ResourceSpec {
         uri: "brep://cad/manifest".into(),
         name: "cad-manifest".into(),
-        description: "The cad.* API manifest identity {apiVersion, sha256} and its method paths".into(),
+        description: "The operation commands' manifest identity {apiVersion, sha256} and their paths (what sdk.operations.submit and sdk.commands.query take as `command`)".into(),
         mime: "application/json",
         read: Arc::new(move || {
             let paths: Vec<&Value> = manifest["methods"].as_array().into_iter().flatten().map(|m| &m["path"]).collect();
             serde_json::to_string_pretty(&serde_json::json!({ "manifest": identity, "methods": paths })).map_err(|e| e.to_string())
         }),
-    });
-    let declarations = crate::cad::declarations::module(&catalogue, &[]);
-    specs.push(ResourceSpec {
-        uri: "brep://cad/sdk.d.ts".into(),
-        name: "cad-sdk-declarations".into(),
-        description: "TypeScript declarations of the @brep/cad module, generated from the catalogue".into(),
-        mime: "text/plain",
-        read: Arc::new(move || Ok(declarations.clone())),
     });
     for descriptor in &catalogue.descriptors {
         let json = descriptor.to_json();
@@ -142,22 +137,25 @@ pub fn engine_resources() -> ResourceSet {
     for (uri, name, description) in [("brep://events/archive", "diagnostic-archive", "Opt-in bounded metadata history across restarts; reports disabled or persistence health"), ("brep://events", "diagnostic-events", "Bounded payload-free events; reconcile state after a sequence gap"), ("brep://documents", "open-documents", "Open document identities and revisions; subscribable") ] {
         specs.push(ResourceSpec { uri: uri.into(), name: name.into(), description: description.into(), mime:"application/json", read: Arc::new(|| Ok("{}".into())) });
     }
-    for skill in crate::skills::SKILLS {
+    for &skill in &skills.skills {
         specs.push(ResourceSpec { uri: skill.uri(), name: skill.name.into(), description: skill.description.into(), mime: "text/markdown", read: Arc::new(move || Ok(skill.text.into())) });
     }
     ResourceSet { specs }
 }
 
-pub const INSTRUCTIONS: &str = "BREP CAD automation. Use run_script with an ES module: \
-import { brep, cad } from '@brep/cad'; export default async function main() { return await brep.document.docs_list({}); } \
-Discover functions with cad.discovery.search/describe or brep://api/group/{group}; load brep://cad/sdk.d.ts when authoring TypeScript. \
+pub const INSTRUCTIONS: &str = "BREP CAD automation. Two tools: sdk describes what a program can call, run runs a program. \
+A program is a JavaScript script body with top-level await and return: \
+const docs = await sdk.document.docs_list({}); return { open: docs.tabs.length }; \
+sdk is a global: every application function is await sdk.<namespace>.<action>(args), one object argument. \
+Discover them with the sdk tool: sdk({}) lists the namespaces and guides, sdk({topic: 'scene'}) a namespace's actions, \
+sdk({topic: 'scene.mass_properties'}) one TypeScript signature, sdk({query: 'fillet edge'}) searches. \
 Use skills/list to discover optional workflows and resources/read to load a selected skill. \
-All application functions run inside scripts; only run_script, script_result, script_halt, screenshot, input and files are direct tools. \
 Use document identities and expected revisions when editing; await writes sequentially and inspect the result before saving. \
-Supply a unique retry key for each program and reuse it after a lost response. Scripts may have partial effects; halting a script does not undo changes or cancel accepted CAD operations. \
+Supply a unique retry key for each program and reuse it after a lost response; run({executionId}) fetches a result again and run({executionId, halt: true}) stops a program. \
+Scripts may have partial effects; halting a script does not undo changes or cancel accepted CAD operations. \
 The local credential grants application and file access. Coordinates are egui points, origin top-left. \
-Return compact summaries and artifact references; use screenshot for inline images. \
-Before building or substantially editing a part or assembly, load skill://design-part/SKILL.md (resources/read). \
+Return compact summaries and artifact references; return sdk.capture.screenshot's result to get its image inline. \
+Before building or substantially editing a part or assembly, read the design guide: sdk({topic: 'guide.design-part'}) (the resource skill://design-part/SKILL.md). \
 Design rules: one document per part, joined by assembly components and constraints that leave only the intended freedom; drive editable sizes from expressions; \
 sketch true arcs and splines, use Hole features for fastener holes and Pattern for repeats; fillets and chamfers go last; check featureErrors, solid count and volume after every feature. \
 Author drawings, PDFs and instruction viewers only with the application's own functions, inspecting every exported page; say so when they cannot do what was asked.";
@@ -181,15 +179,18 @@ pub struct ServerState {
     /// that asked — the HTTP host serves several at once.
     pub listeners: Mutex<Vec<Listener>>,
     next_listener: AtomicU64,
-    /// The `cad.*` operation service: process-scoped, so an accepted
+    /// The operation service: process-scoped, so an accepted
     /// operation outlives the connection and the request that submitted it.
     pub cad: Arc<crate::cad::CadService>,
     /// Tools a HOST adds to every tool set this server composes, whatever the
     /// session does: the test-mcp runner's own `runner` group (its PLM
     /// fixture, step records, `session_restart`), which a script reaches as
-    /// `brep.runner.<tool>` and which must survive the rebuild a session
+    /// `sdk.runner.<tool>` and which must survive the rebuild a session
     /// restart makes. Empty unless a host sets it.
     pub extra_tools: Mutex<Vec<ToolSpec>>,
+    /// The skills this server serves: an installed version
+    /// ([`BrepServer::with_skills_dir`]), else the embedded bundle.
+    skills: std::sync::OnceLock<Arc<crate::skills::Catalogue>>,
 }
 
 /// One open `subscriptions/listen` stream. `seq` tells two apart: request ids
@@ -235,6 +236,7 @@ impl BrepServer {
             peer: Mutex::new(None),
             listeners: Mutex::new(Vec::new()),
             next_listener: AtomicU64::new(0),
+            skills: std::sync::OnceLock::new(),
         });
         let _ = state.cad.server.set(Arc::downgrade(&state));
         let server = Self { state: state.clone() };
@@ -278,7 +280,11 @@ impl BrepServer {
             Ok(r) => {
                 let failed = r["state"] == "failed";
                 let value = crate::cad::wire::ok(r);
-                let response = if failed { CallToolResult::structured_error(value) } else { CallToolResult::structured(value) };
+                // The same reply `run` gives when it awaits: the pictures the
+                // program returned ride as image content.
+                let images = crate::cad::tools::execution_images(&self.state.cad, &caller, &value);
+                let mut response = if failed { CallToolResult::structured_error(value) } else { CallToolResult::structured(value) };
+                response.content.extend(image_blocks(images));
                 TaskPayload::Completed { result: serde_json::to_value(response).unwrap().as_object().unwrap().clone() }
             }
             Err(e) if e.code == "not_ready" => {
@@ -288,6 +294,24 @@ impl BrepServer {
             Err(e) => return Err(McpError::invalid_params(e.message, None)),
         };
         Ok(DetailedTask::new(task, payload))
+    }
+
+    /// Serve the skill version selected in an installer-managed directory
+    /// (`brep-mcp skills install` / `rollback`) instead of the embedded one.
+    /// Verified once here, before serving; a later install or rollback takes
+    /// effect on restart.
+    pub fn with_skills_dir(self, directory: &std::path::Path) -> Result<Self, String> {
+        let catalogue = Arc::new(crate::skill_distribution::load_active(directory)?);
+        *self.state.resources.try_write().map_err(|_| "configure skills before serving")? = engine_resources_with(&catalogue);
+        self.state.skills.set(catalogue).map_err(|_| "skills already configured")?;
+        Ok(self)
+    }
+
+    /// Deliver every diagnostic event to an operator-configured webhook
+    /// (`brep-mcp serve --event-webhook`), signed with `secret`.
+    pub fn with_event_webhook(self, url: &str, secret: &[u8]) -> Result<Self, String> {
+        self.state.cad.webhooks.register(url, secret.to_vec(), crate::cad::webhooks::Origin::Operator)?;
+        Ok(self)
     }
 
     /// Enable the independent metadata-only diagnostic archive before serving.
@@ -328,6 +352,7 @@ impl BrepServer {
             peer: Mutex::new(None),
             listeners: Mutex::new(Vec::new()),
             next_listener: AtomicU64::new(0),
+            skills: std::sync::OnceLock::new(),
         });
         let _ = state.cad.server.set(Arc::downgrade(&state));
         Self { state }
@@ -383,8 +408,6 @@ impl BrepServer {
             Box::pin(async move { service.files.call(&service, &crate::cad::ops::Caller::local(), args).await })
         })));
         tools.extend(self.state.extra_tools.lock().unwrap().iter().cloned());
-        // Last: the front door's `screenshot` shares its name with the
-        // capture tool, which a lookup by name must find first.
         tools.extend(front_door);
         tools
     }
@@ -436,29 +459,23 @@ impl BrepServer {
 }
 
 fn to_rmcp_tool(spec: &ToolSpec) -> Tool {
-    let mut schema: Map<String, Value> = spec.input_schema.as_object().cloned().unwrap_or_default();
-    // Host provisioning belongs to live discovery, not deterministic generated docs.
-    if spec.name == "run_script" {
-        // The same resolution AND launcher probe execution uses (cached per
-        // toolchain), so "available" means a TypeScript program will be checked.
-        let toolchain = match crate::cad::code::typescript_status() {
-            Ok((node, tsc)) => serde_json::json!({"available":true,"requiredVersion":crate::cad::code::TSC_VERSION,"node":node,"tsc":tsc,"check":"the resolved launcher reported the pinned version; every TypeScript program is strictly type-checked before it runs"}),
-            Err(error) => serde_json::json!({"available":false,"requiredVersion":crate::cad::code::TSC_VERSION,"diagnostic":error.message}),
-        };
-        schema.get_mut("properties").unwrap()["language"]["description"] = serde_json::json!(if toolchain["available"] == true {
-            "JavaScript is available. TypeScript requires the resolved pinned compiler to pass strict checking before execution.".to_string()
-        } else { format!("JavaScript is available. TypeScript is unavailable until explicitly provisioned: {}", toolchain["diagnostic"].as_str().unwrap_or_default()) });
-        schema.get_mut("properties").unwrap()["language"]["x-brep-typescript"] = toolchain;
-    }
+    let schema: Map<String, Value> = spec.input_schema.as_object().cloned().unwrap_or_default();
     let mut tool = Tool::new(spec.name.clone(), spec.doc.clone(), Arc::new(schema));
     let mut ann = ToolAnnotations::default();
     ann.read_only_hint = Some(spec.annotations.read_only);
     ann.destructive_hint = Some(spec.annotations.destructive);
     ann.idempotent_hint = Some(spec.annotations.idempotent);
-    ann.open_world_hint = Some(matches!(spec.name.as_str(), "run_script" | "input" | "screenshot"));
+    // A program reaches whatever the app reaches (files, a PLM server);
+    // `sdk` answers from this server's own catalogue.
+    ann.open_world_hint = Some(spec.name == "run");
     tool.annotations = Some(ann);
     tool.output_schema = Some(Arc::new(spec.output_schema.as_object().cloned().unwrap_or_else(|| serde_json::json!({"type":"object"}).as_object().unwrap().clone())));
     tool
+}
+
+/// A tool's pictures as MCP image content.
+fn image_blocks(images: Vec<crate::tools::ToolImage>) -> impl Iterator<Item = ContentBlock> {
+    images.into_iter().map(|image| ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(&image.png), image.mime))
 }
 
 /// How long a client may keep a list (SEP-2549). Clients on protocol
@@ -487,7 +504,7 @@ impl ServerHandler for BrepServer {
             if request.protocol_version.as_str() < ProtocolVersion::V_2026_07_28.as_str() {
                 // Notifications use subscriptions/listen, not the deprecated
                 // resources/subscribe lifecycle. Legacy clients poll resources
-                // and use script_result/script_halt rather than Tasks.
+                // and use run's executionId forms rather than Tasks.
                 if let Some(resources) = &mut info.capabilities.resources {
                     resources.subscribe = None;
                     resources.list_changed = None;
@@ -510,27 +527,31 @@ impl ServerHandler for BrepServer {
             .enable_resources_list_changed()
             .enable_tasks()
             .build();
-        caps.extensions.get_or_insert_with(Default::default).insert(crate::skills::EXTENSION.into(), Default::default());
+        let extensions = caps.extensions.get_or_insert_with(Default::default);
+        extensions.insert(crate::skills::EXTENSION.into(), Default::default());
+        extensions.insert(crate::cad::webhooks::EXTENSION.into(), Default::default());
         ServerInfo::new(caps)
             .with_instructions(INSTRUCTIONS)
             .with_server_info(Implementation::new("brep-mcp", env!("CARGO_PKG_VERSION")))
     }
 
     fn list_prompts(&self, request: Option<PaginatedRequestParams>, _context: RequestContext<RoleServer>) -> impl Future<Output = Result<rmcp::model::ListPromptsResult, McpError>> + Send + '_ {
-        std::future::ready(crate::prompts::list(request.as_ref().and_then(|p| p.cursor.as_deref())))
+        std::future::ready(crate::prompts::list_from(self.state.skills(), request.as_ref().and_then(|p| p.cursor.as_deref())))
     }
 
     fn get_prompt(&self, request: rmcp::model::GetPromptRequestParams, _context: RequestContext<RoleServer>) -> impl Future<Output = Result<rmcp::model::GetPromptResponse, McpError>> + Send + '_ {
-        std::future::ready(crate::prompts::get(request).map(Into::into))
+        std::future::ready(crate::prompts::get_from(self.state.skills(), request).map(Into::into))
     }
 
     fn on_custom_request(&self, request: rmcp::model::CustomRequest, _context: RequestContext<RoleServer>) -> impl Future<Output = Result<rmcp::model::CustomResult, McpError>> + Send + '_ {
         async move {
-            if !matches!(request.method.as_str(), "skills/list" | "skills/get") {
-                return Err(McpError::new(rmcp::model::ErrorCode::METHOD_NOT_FOUND, "unknown method", None));
-            }
-            crate::skills::request(&request.method, &request.params.unwrap_or(serde_json::json!({})))
-                .map(rmcp::model::CustomResult::new).map_err(|e| McpError::invalid_params(e, None))
+            let params = request.params.unwrap_or(serde_json::json!({}));
+            let result = match request.method.as_str() {
+                "skills/list" | "skills/get" => self.state.skills().request(&request.method, &params),
+                method if method.starts_with("events/webhooks/") => self.state.cad.webhooks.request(method, &params),
+                _ => return Err(McpError::new(rmcp::model::ErrorCode::METHOD_NOT_FOUND, "unknown method", None)),
+            };
+            result.map(rmcp::model::CustomResult::new).map_err(|e| McpError::invalid_params(e, None))
         }
     }
 
@@ -604,7 +625,7 @@ impl ServerHandler for BrepServer {
         async move {
             let set = self.state.tools.read().await;
             // The front door (`cad::tools::FRONT_DOOR`): everything else is
-            // a script function of `run_script`.
+            // a script function of `run`.
             let listed = set.specs.iter().filter(|t| t.group == "script");
             Ok(cacheable(ListToolsResult::with_all_items(listed.map(to_rmcp_tool).collect())))
         }
@@ -626,18 +647,20 @@ impl ServerHandler for BrepServer {
             };
             if spec.group != "script" {
                 let script = if crate::cad::script_callable(spec.group, &spec.name) {
-                    format!("call it from run_script as `await brep.{}.{}(args)`", crate::cad::sdk::ident(spec.group), crate::script_sdk::method_name(spec.group, &spec.name))
+                    format!("call it from a `run` program as `await sdk.{}(args)`", crate::script_sdk::path_of(spec.group, &spec.name))
                 } else {
                     "it is not exposed over MCP".into()
                 };
                 return Ok(CallToolResult::error(vec![ContentBlock::text(format!("`{}` is not a front-door tool: {script}", request.name))]).into());
             }
-            let mut args = Value::Object(request.arguments.unwrap_or_default());
+            let args = Value::Object(request.arguments.unwrap_or_default());
             if let Err(e) = crate::script_sdk::validate_front_door(&request.name, &args) {
                 return Ok(CallToolResult::error(vec![ContentBlock::text(e)]).into());
             }
-            let task_mode = request.name.as_ref() == "run_script" && args.get("wait_ms").and_then(Value::as_u64) == Some(0) && context.client_capabilities().is_some_and(|c| c.supports_tasks());
-            if task_mode { args["wait_ms"] = serde_json::json!(0); }
+            // Starting a program with `wait_ms: 0` is a task for a client
+            // that speaks Tasks; fetching a result again or halting never is.
+            let starts = request.name.as_ref() == "run" && crate::script_sdk::run_form(&args) == crate::script_sdk::RunForm::Start;
+            let task_mode = starts && args.get("wait_ms").and_then(Value::as_u64) == Some(0) && context.client_capabilities().is_some_and(|c| c.supports_tasks());
             let task_form = task_mode && crate::cad::inputs::supports_task_form(&context);
             let progress = crate::progress::waits(&request.name, &args);
             let operation = crate::cad::inputs::with_task_form_support(task_form, (spec.handler)(args));
@@ -650,12 +673,9 @@ impl ServerHandler for BrepServer {
                     let text = serde_json::to_string(&out.json)
                         .map_err(|e| McpError::internal_error(format!("serialize result: {e}"), None))?;
                     let mut content = vec![ContentBlock::text(text)];
-                    for im in out.images {
-                        let data = base64::engine::general_purpose::STANDARD.encode(&im.png);
-                        content.push(ContentBlock::image(data, im.mime));
-                    }
+                    content.extend(image_blocks(out.images));
                     let failed = out.json.get("ok") == Some(&Value::Bool(false))
-                        || (request.name.as_ref() == "run_script" && out.json["value"]["state"] == "failed");
+                        || (request.name.as_ref() == "run" && out.json["value"]["state"] == "failed");
                     let mut result = if failed { CallToolResult::error(content) } else { CallToolResult::success(content) };
                     result.structured_content = Some(out.json);
                     Ok(result.into())
@@ -688,8 +708,8 @@ impl ServerHandler for BrepServer {
             let templates = [
                 ("brep://events/archive/{archiveId}/{sequence}/{limit}", "diagnostic-archive-page", "Synced metadata across restarts; bounded pages, explicit gap records and cursor gaps; limit 1..128"),
                 ("brep://events/replay/{epoch}/{sequence}/{limit}", "event-replay", "Bounded event pages; sequence is the next wanted event, limit 1..128; explicit gaps require state reconciliation"),
-                ("brep://api/function/{path}", "function-contract", "Input/output schemas and effect annotations for a discovered function"),
-                ("brep://api/group/{group}", "function-group", "Function contracts for a discovered group"),
+                ("brep://api/function/{path}", "function-contract", "One script function's JSON Schemas, grants and effect annotations; path is <namespace>.<action>, e.g. brep://api/function/scene.mass_properties"),
+                ("brep://api/group/{group}", "function-group", "Every function contract of one namespace, e.g. brep://api/group/scene"),
                 ("brep://execution/{executionId}", "execution-status", "Process-scoped execution status; subscribe for invalidation and reread to reconcile"),
                 ("brep://artifact/{artifactId}", "artifact-manifest", "Metadata for an expiring artifact owned by this local transport scope"),
                 ("brep://artifact/{artifactId}/chunks/{offset}", "artifact-chunk", "At most 64 KiB of artifact bytes as base64 JSON; offset is a decimal byte offset"),
@@ -705,7 +725,10 @@ impl ServerHandler for BrepServer {
     ) -> impl Future<Output = Result<ListResourcesResult, McpError>> + Send + '_ {
         async move {
             let mut resources: Vec<Resource> = self.state.resources.read().await.specs.iter().map(to_rmcp_resource).collect();
-            let groups: std::collections::BTreeSet<String> = self.state.tools.read().await.specs.iter().filter(|t| crate::script_sdk::script_callable(t.group, &t.name)).map(|t| t.group.to_string()).collect();
+            let groups: std::collections::BTreeSet<String> = {
+                let set = self.state.tools.read().await;
+                self.state.cad.surface(&set, None).entries.iter().map(|e| e.namespace.clone()).collect()
+            };
             for group in groups { resources.push(Resource::new(format!("brep://api/group/{group}"), format!("functions-{group}"))); }
             let session = self.state.slot.read().await.clone();
             if let Some(session) = session {
@@ -759,25 +782,28 @@ impl ServerHandler for BrepServer {
 }
 
 impl ServerState {
+    /// The skills this server serves.
+    pub fn skills(&self) -> &crate::skills::Catalogue {
+        self.skills.get().map_or(crate::skills::Catalogue::embedded(), |c| &**c)
+    }
     /// A reference resource's text and media type: the function and group
-    /// contracts, the declarations, the feature and sketch schemas, and every
-    /// listed resource. `None` when no resource has that URI. MCP's
-    /// resources/read and a script's `cad.docs.read` both read through here.
+    /// contracts, the feature and sketch schemas, and every listed resource.
+    /// `None` when no resource has that URI.
     pub async fn reference_text(&self, uri: &str) -> Result<Option<(String, &'static str)>, McpError> {
         let dynamic = if let Some(path) = uri.strip_prefix("brep://api/function/") {
             let value = self.cad.describe(&[path.to_string()]).await.map_err(|e| McpError::resource_not_found(e.message, None))?;
             Some((value.to_string(), "application/json"))
         } else if let Some(group) = uri.strip_prefix("brep://api/group/") {
             let set = self.tools.read().await;
-            let specs = set.specs.iter().filter(|t| t.group == group && crate::script_sdk::script_callable(t.group, &t.name)).cloned().collect::<Vec<_>>();
-            if specs.is_empty() { return Err(McpError::resource_not_found("unknown function group", None)); }
-            Some((crate::generate::commands_json(&ToolSet::new(specs)).to_string(), "application/json"))
-        } else if uri == "brep://cad/sdk.d.ts" {
-            let set = self.tools.read().await;
-            Some((crate::cad::declarations::module(&self.cad.catalogue, &crate::script_sdk::script_tools(&set.specs)), "text/plain"))
+            let surface = self.cad.surface(&set, None);
+            let functions: Vec<Value> = surface.entries.iter().filter(|e| e.namespace == group).map(|e| e.to_json()).collect();
+            if functions.is_empty() { return Err(McpError::resource_not_found("unknown function group", None)); }
+            Some((serde_json::json!({"version":surface.version(),"namespace":group,"functions":functions}).to_string(), "application/json"))
         } else if uri == "brep://api/commands" {
             let set = self.tools.read().await;
-            Some((crate::generate::commands_json(&set).to_string(), "application/json"))
+            let surface = self.cad.surface(&set, None);
+            let functions: Vec<Value> = surface.entries.iter().map(|e| e.to_json()).collect();
+            Some((serde_json::json!({"version":surface.version(),"functions":functions}).to_string(), "application/json"))
         } else { None };
         if dynamic.is_some() { return Ok(dynamic); }
         let session = self.slot.read().await.clone();

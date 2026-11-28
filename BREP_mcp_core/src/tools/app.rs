@@ -43,7 +43,7 @@ pub fn tool_name_for(command: &str) -> &str {
 }
 
 pub async fn current(slot: &SessionSlot) -> Result<Arc<Session>, String> {
-    slot.read().await.clone().ok_or_else(|| "no live session: run_script starts one".to_string())
+    slot.read().await.clone().ok_or_else(|| "no live session: the `run` tool starts one".to_string())
 }
 
 /// The longest one `settle` call waits: a host bounds how long a single

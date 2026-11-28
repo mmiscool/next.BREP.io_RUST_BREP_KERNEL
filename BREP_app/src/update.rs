@@ -242,7 +242,9 @@ pub fn relaunch_if_installed() {
     }
 }
 
-fn server() -> String {
+/// The update server: `BREP_UPDATE_URL`, else [`DEFAULT_SERVER`]. The help
+/// download (`help_local`) comes from the same one.
+pub(crate) fn server() -> String {
     std::env::var("BREP_UPDATE_URL")
         .ok()
         .filter(|u| !u.is_empty())

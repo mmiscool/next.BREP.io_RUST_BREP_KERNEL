@@ -74,6 +74,14 @@ pub(crate) struct ChainNode {
     pub children: Vec<ChainNode>,
 }
 
+impl ChainNode {
+    /// Whether the node is a nested component (a group of members), not a
+    /// member solid: grouped by [`chain_groups_in`], or of the `ACOMP<n>` shape.
+    pub(crate) fn is_component(&self) -> bool {
+        !self.children.is_empty() || is_acomp_segment(&self.label)
+    }
+}
+
 /// Whether a name segment reads as a component id (`ACOMP<digits>`) — the
 /// syntactic nested-namespace discriminator (inner ids are not scene
 /// components, so membership can only be judged by shape).
@@ -89,12 +97,20 @@ pub(crate) fn is_acomp_segment(segment: &str) -> bool {
 /// `ACOMP<digits>:` chain groups into nested nodes, the remainder is a leaf.
 /// Deterministic: groups in first-appearance order, leaves in member order.
 pub(crate) fn chain_groups(member_locals: &[&str]) -> Vec<ChainNode> {
+    chain_groups_in(member_locals, &brep_render::brep_kernel::ComponentNamespace::new())
+}
+
+/// [`chain_groups`] read against `level`, the namespace of the part the
+/// members belong to: a leading segment groups when it is a component THERE
+/// (registered, or of the `ACOMP<n>` shape), and its members are read against
+/// its own part's namespace, one level down.
+pub(crate) fn chain_groups_in(member_locals: &[&str], level: &brep_render::brep_kernel::ComponentNamespace) -> Vec<ChainNode> {
     let mut order: Vec<String> = Vec::new();
     let mut grouped: HashMap<String, Vec<&str>> = HashMap::new();
     let mut leaves: Vec<ChainNode> = Vec::new();
     for local in member_locals {
         match local.split_once(':') {
-            Some((head, rest)) if is_acomp_segment(head) => {
+            Some((head, rest)) if level.is_component(head) => {
                 if !grouped.contains_key(head) {
                     order.push(head.to_string());
                 }
@@ -110,8 +126,9 @@ pub(crate) fn chain_groups(member_locals: &[&str]) -> Vec<ChainNode> {
         .into_iter()
         .map(|head| {
             let members = grouped.remove(&head).unwrap_or_default();
+            let empty = brep_render::brep_kernel::ComponentNamespace::new();
             ChainNode {
-                children: chain_groups(&members),
+                children: chain_groups_in(&members, level.inner(&head).unwrap_or(&empty)),
                 label: head,
             }
         })
@@ -124,9 +141,14 @@ pub(crate) fn chain_groups(member_locals: &[&str]) -> Vec<ChainNode> {
 /// `@`-suffix is stripped first, then the OUTERMOST namespace prefix (or the
 /// bare id itself) is the owner. `None` for non-component refs.
 fn owning_component_of_ref(element: &str) -> Option<&str> {
+    owning_component_of_ref_in(element, &brep_render::brep_kernel::ComponentNamespace::new())
+}
+
+/// [`owning_component_of_ref`] read against the document's components.
+fn owning_component_of_ref_in<'a>(element: &'a str, namespace: &brep_render::brep_kernel::ComponentNamespace) -> Option<&'a str> {
     let name = element.split('@').next().unwrap_or(element);
     let head = name.split(':').next().unwrap_or(name);
-    is_acomp_segment(head).then_some(head)
+    namespace.is_component(head).then_some(head)
 }
 
 
@@ -135,6 +157,9 @@ fn owning_component_of_ref(element: &str) -> Option<&str> {
 /// visibility (every member visible), selection (any member selected), the
 /// constraint-status rollup, and the nested chain grouping.
 pub(crate) fn snapshot(state: &mut EngineState, updates: &UpdateComponents) -> Vec<ComponentRow> {
+    // The document's components, level by level: what reads a nested chain.
+    let namespace = state.component_namespace();
+    let empty = brep_render::brep_kernel::ComponentNamespace::new();
     let occurrence_attributes = state.occurrence_attributes_all();
     // Worst-status rollup per component, from the constraint state's element
     // refs (each ref's outermost prefix names its component).
@@ -158,7 +183,7 @@ pub(crate) fn snapshot(state: &mut EngineState, updates: &UpdateComponents) -> V
                 .cloned()
                 .unwrap_or_default();
             for element in elements.iter().filter_map(Value::as_str) {
-                let Some(component) = owning_component_of_ref(element) else {
+                let Some(component) = owning_component_of_ref_in(element, &namespace) else {
                     continue;
                 };
                 let worse = rollup
@@ -218,7 +243,7 @@ pub(crate) fn snapshot(state: &mut EngineState, updates: &UpdateComponents) -> V
                     .iter()
                     .any(|name| selected_solids.contains(name)),
                 solids: record.solids.clone(),
-                children: chain_groups(&locals),
+                children: chain_groups_in(&locals, namespace.inner(&record.id).unwrap_or(&empty)),
                 id: record.id.clone(),
             }
         })

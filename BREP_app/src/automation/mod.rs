@@ -75,6 +75,8 @@ mod cmd_sketch;
 #[cfg(feature = "automation")]
 mod cmd_shell;
 #[cfg(feature = "automation")]
+mod cmd_ui;
+#[cfg(feature = "automation")]
 mod cmd_ecad;
 #[cfg(feature = "automation")]
 mod cmd_state;

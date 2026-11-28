@@ -3,7 +3,7 @@
 Part of the [next.BREP.io](https://next.brep.io) Rust B-rep kernel: `cargo add BREP_app` · [licence summary](#licence)
 
 The BREP CAD application: one Rust egui/wgpu codebase for native desktop and
-WebAssembly. Package `BREP_app`, library `brep_app`, version 0.34.0.
+WebAssembly. Package `BREP_app`, library `brep_app`, version 0.35.0.
 The 3D engine is `BREP_render`; geometry comes from `BREP_kernel`.
 
 ## Build and run
@@ -61,8 +61,6 @@ launch another MCP host on the same port.
 - `--mcp [--mcp-port PORT] [--session-root DIR]` embeds the MCP server (default
   port 8765); `--mcp-instance NAME`, `--mcp-state-dir DIR` or `--mcp-ephemeral`
   choose where its execution journal lives.
-- `--provision-typescript` and `--typescript-status` install or report the
-  pinned TypeScript compiler used for TypeScript scripts.
 - `--kicad-library` opens the KiCad library importer instead of the CAD window.
 - `--install-file-associations` / `--uninstall-file-associations` register or
   remove this executable as the opener for BREP documents.
@@ -112,10 +110,9 @@ the modeling UI; `P.CU`, `P.S`, and `P.CY` create boxes, spheres, and cylinders.
 With the default features, Run sends the script to the application's own
 script runner: on desktop the embedded MCP server's code runner, in the browser
 the page's Web Worker runner. The script body may `await`, and
-`await cad.brep.<group>.<tool>(args)` calls any application tool, the same
-functions an agent's `run_script` gets. A script that starts with
-`import { brep } from "@brep/cad"` and `export default async function main()`
-runs as written. A run's edits form one undo step; a failed or cancelled run is
+`await sdk.<namespace>.<action>(args)` calls any application command, the same
+actions an agent's `run` program gets (the `sdk` MCP tool lists and types
+them). A run's edits form one undo step; a failed or cancelled run is
 rolled back. Run executes again each time it is pressed. Source is kept outside
 the model; generated built-in features save and replay normally. The JavaScript
 plugin API provides replayable custom geometry features for more advanced

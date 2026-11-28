@@ -32,7 +32,6 @@ const USAGE: &str = "usage: brep-app [FILE] [--mcp] [--mcp-port PORT] [--session
        brep-app --install-file-associations | --uninstall-file-associations
        brep-app --plm-configure URL [--plm-token-file FILE] | --plm-forget | --plm-show | --plm-check
        brep-app --bake-worker [--plm-url URL] [--plm-token-file FILE] [--once | --poll SECS]
-       brep-app --provision-typescript | --typescript-status
 
   FILE                open this document in a tab at startup (what a file
                       association hands us on a double click): a part (.nbrep),
@@ -45,11 +44,6 @@ const USAGE: &str = "usage: brep-app [FILE] [--mcp] [--mcp-port PORT] [--session
   --mcp-ephemeral     disable MCP journal persistence for this launch
   --mcp-port PORT     the port to listen on (default 8765)
   --session-root DIR  where MCP sessions keep screenshots and call logs (default: the OS temp dir)
-  --provision-typescript
-                      install the pinned TypeScript compiler run_script checks
-                      TypeScript with, into the user-local prefix it discovers,
-                      using npm (BREP_NPM or PATH); downloads, then exits
-  --typescript-status report that compiler (discovery and launcher probe) and exit
   --kicad-library     open the KiCad importer instead of the CAD window: clone
                       KiCad's symbol, footprint and 3D-model libraries (git), or import
                       parts from the KiCad installed here, saving each as a document
@@ -262,20 +256,6 @@ fn main() -> eframe::Result<()> {
         windows_console::attach_parent();
     }
     let _ = brep_app::logger::try_init();
-    // TypeScript provisioning for run_script: explicit, by a person, never a
-    // tool call. The same discovery and probe the MCP server advertises.
-    #[cfg(feature = "mcp")]
-    match std::env::args().nth(1).as_deref() {
-        Some("--provision-typescript") => std::process::exit(match brep_mcp_core::cad::code::provision_typescript() {
-            Ok(report) => { println!("{report}"); 0 }
-            Err(error) => { eprintln!("brep-app: TypeScript provisioning: {error}"); 1 }
-        }),
-        Some("--typescript-status") => std::process::exit(match brep_mcp_core::cad::code::typescript_status() {
-            Ok((node, tsc)) => { println!("TypeScript {} available: node {} runs {}", brep_mcp_core::cad::code::TSC_VERSION, node.display(), tsc.display()); 0 }
-            Err(error) => { eprintln!("brep-app: {}", error.message); 1 }
-        }),
-        _ => {}
-    }
     // The PLM bake worker (plan S10) takes its own flags and opens no window.
     if std::env::args().nth(1).as_deref() == Some("--bake-worker") {
         std::process::exit(brep_app::plm::bake::worker_main(std::env::args().skip(2)));
@@ -421,6 +401,7 @@ fn main() -> eframe::Result<()> {
                 app.open_path_from_command_line(path);
             }
             app.start_update_check(&cc.egui_ctx);
+            app.start_help_download();
             app.start_report_followup(&cc.egui_ctx);
             #[cfg(feature = "mcp")]
             if let Some(launch) = mcp {

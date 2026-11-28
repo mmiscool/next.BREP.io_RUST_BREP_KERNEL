@@ -31,6 +31,9 @@ pub struct ToolbarOutcome {
     /// The "Submit Bug" button was clicked this frame — the shell begins the
     /// screenshot-capture + report flow (see [`crate::panels::bug_report`]).
     pub bug_report: bool,
+    /// Help was clicked: the shell opens the help (`BrepApp::open_help`),
+    /// which on the desktop may download it first.
+    pub help: bool,
     /// Zoom-to-fit was clicked. It is SURFACED rather than run here because what
     /// "fit" means depends on what the viewport is drawing — the 3D scene, or
     /// the OPEN SHEET's paper — and the sheet's transform lives in the viewport,
@@ -312,7 +315,7 @@ impl ToolbarPanel {
             "bug" => outcome.bug_report = true,
             "workbench:manage:plugins" => outcome.plugins = true,
             "workbench:manage:javascript" => outcome.javascript = true,
-            "help" => ctx.open_url(egui::OpenUrl::new_tab(crate::automation::HELP_URL)),
+            "help" => outcome.help = true,
             key => {
                 let (field, value) = match key {
                     "wireframe" => ("wireframe", !state.settings.wireframe),
@@ -446,11 +449,18 @@ pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "toolbar", prefix: "properties", meaning: "open the part properties window", command: Some("part_properties_window") },
     HitKeyDoc { panel: "toolbar", prefix: "settings", meaning: "open the settings window", command: Some("settings_window") },
     HitKeyDoc { panel: "toolbar", prefix: "plm:", meaning: "plm:indicator opens connection settings; plm:inbox opens the PLM web inbox in another tab", command: Some("settings_window") },
-    HitKeyDoc { panel: "toolbar", prefix: "help", meaning: "open the help site", command: Some("help_open") },
+    HitKeyDoc { panel: "toolbar", prefix: "help", meaning: "open the help (on the desktop: this version's downloaded copy, downloading it on the first press)", command: Some("help_open") },
     HitKeyDoc { panel: "toolbar", prefix: "info", meaning: "open the info window (licences + diagnostics)", command: Some("info_window") },
     HitKeyDoc { panel: "toolbar", prefix: "bug", meaning: "open the bug report", command: Some("bug_report_open") },
     HitKeyDoc { panel: "toolbar", prefix: "workbench", meaning: "open the workbench icon-and-name dropdown", command: Some("settings_set") },
     HitKeyDoc { panel: "toolbar", prefix: "workbench:btn:", meaning: "one button of the ACTIVE workbench's action row (workbench:btn:<button id>) \u{2014} published only while that button is offered, so Drawing's `drawing.sheet_close`, the six `drawing.dim.*` constructions, the two `drawing.ord.*` sets, `drawing.section` and `drawing.detail` are here exactly while a sheet is open, and the ten `sketch.tool.*` draw tools and `sketch.autoconstrain` (which EVERY workbench carries) exactly while a sketch is being edited; the armed construction and the armed draw tool draw pressed. A button that is offered but DISABLED (an eCAD action its editor does not allow yet) draws greyed and `workbench_button` refuses it with the reason. A MENU button (PCB's copper-layer picker) opens a menu whose entries publish this key while it is OPEN. Classic wraps available buttons; Ribbon places them in their declared tabs and groups, compacting Large buttons before whole-group overflow. Menu entries publish only while their menu is open", command: Some("workbench_button") },
     HitKeyDoc { panel: "toolbar", prefix: "workbench:item:", meaning: "pick a workbench from the icon-and-name dropdown (workbench:item:id)", command: Some("settings_set") },
+];
+
+/// The desktop help download's notice (`help_local`, `__brepHelpHit`).
+pub static HELP_NOTICE_HIT_KEYS: &[HitKeyDoc] = &[
+    HitKeyDoc { panel: "help", prefix: "help:cancel", meaning: "cancel the running help download", command: None },
+    HitKeyDoc { panel: "help", prefix: "help:online", meaning: "open the online help (the download failed)", command: None },
+    HitKeyDoc { panel: "help", prefix: "help:close", meaning: "close the help notice", command: None },
 ];
 

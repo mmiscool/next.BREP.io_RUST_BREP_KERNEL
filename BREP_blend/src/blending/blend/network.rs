@@ -1152,6 +1152,8 @@ fn blend_star_network_building(
         // two stripes must share exactly one face with one sharp edge
         // between the other two.
         let mut miter: Option<(&FaceRecord, &EdgeRecord)> = None;
+        // A re-entrant convex corner mitered behind `BREP_BLEND_REENTRANT_MITER`.
+        let mut reentrant_miter_here = false;
         let mut creased = false;
         if !is_star {
             let [a, b] = [stripe_indices[0], stripe_indices[1]];
@@ -1289,7 +1291,14 @@ fn blend_star_network_building(
                 && plane_normal(shared).is_none()
                 && face_normal_near(shared, point).zip(face_normal_near(other_a, point)).zip(face_normal_near(other_b, point))
                     .is_some_and(|((cap, a), b)| cap.dot(a).abs() < 1e-6 && cap.dot(b).abs() < 1e-6);
-            if (!sharp_convex && selected_convex)
+            // `BREP_BLEND_REENTRANT_MITER` (default off): two convex rim
+            // blends over a concave pocket edge meet in a concave miter seam
+            // (stripe x stripe, from the cap rails' crossing down to the
+            // concave edge) instead of wrapping it, as a CAD rim round of a
+            // well does before its corner crease is rounded (benchy stern).
+            let reentrant_miter = !sharp_convex && selected_convex && !chamfer && reentrant_miter_on();
+            reentrant_miter_here = reentrant_miter;
+            if (!sharp_convex && selected_convex && !reentrant_miter)
                 || (wrap_concave && !chamfer && sharp_convex && selected_concave && (perpendicular_cap || curved_square_cap)) {
                 // Counted before any refusal below, so a corner the wrap
                 // takes up and cannot close reads as a failed wrap.
@@ -1338,7 +1347,11 @@ fn blend_star_network_building(
             _ => point,
         };
         let prepared = corner_faces(&face_refs, &rho_of, seed)?;
-        let ball = solve_corner_ball(&prepared, scale)?;
+        let ball = solve_corner_ball(&prepared, scale).inspect_err(|error| {
+            if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                eprintln!("corner ball at vertex {vertex_id} on faces {:?} refused: {}", face_refs.iter().map(|face| face.id).collect::<Vec<_>>(), error.message);
+            }
+        })?;
         if creased && std::env::var("BREP_DEBUG_NETWORK").is_ok() {
             eprintln!("creased seam corner ball at vertex {vertex_id}: centre {:?} residual {:.3e} contacts {:?}", ball.center, ball.residual, ball.contacts.iter().map(|c| (c.face_id, c.point)).collect::<Vec<_>>());
         }
@@ -1417,7 +1430,7 @@ fn blend_star_network_building(
             // that contact.  The re-entrant class those two are told apart by
             // is the sharp edge's convexity, which `sharp_edge_is_convex`
             // already decided above.
-            if let Some((shared, _)) = miter.filter(|_| ball_inside_material) {
+            if let Some((shared, _)) = miter.filter(|_| ball_inside_material && !reentrant_miter_here) {
                 if contact.face_id != shared.id {
                     let class = crate::parameter_point_in_face(
                         face,
@@ -2419,8 +2432,14 @@ fn blend_star_network_building(
         rail_station(row, point, corner_station_bar(scale, radius)).map_err(|reason| match reason {
             RailMiss::OffRail(distance) => format!(
                 "blend network: edge {}'s contact rail on face {face_id} misses the corner \
-                 ball's tangency point by {distance:.3e}",
-                stripe.edge.id
+                 ball's tangency point by {distance:.3e}{}",
+                stripe.edge.id,
+                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    let domain = row.domain().unwrap_or([0.0, 1.0]);
+                    format!(" (tangency {point:?}; rail ends {:?} .. {:?})", row.evaluate(domain[0]).ok(), row.evaluate(domain[1]).ok())
+                } else {
+                    String::new()
+                }
             ),
             RailMiss::OffSpan(station) => format!(
                 "blend network: the corner station for edge {} lands at {station:.6}, outside \
@@ -3565,10 +3584,14 @@ fn blend_star_network_building(
         // (a pocket rim with one wall tilted
         // 9 degrees left every corner as an uncut notch from the cutter).
         let planar_cap = matches!(cap.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. }));
-        // A curved cap reaches here only with sharp-corner wrapping on.
+        // A curved cap reaches here with sharp-corner wrapping on, or (behind
+        // `BREP_BLEND_CURVED_CAP_REENTRANT`, default off) at a convex rim
+        // corner over a concave pocket edge: the pocket's drafted walls on a
+        // curved deck (a hull's well, its walls at 70 and 75 degrees to the
+        // deck) stop 3.9e-2 apart along the concave edge.
         let canal_allowed = canal_corner_on()
             && (!chamfer || chamfer_canal_corner_on())
-            && (planar_cap || (!chamfer && wrap_sharp_corners_on()));
+            && (planar_cap || (!chamfer && (wrap_sharp_corners_on() || curved_cap_reentrant_on())));
         let mut canal = pole_gap > 1e-6 * (1.0 + radius) && canal_allowed;
         if pole_gap > 1e-6 * (1.0 + radius) && !canal {
             return Err(KernelRefusal::unsupported(KernelStage::Refine, "horn_torus_dihedrals", format!(
@@ -4922,6 +4945,15 @@ fn blend_star_network_building(
                 let curved_cap = solid.shells.iter().flat_map(|shell| &shell.faces)
                     .find(|face| face.id == horn.cap_face)
                     .filter(|face| !matches!(face.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. })));
+                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    eprintln!(
+                        "canal corner at vertex {} (cap face {}, {}): poles {:.3e} apart",
+                        horn.vertex,
+                        horn.cap_face,
+                        if curved_cap.is_some() { "curved" } else { "planar" },
+                        canal.poles[0].1.sub(canal.poles[1].1).length()
+                    );
+                }
                 Some(canal_corner_patch(
                     sharp, [canal.poles[0].2, canal.poles[1].2], center_a, center_b, cap_point_a, radius, chamfer_ends,
                     [crease_stripe(index_a, stop_a), crease_stripe(index_b, stop_b)], solid, curved_cap,
@@ -6875,6 +6907,22 @@ pub(in crate::blend) fn canal_corner_on() -> bool {
     switch!(live "BREP_BLEND_CANAL_CORNER", true)
 }
 
+/// Whether a fillet's re-entrant corner on a CURVED cap (two convex rim
+/// blends over an unselected concave edge between unequally drafted walls)
+/// is closed by [`canal_corner_patch`]'s curved-cap envelope without the
+/// sharp-corner wrapping scope: off unless `BREP_BLEND_CURVED_CAP_REENTRANT`
+/// is `1`/`on` (then such a corner refuses by name as before).
+pub(in crate::blend) fn curved_cap_reentrant_on() -> bool {
+    switch!(live "BREP_BLEND_CURVED_CAP_REENTRANT", false)
+}
+
+/// Whether two convex fillets over an unselected concave edge meet in a
+/// miter seam instead of wrapping it: off unless
+/// `BREP_BLEND_REENTRANT_MITER` is `1`/`on`.
+pub(in crate::blend) fn reentrant_miter_on() -> bool {
+    switch!(live "BREP_BLEND_REENTRANT_MITER", false)
+}
+
 /// Whether a CHAMFER's re-entrant corner the exact cone cannot close is
 /// closed by [`canal_corner_patch`] with the ball's chords: on unless
 /// `BREP_CHAMFER_CANAL_CORNER=0`/`off` (then it refuses by name and the
@@ -7274,11 +7322,21 @@ fn canal_corner_patch(
                 }
             }
             // A canal that does not fold keeps the footprint bound: past it
-            // the corner keeps its existing closure (a flat cap, say).
-            if !chamfer && creases.is_empty() && highest.get() > CANAL_MAX_FOOT_HEIGHT * radius {
+            // the corner keeps its existing closure (a flat cap, say). With
+            // `BREP_BLEND_CURVED_CAP_REENTRANT` on, a fillet's canal that the
+            // crease probe reads as unfolded is admitted past the bound: its
+            // rows were just checked against the exact envelope, and a corner
+            // whose stop sections are not meridians has no other closure (a
+            // hull's bow stem leaning under its planar deck: foot 6.5e-2 at
+            // r = 0.2, bound 5e-2, fit 1.8e-7).
+            let unfolded_admitted = !chamfer && crease && curved_cap_reentrant_on();
+            if !chamfer && creases.is_empty() && highest.get() > CANAL_MAX_FOOT_HEIGHT * radius && !unfolded_admitted {
+                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    eprintln!("canal corner: no crease, foot {:.3e} off the centres' plane (bound {:.3e})", highest.get(), CANAL_MAX_FOOT_HEIGHT * radius);
+                }
                 return Err(unsolved("canal_foot_height"));
             }
-            if curved_cap.is_some() {
+            if curved_cap.is_some() && wrap_sharp_corners_on() {
                 let point = surface.evaluate(0.5, 0.5).or_refuse(KernelStage::Refine, "evaluate")?;
                 bump_wrap_outcome(|outcome| {
                     outcome.wrapped += 1;

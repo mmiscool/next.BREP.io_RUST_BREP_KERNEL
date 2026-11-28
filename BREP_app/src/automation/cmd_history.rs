@@ -51,6 +51,19 @@ pub struct SetParamsArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct RenameArgs {
+    /// What `id` names: `feature`, `solid`, `sketch`, `datum` or `component`
+    /// (a Pattern Component, `APAT<n>`, is refused: its instance ids are read by that shape).
+    pub kind: String,
+    /// The current name: a feature id, or a solid's name (a solid is named after
+    /// the feature that first made it, so that feature is what is renamed).
+    pub id: String,
+    /// The new name: a letter, then letters, digits or `-`; unused in the document.
+    pub new: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetPersistentArgs {
     pub id: String,
     /// The key inside `persistentData` to replace (e.g. `sketch`).
@@ -286,6 +299,23 @@ fn expressions_get_result_schema() -> Value {
     }))
 }
 
+fn entity_rename_result_schema() -> Value {
+    let mut schema = schema_of::<Report>();
+    let rename = history_object(json!({
+        "kind":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"},
+        "rewritten":{"type":"integer","minimum":1},
+        "referencingFeatures":{"type":"array","items":{"type":"string"}},
+        "blocks":{"type":"array","items":{"type":"string"}}
+    }));
+    if let Some(properties) = schema["properties"].as_object_mut() {
+        properties.insert("rename".into(), rename);
+    }
+    if let Some(required) = schema["required"].as_array_mut() {
+        required.push(json!("rename"));
+    }
+    schema
+}
+
 fn report(ctx: &Ctx<'_>, report: &str) -> Result<Outcome, String> {
     if let Some(error) = parse(report).get("error").and_then(Value::as_str) {
         // A refusal returned instead of the engine's stored evaluation report
@@ -346,14 +376,31 @@ fn feature_stage_result(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, Strin
 fn feature_add_many(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let a: FeatureAddManyArgs = parse_args(args.clone())?;
     if a.structured || a.rollback_on_error || a.parts.is_some() || a.constraints.is_some() || a.expressions.is_some() || a.metadata.is_some() {
-        return match ctx.app.docs.engine_mut().author_batch(&args) {
-            Ok(result) => Ok(Outcome::Done(result)),
-            Err(error) => {
-                let position = error.strip_prefix("features[").and_then(|s| s.split_once(']')).and_then(|(i,_)| i.parse::<usize>().ok());
-                let path = error.split(": ").next().unwrap_or("batch");
-                let items: Vec<Value> = a.features.iter().enumerate().map(|(i,f)| json!({"position":i,"alias":f["alias"],"id":f.get("id").or_else(|| f.get("inputParams").and_then(|p| p.get("id"))),"status":if position == Some(i) {"failed"} else {"not_evaluated"},"committed":false})).collect();
-                Ok(Outcome::Done(json!({"success":false,"status":"rejected","modelChanged":false,"errors":[{"path":path,"message":error}],"items":items})))
+        let rejected = move |error: String| {
+            let position = error.strip_prefix("features[").and_then(|s| s.split_once(']')).and_then(|(i,_)| i.parse::<usize>().ok());
+            let path = error.split(": ").next().unwrap_or("batch");
+            let items: Vec<Value> = a.features.iter().enumerate().map(|(i,f)| json!({"position":i,"alias":f["alias"],"id":f.get("id").or_else(|| f.get("inputParams").and_then(|p| p.get("id"))),"status":if position == Some(i) {"failed"} else {"not_evaluated"},"committed":false})).collect();
+            Outcome::Done(json!({"success":false,"status":"rejected","modelChanged":false,"errors":[{"path":path,"message":error}],"items":items}))
+        };
+        // The batch is stepped once per frame, never waited for here: its
+        // runs evaluate on the runner thread while the window keeps drawing
+        // (a batch used to spin this thread until its last run landed, which
+        // froze the app for the whole batch).
+        return match ctx.app.docs.engine_mut().author_batch_begin(&args) {
+            Ok(Some(result)) => Ok(Outcome::Done(result)),
+            Ok(None) => {
+                let handle = ctx.app.docs.active().handle().to_string();
+                Ok(Outcome::Poll(Box::new(move |ctx: &mut Ctx<'_>| {
+                    let Some(engine) = ctx.app.docs.engine_of_handle_mut(&handle) else {
+                        return Some(Err("document_unknown: the document closed while its batch was evaluating".into()));
+                    };
+                    engine.author_batch_poll().map(|result| Ok(match result {
+                        Ok(result) => Outcome::Done(result),
+                        Err(error) => rejected(error),
+                    }))
+                })))
             }
+            Err(error) => Ok(rejected(error)),
         };
     }
     let r = ctx.app.docs.engine_mut().add_features(&a.features);
@@ -383,6 +430,20 @@ fn feature_set_params(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String>
     let text = serde_json::to_string(&a.input_params).map_err(|e| e.to_string())?;
     let r = ctx.app.docs.engine_mut().update_feature_params(&a.id, &text)?;
     report(ctx, &r)
+}
+
+fn entity_rename(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: RenameArgs = parse_args(args)?;
+    let kind = brep_render::engine_state::rename_ops::RenameKind::parse(&a.kind)?;
+    let engine = ctx.app.docs.engine_mut();
+    let (rename, run) = engine.rename_entity(kind, &a.id, &a.new)?;
+    match report(ctx, &run)? {
+        Outcome::Done(mut value) => {
+            value["rename"] = rename;
+            Ok(Outcome::Done(value))
+        }
+        other => Ok(other),
+    }
 }
 
 fn feature_set_persistent(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
@@ -534,6 +595,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     app_command!("history", "feature_add_many", "Append a feature batch. The legacy path uses one rebuild; structured batches support native parts, aliases, constraints, evaluated per-item results and optional geometry rollback.", FeatureAddManyArgs, feature_add_many, Mutate, MUTATE, feature_add_many_result_schema),
     app_command!("history", "feature_params", "A feature's type, index, inputParams and persistentData by id.", IdArgs, feature_params, Read, READ, feature_params_result_schema),
     app_command!("history", "feature_set_params", "Replace a feature's inputParams and rerun from it.", SetParamsArgs, feature_set_params, Mutate, MUTATE, schema_of::<Report>),
+    app_command!("history", "entity_rename", "Rename a feature, solid, sketch, datum or assembly component everywhere it is named: its id, the solid it makes and every face/edge/frame name built from it (a component's: every name of its part, `ACOMP2:Part_PZ` becoming `Motor:Part_PZ`, pattern instances `APAT1.ACOMP2.i4`, the eCAD occurrence of its part), in feature params, sketch references, assembly constraints, PMI, sheets, ports and object metadata — ONE undo step, then rerun. Names inside a component's part are never touched. Refused by name, changing nothing, when a reference could not be followed (a pattern of components, a derived name such as a split piece, an entity inside a component, a name already used, a name another id extends, an expression variable of that name). Names: a letter, then letters, digits or `-`. Answers the run report plus `rename {kind, old, new, rewritten, referencingFeatures, blocks}`.", RenameArgs, entity_rename, Mutate, MUTATE, entity_rename_result_schema),
     app_command!("history", "feature_set_persistent", "Replace one key of a feature's persistentData (e.g. a sketch's `sketch` block) and rerun.", SetPersistentArgs, feature_set_persistent, Mutate, MUTATE, schema_of::<Report>),
     app_command!("history", "feature_delete", "Delete a feature by `id` or by history `index` (exactly one) and rerun; the rollback clamps to the new length. The index lane reaches a feature that carries no id.", DeleteArgs, feature_delete, Mutate, DESTRUCTIVE, schema_of::<Report>),
     app_command!("history", "feature_reorder", "Swap the feature at `index` with its neighbour (up = towards 0); the rollback moves to the target.", ReorderArgs, feature_reorder, Mutate, MUTATE, schema_of::<Report>),

@@ -146,14 +146,14 @@ pub struct ThreeMfWriteReport {
 
 /// PrusaSlicer's painting namespace, declared on `<model>` so the prefixed
 /// attribute is well-formed XML.
-const SLIC3RPE_NAMESPACE: &str = "http://schemas.slic3r.org/3mf/2017/06";
+pub(super) const SLIC3RPE_NAMESPACE: &str = "http://schemas.slic3r.org/3mf/2017/06";
 /// The most extruder slots the painting can name: PrusaSlicer's
 /// `TriangleStateType` runs `Extruder1 ..= Extruder15`.
 pub const MAX_PAINT_SLOTS: usize = 15;
 
 /// The painting string for an UNSPLIT triangle in extruder `slot` (1-based,
 /// at most [`MAX_PAINT_SLOTS`]) — see the module doc for the bitstream.
-fn painting_code(slot: usize) -> String {
+pub(super) fn painting_code(slot: usize) -> String {
     debug_assert!((1..=MAX_PAINT_SLOTS).contains(&slot));
     if slot < 3 {
         // Nibble bits (least significant first): split 0, 0, then the two
@@ -167,13 +167,13 @@ fn painting_code(slot: usize) -> String {
 }
 
 /// The package part names, as the OPC conventions and the reader expect them.
-const CONTENT_TYPES_PART: &str = "[Content_Types].xml";
-const RELATIONSHIPS_PART: &str = "_rels/.rels";
-const MODEL_PART: &str = "3D/3dmodel.model";
+pub(super) const CONTENT_TYPES_PART: &str = "[Content_Types].xml";
+pub(super) const RELATIONSHIPS_PART: &str = "_rels/.rels";
+pub(super) const MODEL_PART: &str = "3D/3dmodel.model";
 /// The id of the one `<basematerials>`; objects number from the next id
 /// whether or not it is written, so a plain export and a coloured one agree.
-const BASE_MATERIALS_ID: u32 = 1;
-const FIRST_OBJECT_ID: u32 = 2;
+pub(super) const BASE_MATERIALS_ID: u32 = 1;
+pub(super) const FIRST_OBJECT_ID: u32 = 2;
 
 const CONTENT_TYPES_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n  \
@@ -181,14 +181,14 @@ const CONTENT_TYPES_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n\
 </Types>\n";
 
-const RELATIONSHIPS_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+pub(super) const RELATIONSHIPS_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n  \
 <Relationship Id=\"rel0\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\" Target=\"/3D/3dmodel.model\"/>\n\
 </Relationships>\n";
 
 /// An XML attribute value or text node, with the five escapes the grammar
 /// needs. Scene names carry `:` today and nothing stops `&` or `"` tomorrow.
-fn xml_escape(value: &str) -> String {
+pub(super) fn xml_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
@@ -208,7 +208,7 @@ fn xml_escape(value: &str) -> String {
 
 /// `#RRGGBB`, upper case — the spelling the document's `color` attribute
 /// persists, so a round trip through the reader is byte-exact.
-fn display_color(rgb: [u8; 3]) -> String {
+pub(super) fn display_color(rgb: [u8; 3]) -> String {
     format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
 }
 
@@ -238,13 +238,13 @@ fn triangle_color(solid: &ThreeMfSolid, triangle: usize) -> Option<[u8; 3]> {
 /// The colour palette: distinct colours in first-seen order, and each one's
 /// index — the `pindex` / `p1` a triangle names.
 #[derive(Default)]
-struct Palette {
-    colors: Vec<[u8; 3]>,
+pub(super) struct Palette {
+    pub(super) colors: Vec<[u8; 3]>,
     index: HashMap<[u8; 3], u32>,
 }
 
 impl Palette {
-    fn intern(&mut self, rgb: [u8; 3]) -> u32 {
+    pub(super) fn intern(&mut self, rgb: [u8; 3]) -> u32 {
         if let Some(index) = self.index.get(&rgb) {
             return *index;
         }
@@ -256,20 +256,20 @@ impl Palette {
 }
 
 /// One object's welded mesh, ready to print.
-struct WeldedObject {
-    id: u32,
-    name: String,
+pub(super) struct WeldedObject {
+    pub(super) id: u32,
+    pub(super) name: String,
     /// The printed coordinate strings, three per vertex.
-    vertices: Vec<[String; 3]>,
+    pub(super) vertices: Vec<[String; 3]>,
     /// Triangle corners into `vertices`, plus the triangle's palette index.
-    triangles: Vec<([u32; 3], Option<u32>)>,
+    pub(super) triangles: Vec<([u32; 3], Option<u32>)>,
     /// The body's palette index.
-    body: Option<u32>,
+    pub(super) body: Option<u32>,
 }
 
 /// Weld one solid's vertices on their printed coordinates and resolve its
 /// colours into the palette. `None` when no triangle survives.
-fn weld(
+pub(super) fn weld(
     solid: &ThreeMfSolid,
     id: u32,
     palette: &mut Palette,
@@ -319,7 +319,7 @@ fn weld(
 
 /// The extruder slot of palette index `color`, if it has one: slots run
 /// from `first_slot` to [`MAX_PAINT_SLOTS`].
-fn paint_slot(color: u32, first_slot: usize) -> Option<usize> {
+pub(super) fn paint_slot(color: u32, first_slot: usize) -> Option<usize> {
     let slot = color as usize + first_slot;
     (slot <= MAX_PAINT_SLOTS).then_some(slot)
 }
