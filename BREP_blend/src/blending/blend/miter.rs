@@ -34,6 +34,8 @@ pub use super::stations::*;
 
 /// One stripe's part in a miter.
 pub(super) struct MiterStripe<'a> {
+    /// The stripe's edge (a shallow miter asks for its rows to reach further).
+    pub(super) edge_id: u64,
     pub(super) rows: &'a FittedRows,
     /// True when the shared face is this stripe's FIRST mate (the cr row,
     /// z = 0 on the blend surface).
@@ -369,6 +371,38 @@ fn bisect(
     Ok((low + high) * 0.5)
 }
 
+/// `BREP_BLEND_SHALLOW_MITER` (default on since 2026-11-28; `=0` off): a miter whose two stripes leave
+/// the corner nearly end to end, refused because its seam march lost the
+/// shared rail, is re-marched across the strips.
+fn shallow_miter_on() -> bool {
+    switch!(live "BREP_BLEND_SHALLOW_MITER", true)
+}
+
+thread_local! {
+    static SHALLOW_REACH_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the network is being rebuilt with a shallow miter's reach.
+pub(super) fn shallow_reach_active() -> bool {
+    SHALLOW_REACH_ACTIVE.with(|cell| cell.get())
+}
+
+/// Run `action` as the network's shallow-reach retry.
+pub(super) fn with_shallow_reach<T>(action: impl FnOnce() -> T) -> T {
+    let previous = SHALLOW_REACH_ACTIVE.with(|cell| cell.replace(true));
+    let result = action();
+    SHALLOW_REACH_ACTIVE.with(|cell| cell.set(previous));
+    result
+}
+
+/// The overshoot a shallow miter's connector asks of its follower's rows
+/// when it runs past them.
+const SHALLOW_MITER_REACH: f64 = 0.28;
+
+/// The largest turn between the two stripes' ball centre paths (radians) that
+/// takes the shallow seam.
+const SHALLOW_MITER_TURN: f64 = 10.0 * std::f64::consts::PI / 180.0;
+
 /// Seam steps between the ball station and the vertex's end of the rows, to
 /// find where the seam leaves the strips.
 const SEAM_STEPS: usize = 48;
@@ -443,7 +477,7 @@ pub(super) fn solve_miter(
     // seam); `None` is the default 1e-6 relative bar.
     symmetric_bar_override: Option<f64>,
 ) -> Result<MiterClosure, KernelRefusal> {
-    let solve = |curved_crossings: bool| {
+    let solve_ordered = |curved_crossings: bool, shallow_retry: bool| {
         solve_miter_ordered(
             stripes,
             radius,
@@ -454,9 +488,39 @@ pub(super) fn solve_miter(
             consumed_band,
             symmetric_bar_override,
             curved_crossings,
+            shallow_retry,
         )
     };
-    match solve(false) {
+    let solve = |curved_crossings: bool| solve_ordered(curved_crossings, false);
+    // Two stripes that leave the corner nearly end to end (a rim rolled across
+    // a shallow crease of its side) meet in a seam across the strips; marched
+    // in the row parameter from the shared rail, the march can take the other
+    // branch of the tube intersection through the corner ball's contact (the
+    // long one where the stripes overlap) and lose the shared rail there, or
+    // run on to an exit its connector cannot close. A refused corner whose
+    // stripes leave it end to end is re-marched across the strips
+    // (`BREP_BLEND_SHALLOW_MITER`); a re-march that also fails, or a corner
+    // that is not end to end, keeps the first refusal.
+    let first_try = match solve(false) {
+        // Any refusal of the row-parameter march: on the wrong branch it may
+        // also run on to a seam whose connector cannot reach the sharp edge.
+        Err(refusal) if shallow_miter_on() => {
+            match solve_ordered(false, true) {
+                Ok(closure) => {
+                    super::record_count("count.miter.shallow", 1);
+                    Ok(closure)
+                }
+                Err(second) => {
+                    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                        eprintln!("shallow miter re-march refused: {}", second.message);
+                    }
+                    Err(refusal)
+                }
+            }
+        }
+        other => other,
+    };
+    match first_try {
         // A reported model (2026-11-07): a curved canal pair whose
         // sections cross the sibling canal TWICE. The far rail meets the
         // sibling on the other branch while the seam continued from the
@@ -527,6 +591,7 @@ fn solve_miter_ordered(
     consumed_band: f64,
     symmetric_bar_override: Option<f64>,
     curved_crossings: bool,
+    shallow_retry: bool,
 ) -> Result<MiterClosure, KernelRefusal> {
     let [first, second] = stripes;
     // The bar the EXIT is bisected to, and the exit is an endpoint of the
@@ -671,162 +736,273 @@ fn solve_miter_ordered(
         })
     };
 
-    // BREP_PROFILE split of one miter: the coarse seam march to the exit,
-    // the seam's resample-and-fit ladder, the connector.
-    let march_timing = crate::blend::BlendTimer::start("timing.miter.seam_march_ms");
-    let mut previous_u = u_start;
-    let mut exit: Option<(usize, f64)> = None; // (stripe that exits, u on stripe 0)
-    for step in 1..=SEAM_STEPS + 8 {
-        let u = u_start + du * step as f64;
-        // Past the marched rows: refuse rather than extrapolate.
-        if (u - u_end) * span.signum() > du.abs() * 8.0 {
-            break;
-        }
-        let station_here = station(u)?;
-        let left_first = station_here.is_none();
-        let left_second = past_second(seam_point(u)?)? >= 0.0;
-        if let (false, false, Some((fraction, point))) = (left_first, left_second, station_here) {
-            let uv2 = sample_second(point, uv_second[uv_second.len() - 1])?;
-            points.push(point);
-            uv_first.push([u, first.z(fraction)]);
-            uv_second.push(uv2);
-            previous_u = u;
-            continue;
-        }
-        // One or both strips were left inside THIS step — on an asymmetric
-        // corner the two rails reach the sharp edge a fraction of a step
-        // apart, so whichever was left first is the one the corner closes on.
-        // Bisecting only the one the step happened to notice picks the wrong
-        // leader and hands the connector a section it has already run past.
-        let mut candidates: Vec<(usize, f64)> = Vec::new();
-        if left_first {
-            let mut predicate =
-                |candidate: f64| -> Result<f64, KernelRefusal> { level(candidate, 1.0) };
-            let f_low = predicate(previous_u)?;
-            // With two section crossings the other branch may have left
-            // this rail earlier. Its level is already positive here and
-            // cannot bracket the exit of the seam we are following.
-            if !two_crossings {
-                candidates.push((0, bisect(previous_u, u, f_low, &mut predicate, bar)?));
-            } else if f_low <= 0.0 {
-                let candidate = bisect(previous_u, u, f_low, &mut predicate, bar)?;
-                // A whole coarse step may contain the far-rail crossing
-                // of the second branch followed by the active seam's exit
-                // on its sibling. Keep this candidate only if the continued
-                // seam actually reaches the far rail at that station.
-                let reaches_rail = match station(candidate)? {
-                    Some((_, point)) => {
-                        point.sub(first.point(candidate, 1.0)?).length() <= fit_tolerance
+    // The shallow re-march (`BREP_BLEND_SHALLOW_MITER`): the seam across the
+    // strips, marched in the section fraction, each station the row parameter
+    // where stripe 0's section point meets the sibling's canal, searched out
+    // from the previous one (the first from the corner ball's own station).
+    let shallow = shallow_retry && !chamfer && !second.tapered && {
+        let d0 = first.center()?.derivatives(first.u_ball, 1).or_refuse(KernelStage::Refine, "derivatives")?[1].normalized().or_refuse(KernelStage::Refine, "normalized")?;
+        let d1 = center_second.derivatives(second.u_ball, 1).or_refuse(KernelStage::Refine, "derivatives")?[1].normalized().or_refuse(KernelStage::Refine, "normalized")?;
+        d0.dot(d1).abs() > SHALLOW_MITER_TURN.cos()
+    };
+    if shallow_retry && !shallow {
+        return Err(KernelRefusal::unsupported(KernelStage::Refine, "shallow_miter_turn", "miter: the stripes do not leave the corner end to end"));
+    }
+    let (leaves_first, u_exit, exit_point, exit_uv_first, resample) = if shallow {
+        let [d0, d1] = first.rows.u_domain;
+        let h = span.abs() / 2048.0;
+        let level = &level;
+        let sample_second = &sample_second;
+        let past_second = &past_second;
+        let root_u = move |fraction: f64, guess: f64| -> Result<Option<f64>, KernelRefusal> {
+            let g = level(guess, fraction)?;
+            if g == 0.0 {
+                return Ok(Some(guess));
+            }
+            // The NEAREST sign change, searched out both ways at once, so that
+            // consecutive stations stay on one branch of the seam.
+            let mut sides = [(guess, g, true), (guess, g, true)];
+            for k in 1..=4096 {
+                for (side, direction) in [(0usize, 1.0), (1usize, -1.0)] {
+                    let (previous, g_previous, open) = sides[side];
+                    if !open {
+                        continue;
                     }
-                    None => true,
-                };
-                if reaches_rail {
-                    candidates.push((0, candidate));
+                    let u = guess + direction * h * k as f64;
+                    if u < d0 || u > d1 {
+                        sides[side].2 = false;
+                        continue;
+                    }
+                    let value = level(u, fraction)?;
+                    if (value > 0.0) != (g_previous > 0.0) {
+                        return Ok(Some(bisect(previous, u, g_previous, &mut |x| level(x, fraction), 1e-14)?));
+                    }
+                    sides[side] = (u, value, true);
+                }
+                if !sides[0].2 && !sides[1].2 {
+                    break;
                 }
             }
-        }
-        if left_second {
-            let mut predicate =
-                |candidate: f64| -> Result<f64, KernelRefusal> { past_second(seam_point(candidate)?) };
-            let f_low = predicate(previous_u)?;
-            candidates.push((1, bisect(previous_u, u, f_low, &mut predicate, bar)?));
-        }
-        exit = candidates
-            .into_iter()
-            .min_by(|a, b| (a.1 - u_start).abs().total_cmp(&(b.1 - u_start).abs()));
-        break;
-    }
-    march_timing.stop();
-    let Some((leaves_first, u_exit)) = exit else {
-        return Err(
-            KernelRefusal::unsupported(KernelStage::Refine, "miter_radius_too_large", "miter: the seam does not leave either blend within the marched rows — the \
-             radius is too large for this corner"),
-        );
-    };
-    // The exit point on stripe 0. Its foot on stripe 1 is continued through
-    // the resamples below: at a first-step exit the coarse march's last foot
-    // is still the starting tangency, where a direct Newton projection to
-    // the exit can stall on the shared rail instead of reaching the far rail.
-    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
-        let near = level(u_exit, 0.0).map_or(f64::NAN, |value| value);
-        let far = level(u_exit, 1.0).map_or(f64::NAN, |value| value);
-        let past = first.point(u_exit, 1.0).and_then(|point| past_second(point)).map_or(f64::NAN, |value| value);
-        let found = station(u_exit).map(|found| found.map(|(fraction, point)| (fraction, past_second(point).map_or(f64::NAN, |value| value))));
-        eprintln!(
-            "miter exit: leaves {leaves_first} at u {u_exit:.17} (start {u_start:.6}, end {u_end:.6}); levels near {near:.3e} far {far:.3e}; \
-             far rail past stripe 1 {past:.3e}; station {found:?}; fit tolerance {fit_tolerance:.3e}; two straight canals {two_straight_canals}; two crossings {two_crossings}"
-        );
-    }
-    // The exit through stripe 1's far rail stands only where the seam
-    // CROSSES that rail: past a crossing the seam goes on in the leader's
-    // sections (it has only left the follower). Where it does not, the
-    // seam folded back in the leader's sections at the rail — the leader's
-    // section is tangent to it there, so whether a station is found at the
-    // exit at all is a rounding decision — and it is marched on the other
-    // stripe (the caller swaps on `miter_seam_fold`).
-    // A seam that reaches the leader's far rail at the same station (its far
-    // level within the fit bar there: a symmetric chamfer's corner) leaves
-    // both stripes at once — the common exit below, not a fold.
-    if leaves_first == 1
-        && level(u_exit, 1.0)?.abs() > fit_tolerance
-        && matches!(station(u_exit + du / 16.0), Ok(None))
-    {
-        return Err(KernelRefusal::unsupported(
-            KernelStage::Refine,
-            MITER_SEAM_FOLD,
-            format!("miter: the seam folds in the leader's sections where it meets the follower's far rail (u {u_exit:.12})"),
-        ));
-    }
-    let (exit_point, exit_uv_first) = if leaves_first == 0 {
-        let point = first.point(u_exit, 1.0)?;
-        (point, [u_exit, first.z(1.0)])
-    } else {
-        let (fraction, point) = match station(u_exit)? {
-            Some(sample) => sample,
-            // Both rails can be reached at the same station. Bisection's
-            // rounded endpoint may then be on stripe 0's far rail rather
-            // than strictly inside it. Keep that common exit only if it
-            // still lies on the sibling canal within the seam's fit bar.
-            None if level(u_exit, 1.0)?.abs() <= fit_tolerance =>
-                (1.0, first.point(u_exit, 1.0)?),
-            None => return Err(KernelRefusal::internal(KernelStage::Refine, "miter_exit_seam", "miter: the exit station lost the seam")),
+            Ok(None)
         };
-        (point, [u_exit, first.z(fraction)])
-    };
-    // The exit is known: resample the seam densely between P and the exit so
-    // the fitted edge rides both blends between samples too.  The coarse
-    // march above stepped the whole row span and put only a dozen samples on
-    // a seam that leaves within a fifth of it; a cubic through those bows
-    // ~1e-4 off the cylinders at r = 1.  Sixty-four samples over the seam's
-    // own length, crowded toward the exit (`seam_spacing`), bring that to the
-    // fit's noise.
-    let resample = |rung: usize| -> Result<MarchedCurve, KernelRefusal> {
-        let samples = SEAM_SAMPLES << rung;
-        let mut points = vec![first.point(u_start, 0.0)?];
-        let mut uv_first = vec![[u_start, first.z(0.0)]];
-        let mut uv_second = vec![[second.u_ball, second.z(0.0)]];
-        for step in 1..samples {
-            let u = u_start + (u_exit - u_start) * seam_spacing(step, samples);
-            let Some((fraction, point)) = station(u)? else {
-                return Err(KernelRefusal::internal(KernelStage::Refine, "miter_seam_resample", "miter: the seam vanished while being resampled"));
+        let lost = || KernelRefusal::unsupported(KernelStage::Refine, "shallow_miter_seam", "miter: the shallow seam leaves the sibling's canal");
+        let mut previous = (0.0, u_start);
+        let mut exit: Option<(usize, f64, f64)> = None;
+        for step in 1..=SEAM_STEPS {
+            let fraction = step as f64 / SEAM_STEPS as f64;
+            let u = root_u(fraction, previous.1)?.ok_or_else(lost)?;
+            let point = first.point(u, fraction)?;
+            if past_second(point)? >= 0.0 {
+                let mut guess = previous.1;
+                let mut predicate = |f: f64| -> Result<f64, KernelRefusal> {
+                    let u = root_u(f, guess)?.ok_or_else(lost)?;
+                    guess = u;
+                    past_second(first.point(u, f)?)
+                };
+                let f_low = predicate(previous.0)?;
+                let f_exit = bisect(previous.0, fraction, f_low, &mut predicate, 1e-13)?;
+                let u = root_u(f_exit, previous.1)?.ok_or_else(lost)?;
+                exit = Some((1, f_exit, u));
+                break;
+            }
+            previous = (fraction, u);
+        }
+        let (leaves, f_exit, u_exit) = exit.unwrap_or((0, 1.0, previous.1));
+        let exit_point = first.point(u_exit, f_exit)?;
+        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+            let to_sharp = crate::project_point_to_curve(&sharp.curve, exit_point).map_or(f64::NAN, |foot| foot.distance);
+            eprintln!("shallow miter: seam across the strips from u {u_start:.9} to {u_exit:.9}, leaves stripe {leaves} at fraction {f_exit:.6}; exit {exit_point:?} {to_sharp:.3e} off the sharp edge");
+        }
+        let resample = move |rung: usize| -> Result<MarchedCurve, KernelRefusal> {
+            let samples = SEAM_SAMPLES << rung;
+            let mut points = vec![first.point(u_start, 0.0)?];
+            let mut uv_first = vec![[u_start, first.z(0.0)]];
+            let mut uv_second = vec![[second.u_ball, second.z(0.0)]];
+            let mut guess = u_start;
+            for step in 1..samples {
+                let fraction = f_exit * seam_spacing(step, samples);
+                let u = root_u(fraction, guess)?.ok_or_else(lost)?;
+                guess = u;
+                let point = first.point(u, fraction)?;
+                let uv2 = sample_second(point, *uv_second.last().expect("a seeded sample"))?;
+                points.push(point);
+                uv_first.push([u, first.z(fraction)]);
+                uv_second.push(uv2);
+            }
+            points.push(exit_point);
+            uv_first.push([u_exit, first.z(f_exit)]);
+            let mut exit_uv = sample_second(exit_point, *uv_second.last().expect("a seeded sample"))?;
+            if leaves == 1 {
+                exit_uv[1] = second.z(1.0);
+            }
+            uv_second.push(exit_uv);
+            Ok(MarchedCurve { points, uv_first, uv_second })
+        };
+        (leaves, u_exit, exit_point, [u_exit, first.z(f_exit)], Box::new(resample) as Box<dyn Fn(usize) -> Result<MarchedCurve, KernelRefusal> + '_>)
+    } else {
+        // BREP_PROFILE split of one miter: the coarse seam march to the exit,
+        // the seam's resample-and-fit ladder, the connector.
+        let march_timing = crate::blend::BlendTimer::start("timing.miter.seam_march_ms");
+        let mut previous_u = u_start;
+        let mut exit: Option<(usize, f64)> = None; // (stripe that exits, u on stripe 0)
+        for step in 1..=SEAM_STEPS + 8 {
+            let u = u_start + du * step as f64;
+            // Past the marched rows: refuse rather than extrapolate.
+            if (u - u_end) * span.signum() > du.abs() * 8.0 {
+                break;
+            }
+            let station_here = station(u)?;
+            let left_first = station_here.is_none();
+            let left_second = past_second(seam_point(u)?)? >= 0.0;
+            if std::env::var("BREP_DEBUG_MITER_MARCH").is_ok() {
+                eprintln!("miter march: step {step} u {u:.6} station {:?} left_first {left_first} left_second {left_second}", station_here.map(|(f, _)| f));
+            }
+            if let (false, false, Some((fraction, point))) = (left_first, left_second, station_here) {
+                let uv2 = sample_second(point, uv_second[uv_second.len() - 1])?;
+                points.push(point);
+                uv_first.push([u, first.z(fraction)]);
+                uv_second.push(uv2);
+                previous_u = u;
+                continue;
+            }
+            // One or both strips were left inside THIS step — on an asymmetric
+            // corner the two rails reach the sharp edge a fraction of a step
+            // apart, so whichever was left first is the one the corner closes on.
+            // Bisecting only the one the step happened to notice picks the wrong
+            // leader and hands the connector a section it has already run past.
+            let mut candidates: Vec<(usize, f64)> = Vec::new();
+            if left_first {
+                let mut predicate =
+                    |candidate: f64| -> Result<f64, KernelRefusal> { level(candidate, 1.0) };
+                let f_low = predicate(previous_u)?;
+                // With two section crossings the other branch may have left
+                // this rail earlier. Its level is already positive here and
+                // cannot bracket the exit of the seam we are following.
+                if !two_crossings {
+                    candidates.push((0, bisect(previous_u, u, f_low, &mut predicate, bar)?));
+                } else if f_low <= 0.0 {
+                    let candidate = bisect(previous_u, u, f_low, &mut predicate, bar)?;
+                    // A whole coarse step may contain the far-rail crossing
+                    // of the second branch followed by the active seam's exit
+                    // on its sibling. Keep this candidate only if the continued
+                    // seam actually reaches the far rail at that station.
+                    let reaches_rail = match station(candidate)? {
+                        Some((_, point)) => {
+                            point.sub(first.point(candidate, 1.0)?).length() <= fit_tolerance
+                        }
+                        None => true,
+                    };
+                    if reaches_rail {
+                        candidates.push((0, candidate));
+                    }
+                }
+            }
+            if left_second {
+                let mut predicate =
+                    |candidate: f64| -> Result<f64, KernelRefusal> { past_second(seam_point(candidate)?) };
+                let f_low = predicate(previous_u)?;
+                candidates.push((1, bisect(previous_u, u, f_low, &mut predicate, bar)?));
+            }
+            exit = candidates
+                .into_iter()
+                .min_by(|a, b| (a.1 - u_start).abs().total_cmp(&(b.1 - u_start).abs()));
+            break;
+        }
+        march_timing.stop();
+        let Some((leaves_first, u_exit)) = exit else {
+            return Err(
+                KernelRefusal::unsupported(KernelStage::Refine, "miter_radius_too_large", "miter: the seam does not leave either blend within the marched rows — the \
+                 radius is too large for this corner"),
+            );
+        };
+        // The exit point on stripe 0. Its foot on stripe 1 is continued through
+        // the resamples below: at a first-step exit the coarse march's last foot
+        // is still the starting tangency, where a direct Newton projection to
+        // the exit can stall on the shared rail instead of reaching the far rail.
+        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+            let near = level(u_exit, 0.0).map_or(f64::NAN, |value| value);
+            let far = level(u_exit, 1.0).map_or(f64::NAN, |value| value);
+            let past = first.point(u_exit, 1.0).and_then(|point| past_second(point)).map_or(f64::NAN, |value| value);
+            let found = station(u_exit).map(|found| found.map(|(fraction, point)| (fraction, past_second(point).map_or(f64::NAN, |value| value))));
+            eprintln!(
+                "miter exit: leaves {leaves_first} at u {u_exit:.17} (start {u_start:.6}, end {u_end:.6}); levels near {near:.3e} far {far:.3e}; \
+                 far rail past stripe 1 {past:.3e}; station {found:?}; fit tolerance {fit_tolerance:.3e}; two straight canals {two_straight_canals}; two crossings {two_crossings}"
+            );
+        }
+        // The exit through stripe 1's far rail stands only where the seam
+        // CROSSES that rail: past a crossing the seam goes on in the leader's
+        // sections (it has only left the follower). Where it does not, the
+        // seam folded back in the leader's sections at the rail — the leader's
+        // section is tangent to it there, so whether a station is found at the
+        // exit at all is a rounding decision — and it is marched on the other
+        // stripe (the caller swaps on `miter_seam_fold`).
+        // A seam that reaches the leader's far rail at the same station (its far
+        // level within the fit bar there: a symmetric chamfer's corner) leaves
+        // both stripes at once — the common exit below, not a fold.
+        if leaves_first == 1
+            && level(u_exit, 1.0)?.abs() > fit_tolerance
+            && matches!(station(u_exit + du / 16.0), Ok(None))
+        {
+            return Err(KernelRefusal::unsupported(
+                KernelStage::Refine,
+                MITER_SEAM_FOLD,
+                format!("miter: the seam folds in the leader's sections where it meets the follower's far rail (u {u_exit:.12})"),
+            ));
+        }
+        let (exit_point, exit_uv_first) = if leaves_first == 0 {
+            let point = first.point(u_exit, 1.0)?;
+            (point, [u_exit, first.z(1.0)])
+        } else {
+            let (fraction, point) = match station(u_exit)? {
+                Some(sample) => sample,
+                // Both rails can be reached at the same station. Bisection's
+                // rounded endpoint may then be on stripe 0's far rail rather
+                // than strictly inside it. Keep that common exit only if it
+                // still lies on the sibling canal within the seam's fit bar.
+                None if level(u_exit, 1.0)?.abs() <= fit_tolerance =>
+                    (1.0, first.point(u_exit, 1.0)?),
+                None => return Err(KernelRefusal::internal(KernelStage::Refine, "miter_exit_seam", "miter: the exit station lost the seam")),
             };
-            let uv2 = sample_second(point, *uv_second.last().expect("a seeded sample"))?;
-            points.push(point);
-            uv_first.push([u, first.z(fraction)]);
-            uv_second.push(uv2);
-        }
-        points.push(exit_point);
-        uv_first.push(exit_uv_first);
-        let mut exit_uv = sample_second(exit_point, *uv_second.last().expect("a seeded sample"))?;
-        if leaves_first == 1 {
-            exit_uv[1] = second.z(1.0);
-        }
-        uv_second.push(exit_uv);
-        Ok(MarchedCurve {
-            points,
-            uv_first,
-            uv_second,
-        })
+            (point, [u_exit, first.z(fraction)])
+        };
+        // The exit is known: resample the seam densely between P and the exit so
+        // the fitted edge rides both blends between samples too.  The coarse
+        // march above stepped the whole row span and put only a dozen samples on
+        // a seam that leaves within a fifth of it; a cubic through those bows
+        // ~1e-4 off the cylinders at r = 1.  Sixty-four samples over the seam's
+        // own length, crowded toward the exit (`seam_spacing`), bring that to the
+        // fit's noise.
+        let station = &station;
+        let sample_second = &sample_second;
+        let resample = move |rung: usize| -> Result<MarchedCurve, KernelRefusal> {
+            let samples = SEAM_SAMPLES << rung;
+            let mut points = vec![first.point(u_start, 0.0)?];
+            let mut uv_first = vec![[u_start, first.z(0.0)]];
+            let mut uv_second = vec![[second.u_ball, second.z(0.0)]];
+            for step in 1..samples {
+                let u = u_start + (u_exit - u_start) * seam_spacing(step, samples);
+                let Some((fraction, point)) = station(u)? else {
+                    return Err(KernelRefusal::internal(KernelStage::Refine, "miter_seam_resample", "miter: the seam vanished while being resampled"));
+                };
+                let uv2 = sample_second(point, *uv_second.last().expect("a seeded sample"))?;
+                points.push(point);
+                uv_first.push([u, first.z(fraction)]);
+                uv_second.push(uv2);
+            }
+            points.push(exit_point);
+            uv_first.push(exit_uv_first);
+            let mut exit_uv = sample_second(exit_point, *uv_second.last().expect("a seeded sample"))?;
+            if leaves_first == 1 {
+                exit_uv[1] = second.z(1.0);
+            }
+            uv_second.push(exit_uv);
+            Ok(MarchedCurve {
+                points,
+                uv_first,
+                uv_second,
+            })
+        };
+        (leaves_first, u_exit, exit_point, exit_uv_first, Box::new(resample) as Box<dyn Fn(usize) -> Result<MarchedCurve, KernelRefusal> + '_>)
     };
     // The seam is evaluated on stripe 0's wall and bisected onto stripe 1's
     // level, so those are what its fit is read against.
@@ -873,6 +1049,7 @@ fn solve_miter_ordered(
             exit_point,
             scale,
             CONNECTOR_STEPS << rung,
+            shallow,
         )
     };
     // Evaluated on the follower's wall, bisected onto the leader's other face.
@@ -880,6 +1057,17 @@ fn solve_miter_ordered(
         Ok(off_surface(&follower.rows.surface, point)?
             .max(off_surface(&leader.other_face.surface, point)?))
     };
+    if shallow && !shallow_reach_active() {
+        // The connector of a shallow corner runs down a grazing crossing and
+        // can outrun the follower's marched rows (their extension is only
+        // extrapolated): the network is asked to march them further.
+        let [d0, d1] = follower.rows.u_domain;
+        let probe = march(0)?;
+        if probe.uv_first.iter().any(|uv| uv[0] < d0 || uv[0] > d1) {
+            super::network::request_shallow_reach(follower.edge_id, SHALLOW_MITER_REACH);
+            return Err(KernelRefusal::unsupported(KernelStage::Refine, "shallow_miter_short_rows", "miter: the shallow corner's connector runs past its follower's marched rows"));
+        }
+    }
     let (connector, connector_fit) =
         fit_on_ladder(&march, "connector", &connector_off_carriers, fit_tolerance)?;
     let connector_end = *connector
@@ -1000,6 +1188,10 @@ fn march_connector(
     start: Vec3,
     scale: f64,
     steps: usize,
+    // The shallow re-march's connector grazes the face (the crease's few
+    // degrees): its level is read from the previous sample's foot, so a
+    // projection jumping basins cannot fake a crossing.
+    seeded: bool,
 ) -> Result<MarchedCurve, KernelRefusal> {
     // `bisect` below converges an interval of the follower's ROW PARAMETER `u`,
     // and `station_parameters` normalises that parameter to [0, 1] (chord length
@@ -1022,8 +1214,12 @@ fn march_connector(
     // dotted with a NORMALISED section tangent — so scaling those by model size
     // is a relative tolerance and correct.
     let bar = (1e-11 / (1.0 + scale)).max(1e-15);
+    let seed_cell = std::cell::Cell::new(None::<[f64; 2]>);
     let signed_distance = |point: Vec3| -> Result<f64, KernelRefusal> {
-        let projection = crate::project_point_to_surface(&face.surface, point).or_refuse(KernelStage::Refine, "project_point_to_surface")?;
+        let projection = match seed_cell.get().filter(|_| seeded) {
+            Some(seed) => crate::projection::project_point_to_surface_from_seed(&face.surface, point, seed).or_refuse(KernelStage::Refine, "project_point_to_surface_from_seed")?,
+            None => crate::project_point_to_surface(&face.surface, point).or_refuse(KernelStage::Refine, "project_point_to_surface")?,
+        };
         let normal = raw_normal(&face.surface, projection.u, projection.v)?;
         Ok(point.sub(projection.point).dot(normal))
     };
@@ -1036,6 +1232,7 @@ fn march_connector(
     let mut uv_face = vec![[first_projection.u, first_projection.v]];
     let mut previous_u = u0;
     for step in 1..=steps {
+        seed_cell.set(uv_face.last().copied());
         let fraction = fraction0 + (1.0 - fraction0) * step as f64 / steps as f64;
         // Signed distance to the face along the station parameter at this
         // fraction; bracket from the previous station toward the row end and
@@ -1085,6 +1282,10 @@ fn march_connector(
             }
         };
         let point = follower.point(u, fraction)?;
+        if seeded && std::env::var("BREP_DEBUG_MITER_MARCH").is_ok() {
+            let global = off_surface(&face.surface, point).unwrap_or(f64::NAN);
+            eprintln!("connector step {step}: fraction {fraction:.6} u {u:.9} found {} level {:.3e} global off {global:.3e} point {point:?}", found.is_some(), g(u).unwrap_or(f64::NAN));
+        }
         // The connector's pcurve on the face is ONE branch: each sample
         // continues from the previous sample's foot.
         let seed = *uv_face.last().ok_or(KernelRefusal::internal(KernelStage::Refine, "miter_connector_samples", "miter: the connector has no face sample"))?;

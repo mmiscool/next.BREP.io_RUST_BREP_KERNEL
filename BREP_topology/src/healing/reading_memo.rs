@@ -52,6 +52,9 @@ pub enum Reading {
     RefitDetection,
     /// The inherited-trim challenger's old-trim tracking.
     OldTracking,
+    /// An upper bound on that tracking from the seeded feet alone
+    /// (`pcurve::self_tracking_upper_bound`), never the tracking itself.
+    OldTrackingBound,
     /// `heal::refit_inherited_trims`' candidacy standoff: the worst standoff
     /// of a candidate's edge from the use's own carrier over the trim's
     /// stations, under the policy's model tolerance (the key carries it).
@@ -235,6 +238,7 @@ pub const fn capacity() -> usize {
 /// Drop every entry (the history cache's clear, a document switch).
 pub fn clear() {
     crate::topology::clear_coedge_readings();
+    crate::soundness::clear_vector_area_memo();
     MEMO.with(|memo| memo.borrow_mut().clear());
     SIGN_TERMS.with(|memo| memo.borrow_mut().clear());
     BOUNDED_TERMS.with(|memo| memo.borrow_mut().clear());

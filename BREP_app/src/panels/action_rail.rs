@@ -7,6 +7,8 @@
 //! up front to size the column to the WIDEST button, and stretches every button
 //! to that shared width (100%).
 
+use crate::theme::{space, Text, Theme};
+use crate::ui_kit::{chrome_parts as chrome, Button};
 use std::collections::HashMap;
 
 /// One button on an action rail.
@@ -55,65 +57,44 @@ pub fn action_rail(
         return None;
     }
 
-    // Width = the widest button caption (+ button padding). Measured via the
-    // Button text style; titles are allowed to wrap within it.
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let measure = |ui: &egui::Ui, text: &str| -> f32 {
-        ui.ctx().fonts_mut(|f| {
-            f.layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
-                .size()
-                .x
-        })
-    };
-    // A caption's LEADING glyph is drawn as artwork, not as a character, so it
-    // is measured as a square of the text height rather than as text — the
-    // column must be sized to what is actually drawn. Without an icon font a
-    // character measured here would also be a box.
-    // Body, not Button: `icon_text::icon_button` sizes the artwork off Body, and
-    // the column must be measured at the size it is actually drawn.
-    let icon_w = ui.text_style_height(&egui::TextStyle::Body);
+    // Width = the widest button as `ui_kit::Button` draws it: its caption in
+    // the theme's body font, a leading icon slot, and the button's padding on
+    // both sides. Titles are allowed to wrap within it.
+    let theme = Theme::of(ui);
     let mut widest = 0.0f32;
     for item in items {
-        let (icon, rest) = crate::icon_text::split_caption(&item.label);
-        let text_w = measure(ui, rest);
-        widest = widest.max(if icon.is_some() {
-            text_w + icon_w + ui.spacing().item_spacing.x
-        } else {
-            text_w
-        });
+        let (_, rest) = crate::icon_text::split_caption(&item.label);
+        widest = widest.max(chrome::button_width(ui, rest, leading_glyph(&item.label).is_some()));
     }
-    let mut col_w = widest + 2.0 * ui.spacing().button_padding.x;
+    let mut col_w = widest;
     // A rail of four short verbs ("Clear", "Hide", "Info", "Move" — an
     // assembly component) measured narrower than its own title, so "Selection
     // actions" wrapped onto two lines and the subtitle onto six. The title is
     // the floor of the column (ui-polish-2026-10-28 row 3).
     if let Some(title) = title {
-        let body = egui::TextStyle::Body.resolve(ui.style());
-        let title_w = ui.ctx().fonts_mut(|f| {
-            f.layout_no_wrap(title.to_owned(), body, egui::Color32::PLACEHOLDER).size().x
-        });
+        let title_w = crate::ui_kit::paint::galley(ui, title, theme.font(Text::Label)).size().x;
         col_w = col_w.max(title_w);
     }
 
     ui.set_width(col_w.max(1.0));
     if let Some(title) = title {
-        ui.label(egui::RichText::new(title).strong());
+        ui.label(chrome::title(title, &theme));
     }
     if let Some(subtitle) = subtitle {
-        ui.label(egui::RichText::new(subtitle).weak().small());
+        ui.label(chrome::caption(subtitle, &theme));
     }
-    ui.add_space(2.0);
+    ui.add_space(space::XXS);
 
     let full = ui.available_width();
-    let h = ui.spacing().interact_size.y;
     let mut clicked = None;
     for item in items {
+        let (_, rest) = crate::icon_text::split_caption(&item.label);
+        let mut button = Button::new(rest).min_width(full).enabled(item.enabled);
+        if let Some(glyph) = leading_glyph(&item.label) {
+            button = button.icon(glyph);
+        }
         let resp = ui
-            .add_enabled_ui(item.enabled, |ui| {
-                let button = crate::icon_text::icon_button(ui, &item.label);
-                ui.add_sized([full, h], button)
-            })
-            .inner
+            .add(button)
             .on_hover_text(&item.tooltip)
             // egui's plain hover tooltip is for ENABLED widgets only; a disabled
             // item's tooltip is the whole explanation of why it is greyed out.
@@ -124,6 +105,13 @@ pub fn action_rail(
         }
     }
     clicked
+}
+
+/// A caption's leading catalogued glyph, as the key `ui_kit::Button::icon`
+/// takes; `None` when the caption has no icon.
+fn leading_glyph(label: &str) -> Option<&str> {
+    let (icon, _) = crate::icon_text::split_caption(label);
+    icon.map(|icon| &label[..icon.ch.len_utf8()])
 }
 
 // The mobile entry uses the SAME palette as Add feature and returns the same

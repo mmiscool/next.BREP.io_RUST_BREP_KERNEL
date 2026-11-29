@@ -51,6 +51,7 @@ mod cmd_import_preview;
 mod cmd_camera;
 #[cfg(feature = "automation")]
 pub mod cmd_capture;
+pub mod cmd_navigate;
 #[cfg(feature = "automation")]
 mod cmd_document;
 #[cfg(feature = "automation")]

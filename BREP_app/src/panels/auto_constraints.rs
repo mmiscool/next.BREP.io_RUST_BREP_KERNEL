@@ -24,6 +24,7 @@
 //! the button to look is free, and pressing Generate twice is a no-op because
 //! the kernel leaves an already-constrained pair alone.
 
+use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use brep_render::assembly_status;
 use brep_render::engine_state::EngineState;
@@ -184,7 +185,9 @@ impl AutoConstraintsWindow {
             .open(&mut open)
             .movable(true)
             .resizable(true)
-            .default_size([380.0, 400.0])
+            // 450 tall: with the 24 px ui_kit rows (UI refresh step 5) the
+            // Create button sat just below a 400-tall window's fold on open.
+            .default_size([380.0, 450.0])
             .default_pos(super::below_chrome(ctx, 820.0, 24.0))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
@@ -223,7 +226,7 @@ impl AutoConstraintsWindow {
         for offered in self.types.clone() {
             let mut on = self.enabled.get(&offered.id).copied().unwrap_or(false);
             ui.horizontal(|ui| {
-                let box_ = ui.checkbox(&mut on, "");
+                let box_ = ui_kit::checkbox(ui, &mut on, "");
                 self.hits
                     .insert(format!("autoconstraints:type:{}", offered.id), box_.rect);
                 if box_.changed() {
@@ -311,7 +314,7 @@ impl AutoConstraintsWindow {
             1 => "Create 1 constraint".to_string(),
             many => format!("Create {many} constraints"),
         };
-        let button = ui.add_enabled(total > 0, egui::Button::new(label));
+        let button = ui_kit::button::add_enabled(ui, total > 0, ui_kit::Button::new(&label));
         self.hits
             .insert("autoconstraints:generate".into(), button.rect);
         if button.clicked() {

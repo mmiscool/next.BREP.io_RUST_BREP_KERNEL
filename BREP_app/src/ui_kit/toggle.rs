@@ -20,6 +20,7 @@ impl From<bool> for Check {
 /// The 16 px box and its label. Returns the response; `clicked()` means the
 /// caller should toggle (an indeterminate box becomes on).
 pub fn checkbox_shown(ui: &mut egui::Ui, state: Check, label: &str, enabled: bool, show: Show) -> egui::Response {
+    let enabled = enabled && ui.is_enabled();
     let theme = Theme::of(ui);
     let c = &theme.colors;
     let g = paint::galley(ui, label, theme.font(Text::Body));
@@ -66,6 +67,7 @@ pub fn checkbox(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response
 
 /// A switch drawn in a fixed state (the gallery) or disabled.
 pub fn switch_shown(ui: &mut egui::Ui, on: bool, label: &str, enabled: bool, show: Show) -> egui::Response {
+    let enabled = enabled && ui.is_enabled();
     let theme = Theme::of(ui);
     let c = &theme.colors;
     let g = paint::galley(ui, label, theme.font(Text::Body));
@@ -113,6 +115,7 @@ pub fn slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusiv
 }
 
 pub fn slider_shown(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, width: f32, enabled: bool, show: Show) -> egui::Response {
+    let enabled = enabled && ui.is_enabled();
     let theme = Theme::of(ui);
     let c = &theme.colors;
     let sense = if enabled { egui::Sense::click_and_drag() } else { egui::Sense::hover() };
@@ -161,4 +164,22 @@ pub fn slider_shown(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeIn
         response = response.on_hover_text_at_pointer(text);
     }
     response
+}
+
+/// A kit checkbox whose label wraps at the width it is given, for questions a
+/// sentence long (the assembly Save's rows). [`checkbox`] lays its
+/// label out on one line, which widened a fixed-width dialog past the screen.
+/// A click on the box or on the text toggles it; the response covers both.
+pub fn checkbox_wrapped(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
+    ui.horizontal_top(|ui| {
+        let mut response = checkbox(ui, on, "");
+        let enabled = ui.is_enabled();
+        let text = ui.add(egui::Label::new(label).wrap().selectable(false).sense(if enabled { egui::Sense::click() } else { egui::Sense::hover() }));
+        if enabled && text.clicked() {
+            *on = !*on;
+            response.mark_changed();
+        }
+        response | text
+    })
+    .inner
 }

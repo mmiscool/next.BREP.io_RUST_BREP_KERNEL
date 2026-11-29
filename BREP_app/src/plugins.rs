@@ -1,4 +1,5 @@
 //! Explicit installation and host-only acquisition. Document opening never installs code.
+use crate::ui_kit;
 use crate::store::{ModelStore, PLUGINS_KEY};
 use brep_render::engine_state::EngineState;
 use eframe::egui;
@@ -440,7 +441,7 @@ impl PluginsPanel {
                 // Labelled like the local path row below it; the field said nothing (lane U item 15).
                 ui.label("Package URL");
                 ui.add(egui::TextEdit::singleline(&mut self.url).hint_text("https://… or a github.com repository"));
-                if ui.add_enabled(self.download.is_none(), egui::Button::new("Install URL / GitHub")).clicked() {
+                if ui_kit::button::add_enabled(ui, self.download.is_none(), ui_kit::Button::new("Install URL / GitHub")).clicked() {
                     match acquisition(&self.url) {
                         Ok(Acquisition::Direct(source)) => self.download = Some(Download { rx: crate::http::fetch_bytes(ctx, source.clone()), source, github: None }),
                         Ok(Acquisition::Github { owner, repo, revision, path }) => { let source = format!("https://api.github.com/repos/{owner}/{repo}/commits/{revision}"); self.download = Some(Download { rx: crate::http::fetch_bytes(ctx, source.clone()), source, github: Some((owner, repo, path)) }); },
@@ -449,12 +450,12 @@ impl PluginsPanel {
                 }
             });
             if self.download.is_some() { ui.spinner(); ui.label("Acquiring pinned package bytes…"); }
-            if store.supports_file_interchange() && ui.button("Import local bundle…").clicked() {
+            if store.supports_file_interchange() && ui.add(ui_kit::Button::new("Import local bundle…")).clicked() {
                 match store.begin_import_filtered(("Plugin bundle", &["json"])) { Ok(()) => self.importing = true, Err(e) => self.error = Some(e) }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            ui.horizontal(|ui| { ui.label("Local bundle path"); ui.text_edit_singleline(&mut self.local_path); if ui.button("Import").clicked() { let result = std::fs::read(&self.local_path).map_err(|e| e.to_string()).and_then(|bytes| self.install(engine, store, &bytes, None)); if let Err(e) = result { self.error = Some(e); } } });
-            ui.collapsing("Paste portable bundle JSON", |ui| { ui.add(egui::TextEdit::multiline(&mut self.pasted).code_editor().desired_rows(6)); if ui.button("Install pasted bundle").clicked() { let bytes = self.pasted.as_bytes().to_vec(); if let Err(e) = self.install(engine, store, &bytes, None) { self.error = Some(e); } } });
+            ui.horizontal(|ui| { ui.label("Local bundle path"); ui.text_edit_singleline(&mut self.local_path); if ui.add(ui_kit::Button::new("Import")).clicked() { let result = std::fs::read(&self.local_path).map_err(|e| e.to_string()).and_then(|bytes| self.install(engine, store, &bytes, None)); if let Err(e) = result { self.error = Some(e); } } });
+            ui.collapsing("Paste portable bundle JSON", |ui| { ui.add(egui::TextEdit::multiline(&mut self.pasted).code_editor().desired_rows(6)); if ui.add(ui_kit::Button::new("Install pasted bundle")).clicked() { let bytes = self.pasted.as_bytes().to_vec(); if let Err(e) = self.install(engine, store, &bytes, None) { self.error = Some(e); } } });
             ui.separator();
             let installed = self.packages.borrow().clone();
             for package in &installed {
@@ -464,12 +465,12 @@ impl PluginsPanel {
                     if let Some(source) = &package.source { ui.small(source); }
                     ui.horizontal_wrapped(|ui| {
                         let mut enabled = package.enabled;
-                        if ui.checkbox(&mut enabled, "Enabled").changed() { self.change(engine, store, package, Some(enabled)); }
-                        if ui.button("Use in document").clicked() { if let Err(e) = engine.select_plugin(&package.id, &package.digest) { self.error = Some(e); } }
-                        if ui.button("Migrate document").clicked() { if let Err(e) = engine.migrate_plugin(&package.id, &package.digest) { self.error = Some(e); } }
-                        if ui.button("Reload stored bytes").clicked() { if let Err(e) = self.queue_install(engine, installed.clone()) { self.error = Some(e); } }
-                        if ui.button("Export").clicked() { self.exports.push(crate::panels::file::SaveRequest::text("Export the plugin bundle", format!("{}-{}.brep-plugin.json", package.id.replace('/', "_"), package.version), package.bytes.clone())); }
-                        if ui.button("Remove").clicked() { self.change(engine, store, package, None); }
+                        if ui_kit::checkbox(ui, &mut enabled, "Enabled").changed() { self.change(engine, store, package, Some(enabled)); }
+                        if ui.add(ui_kit::Button::new("Use in document")).clicked() { if let Err(e) = engine.select_plugin(&package.id, &package.digest) { self.error = Some(e); } }
+                        if ui.add(ui_kit::Button::new("Migrate document")).clicked() { if let Err(e) = engine.migrate_plugin(&package.id, &package.digest) { self.error = Some(e); } }
+                        if ui.add(ui_kit::Button::new("Reload stored bytes")).clicked() { if let Err(e) = self.queue_install(engine, installed.clone()) { self.error = Some(e); } }
+                        if ui.add(ui_kit::Button::new("Export")).clicked() { self.exports.push(crate::panels::file::SaveRequest::text("Export the plugin bundle", format!("{}-{}.brep-plugin.json", package.id.replace('/', "_"), package.version), package.bytes.clone())); }
+                        if ui.add(ui_kit::Button::new("Remove")).clicked() { self.change(engine, store, package, None); }
                     });
                 });
             }
@@ -539,7 +540,7 @@ impl PluginsPanel {
                             });
                             ui.add_enabled_ui(!pending && engine.history.locked().is_none(), |ui| {
                                 if control["type"] == "form" { schema_fields(ui, engine, &action["inputParamsSchema"], params); }
-                                let button = ui.button(control["label"].as_str().unwrap_or(action_id));
+                                let button = ui.add(ui_kit::Button::new(&(control["label"].as_str().unwrap_or(action_id))));
                                 self.panel_hits.insert(format!("panel:{id}:{}", control["id"].as_str().unwrap_or("")), button.rect);
                                 if button.clicked() {
                                     let selection = serde_json::from_str(&engine.selection_json()).unwrap_or(Value::Null);
@@ -575,7 +576,7 @@ impl PluginsPanel {
                 }
                 ui.add_enabled_ui(!form.pending, |ui| {
                     schema_fields(ui, engine, &form.schema, &mut form.params);
-                    if ui.button("Run action").clicked() {
+                    if ui.add(ui_kit::Button::new("Run action")).clicked() {
                         match engine.plugin_action(
                             &form.id,
                             form.params.clone(),
@@ -591,7 +592,7 @@ impl PluginsPanel {
                 });
                 if form.pending {
                     ui.spinner();
-                    if ui.button("Cancel").clicked() {
+                    if ui.add(ui_kit::Button::new("Cancel")).clicked() {
                         engine.cancel_plugin_action();
                         form.pending = false;
                     }

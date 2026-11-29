@@ -791,7 +791,19 @@ impl NurbsSurface {
     }
 
     fn derivatives_small_count<const COUNT: usize>(&self, u: f64, v: f64) -> Result<[[Vec3; 3]; 3], String> {
+        // The benchy's support carriers are low-degree sweeps: (2, 1) and
+        // (3, 1) rulings, (3, 2) and (3, 3) walls, (1, 1) planes, in either
+        // orientation. Fixed, their tensor loops unroll.
         match (self.degree_u, self.degree_v) {
+            (1, 1) => self.derivatives_small_degrees::<1, 1, COUNT>(u, v, COUNT),
+            (2, 1) => self.derivatives_small_degrees::<2, 1, COUNT>(u, v, COUNT),
+            (1, 2) => self.derivatives_small_degrees::<1, 2, COUNT>(u, v, COUNT),
+            (3, 1) => self.derivatives_small_degrees::<3, 1, COUNT>(u, v, COUNT),
+            (1, 3) => self.derivatives_small_degrees::<1, 3, COUNT>(u, v, COUNT),
+            (2, 2) => self.derivatives_small_degrees::<2, 2, COUNT>(u, v, COUNT),
+            (3, 2) => self.derivatives_small_degrees::<3, 2, COUNT>(u, v, COUNT),
+            (2, 3) => self.derivatives_small_degrees::<2, 3, COUNT>(u, v, COUNT),
+            (3, 3) => self.derivatives_small_degrees::<3, 3, COUNT>(u, v, COUNT),
             (3, 9) => self.derivatives_small_degrees::<3, 9, COUNT>(u, v, COUNT),
             (5, 9) => self.derivatives_small_degrees::<5, 9, COUNT>(u, v, COUNT),
             _ => self.derivatives_small_degrees::<{usize::MAX}, {usize::MAX}, COUNT>(u, v, COUNT),

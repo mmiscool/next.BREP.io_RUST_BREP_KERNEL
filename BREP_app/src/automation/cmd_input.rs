@@ -2,7 +2,7 @@
 //! `egui::Event`s in the frame's `RawInput`; `click` / `drag` / `hotkey` are
 //! host-side compositions of these.
 use crate::automation::command::{parse_args, schema_of, Annotations, CommandSpec, Handler, NoArgs, Phase};
-use crate::automation::pointer::{Button, Modifiers, Platform, Pointer, PointerState, WheelUnit};
+use crate::automation::pointer::{Button, HeldTouch, Modifiers, Platform, Pointer, PointerState, TouchPoint, TouchSpace, WheelUnit};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -60,6 +60,42 @@ pub struct PasteArgs {
     pub text: String,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TouchArgs {
+    /// The contact changes of ONE platform touch event, in order; they land
+    /// in one frame. Send each later event as its own call: a frame that
+    /// starts, ends or cancels a contact moves nothing (the handler takes a
+    /// new baseline), and motion is measured from one frame to the next.
+    #[serde(default)]
+    pub touches: Vec<TouchPoint>,
+    /// `viewport` (default): points from the 3D viewport's top-left, the
+    /// `viewport` screenshot region; `surface`: egui points from the app's
+    /// top-left, as `pointer_move` takes.
+    #[serde(default)]
+    pub space: TouchSpace,
+    /// The touch screen the contacts are on (default 1), egui's touch device
+    /// id: contact ids are unique per device. The viewport's two-finger
+    /// gesture is exactly two held contacts of one device; any third contact,
+    /// on any device, rebases it, as a third finger does.
+    #[serde(default = "first_device")]
+    pub device: u64,
+    /// After `touches`, cancel every contact the device still holds (the
+    /// platform's `touchcancel` for the whole gesture).
+    #[serde(default)]
+    pub cancel_all: bool,
+}
+fn first_device() -> u64 {
+    1
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct TouchResult {
+    /// The device's contacts still held after this batch, in start order, at
+    /// their last position in the batch's space.
+    pub held: Vec<HeldTouch>,
+}
+
 fn empty() -> Value {
     json!({})
 }
@@ -88,6 +124,11 @@ fn wheel(p: &mut Pointer, args: Value, out: &mut Vec<egui::Event>) -> Result<Val
     let a: WheelArgs = parse_args(args)?;
     p.wheel(a.dx, a.dy, a.unit, out);
     Ok(empty())
+}
+fn touch(p: &mut Pointer, args: Value, out: &mut Vec<egui::Event>) -> Result<Value, String> {
+    let a: TouchArgs = parse_args(args)?;
+    let held = p.touch(a.device, a.space, &a.touches, a.cancel_all, out)?;
+    serde_json::to_value(TouchResult { held }).map_err(|e| e.to_string())
 }
 fn modifiers_set(p: &mut Pointer, args: Value, _out: &mut Vec<egui::Event>) -> Result<Value, String> {
     let m: Modifiers = parse_args(args)?;
@@ -195,6 +236,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec { name: "pointer_up", group: "pointer", doc: "Release a pointer button at the current position.", phase: Phase::Input, annotations: Annotations::INPUT, args_schema: schema_of::<ButtonArgs>, result_schema: crate::automation::command::empty_result_schema, handler: Handler::Input(pointer_up) },
     CommandSpec { name: "pointer_gone", group: "pointer", doc: "Take the pointer off the surface (PointerGone): clears hover state and released buttons.", phase: Phase::Input, annotations: Annotations::INPUT, args_schema: schema_of::<NoArgs>, result_schema: crate::automation::command::empty_result_schema, handler: Handler::Input(pointer_gone) },
     CommandSpec { name: "wheel", group: "pointer", doc: "Scroll at the current pointer position. dy < 0 zooms the viewport in; over a panel it scrolls. Raw MouseWheel, unit point/line/page.", phase: Phase::Input, annotations: Annotations::INPUT, args_schema: schema_of::<WheelArgs>, result_schema: crate::automation::command::empty_result_schema, handler: Handler::Input(wheel) },
+    CommandSpec { name: "touch", group: "pointer", doc: "Forward one touch-screen event: contact-id `start` / `move` / `end` / `cancel` changes (`touches`), in viewport-relative points by default, delivered in one frame to the 3D view's own touch handler — the one a phone or tablet drives. Two fingers held on one device pan by their midpoint and zoom by their spread at once (a translating pinch), frame to frame; a start, end or cancel in a batch rebases the gesture without moving the camera; `cancel_all` (or a `cancel`) ends the gesture with no click or pick. Send each later event as its own call (await it), and read the camera with `view_frame`. Touches only: a one-finger orbit or pick is the pointer commands' (`pointer_move`/`pointer_down`), as a platform's synthesized mouse is. A whole batch is refused, and nothing sent, if any change is invalid (a start of a held id, a move of an unheld one, no viewport drawn). Returns the device's held contacts.", phase: Phase::Input, annotations: Annotations::INPUT, args_schema: schema_of::<TouchArgs>, result_schema: schema_of::<TouchResult>, handler: Handler::Input(touch) },
     CommandSpec { name: "modifiers_set", group: "pointer", doc: "Set the held modifier keys for every following pointer and key event until changed.", phase: Phase::Input, annotations: Annotations::INPUT, args_schema: schema_of::<Modifiers>, result_schema: crate::automation::command::empty_result_schema, handler: Handler::Input(modifiers_set) },
     CommandSpec { name: "platform_set", group: "pointer", doc: "Emulate an operating system's input conventions from the next frame on (egui's `Context::set_os` and the modifier mapping): on `mac` the `command` modifier is Cmd and `ctrl` is Control alone, so a Ctrl+click is the secondary (right) click and Cmd+click is the additive select; on `windows`/`linux` `ctrl` and `command` are one key. Stays until set again.", phase: Phase::Input, annotations: Annotations::INPUT, args_schema: schema_of::<PlatformArgs>, result_schema: crate::automation::command::empty_result_schema, handler: Handler::Input(platform_set) },
     CommandSpec { name: "key", group: "keyboard", doc: "Press (pressed=true) or release a key by egui name, with the held modifiers.", phase: Phase::Input, annotations: Annotations::INPUT, args_schema: schema_of::<KeyArgs>, result_schema: crate::automation::command::empty_result_schema, handler: Handler::Input(key) },

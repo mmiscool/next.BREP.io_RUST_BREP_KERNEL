@@ -224,7 +224,7 @@ impl ToolbarPanel {
                         for command in &commands {
                             let segments = command.segments();
                             let heading = format!("{} / {}", segments[0], segments[1]);
-                            if heading != group { ui.separator(); ui.weak(&heading); group = heading; }
+                            if heading != group { crate::ui_kit::surface::menu_separator(ui); crate::ui_kit::surface::menu_header(ui, &heading); group = heading; }
                             if let Some(chosen) = super::ribbon::draw_command(ui, command, true, true, &mut self.hits) {
                                 target = Some(chosen);
                             }
@@ -380,7 +380,7 @@ impl ToolbarPanel {
                 },
             ),
         };
-        let btn = ui.button(label).on_hover_text(tip);
+        let btn = ui.add(crate::ui_kit::Button::ghost(&label)).on_hover_text(tip);
         self.hits.insert("plm:indicator".into(), btn.rect);
         if btn.clicked() {
             *settings_open = true;

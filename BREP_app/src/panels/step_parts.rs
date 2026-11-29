@@ -32,6 +32,7 @@ use crate::automation::hit_keys::HitKeyDoc;
 use crate::panels::parts_library::document_signature;
 use crate::panels::file_explorer::{self, FileExplorer, FileExplorerOptions};
 use crate::store::{model_display_name, ModelStore};
+use crate::ui_kit;
 use brep_render::engine_state::{ComponentInsert, EngineState};
 use eframe::egui;
 use serde_json::Value;
@@ -278,7 +279,11 @@ impl StepPartsPanel {
     }
 
     fn hit(&mut self, key: &str, resp: &egui::Response) {
-        self.hits.insert(key.to_string(), resp.rect);
+        self.hit_rect(key, resp.rect);
+    }
+
+    fn hit_rect(&mut self, key: &str, rect: egui::Rect) {
+        self.hits.insert(key.to_string(), rect);
     }
 
     // --- search ---------------------------------------------------------------
@@ -468,14 +473,13 @@ impl StepPartsPanel {
 
     fn search_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Search parts (e.g. M3 screw, ISO 4762)…")
-                    .desired_width(260.0),
-            );
-            self.hit("steplib:query", &field);
-            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let search = ui.button("Search");
+            let field = ui_kit::text_input(&mut self.query)
+                .placeholder("Search parts (e.g. M3 screw, ISO 4762)…")
+                .width(260.0)
+                .show(ui);
+            self.hit_rect("steplib:query", field.rect);
+            let enter = field.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let search = ui.add(ui_kit::Button::primary("Search"));
             self.hit("steplib:search", &search);
             if search.clicked() || enter {
                 self.start_search(ctx, 1);
@@ -484,12 +488,12 @@ impl StepPartsPanel {
         ui.horizontal(|ui| {
             ui.weak(&self.status);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let next = ui.add_enabled(self.has_next && !self.searching, egui::Button::new("Next ›"));
+                let next = ui.add(ui_kit::Button::new("Next ›").enabled(self.has_next && !self.searching));
                 self.hit("steplib:next", &next);
                 if next.clicked() {
                     self.start_search(ctx, self.page + 1);
                 }
-                let prev = ui.add_enabled(self.page > 1 && !self.searching, egui::Button::new("‹ Prev"));
+                let prev = ui.add(ui_kit::Button::new("‹ Prev").enabled(self.page > 1 && !self.searching));
                 self.hit("steplib:prev", &prev);
                 if prev.clicked() {
                     self.start_search(ctx, self.page - 1);
@@ -537,9 +541,11 @@ impl StepPartsPanel {
                             }
                         }
                         ui.vertical(|ui| {
-                            let row = ui.selectable_label(
+                            let row = ui_kit::surface::table_row(
+                                ui,
+                                &[ui_kit::surface::Cell { text: &part.name, width: 0.0, number: false }],
                                 false,
-                                egui::RichText::new(&part.name).strong(),
+                                false,
                             );
                             // Keyed by the row's INDEX on this page, not by the
                             // catalogue id: the id is a live third-party string a
@@ -554,7 +560,7 @@ impl StepPartsPanel {
                             if !part.description.is_empty() {
                                 ui.small(truncate(&part.description, 90));
                             }
-                            let add = ui.button("Add to assembly");
+                            let add = ui.add(ui_kit::Button::new("Add to assembly"));
                             self.hit(&format!("steplib:add:{index}"), &add);
                             if add.clicked() || row.double_clicked() {
                                 chosen = Some(part.clone());
@@ -595,12 +601,11 @@ impl StepPartsPanel {
         file_explorer::dialog_footer(ui, "steplib:dest", |ui| {
             ui.add_space(4.0);
             ui.label("File name (from the STEP file)");
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.dest_name)
-                    .hint_text("part name")
-                    .desired_width(f32::INFINITY),
-            );
-            self.hit("steplib:dest-name", &field);
+            let field = ui_kit::text_input(&mut self.dest_name)
+                .placeholder("part name")
+                .width(ui.available_width())
+                .show(ui);
+            self.hit_rect("steplib:dest-name", field.rect);
 
             if !self.status.is_empty() {
                 ui.add_space(2.0);
@@ -610,15 +615,12 @@ impl StepPartsPanel {
 
             let name_ok = !self.dest_name.trim().is_empty();
             ui.horizontal(|ui| {
-                let save = ui.add_enabled(
-                    step_ready && name_ok,
-                    egui::Button::new("Save & Add"),
-                );
+                let save = ui.add(ui_kit::Button::primary("Save & Add").enabled(step_ready && name_ok));
                 self.hit("steplib:save", &save);
                 if save.clicked() {
                     do_import = true;
                 }
-                let back = ui.button("Back");
+                let back = ui.add(ui_kit::Button::new("Back"));
                 self.hit("steplib:back", &back);
                 if back.clicked() {
                     go_back = true;

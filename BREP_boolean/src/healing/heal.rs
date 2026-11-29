@@ -1018,6 +1018,11 @@ fn refit_memo_valid(solid: &BrepSolid) -> bool {
 /// not keyed. Off under any `BREP_DEBUG_TRIM_REFIT*` diagnostic, whose output
 /// is per reading.
 pub fn refit_inherited_trims_reused(solid: &mut BrepSolid, policy: &KernelTolerances) -> Result<(), KernelRefusal> {
+    // A scoped refit is not the whole operand's: the solid memo is keyed on
+    // the operand alone, so it neither serves nor keeps one.
+    if REFIT_FACE_SCOPE.with(|scope| scope.borrow().is_some()) {
+        return refit_inherited_trims(solid, policy).map(|_| ());
+    }
     let diagnostics = ["BREP_DEBUG_TRIM_REFIT", "BREP_DEBUG_TRIM_REFIT_OFF", "BREP_DEBUG_TRIM_REFIT_NO_REPLAY", "BREP_DEBUG_TRIM_REFIT_PROFILE"]
         .iter()
         .any(|name| std::env::var_os(name).is_some());
@@ -1430,6 +1435,28 @@ pub fn refit_inherited_trims_with(
     refit_inherited_trims_gated(solid, policy, gate, |_| true)
 }
 
+thread_local! {
+    /// [`with_refit_face_scope`]'s faces: the refit reads only coedges of
+    /// these faces while it is set.
+    static REFIT_FACE_SCOPE: std::cell::RefCell<Option<std::collections::HashSet<u64>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `action` with the inherited-trim refit reading only the coedges of
+/// `faces` (by face id) on this thread: a trim of any other face is left as
+/// it is, unread. The n-ary boolean's `BREP_NARY_SCOPED` passes the faces of
+/// an operand that are not separated from every other operand.
+pub fn with_refit_face_scope<T>(faces: std::collections::HashSet<u64>, action: impl FnOnce() -> T) -> T {
+    struct Restore(Option<std::collections::HashSet<u64>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            REFIT_FACE_SCOPE.with(|scope| *scope.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(REFIT_FACE_SCOPE.with(|scope| scope.borrow_mut().replace(faces)));
+    action()
+}
+
 /// [`refit_inherited_trims_with`], asking `admissible` (with the solid as
 /// handed in) once, before the first trim off the floor is read further.
 /// When it answers false the gate could admit no transaction, so the pass
@@ -1479,8 +1506,12 @@ pub fn refit_inherited_trims_gated(
     let mut replacements: Vec<(CoedgeIndex, crate::NurbsCurve, usize)> = Vec::new();
     let mut working: Option<BrepSolid> = None;
     let mut assented = false;
+    let face_scope = REFIT_FACE_SCOPE.with(|scope| scope.borrow().clone());
     'faces: for (shell_index, shell) in solid.shells.iter().enumerate() {
         for (face_index, face) in shell.faces.iter().enumerate() {
+            if face_scope.as_ref().is_some_and(|scope| !scope.contains(&face.id)) {
+                continue;
+            }
             for (loop_index, lp) in face.loops.iter().enumerate() {
                 for (coedge_index, coedge) in lp.coedges.iter().enumerate() {
                     report.coedges_read += 1;
@@ -1754,6 +1785,10 @@ pub fn refit_inherited_trims_gated(
         let started = web_time::Instant::now();
         let verdict = gate(&*solid, &after);
         report.seconds.gate += started.elapsed().as_secs_f64();
+        if crate::imprint::profile_enabled() {
+            let faces: usize = solid.shells.iter().map(|shell| shell.faces.len()).sum();
+            profile_line!("heal.refit_gate faces={faces} refits={} ms={:.2} verdict={verdict:?}", replacements.len(), started.elapsed().as_secs_f64() * 1000.0);
+        }
         match verdict {
             None => {
                 for ((s, f, l, c), pcurve, _) in replacements {

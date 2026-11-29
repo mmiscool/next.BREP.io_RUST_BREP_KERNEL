@@ -212,13 +212,34 @@ pub fn spawn(cfg: impl Into<HeadlessConfig>) -> Result<HostHandle, String> {
                         })();
                         let _ = reply.send(result);
                     }
-                    Some(HostRequest::Screenshot { region, reply }) => {
+                    Some(HostRequest::Screenshot { region, resolution, reply }) => {
                         let result = (|| {
+                            use brep_app::automation::cmd_capture::{capture_scale, ScreenshotArgs};
+                            let args: ScreenshotArgs = serde_json::from_value(brep_app::automation::cmd_capture::screenshot_args(region, resolution))
+                                .map_err(|e| format!("bad_args: {e}"))?;
+                            let region = args.region.clone();
                             step(&mut harness, &queue, ppp)?;
-                            let image = harness.render().map_err(|e| format!("headless render: {e}"))?;
+                            let size = harness.ctx.content_rect().size() * ppp;
+                            // kittest never reports the device's texture limit
+                            // to egui (it stays egui's 2048 default); its device
+                            // is created with wgpu's default limits.
+                            let max_side = Some(eframe::egui_wgpu::wgpu::Limits::default().max_texture_dimension_2d);
                             let view = harness.state().app().view_rect();
-                            let region: brep_app::automation::cmd_capture::Region =
-                                serde_json::from_value(region).map_err(|e| format!("region: {e}"))?;
+                            let scale = capture_scale(&args, ppp, view, size.x.round() as u32, size.y.round() as u32, max_side)?;
+                            // A scaled capture is one frame drawn at `scale` x
+                            // the density over the same surface in points (the
+                            // same layout, camera and overlay positions), then
+                            // the host's own density again.
+                            let image = if scale == 1.0 {
+                                harness.render().map_err(|e| format!("headless render: {e}"))
+                            } else {
+                                set_native_ppp(&mut harness, ppp * scale);
+                                let drawn = step(&mut harness, &queue, ppp * scale)
+                                    .and_then(|()| harness.render().map_err(|e| format!("headless render: {e}")));
+                                set_native_ppp(&mut harness, ppp);
+                                let restored = step(&mut harness, &queue, ppp);
+                                drawn.and_then(|image| restored.map(|()| image))
+                            }?;
                             let color = egui::ColorImage {
                                 size: [image.width() as usize, image.height() as usize],
                                 source_size: egui::vec2(image.width() as f32, image.height() as f32),
@@ -227,7 +248,7 @@ pub fn spawn(cfg: impl Into<HeadlessConfig>) -> Result<HostHandle, String> {
                                     .map(|p| egui::Color32::from_rgba_premultiplied(p.0[0], p.0[1], p.0[2], p.0[3]))
                                     .collect(),
                             };
-                            brep_app::automation::cmd_capture::encode_capture(&color, ppp, view, &region)
+                            brep_app::automation::cmd_capture::encode_capture_scaled(&color, ppp, scale, view, &region)
                         })();
                         let _ = reply.send(result);
                     }
@@ -398,6 +419,12 @@ fn build(cfg: &HeadlessConfig) -> Result<(App, HostInfo), String> {
         ppp: cfg.ppp,
     };
     Ok((harness, info))
+}
+
+/// The density the harness's next frames are drawn at. The surface stays the
+/// same size in points (kittest's screen rect is in points).
+fn set_native_ppp(harness: &mut App, ppp: f32) {
+    harness.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
 }
 
 /// One frame: drain input into the harness's RawInput, step, check for a panic.

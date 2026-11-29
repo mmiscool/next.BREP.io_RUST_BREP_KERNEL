@@ -31,7 +31,9 @@ pub(crate) const OUTDATED_GLYPH: &str = "\u{21BB}";
 /// fully hold reads "(−)").
 pub(crate) const UNDER_DEFINED_GLYPH: &str = "(\u{2212})";
 
-/// The outdated badge's amber (the status map's warning amber `#ff9f0a`).
+/// The outdated badge's amber (the status map's warning amber `#ff9f0a`), as
+/// DATA: the BOM publishes it as the badge's colour in its rows. Text drawn in
+/// the UI takes the theme's warning colour (`Theme::of(ui).colors.warning`).
 pub(crate) const OUTDATED_AMBER: egui::Color32 = egui::Color32::from_rgb(0xff, 0x9f, 0x0a);
 
 /// One component row's per-frame snapshot (decoupled from `state` so the draw

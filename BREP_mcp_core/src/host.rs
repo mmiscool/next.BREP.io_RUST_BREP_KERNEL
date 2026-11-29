@@ -270,7 +270,10 @@ pub enum HostRequest {
     Command { envelope: Envelope, reply: oneshot::Sender<Reply> },
     /// Capture the frame (headless renders directly; the window host turns
     /// this into the app's `screenshot` command).
-    Screenshot { region: Value, reply: oneshot::Sender<Result<(Value, Vec<u8>), String>> },
+    /// `resolution` is `{scale?, width?, height?}` (at most one), or null for
+    /// the window's own pixels: the host renders the capture natively at that
+    /// multiple of its density, same layout in points.
+    Screenshot { region: Value, resolution: Value, reply: oneshot::Sender<Result<(Value, Vec<u8>), String>> },
     /// Set (or clear) the DOCS ANNOTATION the host paints over the app's own
     /// frame: a caption band and a ring around named widgets, for the
     /// walkthrough GIFs.
@@ -407,9 +410,15 @@ impl HostHandle {
     }
 
     pub async fn screenshot(&self, region: Value) -> Result<(Value, Vec<u8>), String> {
+        self.screenshot_at(region, Value::Null).await
+    }
+
+    /// A capture rendered at `resolution` (`{scale?, width?, height?}`, see
+    /// [`HostRequest::Screenshot`]).
+    pub async fn screenshot_at(&self, region: Value, resolution: Value) -> Result<(Value, Vec<u8>), String> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(HostRequest::Screenshot { region, reply: tx })
+            .send(HostRequest::Screenshot { region, resolution, reply: tx })
             .map_err(|_| "the app host has stopped".to_string())?;
         rx.await.map_err(|_| "the app host dropped the screenshot reply".to_string())?
     }

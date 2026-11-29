@@ -424,6 +424,28 @@ fn g2_direct_on() -> bool {
     switch!("BREP_FILLET_G2_DIRECT", true)
 }
 
+/// [`fillet_edges`] with the MITER corner style at re-entrant corners: where
+/// two selected convex edges meet over an unselected CONCAVE edge (a rim
+/// rounded round a pocket or a well), their two fillets meet in a concave
+/// miter seam, stripe against stripe, running from the crossing of their cap
+/// rails down to the concave edge, as most CAD systems build a rim round
+/// before the pocket's corner crease is rounded. [`fillet_edges`] keeps the
+/// rolling ball's own answer there instead: the ball rolls round the concave
+/// edge and the corner closes with a horn-torus sector. Both are exact
+/// constructions of the same radius; they differ only in that corner, and
+/// which one a model wants is a modelling choice. Everywhere else the two
+/// calls build the same blend.
+pub fn fillet_edges_reentrant_miter(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    radius: f64,
+    chamfer: bool,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
+    crate::blend::network::with_reentrant_miter(|| fillet_edges(solid, edge_points, edge_names, radius, chamfer, name))
+}
+
 /// [`fillet_edge_g2`] for the edges the points lie on, one after another.
 pub fn fillet_edges_g2(
     solid: &BrepSolid,
@@ -930,16 +952,40 @@ pub fn fillet_edges(
         }
     }
     // Two G1 extrusion supports at a flush join of the selection are one
-    // support (`g1_support.rs`, `BREP_FILLET_G1_SUPPORT_MERGE`, default off).
+    // support (`g1_support.rs`, `BREP_FILLET_G1_SUPPORT_MERGE`), but only for
+    // a selection that REFUSES on the body as it came: the merge fuses the two
+    // faces, so a round that builds without it (a fillet beside an earlier
+    // blend, tangent to its plane) keeps its faces and their names. When the
+    // merged round refuses too, the plain refusal is the answer.
     let merged_supports = if outer { super::g1_support::merge_g1_supports(solid, edge_points, radius) } else { None };
-    let solid = merged_supports.as_ref().unwrap_or(solid);
+    let Some(merged) = merged_supports else {
+        return fillet_edges_on_supports(solid, edge_points, edge_names, radius, chamfer, name, outer);
+    };
+    let refusal = match fillet_edges_on_supports(solid, edge_points, edge_names, radius, chamfer, name, outer) {
+        Ok(built) => return Ok(built),
+        Err(refusal) => refusal,
+    };
     // The merge joins the two selected edges at a flush join into one: their
     // picks then name one edge, which is selected once.
-    let deduped = merged_supports.as_ref().map(|body| super::g1_support::dedup_picks(body, edge_points, edge_names));
-    let (edge_points, edge_names): (&[Vec3], Option<&[String]>) = match &deduped {
-        Some((points, names)) => (points.as_slice(), names.as_deref()),
-        None => (edge_points, edge_names),
-    };
+    let (points, names) = super::g1_support::dedup_picks(&merged, edge_points, edge_names);
+    fillet_edges_on_supports(&merged, &points, names.as_deref(), radius, chamfer, name, outer).map_err(|merged_refusal| {
+        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+            eprintln!("g1 support merge: the merged round refused too ({merged_refusal})");
+        }
+        refusal
+    })
+}
+
+/// [`fillet_edges`] on `solid` as given (the G1 support merge decided).
+fn fillet_edges_on_supports(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    radius: f64,
+    chamfer: bool,
+    name: Option<&str>,
+    outer: bool,
+) -> Result<BrepSolid, KernelRefusal> {
     // Closed tangent chains whose round is as tight as a corner they turn:
     // per-edge exact cutters (`pivot_chain.rs`, `BREP_FILLET_PIVOT_CHAIN`).
     if let Some(built) = super::pivot_chain::pivot_chain(solid, edge_points, edge_names, radius, chamfer, name) {
@@ -1052,6 +1098,22 @@ fn fillet_edges_composed(
                 }
             }
             let ordinary = fillet_edges_prepared(solid, edge_points, edge_names, radius, chamfer, name);
+            // A selected seam between two earlier rounds of this radius has
+            // its ball pinned where their axes cross: the seam's blend is the
+            // ball itself, closed on the body the rest of the selection
+            // builds (`pinned_ball.rs`; default on, `BREP_FILLET_PINNED_BALL=0`
+            // off). Only a refusal asks.
+            let ordinary = match ordinary {
+                Err(refusal) if !chamfer => {
+                    let build = |body: &BrepSolid, points: &[Vec3], names: Option<&[String]>| fillet_edges_prepared(body, points, names, radius, false, name);
+                    match super::pinned_ball::pinned_ball_corners(solid, edge_points, edge_names, radius, &build) {
+                        Some(Ok(built)) => Ok(built),
+                        Some(Err(pinned)) => Err(refusal.with_message(|message| format!("{message} The pinned-ball corner refused too: {}", pinned.message))),
+                        None => Err(refusal),
+                    }
+                }
+                other => other,
+            };
             // A closed rim written as a chain of edges along the halves of a
             // split carrier, refused because only the closed-rim rollover
             // follows its ball and that lane takes one closed edge, is blended

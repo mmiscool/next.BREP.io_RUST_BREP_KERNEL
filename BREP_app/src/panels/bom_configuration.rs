@@ -231,7 +231,7 @@ impl BomConfiguration {
                 egui::ScrollArea::vertical().max_height(360.0).show(ui,|ui|{
                     for field in &config.fields {
                         let mut checked=self.columns.contains(&field.id);
-                        let r=ui.checkbox(&mut checked,format!("{} — {}",field.name,if field.scope=="part"{"Part revision"}else if field.scope=="occurrence"{"Occurrence"}else{"Built-in"}));hits.insert(format!("bom:field:{}",field.id),r.rect);
+                        let r=crate::ui_kit::checkbox(ui, &mut checked, &format!("{} — {}",field.name,if field.scope=="part"{"Part revision"}else if field.scope=="occurrence"{"Occurrence"}else{"Built-in"}));hits.insert(format!("bom:field:{}",field.id),r.rect);
                         if r.changed(){self.dirty=true;if checked{self.columns.push(field.id.clone());}else{self.columns.retain(|id|id!=&field.id);}}
                     }
                 });
@@ -242,8 +242,8 @@ impl BomConfiguration {
                 }
             });hits.insert("bom:choose-fields".into(),menu.0.rect);
             let popup=egui::containers::menu::MenuButton::new("Save configuration…").config(egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)).ui(ui,|ui|{
-                ui.label("Personal configuration name");let input=ui.text_edit_singleline(&mut self.name);hits.insert("bom:layout-name".into(),input.rect);
-                let button=ui.add_enabled(!self.name.trim().is_empty()&&self.save.is_none(),egui::Button::new("Save personal configuration"));hits.insert("bom:layout-save".into(),button.rect);
+                ui.label("Personal configuration name");let input=crate::ui_kit::text_input(&mut self.name).show(ui).framed();hits.insert("bom:layout-name".into(),input.rect);
+                let button=ui.add(crate::ui_kit::Button::new("Save personal configuration").enabled(!self.name.trim().is_empty()&&self.save.is_none()));hits.insert("bom:layout-save".into(),button.rect);
                 if button.clicked(){
                     let slot:Rc<RefCell<Option<Result<String,String>>>>=Rc::default();self.save=Some(slot.clone());
                     let client=client.clone();let name=self.name.clone();let columns=self.columns.clone();

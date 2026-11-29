@@ -14,6 +14,7 @@
 //! pane shows why under its header and refuses every mutation until the
 //! document is repaired, so nothing a user wrote is ever saved over.
 
+use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use crate::document::cam::{self as cam_doc, resolve_frame, strategy_kinds, CamDocument, SetupFrame, SetupOrientation};
 use crate::form_view::{form_view, FormBanner, FormViewSpec};
@@ -927,13 +928,13 @@ impl CamPanel {
                 ("cam:new:operation", "New operation", "Add an operation to the selected setup with the selected tool", CamRequest::NewOperation),
                 ("cam:generate", "Generate", "Compute the toolpaths of every operation that needs it", CamRequest::Generate),
             ] {
-                let button = ui.button(label).on_hover_text(hover);
+                let button = ui.add(ui_kit::Button::new(&label)).on_hover_text(hover);
                 self.hits.insert(key.into(), button.rect);
                 if button.clicked() {
                     request = Some(what);
                 }
             }
-            let auto = ui.button("Program part automatically");
+            let auto = ui.add(ui_kit::Button::new("Program part automatically"));
             self.hits.insert("cam:auto:open".into(), auto.rect);
             if auto.clicked() {
                 self.open = None;
@@ -957,11 +958,11 @@ impl CamPanel {
             );
         });
         if let Some(error) = &error {
-            let label = ui.label(egui::RichText::new(error).color(egui::Color32::from_rgb(0xf8, 0x51, 0x49)));
+            let label = ui_kit::status::error(ui, error);
             self.hits.insert("cam:error".into(), label.rect);
         }
         if let Some(notice) = &self.notice {
-            let label = ui.label(egui::RichText::new(notice).weak().color(egui::Color32::from_rgb(0xd2, 0x99, 0x22)));
+            let label = ui_kit::status::warn(ui, notice);
             self.hits.insert("cam:notice".into(), label.rect);
         }
         if state.cam.busy() {
@@ -975,7 +976,7 @@ impl CamPanel {
                 let queued = state.cam.queued().len();
                 let line = ui.label(egui::RichText::new(if queued > 0 { format!("{text} (+{queued} queued)") } else { text }).weak());
                 self.hits.insert("cam:progress".into(), line.rect);
-                let cancel = ui.button("Cancel").on_hover_text("Drop the queue; the operation generating stops at its next chunk where the runner can");
+                let cancel = ui.add(ui_kit::Button::new("Cancel")).on_hover_text("Drop the queue; the operation generating stops at its next chunk where the runner can");
                 self.hits.insert("cam:cancel".into(), cancel.rect);
                 if cancel.clicked() {
                     state.cam_cancel();
@@ -1043,7 +1044,7 @@ impl CamPanel {
                     *clicked = Some(id.to_string());
                 }
                 label.context_menu(|ui| {
-                    let delete = ui.button("Delete");
+                    let delete = ui.add(ui_kit::Button::danger("Delete"));
                     hits.insert(format!("cam:menuitem:{id}:delete"), delete.rect);
                     if delete.clicked() {
                         *remove = Some(id.to_string());
@@ -1090,20 +1091,20 @@ impl CamPanel {
                                         clicked = Some(op_id.to_string());
                                     }
                                     label.context_menu(|ui| {
-                                        let edit = ui.button("Edit operation\u{2026}");
+                                        let edit = ui.add(ui_kit::Button::new("Edit operation\u{2026}"));
                                         self.hits.insert(format!("cam:menuitem:{op_id}:edit"), edit.rect);
                                         if edit.clicked() {
                                             open_operation = Some(op_id.to_string());
                                             ui.close();
                                         }
                                         let hidden = self.hidden_toolpaths.contains(op_id);
-                                        let toggle = ui.button(if hidden { "Show toolpath" } else { "Hide toolpath" });
+                                        let toggle = ui.add(ui_kit::Button::new(if hidden { "Show toolpath" } else { "Hide toolpath" }));
                                         self.hits.insert(format!("cam:menuitem:{op_id}:toolpath"), toggle.rect);
                                         if toggle.clicked() {
                                             toggle_toolpath = Some((op_id.to_string(), hidden));
                                             ui.close();
                                         }
-                                        let delete = ui.button("Delete");
+                                        let delete = ui.add(ui_kit::Button::danger("Delete"));
                                         self.hits.insert(format!("cam:menuitem:{op_id}:delete"), delete.rect);
                                         if delete.clicked() {
                                             remove = Some(op_id.to_string());
@@ -1121,7 +1122,7 @@ impl CamPanel {
                         clicked = Some(id.to_string());
                     }
                     header.header_response.context_menu(|ui| {
-                        let edit = ui.button("Edit setup\u{2026}");
+                        let edit = ui.add(ui_kit::Button::new("Edit setup\u{2026}"));
                         self.hits.insert(format!("cam:menuitem:{id}:edit"), edit.rect);
                         if edit.clicked() {
                             self.open = Some(id.to_string());
@@ -1129,7 +1130,7 @@ impl CamPanel {
                         }
                     });
                     header.header_response.context_menu(|ui| {
-                        let delete = ui.button("Delete setup and its operations");
+                        let delete = ui.add(ui_kit::Button::danger("Delete setup and its operations"));
                         self.hits.insert(format!("cam:menuitem:{id}:delete"), delete.rect);
                         if delete.clicked() {
                             remove = Some(id.to_string());
@@ -1159,7 +1160,7 @@ impl CamPanel {
                 for program in &doc.nc_programs {
                     let text = format!("{}  \u{00b7} {} \u{00b7} {} op{}", program.name, program.post, program.operations.len(), if program.operations.len() == 1 { "" } else { "s" });
                     ui.horizontal(|ui| {
-                        let b = ui.small_button("Post\u{2026}").on_hover_text("Post through the program's post: preview the NC text and save it");
+                        let b = ui.add(ui_kit::Button::new("Post\u{2026}").size(ui_kit::Size::Sm)).on_hover_text("Post through the program's post: preview the NC text and save it");
                         self.hits.insert(format!("cam:post:program:{}", program.id), b.rect);
                         if b.clicked() {
                             post_program = Some(program.id.clone());
@@ -1194,7 +1195,7 @@ impl CamPanel {
                             }
                             Some(Ok(list)) => {
                                 for (id, name, number) in list.clone() {
-                                    let entry = ui.button(format!("T{number}  {name}"));
+                                    let entry = ui.add(ui_kit::Button::new(&format!("T{number}  {name}")));
                                     self.hits.insert(format!("cam:library:{id}"), entry.rect);
                                     if entry.clicked() {
                                         from_library = Some(id);
@@ -1203,7 +1204,7 @@ impl CamPanel {
                                 }
                             }
                             Some(Err(why)) => {
-                                ui.label(egui::RichText::new(why).color(egui::Color32::from_rgb(0xf8, 0x51, 0x49)));
+                                ui_kit::status::error(ui, why);
                             }
                             None => {}
                         }
@@ -1212,15 +1213,15 @@ impl CamPanel {
                     if add.response.clicked() {
                         self.refresh_user_library(store);
                     }
-                    let import_button = ui.button("Import\u{2026}").on_hover_text("Add the tools of a Fusion 360 export (.json / .tools), a .csv sheet or a library file");
+                    let import_button = ui.add(ui_kit::Button::new("Import\u{2026}")).on_hover_text("Add the tools of a Fusion 360 export (.json / .tools), a .csv sheet or a library file");
                     self.hits.insert("cam:tools:import".into(), import_button.rect);
                     import = import_button.clicked();
-                    let export_doc = ui.button("Export").on_hover_text("Save the document's tools as a library file");
+                    let export_doc = ui.add(ui_kit::Button::new("Export")).on_hover_text("Save the document's tools as a library file");
                     self.hits.insert("cam:tools:export".into(), export_doc.rect);
                     if export_doc.clicked() {
                         export = Some("document");
                     }
-                    let export_user = ui.button("Export user library").on_hover_text("Save the user library as a library file");
+                    let export_user = ui.add(ui_kit::Button::new("Export user library")).on_hover_text("Save the user library as a library file");
                     self.hits.insert("cam:tools:export-user".into(), export_user.rect);
                     if export_user.clicked() {
                         export = Some("user");
@@ -1228,7 +1229,7 @@ impl CamPanel {
                 });
                 if let Some((ids, issues)) = &self.import_report {
                     for issue in issues {
-                        ui.label(egui::RichText::new(format!("skipped {issue}")).weak().color(egui::Color32::from_rgb(0xd2, 0x99, 0x22)));
+                        ui_kit::status::warn(ui, format!("skipped {issue}"));
                     }
                     let _ = ids;
                 }
@@ -1247,25 +1248,25 @@ impl CamPanel {
                             clicked = Some(id.to_string());
                         }
                         label.context_menu(|ui| {
-                            let edit = ui.button("Edit tool\u{2026}");
+                            let edit = ui.add(ui_kit::Button::new("Edit tool\u{2026}"));
                             self.hits.insert(format!("cam:menuitem:{id}:edit"), edit.rect);
                             if edit.clicked() {
                                 open_tool = Some(id.to_string());
                                 ui.close();
                             }
-                            let dup = ui.button("Duplicate");
+                            let dup = ui.add(ui_kit::Button::new("Duplicate"));
                             self.hits.insert(format!("cam:menuitem:{id}:duplicate"), dup.rect);
                             if dup.clicked() {
                                 duplicate = Some(id.to_string());
                                 ui.close();
                             }
-                            let save = ui.button("Save to user library");
+                            let save = ui.add(ui_kit::Button::new("Save to user library"));
                             self.hits.insert(format!("cam:menuitem:{id}:library"), save.rect);
                             if save.clicked() {
                                 to_library = Some(id.to_string());
                                 ui.close();
                             }
-                            let delete = ui.button("Delete");
+                            let delete = ui.add(ui_kit::Button::danger("Delete"));
                             self.hits.insert(format!("cam:menuitem:{id}:delete"), delete.rect);
                             if delete.clicked() {
                                 remove = Some(id.to_string());
@@ -1287,7 +1288,7 @@ impl CamPanel {
                 let add = ui.menu_button("New machine", |ui| {
                     for base in brep_cam::kinematics::library::builtin_machines() {
                         let id = base.id.as_str().to_string();
-                        let entry = ui.button(format!("{}  \u{00b7} {}", base.name, cam_machine::kind_tag(&base.kind)));
+                        let entry = ui.add(ui_kit::Button::new(&format!("{}  \u{00b7} {}", base.name, cam_machine::kind_tag(&base.kind))));
                         self.hits.insert(format!("cam:machines:new:{id}"), entry.rect);
                         if entry.clicked() {
                             new_machine = Some(id);
@@ -1317,13 +1318,13 @@ impl CamPanel {
                         clicked = Some(id.to_string());
                     }
                     label.context_menu(|ui| {
-                        let edit = ui.button("Edit machine\u{2026}");
+                        let edit = ui.add(ui_kit::Button::new("Edit machine\u{2026}"));
                         self.hits.insert(format!("cam:menuitem:{id}:edit"), edit.rect);
                         if edit.clicked() {
                             open_machine = Some(id.to_string());
                             ui.close();
                         }
-                        let delete = ui.button("Delete");
+                        let delete = ui.add(ui_kit::Button::danger("Delete"));
                         self.hits.insert(format!("cam:menuitem:{id}:delete"), delete.rect);
                         if delete.clicked() {
                             remove = Some(id.to_string());
@@ -1446,8 +1447,8 @@ impl CamPanel {
         let title = format!("Setup {id}");
         let frame_error = self.geometry.get(id).and_then(|g| g.frame.clone().err());
         let banner = match (&frame_error, &self.notice) {
-            (Some(why), _) => Some(FormBanner::error(why.as_str(), egui::Color32::from_rgb(0xf8, 0x51, 0x49))),
-            (None, Some(notice)) => Some(FormBanner::note(notice.as_str(), egui::Color32::from_rgb(0xd2, 0x99, 0x22))),
+            (Some(why), _) => Some(FormBanner::error(why.as_str(), ui_kit::status::danger(ui.ctx()))),
+            (None, Some(notice)) => Some(FormBanner::note(notice.as_str(), ui_kit::status::warning(ui.ctx()))),
             (None, None) => None,
         };
         let picking = state
@@ -1541,8 +1542,8 @@ impl CamPanel {
         let subtitle = format!("{} \u{00b7} {} \u{00b7} {}", operation.strategy.kind_name(), operation.setup, operation.tool);
         let problem = cam_operation::strategy_problem(operation);
         let banner = match (&self.notice, &problem) {
-            (Some(n), _) => Some(FormBanner::note(n.as_str(), egui::Color32::from_rgb(0xd2, 0x99, 0x22))),
-            (None, Some(p)) => Some(FormBanner::note(p.as_str(), egui::Color32::from_rgb(0xd2, 0x99, 0x22))),
+            (Some(n), _) => Some(FormBanner::note(n.as_str(), ui_kit::status::warning(ui.ctx()))),
+            (None, Some(p)) => Some(FormBanner::note(p.as_str(), ui_kit::status::warning(ui.ctx()))),
             (None, None) => None,
         };
         let picking = state
@@ -1634,7 +1635,7 @@ impl CamPanel {
         let mut params = cam_machine::machine_form_params(machine);
         let hidden = cam_machine::hidden_fields(&params);
         let title = format!("Machine {id}");
-        let banner = self.notice.as_ref().map(|n| FormBanner::note(n.as_str(), egui::Color32::from_rgb(0xd2, 0x99, 0x22)));
+        let banner = self.notice.as_ref().map(|n| FormBanner::note(n.as_str(), ui_kit::status::warning(ui.ctx())));
         let spec = FormViewSpec {
             title: &title,
             subtitle: Some(machine.name.as_str()),
@@ -1674,7 +1675,7 @@ impl CamPanel {
         }
         let hidden = cam_tool::hidden_fields(&params);
         let title = format!("Tool {id}");
-        let banner = self.notice.as_ref().map(|n| FormBanner::note(n.as_str(), egui::Color32::from_rgb(0xd2, 0x99, 0x22)));
+        let banner = self.notice.as_ref().map(|n| FormBanner::note(n.as_str(), ui_kit::status::warning(ui.ctx())));
         let spec = FormViewSpec {
             title: &title,
             subtitle: Some(tool.name.as_str()),

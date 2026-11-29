@@ -265,7 +265,8 @@ impl PinnedInfoWindow {
                         }
                         self.hits.insert(format!("{name}:value:{key}"), edit.rect);
                     }
-                    let del = ui.button("\u{00d7}").on_hover_text("Remove attribute");
+                    let edge = crate::theme::Theme::of(ui).control_height();
+                    let del = crate::ui_kit::chrome_parts::close_square(ui, edge, "Remove attribute").on_hover_text("Remove attribute");
                     self.hits.insert(format!("{name}:remove:{key}"), del.rect);
                     if del.clicked() {
                         remove = Some(key.clone());
@@ -335,7 +336,7 @@ impl PinnedInfoWindow {
                     .hint_text("value")
                     .desired_width(140.0),
             );
-            let add = ui.button("Add");
+            let add = ui.add(crate::ui_kit::Button::new("Add"));
             self.hits.insert(format!("{name}:new:key"), key.rect);
             self.hits.insert(format!("{name}:new:value"), val.rect);
             self.hits.insert(format!("{name}:new:add"), add.rect);

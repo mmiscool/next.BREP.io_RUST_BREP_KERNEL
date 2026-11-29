@@ -17,6 +17,8 @@
 //! while the bar is up.
 
 use crate::automation::hit_keys::HitKeyDoc;
+use crate::theme::Theme;
+use crate::ui_kit::{chrome_parts as chrome, Button};
 use brep_render::engine_state::EngineState;
 use eframe::egui;
 use std::collections::HashMap;
@@ -103,24 +105,25 @@ impl PickBar {
             .fixed_pos(view.left_top() + egui::vec2(8.0, 8.0))
             .movable(false)
             .show(ctx, |ui| {
-                let frame = egui::Frame::popup(ui.style()).show(ui, |ui| {
+                let theme = Theme::of(ui);
+                let frame = chrome::overlay_card(&theme).show(ui, |ui| {
                     ui.set_width(width - 16.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new(format!("Select: {label}")).strong());
-                        ui.label(egui::RichText::new(format!("{} picked", field.names.len())).weak());
+                        ui.label(chrome::title(format!("Select: {label}"), &theme));
+                        ui.label(chrome::muted(format!("{} picked", field.names.len()), &theme));
                     });
-                    ui.label(egui::RichText::new(hint).weak().small());
+                    ui.label(chrome::caption(hint, &theme));
                     // Finish / Cancel come BEFORE the picks: a long list must
                     // never push the way out of the picker off the screen. The
                     // status bar's filter button rides here, the bar being
                     // hidden with the rest of the chrome.
                     ui.horizontal_wrapped(|ui| {
-                        let finish = ui.button("Finish").on_hover_text("Put the picks in the field and return to the dialog");
+                        let finish = ui.add(Button::primary("Finish")).on_hover_text("Put the picks in the field and return to the dialog");
                         self.hits.insert("finish".into(), finish.rect);
                         if finish.clicked() {
                             action = Some(Action::Finish);
                         }
-                        let cancel = ui.button("Cancel").on_hover_text("Return to the dialog with the field unchanged");
+                        let cancel = ui.add(Button::new("Cancel")).on_hover_text("Return to the dialog with the field unchanged");
                         self.hits.insert("cancel".into(), cancel.rect);
                         if cancel.clicked() {
                             action = Some(Action::Cancel);
@@ -131,7 +134,7 @@ impl PickBar {
                         egui::ScrollArea::vertical().id_salt("pick-bar-picks").max_height(96.0).show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 for (i, name) in field.names.iter().enumerate() {
-                                    let chip = ui.add(egui::Button::new(format!("{name}  \u{2716}")).small())
+                                    let chip = chrome::removable_chip(ui, name)
                                         .on_hover_text("Remove this pick");
                                     self.hits.insert(format!("x{i}"), chip.rect);
                                     if chip.clicked() {

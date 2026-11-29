@@ -166,6 +166,72 @@ pub struct StepAssembly {
     pub sheets_skipped: usize,
 }
 
+/// What [`read_step_assembly_outline`] reads: the counts an import dialog shows,
+/// from the product structure alone, before a single body is built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StepAssemblyOutline {
+    /// Distinct products the walk reaches that list at least one body.
+    pub parts: usize,
+    /// Occurrences (root included) of those products: one per placed instance.
+    pub instances: usize,
+    /// Longest root-to-instance chain of occurrence edges; `1` is a flat
+    /// assembly, `> 1` means sub-assemblies exist.
+    pub nested_depth: usize,
+}
+
+/// Read a STEP file's product structure WITHOUT building any geometry: the
+/// parse, the structure edges and the walk of [`read_step_assembly`], stopping
+/// before its body builds (the seconds of a real import). It answers whether a
+/// file is an assembly, and roughly how big, while the user can still decide
+/// what to do with it.
+///
+/// The counts are what the file DECLARES: a body that later fails to build, or
+/// an open sheet the import skips, is still counted here. `Ok(None)` on the
+/// same structural grounds `read_step_assembly` gives it (no edges, every edge
+/// refused, no reached product lists a body); `Err` for text that is not Part 21.
+pub fn read_step_assembly_outline(text: &str) -> Result<Option<StepAssemblyOutline>, String> {
+    if !text.contains("ISO-10303-21") {
+        return Err("step_import: not an ISO-10303-21 Part 21 file".into());
+    }
+    let entities = parse_data_section(text)?;
+    let global_scale = derive_length_scale_mm(&entities);
+    let edges = structure_edges(&entities, &Resolver::new(&entities, global_scale));
+    if edges.is_empty() {
+        return Ok(None);
+    }
+    let structure = StructureIndex::new(&entities);
+    let mut scales = ProductScales::new(&structure, global_scale);
+    let ResolvedEdges { edges, transforms, .. } =
+        resolve_structure_edges(&structure, &edges, |node| scales.get(node));
+    if edges.is_empty() {
+        return Ok(None);
+    }
+    let mut has_bodies: HashMap<usize, bool> = HashMap::default();
+    let resolver = Resolver::new(&entities, global_scale);
+    let mut parts: HashSet<usize> = HashSet::default();
+    let mut instances = 0usize;
+    let mut nested_depth = 0usize;
+    walk_occurrences(&resolver, &edges, &transforms, |node| {
+        let bodied = *has_bodies.entry(node.pd).or_insert_with(|| {
+            let product_resolver = Resolver::new(&entities, scales.get(node.pd));
+            !pd_step_bodies(&structure, &product_resolver, node.pd).is_empty()
+        });
+        if bodied {
+            parts.insert(node.pd);
+            instances += 1;
+            nested_depth = nested_depth.max(node.path.len());
+        }
+    });
+    if instances == 0 {
+        return Ok(None);
+    }
+    Ok(Some(StepAssemblyOutline {
+        parts: parts.len(),
+        instances,
+        nested_depth,
+    }))
+}
+
 /// Read a STEP file's product structure AND build each product's own bodies, in
 /// ONE parse, with each distinct body built ONCE.
 ///

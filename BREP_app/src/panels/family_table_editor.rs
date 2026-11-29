@@ -41,6 +41,7 @@
 //! [`GenerateReport`]: a status column per row (written / skipped / failed,
 //! with the reason on hover) and the failures listed in full below the table.
 
+use crate::ui_kit;
 use std::collections::{BTreeMap, HashMap};
 
 use eframe::egui;
@@ -968,7 +969,7 @@ impl FamilyTableEditor {
     ) {
         let row = self.selected.map(|c| c.row).filter(|r| *r < table.rows.len());
         ui.horizontal_wrapped(|ui| {
-            let add = ui.button("Add row").on_hover_text("Add a member row below the selected row (or at the end)");
+            let add = ui.add(ui_kit::Button::new("Add row")).on_hover_text("Add a member row below the selected row (or at the end)");
             self.hits.insert("family:add_row".into(), add.rect);
             if add.clicked() {
                 let mut next = table.clone();
@@ -977,8 +978,7 @@ impl FamilyTableEditor {
                 self.selected = Some(Cell { row: at, col: 0 });
                 *change = Some(Change::Table(next, format!("added row {}", at + 1)));
             }
-            let dup = ui
-                .add_enabled(row.is_some(), egui::Button::new("Duplicate"))
+            let dup = ui_kit::button::add_enabled(ui, row.is_some(), ui_kit::Button::new("Duplicate"))
                 .on_hover_text("Copy the selected row below itself");
             self.hits.insert("family:duplicate_row".into(), dup.rect);
             if let (true, Some(r)) = (dup.clicked(), row) {
@@ -988,8 +988,7 @@ impl FamilyTableEditor {
                     *change = Some(Change::Table(next, format!("duplicated row {}", r + 1)));
                 }
             }
-            let del = ui
-                .add_enabled(row.is_some(), egui::Button::new("Delete row"))
+            let del = ui_kit::button::add_enabled(ui, row.is_some(), ui_kit::Button::danger("Delete row"))
                 .on_hover_text("Remove the selected row. A member already generated from it stays where it is.");
             self.hits.insert("family:delete_row".into(), del.rect);
             if let (true, Some(r)) = (del.clicked(), row) {
@@ -1002,7 +1001,7 @@ impl FamilyTableEditor {
                 ("family:row_down", "Move down", 1, "Move the selected row down"),
             ] {
                 let can = row.is_some_and(|r| r.checked_add_signed(step).is_some_and(|to| to < table.rows.len()));
-                let button = ui.add_enabled(can, egui::Button::new(label)).on_hover_text(tip);
+                let button = ui_kit::button::add_enabled(ui, can, ui_kit::Button::new(&label)).on_hover_text(tip);
                 self.hits.insert(key.into(), button.rect);
                 if let (true, Some(r)) = (button.clicked(), row) {
                     let mut next = table.clone();
@@ -1028,7 +1027,7 @@ impl FamilyTableEditor {
                     });
                 }
                 for name in &missing {
-                    let item = ui.button(name.as_str());
+                    let item = ui.add(ui_kit::Button::new(name.as_str()));
                     self.hits.insert(format!("family:add_column:{name}"), item.rect);
                     if item.clicked() {
                         let mut next = table.clone();
@@ -1041,7 +1040,7 @@ impl FamilyTableEditor {
             });
             self.hits.insert("family:add_column".into(), menu.response.rect);
             ui.separator();
-            let copy = ui.button("Copy table").on_hover_text("Copy the table as tab-separated text with a header row, for a spreadsheet");
+            let copy = ui.add(ui_kit::Button::new("Copy table")).on_hover_text("Copy the table as tab-separated text with a header row, for a spreadsheet");
             self.hits.insert("family:copy_table".into(), copy.rect);
             if copy.clicked() {
                 ui.ctx().copy_text(to_tsv(table));
@@ -1049,11 +1048,7 @@ impl FamilyTableEditor {
             }
             ui.separator();
             let plm = self.plm.active();
-            let generate = ui
-                .add_enabled(
-                    !table.rows.is_empty() && !self.plm.generating(),
-                    egui::Button::new(egui::RichText::new("Generate").strong()),
-                )
+            let generate = ui_kit::button::add_enabled(ui, !table.rows.is_empty() && !self.plm.generating(), ui_kit::Button::primary("Generate"))
                 .on_hover_text(if plm {
                     "Build every row and send it to the PLM, which writes each member as a part (the row's revision column is the revision written)"
                 } else {
@@ -1516,7 +1511,7 @@ impl FamilyTableEditor {
         self.hits.insert(format!("family:col:{index}"), response.rect);
         egui::Popup::menu(&response).show(|ui| {
             let mut item = |ui: &mut egui::Ui, key: &str, label: &str, enabled: bool| {
-                let r = ui.add_enabled(enabled, egui::Button::new(label));
+                let r = ui_kit::button::add_enabled(ui, enabled, ui_kit::Button::new(&label));
                 self.hits.insert(format!("family:col:{index}:{key}"), r.rect);
                 r.clicked()
             };
@@ -1568,7 +1563,7 @@ impl FamilyTableEditor {
         if let Some(exists) = exists {
             let centre = rect.right_center() - egui::vec2(12.0, 0.0);
             if exists {
-                painter.circle_filled(centre, 4.0, WRITTEN);
+                painter.circle_filled(centre, 4.0, ui_kit::status::success(ui.ctx()));
             } else {
                 painter.circle_stroke(centre, 4.0, egui::Stroke::new(1.0, visuals.weak_text_color()));
             }
@@ -1772,7 +1767,7 @@ impl FamilyTableEditor {
                 }
             }
             ui.horizontal(|ui| {
-                let button = ui.button("Exit preview").on_hover_text("Show the family's own values again (Esc)");
+                let button = ui.add(ui_kit::Button::new("Exit preview")).on_hover_text("Show the family's own values again (Esc)");
                 self.hits.insert("family:preview_exit".into(), button.rect);
                 if button.clicked() {
                     exit = true;
@@ -1921,12 +1916,9 @@ fn paint_eye(painter: &egui::Painter, centre: egui::Pos2, color: egui::Color32, 
     painter.circle_filled(centre, 2.2, color);
 }
 
-/// The colour of a member that exists, and of a `written` outcome.
-const WRITTEN: egui::Color32 = egui::Color32::from_rgb(0x3a, 0xa8, 0x5a);
-
 fn outcome_color(ui: &egui::Ui, outcome: &str) -> egui::Color32 {
     match outcome {
-        "written" => WRITTEN,
+        "written" => ui_kit::status::success(ui.ctx()),
         "failed" => ui.visuals().error_fg_color,
         _ => ui.visuals().weak_text_color(),
     }

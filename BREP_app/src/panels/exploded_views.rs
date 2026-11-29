@@ -11,6 +11,7 @@
 //! box and delete and up / down buttons edit the PMI rows. **Hide selected**
 //! adds a HIDE step (a `hide` row: the selected components stay out of the
 //! view while it is shown), listed under the steps with its own delete.
+use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use brep_render::engine_state::EngineState;
 use eframe::egui;
@@ -100,14 +101,14 @@ impl ExplodedSection {
             .id_salt("explode:section")
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let new = ui.add_enabled(!locked, egui::Button::new("New exploded view"));
+                    let new = ui_kit::button::add_enabled(ui, !locked, ui_kit::Button::new("New exploded view"));
                     hits.insert("explode:new".into(), new.rect);
                     if new.on_hover_text("One step per component, each moved straight away from the base component").clicked() {
                         action = Some(Action::New);
                     }
                     let spread = ui.add(egui::DragValue::new(&mut self.spread).range(0.1..=10.0).speed(0.05).prefix("spread ×"));
                     hits.insert("explode:spread".into(), spread.rect);
-                    let deep = ui.checkbox(&mut self.deep, "into sub-assemblies");
+                    let deep = ui_kit::checkbox(ui, &mut self.deep, "into sub-assemblies");
                     hits.insert("explode:deep".into(), deep.rect);
                     deep.on_hover_text("Also take each sub-assembly apart, after the assembly's own components");
                 });
@@ -128,12 +129,12 @@ impl ExplodedSection {
                         continue;
                     }
                     ui.horizontal(|ui| {
-                        let play = ui.button("▶ Explode");
+                        let play = ui.add(ui_kit::Button::new("▶ Explode"));
                         hits.insert("explode:play".into(), play.rect);
                         if play.clicked() {
                             action = Some(Action::Animate(true));
                         }
-                        let collapse = ui.button("◀ Collapse");
+                        let collapse = ui.add(ui_kit::Button::new("◀ Collapse"));
                         hits.insert("explode:collapse".into(), collapse.rect);
                         if collapse.clicked() {
                             action = Some(Action::Animate(false));
@@ -146,7 +147,7 @@ impl ExplodedSection {
                             action = Some(Action::Progress(progress));
                         }
                     });
-                    let add = ui.add_enabled(!locked, egui::Button::new("+ Add step from selection"));
+                    let add = ui_kit::button::add_enabled(ui, !locked, ui_kit::Button::new("+ Add step from selection"));
                     hits.insert("explode:add".into(), add.rect);
                     if add
                         .on_hover_text("Move the selected components as a new step, then drag its gizmo. A part inside a sub-assembly: pick its row in the BOM")
@@ -176,13 +177,13 @@ impl ExplodedSection {
                                 action = Some(Action::Select(step.id.clone()));
                             }
                             if n > 0 {
-                                let up = ui.add_enabled(!locked, egui::Button::new("↑").small());
+                                let up = ui_kit::button::add_enabled(ui, !locked, ui_kit::Button::new("↑").size(ui_kit::Size::Sm));
                                 hits.insert(format!("explode:up:{}", step.id), up.rect);
                                 if up.on_hover_text("Earlier").clicked() {
                                     action = Some(Action::Up(step.id.clone()));
                                 }
                             }
-                            let del = ui.add_enabled(!locked, egui::Button::new("✕").small());
+                            let del = ui_kit::button::add_enabled(ui, !locked, ui_kit::Button::new("✕").size(ui_kit::Size::Sm));
                             hits.insert(format!("explode:del:{}", step.id), del.rect);
                             if del.on_hover_text("Delete this step").clicked() {
                                 action = Some(Action::Delete(step.id.clone()));
@@ -192,7 +193,7 @@ impl ExplodedSection {
                     // The view's hide steps: what it keeps out of sight, tracked
                     // like its explode steps (added from the selection, listed,
                     // deleted, undone), not steps of the playback.
-                    let hide = ui.add_enabled(!locked, egui::Button::new("Hide selected"));
+                    let hide = ui_kit::button::add_enabled(ui, !locked, ui_kit::Button::new("Hide selected"));
                     hits.insert("explode:hide".into(), hide.rect);
                     if hide
                         .on_hover_text("Keep the selected components out of this view, as a hide step. A part inside a sub-assembly: pick its row in the BOM")
@@ -210,7 +211,7 @@ impl ExplodedSection {
                             if row.on_hover_text("Select this hide step; its form edits what it hides").clicked() {
                                 action = Some(Action::Select(step.id.clone()));
                             }
-                            let del = ui.add_enabled(!locked, egui::Button::new("✕").small());
+                            let del = ui_kit::button::add_enabled(ui, !locked, ui_kit::Button::new("✕").size(ui_kit::Size::Sm));
                             hits.insert(format!("explode:unhide:{}", step.id), del.rect);
                             if del.on_hover_text("Delete this hide step: its parts show again").clicked() {
                                 action = Some(Action::Delete(step.id.clone()));

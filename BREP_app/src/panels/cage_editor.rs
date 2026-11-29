@@ -17,6 +17,7 @@
 //! into a [`CageIntent`] list and [`apply`] acts on ONE of them against the
 //! engine after the draw.
 
+use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use brep_render::engine_state::{CageSummary, EngineState};
 use eframe::egui;
@@ -46,7 +47,6 @@ pub enum CageIntent {
 }
 
 /// The destructive red the other panels use for a reset affordance.
-const RESET_RED: egui::Color32 = egui::Color32::from_rgb(0xd8, 0x54, 0x4f);
 
 /// Draw the cage section into `ui`. Every widget rect is recorded under
 /// `cage:{what}` in `hits`. `selected` is the engine's selection (linear
@@ -217,7 +217,7 @@ pub fn draw(
     let reset = ui
         .add_enabled(
             summary.persisted,
-            crate::icon_text::icon_button_colored(ui, "Reset cage", Some(RESET_RED)).small(),
+            crate::icon_text::icon_button_colored(ui, "Reset cage", Some(ui_kit::status::danger(ui.ctx()))).small(),
         )
         .on_hover_text("Drop the edited cage: the body returns to the primitive the fields above describe");
     hit("reset", reset.rect);

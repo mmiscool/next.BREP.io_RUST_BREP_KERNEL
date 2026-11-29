@@ -1000,6 +1000,9 @@ fn fragment_face_stages(
         }
         if mode == LoopSplitMode::On {
             if let Ok(fragments) = outcome {
+                if std::env::var("BREP_DEBUG_FRAG_COUNT").is_ok() {
+                    eprintln!("frag count: operand {operand} face {} pieces {:?} loop-split -> {} fragments", face.id, piece_ids, fragments.len());
+                }
                 *lap_start = profile.enabled.then(Instant::now);
                 return Ok(fragments);
             }
@@ -1019,8 +1022,8 @@ fn fragment_face_stages(
             return Ok(vec![untouched_fragment(face, operand, uv, extra_test_points)?]);
         }
     }
-    if let Some(split) = split_result {
-        let verdict = match (&split, &arranged) {
+    if let Some(split) = &split_result {
+        let verdict = match (split, &arranged) {
             (Err(decline), _) => format!("declined {decline}"),
             (Ok(_), Err(refusal)) => format!("MISMATCH split built {} fragments, arrangement refused: {refusal}", split.as_ref().map_or(0, Vec::len)),
             (Ok(split), Ok(arranged)) => match fragments_agree(split, arranged) {
@@ -1029,6 +1032,13 @@ fn fragment_face_stages(
             },
         };
         loop_split_census(|| format!("operand {operand} face {} pieces {} loops {} {verdict}", face.id, piece_ids.len(), face.loops.len()));
+    }
+    if std::env::var("BREP_DEBUG_FRAG_COUNT").is_ok() && !piece_ids.is_empty() {
+        match (&split_result, &arranged) {
+            (Some(Err(decline)), Ok(fragments)) => eprintln!("frag count: operand {operand} face {} pieces {:?} loop split declined ({decline}); arrangement -> {} fragments", face.id, piece_ids, fragments.len()),
+            (_, Ok(fragments)) => eprintln!("frag count: operand {operand} face {} pieces {:?} arrangement -> {} fragments", face.id, piece_ids, fragments.len()),
+            (_, Err(refusal)) => eprintln!("frag count: operand {operand} face {} arrangement refused: {refusal}", face.id),
+        }
     }
     arranged
 }

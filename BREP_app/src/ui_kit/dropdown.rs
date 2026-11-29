@@ -65,7 +65,8 @@ impl<'a> Dropdown<'a> {
         self
     }
 
-    pub fn show(self, ui: &mut egui::Ui, selected: &mut usize) -> DropdownOutput {
+    pub fn show(mut self, ui: &mut egui::Ui, selected: &mut usize) -> DropdownOutput {
+        self.enabled = self.enabled && ui.is_enabled();
         let theme = Theme::of(ui);
         let c = &theme.colors;
         let id = ui.make_persistent_id(self.id_salt);

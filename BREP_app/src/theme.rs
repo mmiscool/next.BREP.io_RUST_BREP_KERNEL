@@ -117,6 +117,9 @@ pub struct Palette {
     pub danger_fill: Color32,
     pub warning: Color32,
     pub success: Color32,
+    /// Informational text and marks: a blue that reads 4.5:1 on every
+    /// surface of the mode, whatever accent the user chose.
+    pub info: Color32,
     /// Popup and window shadow colour (translucent).
     pub shadow: Color32,
 }
@@ -190,6 +193,7 @@ impl Palette {
                 danger_fill: rgb(0xf05252),
                 warning: rgb(0xf5a524),
                 success: rgb(0x3fb950),
+                info: ACCENTS[0].color,
                 shadow: alpha(black, 0.45),
             },
             Mode::Light => Palette {
@@ -214,6 +218,7 @@ impl Palette {
                 danger_fill: rgb(0xc62828),
                 warning: rgb(0x8f5d00),
                 success: rgb(0x177332),
+                info: ACCENTS[0].color,
                 shadow: alpha(black, 0.18),
             },
         };
@@ -234,6 +239,7 @@ impl Palette {
             .flat_map(|s| [*s, over(*s, hover), over(*s, pressed), over(*s, muted), over(over(*s, muted), hover)])
             .collect();
         p.accent_text = moved_until(accent, away, |c| states.iter().all(|bg| contrast(c, *bg) >= 4.5));
+        p.info = moved_until(ACCENTS[0].color, away, |c| states.iter().all(|bg| contrast(c, *bg) >= 4.5));
         p
     }
 
@@ -290,6 +296,10 @@ pub enum Text {
     Title,
     /// 12 monospace: code, the console.
     Code,
+    /// 12 monospace: tree, table and list rows (owner 2026-11-28: these
+    /// widgets need same-width characters so their columns line up, whichever
+    /// UI font is chosen).
+    Data,
 }
 
 /// The font families the theme draws with. Until a UI font is chosen and bound
@@ -322,6 +332,10 @@ pub struct Theme {
     pub families: Families,
     /// Turns every transition off.
     pub reduce_motion: bool,
+    /// The smallest height a control or row may have: 0 with a mouse, the
+    /// touch target on a touch browser ([`install`] sets it), so `ui_kit`
+    /// controls grow there without their callers asking.
+    pub min_target: f32,
 }
 
 impl Default for Theme {
@@ -332,11 +346,16 @@ impl Default for Theme {
 
 impl Theme {
     pub fn new(mode: Mode, density: Density, accent: Color32) -> Self {
-        Theme { mode, density, colors: Palette::new(mode, accent), families: Families::default(), reduce_motion: false }
+        Theme { mode, density, colors: Palette::new(mode, accent), families: Families::default(), reduce_motion: false, min_target: 0.0 }
     }
 
     pub fn with_families(mut self, families: Families) -> Self {
         self.families = families;
+        self
+    }
+
+    pub fn with_min_target(mut self, min_target: f32) -> Self {
+        self.min_target = min_target;
         self
     }
 
@@ -347,23 +366,25 @@ impl Theme {
 
     /// The height of inputs, buttons and dropdowns: 24 compact, 28 comfortable.
     pub fn control_height(&self) -> f32 {
-        match self.density {
+        let height: f32 = match self.density {
             Density::Compact => 24.0,
             Density::Comfortable => 28.0,
-        }
+        };
+        height.max(self.min_target)
     }
 
     /// The height of a small (`sm`) button; never under the 24 px hit target.
     pub fn control_height_sm(&self) -> f32 {
-        24.0
+        24.0_f32.max(self.min_target)
     }
 
     /// The height of a list, menu or tree row.
     pub fn row_height(&self) -> f32 {
-        match self.density {
+        let height: f32 = match self.density {
             Density::Compact => 24.0,
             Density::Comfortable => 28.0,
-        }
+        };
+        height.max(self.min_target)
     }
 
     /// Horizontal padding inside a control.
@@ -381,7 +402,7 @@ impl Theme {
             Text::Label => (12.0, &self.families.strong),
             Text::Section => (14.0, &self.families.strong),
             Text::Title => (16.0, &self.families.strong),
-            Text::Code => (12.0, &self.families.mono),
+            Text::Code | Text::Data => (12.0, &self.families.mono),
         };
         egui::FontId::new(size, family.clone())
     }
@@ -469,8 +490,10 @@ impl Theme {
         v.window_stroke = egui::Stroke::new(BORDER, c.border_subtle);
         v.window_shadow = self.shadow_medium();
         v.popup_shadow = self.shadow_small();
-        v.selection.bg_fill = over(c.bg_panel, alpha(c.accent, 0.35));
-        v.selection.stroke = egui::Stroke::new(BORDER, c.accent_ring);
+        // egui writes a selected label's text in `selection.stroke`'s colour
+        // on `selection.bg_fill`: the pair the palette tests for 4.5:1.
+        v.selection.bg_fill = over(c.bg_panel, c.accent_muted);
+        v.selection.stroke = egui::Stroke::new(BORDER, c.accent_text);
         v.text_cursor.stroke = egui::Stroke::new(RING, c.accent_ring);
         v.slider_trailing_fill = true;
         v.handle_shape = egui::style::HandleShape::Circle;
@@ -549,5 +572,128 @@ pub fn stored(ctx: &egui::Context) -> Option<Arc<Theme>> {
 /// The stored theme, or the default.
 pub fn current(ctx: &egui::Context) -> Arc<Theme> {
     stored(ctx).unwrap_or_default()
+}
+
+/// What the app's installed style was built from: the three Appearance
+/// settings. The styles of both modes are rewritten only when this changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Installed {
+    accent: Color32,
+    density: Density,
+    reduce_motion: bool,
+    min_target: f32,
+}
+
+/// The spacing and text sizes of a style before the theme was installed.
+///
+/// COMPACT density keeps them for widgets that are still plain egui: compact is
+/// "as dense as the app was", so an unconverted panel keeps its layout (and the
+/// scripts that pin it keep passing) while it takes the theme's colours, radii
+/// and fonts. A panel gets the 24 px token metrics when it is converted to
+/// `ui_kit` controls, which size from [`Theme::control_height`]. COMFORTABLE
+/// applies the token metrics to everything.
+#[derive(Debug, Clone)]
+struct ClassicMetrics {
+    spacing: egui::style::Spacing,
+    text_sizes: Vec<(egui::TextStyle, f32)>,
+    /// For the widths that take part in layout: strokes and expansions.
+    visuals: egui::Visuals,
+    /// egui's own animations (a window opening, a list scrolling to a row)
+    /// keep their pace: a longer one leaves a dialog moving for more frames,
+    /// and scripts that click a row as soon as it is published then miss it.
+    animation_time: f32,
+}
+
+impl ClassicMetrics {
+    fn restore(&self, style: &mut egui::Style) {
+        style.spacing = self.spacing.clone();
+        for (text_style, size) in &self.text_sizes {
+            if let Some(font) = style.text_styles.get_mut(text_style) {
+                font.size = *size;
+            }
+        }
+        let (v, classic) = (&mut style.visuals, &self.visuals);
+        v.window_stroke.width = classic.window_stroke.width;
+        v.selection.stroke.width = classic.selection.stroke.width;
+        v.text_cursor.stroke.width = classic.text_cursor.stroke.width;
+        v.handle_shape = classic.handle_shape;
+        let states = |w: &mut egui::style::Widgets, c: &egui::style::Widgets| {
+            for (state, classic) in [(&mut w.noninteractive, &c.noninteractive), (&mut w.inactive, &c.inactive), (&mut w.hovered, &c.hovered), (&mut w.active, &c.active), (&mut w.open, &c.open)] {
+                state.bg_stroke.width = classic.bg_stroke.width;
+                state.fg_stroke.width = classic.fg_stroke.width;
+                state.expansion = classic.expansion;
+            }
+        };
+        states(&mut v.widgets, &classic.widgets);
+    }
+}
+
+/// Make the Appearance settings the app's style (rollout step 2): write the
+/// tokens into the context's dark and light styles when a setting changed, and
+/// store the theme of the mode now showing for the `ui_kit` components. Called
+/// once per frame, before any panel draws; a frame with nothing changed only
+/// compares three values.
+pub fn install(ctx: &egui::Context, settings: &brep_render::style::RenderSettings) {
+    let want = Installed {
+        accent: accent(settings.ui_accent).unwrap_or(ACCENTS[0]).color,
+        density: match settings.ui_density {
+            brep_render::style::UiDensity::Compact => Density::Compact,
+            brep_render::style::UiDensity::Comfortable => Density::Comfortable,
+        },
+        reduce_motion: settings.reduce_motion,
+        min_target: crate::viewport::touch::target_size(ctx, egui::Vec2::ZERO).y,
+    };
+    let key = egui::Id::new("brep-theme-installed");
+    let mode = if ctx.theme() == egui::Theme::Dark { Mode::Dark } else { Mode::Light };
+    let build = |mode| Theme::new(mode, want.density, want.accent).with_reduce_motion(want.reduce_motion).with_min_target(want.min_target);
+    if ctx.data(|d| d.get_temp::<Installed>(key)) != Some(want) {
+        for (egui_theme, mode) in [(egui::Theme::Dark, Mode::Dark), (egui::Theme::Light, Mode::Light)] {
+            let theme = build(mode);
+            // The metrics the app had before the theme, kept from the first install.
+            let classic_key = egui::Id::new(("brep-theme-classic-metrics", mode == Mode::Dark));
+            let classic = ctx.data(|d| d.get_temp::<ClassicMetrics>(classic_key)).unwrap_or_else(|| {
+                let style = ctx.style_of(egui_theme);
+                let classic = ClassicMetrics { spacing: style.spacing.clone(), text_sizes: style.text_styles.iter().map(|(k, font)| (k.clone(), font.size)).collect(), visuals: style.visuals.clone(), animation_time: style.animation_time };
+                ctx.data_mut(|d| d.insert_temp(classic_key, classic.clone()));
+                classic
+            });
+            ctx.style_mut_of(egui_theme, |style| {
+                theme.apply(style);
+                if want.density == Density::Compact {
+                    classic.restore(style);
+                }
+                if !want.reduce_motion {
+                    style.animation_time = classic.animation_time;
+                }
+            });
+        }
+        ctx.data_mut(|d| {
+            d.insert_temp(key, want);
+            // The touch layer keeps a copy of each mode's mouse spacing
+            // (`viewport::touch`); it is out of date now.
+            for egui_theme in [egui::Theme::Dark, egui::Theme::Light] {
+                d.remove::<egui::style::Spacing>(egui::Id::new(("brep-touch-desktop-spacing", format!("{egui_theme:?}"))));
+            }
+        });
+        set(ctx, Arc::new(build(mode)));
+    } else if stored(ctx).is_none_or(|theme| theme.mode != mode) {
+        set(ctx, Arc::new(build(mode)));
+    }
+}
+
+/// The control metrics the top toolbar and the status bar were laid out with
+/// before the theme (`ClassicMetrics`, whatever the density). The shell
+/// draws those two bars with them until the chrome migration (rollout step 4)
+/// gives them token metrics: their heights place the 3D view, and every script
+/// that clicks in the view pins that rectangle. Colours, radii and fonts are
+/// the theme's. On a touch browser the touch layer's sizes are left alone.
+pub fn classic_bar_metrics(ctx: &egui::Context, style: &mut egui::Style) {
+    if crate::viewport::touch::enabled(ctx) {
+        return;
+    }
+    let dark = ctx.theme() == egui::Theme::Dark;
+    if let Some(classic) = ctx.data(|d| d.get_temp::<ClassicMetrics>(egui::Id::new(("brep-theme-classic-metrics", dark)))) {
+        classic.restore(style);
+    }
 }
 

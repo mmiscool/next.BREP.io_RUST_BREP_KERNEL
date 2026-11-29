@@ -4,7 +4,8 @@
 //! to the join seats its ball on the far side of it (benchy
 //! outer rail: an r 0.2 corner 0.032 mm from the plane | r 2 cylinder join,
 //! whose ball the network solved on the cylinder's fictitious extension and
-//! refused). Behind `BREP_FILLET_G1_SUPPORT_MERGE` (default off), such a pair
+//! refused). Behind `BREP_FILLET_G1_SUPPORT_MERGE` (default on since 2026-11-28; `=0` off),
+//! and only for a selection that refuses on the body as it came, such a pair
 //! is given ONE carrier, the extrusion of the two profiles joined at the
 //! ruling (exact: the pieces are the faces' own profiles, joined C1 in
 //! parameter), and merged into one face before the round; the body is
@@ -12,9 +13,9 @@
 use super::*;
 use super::edges::resolve_edge_by_point;
 
-/// `BREP_FILLET_G1_SUPPORT_MERGE` (default off).
+/// `BREP_FILLET_G1_SUPPORT_MERGE` (default on since 2026-11-28; `=0` off).
 pub(super) fn g1_support_merge_on() -> bool {
-    switch!(live "BREP_FILLET_G1_SUPPORT_MERGE", false)
+    switch!(live "BREP_FILLET_G1_SUPPORT_MERGE", true)
 }
 
 fn faces_of_edge(solid: &BrepSolid, edge_id: u64) -> Vec<&FaceRecord> {

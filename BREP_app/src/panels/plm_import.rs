@@ -259,9 +259,9 @@ impl PlmImportPanel {
         }
         ui.horizontal(|ui| {
             ui.label("Folder");
-            let field = ui.add_enabled(!self.running(), egui::TextEdit::singleline(&mut self.folder));
+            let field = { let running = self.running(); crate::ui_kit::text_input(&mut self.folder).enabled(!running) }.show(ui).framed();
             self.hits.insert("plm_import:folder".into(), field.rect);
-            let plan = ui.add_enabled(!self.running(), egui::Button::new("Read folder"));
+            let plan = ui.add(crate::ui_kit::Button::new("Read folder").enabled(!self.running()));
             self.hits.insert("plm_import:plan".into(), plan.rect);
             if plan.clicked() {
                 self.asked = Some(Ask::Plan);
@@ -269,7 +269,7 @@ impl PlmImportPanel {
         });
         ui.horizontal(|ui| {
             ui.label("Part type");
-            ui.add_enabled(!self.running(), egui::TextEdit::singleline(&mut self.numbering.part_type).desired_width(120.0));
+            { let running = self.running(); crate::ui_kit::text_input(&mut self.numbering.part_type).width(120.0).enabled(!running) }.show(ui).framed();
             ui.add_enabled(
                 !self.running(),
                 egui::Checkbox::new(&mut self.numbering.number_from_name, "number each part by its file name"),
@@ -309,14 +309,14 @@ impl PlmImportPanel {
         ui.horizontal(|ui| match (can_import, self.running()) {
             (_, true) => {
                 ui.spinner();
-                let stop = ui.button("Stop");
+                let stop = ui.add(crate::ui_kit::Button::new("Stop"));
                 self.hits.insert("plm_import:stop".into(), stop.rect);
                 if stop.clicked() {
                     self.asked = Some(Ask::Stop);
                 }
             }
             (true, false) => {
-                let run = ui.add_enabled(self.planned.is_some(), egui::Button::new("Import"));
+                let run = ui.add(crate::ui_kit::Button::new("Import").enabled(self.planned.is_some()));
                 self.hits.insert("plm_import:run".into(), run.rect);
                 if run.clicked() {
                     self.asked = Some(Ask::Start);
@@ -427,13 +427,13 @@ impl RepointPrompt {
         let mut choice = None;
         ui.horizontal(|ui| {
             if !found.repoints.is_empty() {
-                let button = ui.button("Re-point to match the PLM");
+                let button = ui.add(crate::ui_kit::Button::new("Re-point to match the PLM"));
                 hits.insert("plm_import:repoint:apply".into(), button.rect);
                 if button.clicked() {
                     choice = Some(RepointChoice::Repoint(found.repoints.clone()));
                 }
             }
-            let keep = ui.button("Keep the document");
+            let keep = ui.add(crate::ui_kit::Button::new("Keep the document"));
             hits.insert("plm_import:repoint:keep".into(), keep.rect);
             if keep.clicked() {
                 choice = Some(RepointChoice::KeepDocument);

@@ -11,6 +11,8 @@
 //! Enumerations are [`dropdown`](crate::ui_kit::dropdown())s; there is no radio row here by design.
 pub mod button;
 pub mod chips;
+pub mod chrome_parts;
+pub mod chrome_toolbar;
 pub mod dropdown;
 pub mod gallery;
 pub mod icon_button;
@@ -20,6 +22,8 @@ pub mod preview;
 pub mod surface;
 pub mod tabs;
 pub mod toggle;
+pub mod canvas;
+pub mod status;
 
 pub use button::{Button, Size, Variant};
 pub use chips::{reference_field, Chip, ReferenceField, ReferenceOutput};

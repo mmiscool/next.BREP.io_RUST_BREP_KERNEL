@@ -96,6 +96,12 @@ impl EngineState {
         self.controls.pointer_up()
     }
 
+    /// A pointer orbit or pan is in progress (between `pointer_down` and
+    /// `pointer_up`).
+    pub fn camera_gesture_active(&self) -> bool {
+        self.controls.active_gesture() != crate::controls::Gesture::None
+    }
+
     pub fn wheel(&mut self, delta_y: f64, cursor: Option<[f64; 2]>) -> bool {
         let changed = self.controls.wheel(&mut self.camera, delta_y, cursor);
         if changed {

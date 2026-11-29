@@ -231,7 +231,7 @@ impl PlmFamily {
         let mut picked = None;
         ui.horizontal_wrapped(|ui| {
             ui.label("Members are created as part type");
-            let field = ui.add(egui::TextEdit::singleline(&mut self.member_type_input).desired_width(110.0));
+            let field = crate::ui_kit::text_input(&mut self.member_type_input).width(110.0).show(ui).framed();
             hits.insert("family:plm_member_type".into(), field.rect);
             if let Some(info) = &self.info {
                 if !info.member_part_type_mode.is_empty() {
@@ -239,7 +239,7 @@ impl PlmFamily {
                 }
             }
             let changed = self.info.as_ref().is_some_and(|i| i.member_part_type != self.member_type_input.trim());
-            let set = ui.add_enabled(changed && self.set_type_task.is_none(), egui::Button::new("Set"));
+            let set = ui.add(crate::ui_kit::Button::new("Set").enabled(changed && self.set_type_task.is_none()));
             hits.insert("family:plm_member_type_set".into(), set.rect);
             if set.clicked() {
                 self.request_member_type();
@@ -269,7 +269,7 @@ impl PlmFamily {
             }
         }
         if self.refused_unsaved {
-            let button = ui.button("Save and generate").on_hover_text("Save the family to the server, then Generate from it");
+            let button = ui.add(crate::ui_kit::Button::new("Save and generate")).on_hover_text("Save the family to the server, then Generate from it");
             hits.insert("family:plm_save_and_generate".into(), button.rect);
             if button.clicked() {
                 self.request_save_and_generate();

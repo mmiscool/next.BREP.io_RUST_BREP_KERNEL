@@ -55,6 +55,7 @@
 //! ROLLS: assembly constraints have no rollback, which the form view is told
 //! through [`crate::form_view::FormViewSpec::rollback`].
 
+use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use crate::column_tree::RowAction;
 use crate::form_view::{form_view, FormBanner, FormViewSpec};
@@ -74,7 +75,6 @@ use std::collections::HashMap;
 const DIALOG_HOVER_OWNER: &str = "constraints";
 
 /// The red of the per-row delete affordance (matches the history panel).
-const DELETE_RED: egui::Color32 = egui::Color32::from_rgb(0xd8, 0x54, 0x4f);
 
 /// One constraint row's per-frame snapshot (owned, so the draw loop can defer
 /// `&mut state` mutations — the shared panel pattern).
@@ -507,8 +507,7 @@ impl AssemblyConstraintsPanel {
                 }
 
                 let mut auto = state.settings.assembly_auto_solve;
-                let auto_resp = ui
-                    .checkbox(&mut auto, "Auto-solve")
+                let auto_resp = ui_kit::checkbox(ui, &mut auto, "Auto-solve")
                     .on_hover_text("Re-solve after every constraint change");
                 self.hits.insert("acon:autosolve".into(), auto_resp.rect);
                 if auto_resp.changed() {
@@ -518,8 +517,7 @@ impl AssemblyConstraintsPanel {
                 }
 
                 let mut graphics = state.settings.show_constraint_graphics;
-                let graphics_resp = ui
-                    .checkbox(&mut graphics, "Show constraint graphics")
+                let graphics_resp = ui_kit::checkbox(ui, &mut graphics, "Show constraint graphics")
                     .on_hover_text("Draw per-constraint leaders + labels in the viewport");
                 self.hits.insert("acon:graphics".into(), graphics_resp.rect);
                 if graphics_resp.changed() {
@@ -543,11 +541,10 @@ impl AssemblyConstraintsPanel {
                 // The note must survive the DISABLED state too (count 0 with
                 // source-less parts is exactly when it matters): egui suppresses
                 // plain hover text on disabled widgets.
-                let update = ui
-                    .add_enabled(
+                let update = ui_kit::button::add_enabled(
+                        ui,
                         outdated > 0,
-                        egui::Button::new(format!("Update components ({outdated})"))
-                            .min_size(full),
+                        ui_kit::Button::new(&format!("Update components ({outdated})")).min_width(full.x),
                     )
                     .on_hover_text(hover.clone())
                     .on_disabled_hover_text(hover);
@@ -561,13 +558,7 @@ impl AssemblyConstraintsPanel {
                 let (held, after) = crate::panels::replace_component::held_summary(&mut self.held, state);
                 if held > 0 {
                     let review = ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(format!("\u{26A0} {held} mate(s) held after {after}: Review"))
-                                    .color(ui.visuals().warn_fg_color),
-                            )
-                            .min_size(full),
-                        )
+                        .add(ui_kit::Button::new(&format!("\u{26A0} {held} mate(s) held after {after}: Review")).min_width(full.x))
                         .on_hover_text("These mates lost their face when a component was replaced or its part was edited; pick a face or delete them");
                     self.hits.insert("acon:replace-review".into(), review.rect);
                     if review.clicked() {
@@ -745,8 +736,8 @@ impl AssemblyConstraintsPanel {
             |ui| {
                 // right-to-left: delete X, enable checkbox, then the status.
                 let del = ui.add(
-                    crate::icon_text::icon_button_colored(ui, "\u{2715}", Some(DELETE_RED))
-                        .stroke(egui::Stroke::new(1.0, DELETE_RED))
+                    crate::icon_text::icon_button_colored(ui, "\u{2715}", Some(ui_kit::status::danger(ui.ctx())))
+                        .stroke(egui::Stroke::new(1.0, ui_kit::status::danger(ui.ctx())))
                         .small(),
                 );
                 del_rect = del.rect;
@@ -788,7 +779,7 @@ impl AssemblyConstraintsPanel {
                     } else {
                         "Disable this constraint to resolve the conflict"
                     };
-                    let suppress = ui.add(egui::Button::new(egui::RichText::new(text).small())).on_hover_text(hover);
+                    let suppress = ui.add(ui_kit::Button::new(text).size(ui_kit::Size::Sm)).on_hover_text(hover);
                     suppress_rect = suppress.rect;
                     suppress_clicked = suppress.clicked();
                 }
@@ -808,7 +799,9 @@ impl AssemblyConstraintsPanel {
         // target, so the whole strip is what a script aims at.
         // A right-click anywhere on the row opens its menu (applied after the
         // menu draws, so the click that opens it is not the click that closes it).
-        let secondary = if resp.band.secondary_clicked() { Some(&resp.band) } else if resp.label.secondary_clicked() { Some(&resp.label) } else { None };
+        // `NodeResponse::secondary_clicked` gates both: a finger holding the
+        // row to lift it for a reorder is not asking for its menu.
+        let secondary = if !resp.secondary_clicked() { None } else if resp.band.secondary_clicked() { Some(&resp.band) } else { Some(&resp.label) };
         if let Some(response) = secondary {
             let at = response.interact_pointer_pos().unwrap_or(response.rect.center());
             self.row_menu_request = Some((row.id.clone(), at));

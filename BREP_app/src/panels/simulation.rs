@@ -17,6 +17,7 @@
 //! call — so undo, save and reload come from the document. A field being
 //! typed in is one undo step per field.
 
+use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use crate::form_view::{form_view, FormViewSpec};
 use brep_render::engine_state::{EngineState, MotorMate, RefSelectField, RefSelectTarget};
@@ -216,7 +217,7 @@ impl SimulationPanel {
                     change = Some(Change::Activate(study.id.clone()));
                 }
             }
-            let new = ui.button("+ Study");
+            let new = ui.add(ui_kit::Button::new("+ Study"));
             self.hits.insert("simulation:new_study".into(), new.rect);
             if new.clicked() {
                 change = Some(Change::NewStudy);
@@ -324,7 +325,7 @@ impl SimulationPanel {
             ui.label("file");
             let field = ui.add(egui::TextEdit::singleline(&mut self.export_path).desired_width(220.0));
             self.hits.insert("simulation:export:path".into(), field.rect);
-            let run = ui.button("Export");
+            let run = ui.add(ui_kit::Button::new("Export"));
             self.hits.insert("simulation:export:run".into(), run.rect);
             if run.clicked() {
                 self.export = Some(ExportRequest {
@@ -357,7 +358,7 @@ impl SimulationPanel {
                     *change = Some(Change::Open(Some(clip.id.clone())));
                 }
                 ui.weak(format!("{:.2}–{:.2} s", clip.from, clip.to));
-                let remove = ui.button("Remove");
+                let remove = ui.add(ui_kit::Button::new("Remove"));
                 self.hits.insert(format!("{key}:remove"), remove.rect);
                 if remove.clicked() {
                     *change = Some(Change::Remove { study: study.id.clone(), item: Some(clip.id.clone()) });
@@ -471,7 +472,7 @@ impl SimulationPanel {
             if field.changed() {
                 *change = Some(patch(&id, None, "fps", json!(fps), "fps"));
             }
-            let delete = ui.button("Delete study");
+            let delete = ui.add(ui_kit::Button::danger("Delete study"));
             self.hits.insert("simulation:delete_study".into(), delete.rect);
             if delete.clicked() {
                 *change = Some(Change::Remove { study: id.clone(), item: None });
@@ -486,12 +487,12 @@ impl SimulationPanel {
         let looping = this_study && playback["looping"] == true;
         let time = if this_study { playback["time"].as_f64().unwrap_or(0.0) } else { 0.0 };
         ui.horizontal_wrapped(|ui| {
-            let play = ui.button(if playing { "Pause" } else { "▶ Play" });
+            let play = ui.add(ui_kit::Button::new(if playing { "Pause" } else { "▶ Play" }));
             self.hits.insert("simulation:play".into(), play.rect);
             if play.clicked() {
                 *change = Some(if playing { Change::Pause } else { Change::Play { study: study.id.clone() } });
             }
-            let stop = ui.add_enabled(this_study, egui::Button::new("■ Stop"));
+            let stop = ui_kit::button::add_enabled(ui, this_study, ui_kit::Button::new("■ Stop"));
             self.hits.insert("simulation:stop".into(), stop.rect);
             if stop.clicked() {
                 *change = Some(Change::Stop);
@@ -501,8 +502,7 @@ impl SimulationPanel {
             if loop_button.clicked() {
                 *change = Some(Change::Loop { study: study.id.clone(), looping: !looping });
             }
-            let publish = ui
-                .button(if study.motion.is_some() { "Publish again" } else { "Publish" })
+            let publish = ui.add(ui_kit::Button::new(if study.motion.is_some() { "Publish again" } else { "Publish" }))
                 .on_hover_text("Bake the study to the end and keep its motion with the assembly, for a manufacturing-instructions step to play");
             self.hits.insert("simulation:publish".into(), publish.rect);
             if publish.clicked() {
@@ -524,7 +524,7 @@ impl SimulationPanel {
                 }
             }
             let mut check = study.interference.enabled;
-            let box_ = ui.checkbox(&mut check, "Interference");
+            let box_ = ui_kit::checkbox(ui, &mut check, "Interference");
             self.hits.insert("simulation:field:interference".into(), box_.rect);
             if box_.changed() {
                 *change = Some(patch(&study.id, None, "interference", json!({ "enabled": check }), ""));
@@ -625,14 +625,14 @@ impl SimulationPanel {
                     *change = Some(Change::Open(Some(motor.id.clone())));
                 }
                 ui.weak(format!("{:.2}–{:.2} s", motor.from, motor.to));
-                let remove = ui.button("Remove");
+                let remove = ui.add(ui_kit::Button::new("Remove"));
                 self.hits.insert(format!("{key}:remove"), remove.rect);
                 if remove.clicked() {
                     *change = Some(Change::Remove { study: study.id.clone(), item: Some(motor.id.clone()) });
                 }
             });
         }
-        let add = ui.add_enabled(!mates.is_empty(), egui::Button::new("+ Motor"));
+        let add = ui_kit::button::add_enabled(ui, !mates.is_empty(), ui_kit::Button::new("+ Motor"));
         self.hits.insert("simulation:add_motor".into(), add.rect);
         if add.clicked() {
             *change = Some(Change::AddMotor { study: study.id.clone(), mate: None });

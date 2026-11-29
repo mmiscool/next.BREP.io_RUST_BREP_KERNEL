@@ -16,5 +16,6 @@ pub use face_containment::{
     NO_SPHERE_CHART_TRIM_SWITCH, SEAM_BAND_MERGED_SWITCH,
 };
 pub use face_containment::{containment_profile_begin, containment_profile_report, forget_prepared_faces, lane_switches};
+pub use face_containment::{parameter_point_in_face_prepared, prepared_face, PreparedFace};
 pub use solid_classifier::{classify_point, PointClass, PointClassification, SolidClassifier};
 pub use solid_classifier::{classify_profile_begin, classify_profile_report, surface_uv_band};

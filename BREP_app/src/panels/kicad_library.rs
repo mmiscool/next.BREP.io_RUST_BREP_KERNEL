@@ -774,10 +774,10 @@ impl KicadLibraryWindow {
                 let idle = self.cloning.is_none();
                 egui::Grid::new("kicad-library-remote").num_columns(2).show(ui, |ui| {
                     ui.label("KiCad release");
-                    ui.add_enabled(idle, egui::TextEdit::singleline(&mut self.tag));
+                    crate::ui_kit::text_input(&mut self.tag).enabled(idle).show(ui).framed();
                     ui.end_row();
                     ui.label("Cloned into");
-                    ui.add_enabled(idle, egui::TextEdit::singleline(&mut self.cache_dir));
+                    crate::ui_kit::text_input(&mut self.cache_dir).enabled(idle).show(ui).framed();
                     ui.end_row();
                 });
                 ui.weak(
@@ -790,7 +790,7 @@ impl KicadLibraryWindow {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(&run.line);
-                        if ui.add_enabled(!stopping, egui::Button::new("Stop")).clicked() {
+                        if ui.add(crate::ui_kit::Button::new("Stop").enabled(!stopping)).clicked() {
                             run.stop();
                         }
                     });
@@ -804,7 +804,7 @@ impl KicadLibraryWindow {
                         ("3D models", &mut self.models_dir),
                     ] {
                         ui.label(label);
-                        ui.text_edit_singleline(field);
+                        crate::ui_kit::text_input(field).show(ui).framed();
                         ui.end_row();
                     }
                 });
@@ -827,7 +827,7 @@ impl KicadLibraryWindow {
             ui.separator();
         }
         if matches!(self.stage, Stage::Libraries | Stage::Symbols { .. }) {
-            ui.text_edit_singleline(&mut self.search);
+            crate::ui_kit::text_input(&mut self.search).show(ui).framed();
         }
         match &self.stage {
             Stage::Choose => {
@@ -896,7 +896,7 @@ impl KicadLibraryWindow {
             let stopping = self.bulk.as_ref().is_some_and(BulkRun::stopping);
             ui.horizontal(|ui| {
                 if running {
-                    if ui.add_enabled(!stopping, egui::Button::new("Stop")).clicked() {
+                    if ui.add(crate::ui_kit::Button::new("Stop").enabled(!stopping)).clicked() {
                         if let Some(run) = &self.bulk {
                             run.stop();
                         }
@@ -907,7 +907,7 @@ impl KicadLibraryWindow {
                     if stopping {
                         ui.weak("stopping\u{2026}");
                     }
-                } else if ui.button("Back to the libraries").clicked() {
+                } else if ui.add(crate::ui_kit::Button::new("Back to the libraries")).clicked() {
                     self.stage = Stage::Libraries;
                 }
             });
@@ -916,13 +916,13 @@ impl KicadLibraryWindow {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Save as");
-                ui.text_edit_singleline(&mut self.document);
-                if ui.button("Save part").clicked() {
+                crate::ui_kit::text_input(&mut self.document).show(ui).framed();
+                if ui.add(crate::ui_kit::Button::new("Save part")).clicked() {
                     if let Err(error) = self.save() {
                         self.status = format!("not saved: {error}");
                     }
                 }
-                if ui.button("Back").clicked() {
+                if ui.add(crate::ui_kit::Button::new("Back")).clicked() {
                     self.stage = Stage::Libraries;
                 }
             });
@@ -946,22 +946,22 @@ impl KicadLibraryWindow {
         let matching = self.matching();
         let running = self.bulk.as_ref().is_some_and(|run| !run.finished());
         ui.horizontal_wrapped(|ui| {
-            let all = egui::Button::new(format!("Import every part of all {} libraries", self.libraries.len()));
-            if ui.add_enabled(!running && !self.libraries.is_empty(), all).clicked() {
+            let all = format!("Import every part of all {} libraries", self.libraries.len());
+            if ui.add(crate::ui_kit::Button::new(&all).enabled(!running && !self.libraries.is_empty())).clicked() {
                 wanted = Some(self.libraries.clone());
             }
             if matching.len() != self.libraries.len() && !matching.is_empty() {
-                let some = egui::Button::new(format!("\u{2026}or just the {} matching", matching.len()));
-                if ui.add_enabled(!running, some).clicked() {
+                let some = format!("\u{2026}or just the {} matching", matching.len());
+                if ui.add(crate::ui_kit::Button::new(&some).enabled(!running)).clicked() {
                     wanted = Some(matching);
                 }
             }
-            ui.checkbox(&mut self.force_reimport, "Force reimport")
+            crate::ui_kit::checkbox(ui, &mut self.force_reimport, "Force reimport")
                 .on_hover_text(
                     "Redo parts this cache has already imported, instead of skipping them. \
                      Off, an import carries on where the last one stopped.",
                 );
-            if running && ui.button("Show the import in progress").clicked() {
+            if running && ui.add(crate::ui_kit::Button::new("Show the import in progress")).clicked() {
                 self.stage = Stage::Bulk;
             }
         });
@@ -1012,7 +1012,7 @@ fn show_sweep(ui: &mut egui::Ui, run: &BulkRun) {
         }
     });
     if let Some(error) = &progress.error {
-        ui.colored_label(egui::Color32::from_rgb(220, 120, 60), error);
+        ui.colored_label(crate::theme::Theme::of(ui).colors.danger, error);
     }
     if !progress.notes.is_empty() {
         ui.add_space(4.0);

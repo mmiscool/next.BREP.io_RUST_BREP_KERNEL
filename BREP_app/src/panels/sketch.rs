@@ -23,6 +23,7 @@
 //! sketch and orients the camera onto the plane — all handled by the engine; the
 //! shell just keeps the 3D viewport visible as the sketching surface.
 
+use crate::ui_kit;
 use super::action_rail::{action_rail, ActionItem};
 use crate::automation::hit_keys::HitKeyDoc;
 use crate::panels::tree::{self, TreeRow};
@@ -127,6 +128,10 @@ impl SketchPanel {
             // and allow only panning. Toggling it back on re-faces the camera to
             // the plane; off frees orbiting.
             let mut locked = state.sketch_camera_locked();
+            // A plain checkbox: the status bar keeps its pre-theme metrics
+            // (theme::classic_bar_metrics) until the chrome lane migrates it,
+            // and the 24 px kit checkbox would make the bar taller and so shrink the
+            // viewport under every pinned sketch click.
             if ui
                 .checkbox(&mut locked, "Lock to sketch")
                 .on_hover_text(
@@ -191,7 +196,7 @@ impl SketchPanel {
             subtitle: Some("Click where two lines meet"),
             fields: &fields,
             hidden: Some(&hidden),
-            banner: message.as_deref().map(|text| FormBanner::error(text, egui::Color32::from_rgb(0xf8, 0x51, 0x49))),
+            banner: message.as_deref().map(|text| FormBanner::error(text, ui_kit::status::danger(ui.ctx()))),
             trailing: None,
             exit_label: "Done",
             extra: None,
@@ -363,10 +368,10 @@ impl SketchPanel {
             crate::form::enum_dropdown(ui, "text:font", &fonts, font, None, Some(&mut self.text_hits));
             if let Some(error) = &self.text_error { ui.colored_label(egui::Color32::RED, error); }
             ui.horizontal(|ui| {
-                let response = ui.button("Apply");
+                let response = ui.add(ui_kit::Button::new("Apply"));
                 apply = response.clicked();
                 self.text_hits.insert("text:apply".into(), response.rect);
-                let response = ui.button("Cancel");
+                let response = ui.add(ui_kit::Button::new("Cancel"));
                 cancel = response.clicked();
                 self.text_hits.insert("text:cancel".into(), response.rect);
             });
@@ -649,7 +654,7 @@ fn dof_readout(
     let (state, label) = readout(diag);
     let color = match state {
         "conflicting" => colors.conflict,
-        "over" => egui::Color32::from_rgb(0xff, 0xcf, 0x5c),
+        "over" => ui_kit::status::warning(ui.ctx()),
         "under" => colors.movable,
         _ => colors.locked,
     };
@@ -791,7 +796,7 @@ fn solver_settings_section(ui: &mut egui::Ui, collapsed: &mut bool, state: &mut 
         // Optional convergence tolerance override.
         let mut tol_on = settings.tolerance.is_some();
         ui.horizontal(|ui| {
-            if ui.checkbox(&mut tol_on, "Override tolerance").changed() {
+            if ui_kit::checkbox(ui, &mut tol_on, "Override tolerance").changed() {
                 settings.tolerance = tol_on.then_some(1e-6);
             }
             if let Some(mut tol) = settings.tolerance {
@@ -809,7 +814,7 @@ fn solver_settings_section(ui: &mut egui::Ui, collapsed: &mut bool, state: &mut 
             }
         });
 
-        if ui.button("Reset to defaults").clicked() {
+        if ui.add(ui_kit::Button::new("Reset to defaults")).clicked() {
             settings = brep_render::sketch::SketchSolverSettings::default();
         }
     });

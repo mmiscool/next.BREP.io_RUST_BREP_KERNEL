@@ -7,6 +7,7 @@ use brep_render::engine_state::EngineState;
 use brep_render::runner::{
     ConversionPolicy, MeshImportFormat, StlConversionOptions, StlConversionOutput,
 };
+use crate::ui_kit;
 use eframe::egui;
 use std::collections::BTreeMap;
 
@@ -320,7 +321,7 @@ impl StlImportPreview {
         });
         ui.add_space(8.0);
         let mut auto_weld = self.options.weld_tolerance < 0.0;
-        let auto = ui.checkbox(&mut auto_weld, "Automatic vertex weld tolerance");
+        let auto = ui_kit::checkbox(ui, &mut auto_weld, "Automatic vertex weld tolerance");
         self.hit("autoWeld", &auto);
         if auto.changed() {
             self.options.weld_tolerance = if auto_weld { -1.0 } else { 1e-6 };
@@ -333,8 +334,7 @@ impl StlImportPreview {
             });
         }
         let mut strict = self.options.policy == ConversionPolicy::RequireFullyAnalytic;
-        let response = ui
-            .checkbox(&mut strict, "Require fully analytic surfaces")
+        let response = ui_kit::checkbox(ui, &mut strict, "Require fully analytic surfaces")
             .on_hover_text("Reject reconstruction if any region must remain faceted.");
         self.hit("strict", &response);
         if response.changed() {
@@ -345,7 +345,7 @@ impl StlImportPreview {
             };
             changed = true;
         }
-        let reset = ui.button("Reset tolerances");
+        let reset = ui.add(ui_kit::Button::new("Reset tolerances"));
         self.hit("reset", &reset);
         if reset.clicked() {
             self.options = Default::default();
@@ -355,7 +355,7 @@ impl StlImportPreview {
             self.revision += 1;
         }
         ui.separator();
-        let update = ui.add_enabled(!self.busy(), egui::Button::new("Update preview"));
+        let update = ui.add(ui_kit::Button::new("Update preview").enabled(!self.busy()));
         self.hit("update", &update);
         if update.clicked() {
             self.rebuild();
@@ -367,12 +367,12 @@ impl StlImportPreview {
         // the dialog stayed open (the stl-preview script, under load).
         let mut action = PreviewAction::None;
         ui.horizontal(|ui| {
-            let accept = ui.add_enabled(self.ready(), egui::Button::new("Accept import"));
+            let accept = ui.add(ui_kit::Button::primary("Accept import").enabled(self.ready()));
             self.hit("accept", &accept);
             if accept.clicked() {
                 action = PreviewAction::Accept;
             }
-            let cancel = ui.button("Cancel");
+            let cancel = ui.add(ui_kit::Button::new("Cancel"));
             self.hit("cancel", &cancel);
             if cancel.clicked() {
                 action = PreviewAction::Cancel;
@@ -452,8 +452,8 @@ impl StlImportPreview {
             });
         }
         ui.separator();
-        ui.checkbox(&mut self.engine.settings.wireframe, "Wireframe preview");
-        if ui.button("Fit preview to view").clicked() {
+        ui_kit::checkbox(ui, &mut self.engine.settings.wireframe, "Wireframe preview");
+        if ui.add(ui_kit::Button::new("Fit preview to view")).clicked() {
             self.engine.zoom_to_fit();
         }
         action

@@ -110,6 +110,9 @@ impl Slot {
     /// Install the app from the eframe creation closure; returns eframe's
     /// handle to it.
     pub fn install(&self, app: BrepApp, ctx: &egui::Context, render: Option<eframe::egui_wgpu::RenderState>) -> Shell {
+        // This loop draws scaled captures (`run_pass`), when it can draw at all.
+        #[cfg(feature = "automation")]
+        app.automation().set_scaled_capture(render.is_some());
         let app = Rc::new(RefCell::new(app));
         let pass = Rc::new(RefCell::new(PassInput::new()));
         *self.0.borrow_mut() = Some(Installed { app: app.clone(), ctx: ctx.clone(), render, pass: pass.clone() });
@@ -183,6 +186,11 @@ const FALLBACK_SIZE: egui::Vec2 = egui::vec2(800.0, 600.0);
 #[cfg(feature = "automation")]
 fn run_pass(app: &mut BrepApp, installed: &Installed) {
     let ctx = &installed.ctx;
+    // A scaled capture is one pass drawn at `scale` x the window's density:
+    // the same surface in points (so the same layout, camera and overlay
+    // positions), more pixels. Nothing is resized, and the next pass is the
+    // window's own density again.
+    let scaled = app.automation().take_scaled_capture();
     let raw = {
         let mut pass = installed.pass.borrow_mut();
         let mut raw = ctx.input(|i| i.raw.clone());
@@ -199,6 +207,14 @@ fn run_pass(app: &mut BrepApp, installed: &Installed) {
         }
         // egui-winit's rule: points = physical pixels / (native scale x zoom).
         let pixels_per_point = root.native_pixels_per_point.unwrap_or(1.0) * ctx.zoom_factor();
+        if let Some((_, scale)) = scaled {
+            // The window's density stays what the next pass starts from (a
+            // pass inherits the last one's input), and this pass draws at
+            // `scale` times it.
+            let native = root.native_pixels_per_point.unwrap_or(1.0);
+            pass.scale.get_or_insert(f64::from(native));
+            root.native_pixels_per_point = Some(native * scale);
+        }
         if let Some(size) = pass.size.filter(|s| s.width > 0 && s.height > 0) {
             raw.screen_rect = Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -218,7 +234,30 @@ fn run_pass(app: &mut BrepApp, installed: &Installed) {
     // Counted as it begins: the pass answers commands from inside it.
     ON_DEMAND_PASSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let render = installed.render.as_ref();
-    let pass = crate::on_demand::run(app, ctx, render, raw);
+    let queue = app.automation().clone();
+    queue.set_pass_scale(scaled.map(|(_, scale)| scale));
+    let mut pass = crate::on_demand::run(app, ctx, render, raw);
+    queue.set_pass_scale(None);
+    if let Some((token, _)) = scaled {
+        // A window-density capture asked for in this pass waits for the next
+        // one: this pass's pixels are not the window's.
+        for user_data in std::mem::take(&mut pass.captures) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(user_data));
+        }
+        let (size_px, clear) = crate::on_demand::capture_target(app, ctx, pass.pixels_per_point);
+        let shapes = std::mem::take(&mut pass.shapes);
+        let image = match render {
+            Some(render) => crate::offscreen::capture(render, ctx, shapes, pass.pixels_per_point, size_px, clear),
+            None => Err("scaled capture: the window has no wgpu render state".to_string()),
+        };
+        match image {
+            Ok(image) => installed.pass.borrow_mut().events.extend(crate::on_demand::screenshot_events(vec![egui::UserData::new(token)], image)),
+            Err(error) => {
+                log::error!("{error}");
+                queue.fail_capture(token, &error);
+            }
+        }
+    }
     // A capture is drawn here, waiting for the GPU (nothing is presented),
     // and lands in the next pass's input as eframe delivers one.
     if !pass.captures.is_empty() {
@@ -341,7 +380,7 @@ impl<H: ApplicationHandler<UserEvent>> DesktopLoop<H> {
             }
             let events = !installed.pass.borrow().events.is_empty();
             // A measured spin advances one step per pass.
-            let owed = queue.needs_pass() || events || app.spinning();
+            let owed = queue.needs_pass() || events || app.spinning() || queue.wants_scaled_capture();
             if !owed || self.last_pass.is_some_and(|at| at.elapsed() < PASS_PACE) {
                 break owed;
             }

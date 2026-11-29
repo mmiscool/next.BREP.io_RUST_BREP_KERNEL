@@ -246,18 +246,17 @@ impl FileExplorer {
                     self.show_sidebar(ui, store, &places, &pins, &location, options, &mut out);
                 });
                 out.hits.push((format!("{}:places-menu", options.hit_prefix), places_menu.response.rect));
-                let up = ui.add(egui::Button::new("Up").min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO)));
+                let up = ui.add(crate::ui_kit::Button::new("Up"));
                 out.hits.push((format!("{}:up", options.hit_prefix), up.rect));
                 if up.clicked() { self.nav(store, || store.browser_up()); }
                 let folder = ui.menu_button("Folder", |ui| {
                     self.show_nav_bar(ui, store, &location, options, &mut out);
-                    let hidden = ui.checkbox(&mut self.show_hidden, "Show hidden files");
+                    let hidden = crate::ui_kit::checkbox(ui, &mut self.show_hidden, "Show hidden files");
                     out.hits.push((format!("{}:hidden-toggle", options.hit_prefix), hidden.rect));
                 });
                 out.hits.push((format!("{}:folder-menu", options.hit_prefix), folder.response.rect));
                 let filter_width = ui.available_width().clamp(60.0, 150.0);
-                let filter = ui.add(egui::TextEdit::singleline(&mut self.query).margin(crate::viewport::touch::text_edit_margin(ui)).hint_text("Filter files")
-                    .desired_width(filter_width).min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO)));
+                let filter = crate::ui_kit::text_input(&mut self.query).placeholder("Filter files").width(filter_width).show(ui).framed();
                 out.hits.push((format!("{}:filter", options.hit_prefix), filter.rect));
             });
         } else { self.show_nav_bar(ui, store, &location, options, &mut out); }
@@ -371,8 +370,7 @@ impl FileExplorer {
         out: &mut FileExplorerOutput,
     ) {
         ui.horizontal(|ui| {
-            let back = ui.add_enabled(!self.history.is_empty(), egui::Button::new("\u{25C0}").small()
-                .min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO)));
+            let back = ui.add(crate::ui_kit::Button::ghost("\u{25C0}").size(crate::ui_kit::Size::Sm).enabled(!self.history.is_empty()));
             out.hits.push((format!("{}:back", options.hit_prefix), back.rect));
             if back.clicked() {
                 self.back(store);
@@ -386,8 +384,7 @@ impl FileExplorer {
             if fwd.clicked() {
                 self.forward_go(store);
             }
-            let up = ui.add(egui::Button::new("\u{2191}").small()
-                .min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO)));
+            let up = ui.add(crate::ui_kit::Button::ghost("\u{2191}").size(crate::ui_kit::Size::Sm));
             out.hits.push((format!("{}:up", options.hit_prefix), up.rect));
             if up.clicked() {
                 self.nav(store, || store.browser_up());
@@ -396,16 +393,10 @@ impl FileExplorer {
             self.show_breadcrumb(ui, store, location, options, out);
         });
         ui.horizontal(|ui| {
-            let create = ui.add(egui::Button::new("+ Folder").small()
-                .min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO)));
+            let create = ui.add(crate::ui_kit::Button::new("+ Folder").size(crate::ui_kit::Size::Sm));
             out.hits
                 .push((format!("{}:new-folder", options.hit_prefix), create.rect));
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.new_folder).margin(crate::viewport::touch::text_edit_margin(ui))
-                    .hint_text("New folder")
-                    .desired_width(140.0)
-                    .min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO)),
-            );
+            let field = crate::ui_kit::text_input(&mut self.new_folder).placeholder("New folder").width(140.0).show(ui).framed();
             out.hits
                 .push((format!("{}:new-folder-name", options.hit_prefix), field.rect));
             let submit = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -433,11 +424,7 @@ impl FileExplorer {
     ) {
         if self.editing_path.is_some() {
             let mut buf = self.editing_path.take().unwrap();
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut buf).margin(crate::viewport::touch::text_edit_margin(ui))
-                    .hint_text("type a path, Enter to go")
-                    .desired_width(300.0),
-            );
+            let resp = crate::ui_kit::text_input(&mut buf).placeholder("type a path, Enter to go").width(300.0).show(ui).framed();
             out.hits
                 .push((format!("{}:path-edit", options.hit_prefix), resp.rect));
             if self.path_focus {
@@ -481,8 +468,7 @@ impl FileExplorer {
                         if i > 0 {
                             ui.weak("\u{203A}"); // ›
                         }
-                        let seg = ui.add(egui::Button::new(label).frame(false).small()
-                            .min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO)));
+                        let seg = ui.add(crate::ui_kit::Button::ghost(&label).size(crate::ui_kit::Size::Sm));
                         out.hits
                             .push((format!("{}:crumb:{i}", options.hit_prefix), seg.rect));
                         if seg.clicked() {
@@ -612,15 +598,11 @@ impl FileExplorer {
     ) {
         // Header row: hidden toggle (left) + filter (right).
         if !crate::viewport::touch::compact(ui.ctx()) { ui.horizontal(|ui| {
-            let hidden = ui.checkbox(&mut self.show_hidden, "Hidden");
+            let hidden = crate::ui_kit::checkbox(ui, &mut self.show_hidden, "Hidden");
             out.hits
                 .push((format!("{}:hidden-toggle", options.hit_prefix), hidden.rect));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let search = ui.add(
-                    egui::TextEdit::singleline(&mut self.query).margin(crate::viewport::touch::text_edit_margin(ui))
-                        .hint_text("Filter files")
-                        .desired_width(150.0),
-                );
+                let search = crate::ui_kit::text_input(&mut self.query).placeholder("Filter files").width(150.0).show(ui).framed();
                 out.hits
                     .push((format!("{}:filter", options.hit_prefix), search.rect));
             });
@@ -740,7 +722,7 @@ impl FileExplorer {
                             ""
                         };
                         let btn =
-                            ui.add(egui::Button::new(format!("{label}{arrow}")).frame(false));
+                            ui.add(crate::ui_kit::Button::ghost(&format!("{label}{arrow}")));
                         out.hits.push((
                             format!("{}:sort:{}", options.hit_prefix, sort_slug(col)),
                             btn.rect,
@@ -763,10 +745,7 @@ impl FileExplorer {
                     row.set_selected(self.row_highlight(entry, options.current));
                     let prefix = options.hit_prefix;
                     let (name_rect, _) = row.col(|ui| {
-                        crate::icon_text::IconText::new(format!("{icon} {}", entry.name))
-                            .selectable(false)
-                            .truncate()
-                            .show(ui);
+                        crate::ui_kit::surface::icon_name_cell(ui, &format!("{icon} {}", entry.name));
                     });
                     out.hits.push((format!("{prefix}:{}", entry.name), name_rect));
                     let cells = [
@@ -922,16 +901,9 @@ impl FileExplorer {
         ui.horizontal(|ui| {
             if let Some(label) = options.confirm_label {
                 let any = self.selected.is_some() || self.selected_dir.is_some();
-                // Under a finger the confirm is how a tapped file opens (a tap
-                // only selects it), so it is drawn as the primary action.
-                let touch = crate::viewport::touch::enabled(ui.ctx());
-                let button = if touch && any {
-                    egui::Button::new(egui::RichText::new(label).strong().color(ui.visuals().selection.stroke.color))
-                        .fill(ui.visuals().selection.bg_fill)
-                } else {
-                    egui::Button::new(label)
-                };
-                let confirm = ui.add_enabled(any, button.min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO)));
+                // The confirm is the dialog's primary action (under a finger it is
+                // also how a tapped file opens: a tap only selects it).
+                let confirm = ui.add(crate::ui_kit::Button::primary(label).enabled(any));
                 out.hits
                     .push((format!("{}:confirm", options.hit_prefix), confirm.rect));
                 if confirm.clicked() {
@@ -953,7 +925,7 @@ impl FileExplorer {
                 out.import = import.clicked();
             }
             if options.show_cancel {
-                let cancel = ui.button("Cancel");
+                let cancel = ui.add(crate::ui_kit::Button::new("Cancel"));
                 out.hits.push(("cancel".into(), cancel.rect));
                 out.cancel = cancel.clicked();
             }

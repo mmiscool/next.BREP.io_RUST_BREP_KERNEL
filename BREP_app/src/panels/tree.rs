@@ -31,6 +31,19 @@
 //! selection band behind its whole width ([`TreeRow::highlighted`]), the look
 //! the column trees give theirs.
 //!
+//! ## Reorder by touch: hold, then drag
+//!
+//! A DRAGGABLE row is a reorder handle, and under a mouse it starts its drag at
+//! once. Under a finger that would make every row a wall the list cannot be
+//! scrolled through (owner 2026-11-29: "Drag and drop vs scroll is not good. A
+//! long press before drag and drop would be a good thing on mobile"). So in the
+//! touch layout (`viewport::touch::enabled`) a draggable row does not
+//! sense drag at all: a finger that moves scrolls the list, and only a finger
+//! held still for [`LIFT_HOLD`] lifts the row (a visible band) and starts the
+//! reorder. Every drag-reorder tree goes through [`node`], so every one of them
+//! follows that rule; [`LiftState`] is the gesture, kept pure so it is tested
+//! without a frame.
+//!
 //! This module has NO engine dependency — it is pure egui + geometry, so a later
 //! `brep-ui` crate (and the theme pass, #49) can reuse it unchanged.
 
@@ -173,6 +186,14 @@ pub struct NodeResponse {
     /// own controls (the collapse box, anything `add_right` drew). Read through
     /// [`Self::drag_started`].
     pub band_drag_started: bool,
+    /// A finger's long press LIFTED this row this frame: the touch layout's
+    /// reorder start (see the module docs). Read through [`Self::drag_started`].
+    pub lift_started: bool,
+    /// This press is a touch lift (it lifted on this or an earlier frame). Its
+    /// clicks are not clicks: egui's own long touch reports a click and a
+    /// secondary click at 0.8 s, which would select the row or open its menu
+    /// in the middle of a reorder.
+    pub lifted: bool,
 }
 
 impl NodeResponse {
@@ -182,7 +203,15 @@ impl NodeResponse {
     /// whole width, and a label's rect is only as wide as its text. A click
     /// SELECTS the row's object.
     pub fn clicked(&self) -> bool {
-        self.label.clicked() || self.band.clicked()
+        !self.lifted && (self.label.clicked() || self.band.clicked())
+    }
+
+    /// The row was SECONDARY-clicked (a right click, or egui's long touch),
+    /// over the same area as [`Self::clicked`]. A row with a menu opens it from
+    /// this. Never during a touch lift: the hold that lifted the row for a
+    /// reorder is not a request for its menu.
+    pub fn secondary_clicked(&self) -> bool {
+        !self.lifted && (self.band.secondary_clicked() || self.label.secondary_clicked())
     }
 
     /// The ROW was double-clicked, over the same area as [`Self::clicked`]. A
@@ -194,7 +223,7 @@ impl NodeResponse {
     /// before it is under 0.6 s old, and a 3 is not a 2 — so a row clicked once
     /// and then double-clicked a moment later would otherwise never open.
     pub fn double_clicked(&self) -> bool {
-        is_double_click(&self.label) || is_double_click(&self.band)
+        !self.lifted && (is_double_click(&self.label) || is_double_click(&self.band))
     }
 }
 
@@ -213,7 +242,7 @@ impl NodeResponse {
     /// a drag is the click it refused to report, and resolving it is the only
     /// way a slow click on a row still opens that row.
     pub fn drag_started(&self) -> bool {
-        self.label.drag_started() || self.band_drag_started
+        self.label.drag_started() || self.band_drag_started || self.lift_started
     }
 }
 
@@ -232,9 +261,9 @@ pub fn child_guides(guides: &[bool], is_last: bool) -> Vec<bool> {
 /// The whole row is a click target: read [`NodeResponse::clicked`], which is the
 /// band and the label together. [`NodeResponse::label`] remains the reorder
 /// drag handle and the source of a text-keyed hover.
-/// The hover band's colour: egui's own hovered-widget fill, faint.
-pub(crate) fn hover_band_fill(visuals: &egui::Visuals) -> egui::Color32 {
-    visuals.widgets.hovered.weak_bg_fill.gamma_multiply(0.5)
+/// The hover band's colour: the theme's hover overlay.
+pub(crate) fn hover_band_fill(theme: &crate::theme::Theme) -> egui::Color32 {
+    theme.colors.hover
 }
 
 pub fn node(
@@ -259,6 +288,9 @@ pub fn node(
     // The row's OWN controls — the collapse box and whatever `add_right` drew.
     // A press that starts on one of those belongs to it, never to the band.
     let mut controls = egui::Rect::NOTHING;
+    // The touch layout's reorder handle: hold, then drag (module docs). Such a
+    // row senses NO drag, so a finger that moves is the list's scroll.
+    let hold_to_drag = row.draggable && crate::viewport::touch::enabled(ui.ctx());
 
     // THE ROW BAND. A row is a click target across its whole width, not only
     // across its text — so the row is drawn inside a `Ui` that senses clicks
@@ -269,8 +301,13 @@ pub fn node(
     // still takes its own clicks and the band receives only what none of them
     // wanted. Allocating it AFTER the row instead would invert that and the
     // band would eat the delete button.
+    let band_sense = if hold_to_drag {
+        egui::Sense::click()
+    } else {
+        egui::Sense::click_and_drag()
+    };
     let outer = ui.scope_builder(
-        egui::UiBuilder::new().sense(egui::Sense::click_and_drag()),
+        egui::UiBuilder::new().sense(band_sense),
         |ui| {
             ui.horizontal(|ui| {
                 // Zero the inter-item spacing so the geometry math is exact; gaps are
@@ -325,10 +362,13 @@ pub fn node(
                 }
 
                 // --- label (the click / drag handle) ----------------------------------
-                let mut text = egui::RichText::new(row.label);
-                if row.selected {
-                    text = text.strong();
-                }
+                // Tree rows are DATA (owner 2026-11-28: trees, tables and
+                // lists use same-width characters), in the theme's data role;
+                // a selected row reads by its accent band and edge, below.
+                let theme = crate::theme::Theme::of(ui);
+                // The colour stays the ambient one, so a caller's dimmed or
+                // tinted subtree still reads as it did.
+                let mut text = egui::RichText::new(row.label).font(theme.font(crate::theme::Text::Data));
                 if let Some(tint) = row.tint {
                     text = text.color(tint);
                 }
@@ -336,7 +376,7 @@ pub fn node(
                 // stop is the band, which covers the whole row rather than just this
                 // text. Two focusable widgets per row would make Tab visit every row
                 // twice and put the keyboard's idea of "the row" on its label.
-                let sense = if row.draggable {
+                let sense = if row.draggable && !hold_to_drag {
                     egui::Sense::CLICK | egui::Sense::DRAG
                 } else {
                     egui::Sense::CLICK
@@ -407,25 +447,46 @@ pub fn node(
         },
     );
     let band = outer.response;
-    // A row under the pointer takes a faint band, so a long tree shows which
-    // row a click will land on before the click (ui-polish-2026-10-28 row 13).
-    // Painted into the selection band's own slot: no layout moves, and a
-    // selected row keeps its selection colour.
-    if !row.highlighted && !row.root && band.contains_pointer() && ui.ctx().dragged_id().is_none() {
+    let theme = crate::theme::Theme::of(ui);
+    // A press that STARTED on one of the row's own controls is that control's
+    // press, never the row's (see `band_drag_started` below).
+    let press = ui.input(|i| i.pointer.press_origin());
+    let from_a_control = press
+        .is_some_and(|at| box_rect.contains(at) || controls.contains(at));
+    let (lift_started, lifted, held) = if hold_to_drag {
+        touch_lift(ui, band.id, band.interact_rect, from_a_control)
+    } else {
+        (false, false, false)
+    };
+    // A SELECTED row sits on `accent.muted` with a 2 px accent edge on its
+    // left (ui-refresh-spec section 5, tree rows); a highlighted one on the
+    // muted band alone. A row under the pointer takes the hover band, so a
+    // long tree shows which row a click will land on before the click
+    // (ui-polish-2026-10-28 row 13). All are painted into the band's own slot
+    // reserved before the row: no layout moves, and the contents draw over it.
+    if held {
+        // THE LIFT CUE: the held row stands out from the list as a raised
+        // card (accent band, a ring and a shadow under it) for as long as the
+        // finger carries it.
+        let shadow = band.rect.translate(egui::vec2(0.0, 3.0));
+        let ring = egui::Stroke::new(crate::theme::RING, theme.colors.accent_ring);
         ui.painter().set(
             highlight,
-            egui::epaint::RectShape::filled(band.rect, 0.0, hover_band_fill(ui.visuals())),
+            egui::Shape::Vec(vec![
+                egui::Shape::rect_filled(shadow, 2.0, egui::Color32::from_black_alpha(70)),
+                egui::Shape::rect_filled(band.rect, 2.0, theme.colors.accent_muted),
+                egui::Shape::rect_stroke(band.rect, 2.0, ring, egui::StrokeKind::Inside),
+            ]),
         );
-    }
-    if row.highlighted && !row.root {
-        ui.painter().set(
-            highlight,
-            egui::epaint::RectShape::filled(
-                band.rect,
-                0.0,
-                ui.visuals().selection.bg_fill.gamma_multiply(0.35),
-            ),
-        );
+    } else if !row.root && (row.selected || row.highlighted) {
+        let mut shapes = vec![egui::Shape::Rect(egui::epaint::RectShape::filled(band.rect, 0.0, theme.colors.accent_muted))];
+        if row.selected {
+            let edge = egui::Rect::from_min_max(band.rect.left_top(), egui::pos2(band.rect.left() + crate::theme::RING, band.rect.bottom()));
+            shapes.push(egui::Shape::Rect(egui::epaint::RectShape::filled(edge, 0.0, theme.colors.accent_ring)));
+        }
+        ui.painter().set(highlight, egui::Shape::Vec(shapes));
+    } else if !row.root && band.contains_pointer() && ui.ctx().dragged_id().is_none() {
+        ui.painter().set(highlight, egui::epaint::RectShape::filled(band.rect, 0.0, hover_band_fill(&theme)));
     }
 
     let row_rect = outer.inner.response.rect;
@@ -436,12 +497,7 @@ pub fn node(
     // else in the row paints one now that the label is not focusable, and a
     // focus nobody can see is a focus nobody can use.
     if band.has_focus() {
-        ui.painter().rect_stroke(
-            row_rect,
-            2.0,
-            ui.visuals().selection.stroke,
-            egui::StrokeKind::Inside,
-        );
+        crate::ui_kit::paint::focus_ring(ui, row_rect, crate::theme::radius::INPUT, &theme);
     }
 
     // A band drag whose press STARTED on one of the row's own controls is that
@@ -449,9 +505,6 @@ pub fn node(
     // button on top and the drag-sensing band beneath are "interested in
     // different things", so `hit_test` hands back both hits — and without this
     // the edit button became a reorder handle the moment the hand moved.
-    let press = ui.input(|i| i.pointer.press_origin());
-    let from_a_control = press
-        .is_some_and(|at| box_rect.contains(at) || controls.contains(at));
     let band_drag_started = band.drag_started() && !from_a_control;
 
     NodeResponse {
@@ -461,7 +514,128 @@ pub fn node(
         label: label_resp.expect("label always drawn"),
         band,
         band_drag_started,
+        lift_started,
+        lifted,
     }
+}
+
+/// How long a finger must rest on a reorder row before the row lifts, in
+/// seconds. Under egui's 0.8 s long touch, so the lift comes first.
+pub const LIFT_HOLD: f64 = 0.45;
+/// How far a finger may wander (points, from where it pressed) and still be
+/// HOLDING. Past it before [`LIFT_HOLD`] the press is a scroll.
+pub const LIFT_SLOP: f32 = 8.0;
+
+/// One press on a hold-to-drag row (module docs), as a pure state machine.
+/// One gesture at a time, app-wide: a reorder is one finger.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum LiftState {
+    /// No press on a reorder row.
+    #[default]
+    Idle,
+    /// A press on `row` at `origin` at `since` (egui seconds), not yet held
+    /// long enough. `touch`: a finger, which must HOLD; a mouse in the touch
+    /// layout (a desktop browser with `?mobile=1`) has no scroll gesture to
+    /// keep apart, so it lifts as soon as it moves.
+    Pending { row: egui::Id, origin: egui::Pos2, since: f64, touch: bool },
+    /// `row` is lifted and is being carried until the press ends.
+    Lifted { row: egui::Id },
+}
+
+/// One frame's input to [`LiftState::step`], as seen by ONE row.
+#[derive(Clone, Copy, Debug)]
+pub struct LiftInput {
+    /// A press began THIS frame, inside this row, not on one of its controls.
+    pub pressed_here: bool,
+    /// Where the press began (with `pressed_here`).
+    pub origin: egui::Pos2,
+    /// The primary pointer is down.
+    pub down: bool,
+    /// The pointer's latest position.
+    pub pos: Option<egui::Pos2>,
+    /// egui's clock.
+    pub time: f64,
+    /// A finger is on the screen.
+    pub touch: bool,
+    /// More than one finger is on the screen (a pinch, not a reorder).
+    pub multi: bool,
+}
+
+impl LiftState {
+    /// Advance the gesture for the row `row`. Returns the new state and
+    /// whether the row lifted on this frame. A state that belongs to another
+    /// row is left as it is.
+    pub fn step(self, row: egui::Id, input: LiftInput) -> (LiftState, bool) {
+        if input.pressed_here && input.down && !input.multi {
+            let pending = LiftState::Pending { row, origin: input.origin, since: input.time, touch: input.touch };
+            return (pending, false);
+        }
+        match self {
+            LiftState::Pending { row: r, origin, since, touch } if r == row => {
+                if !input.down || input.multi {
+                    return (LiftState::Idle, false);
+                }
+                let moved = input.pos.is_some_and(|p| p.distance(origin) > LIFT_SLOP);
+                if moved {
+                    // A finger that travels before the hold is SCROLLING the
+                    // list; a mouse that travels is dragging the row.
+                    return if touch { (LiftState::Idle, false) } else { (LiftState::Lifted { row }, true) };
+                }
+                if touch && input.time - since >= LIFT_HOLD {
+                    return (LiftState::Lifted { row }, true);
+                }
+                (self, false)
+            }
+            LiftState::Lifted { row: r } if r == row => {
+                if input.down { (self, false) } else { (LiftState::Idle, false) }
+            }
+            other => (other, false),
+        }
+    }
+
+    /// Whether this state is `row`'s lift.
+    pub fn holds(self, row: egui::Id) -> bool {
+        matches!(self, LiftState::Lifted { row: r } if r == row)
+    }
+}
+
+/// Run the hold-to-drag gesture for one row this frame: returns
+/// `(lifted this frame, this press is a lift, the row is held now)`.
+fn touch_lift(ui: &egui::Ui, row: egui::Id, rect: egui::Rect, from_a_control: bool) -> (bool, bool, bool) {
+    let key = egui::Id::new("brep-tree-touch-lift");
+    let ctx = ui.ctx();
+    let before: LiftState = ctx.data(|d| d.get_temp(key)).unwrap_or_default();
+    let input = ctx.input(|i| {
+        let origin = i.pointer.press_origin().unwrap_or(egui::Pos2::ZERO);
+        LiftInput {
+            pressed_here: i.pointer.primary_pressed() && !from_a_control && rect.contains(origin),
+            origin,
+            down: i.pointer.primary_down(),
+            pos: i.pointer.latest_pos().or(i.pointer.interact_pos()),
+            time: i.time,
+            touch: i.any_touches(),
+            multi: i.multi_touch().is_some(),
+        }
+    });
+    let (after, started) = before.step(row, input);
+    if after != before {
+        ctx.data_mut(|d| d.insert_temp(key, after));
+    }
+    if let LiftState::Pending { row: r, since, touch: true, .. } = after {
+        if r == row {
+            // An idle app draws no frames: without this a finger held
+            // perfectly still would never reach the deadline.
+            let left = (since + LIFT_HOLD - input.time).max(0.0);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left + 0.01));
+        }
+    }
+    let held = after.holds(row);
+    if held && ctx.dragged_id() != Some(row) {
+        // Take the press from the scroll area (or it scrolls under the
+        // reorder), and take it BACK after egui's 0.8 s long touch drops it.
+        ctx.set_dragged_id(row);
+    }
+    (started, held || before.holds(row), held)
 }
 
 /// Draw a LEAF whose content is a multi-line, WRAPPING colored message — e.g. a
@@ -514,7 +688,7 @@ fn paint_box(ui: &egui::Ui, rect: egui::Rect, expanded: bool) {
     );
     let c = rect.center();
     let arm = rect.width() * 0.28;
-    let sign = egui::Stroke::new(1.4, ui.visuals().text_color());
+    let sign = egui::Stroke::new(1.4, crate::theme::Theme::of(ui).colors.text_secondary);
     // horizontal bar (always → the minus of a `[-]`)
     painter.line_segment(
         [egui::pos2(c.x - arm, c.y), egui::pos2(c.x + arm, c.y)],
@@ -583,11 +757,6 @@ fn paint_connectors_at(
 /// foreground, dimmed. Theme-aware (light + dark) and the seam the later theme
 /// pass tunes in one place.
 fn line_color(ui: &egui::Ui) -> egui::Color32 {
-    ui.visuals()
-        .widgets
-        .noninteractive
-        .fg_stroke
-        .color
-        .gamma_multiply(0.7)
+    crate::theme::Theme::of(ui).colors.border_strong
 }
 

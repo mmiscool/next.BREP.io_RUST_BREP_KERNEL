@@ -144,8 +144,10 @@ fn kind_colour(kind: RegionKind) -> [f32; 3] {
 
 const UNASSIGNED_COLOUR: [f32; 3] = [0.55, 0.55, 0.55];
 
+/// A region's DATA colour, the one the 3D view paints it in (not a chrome
+/// colour, so it is not a theme token).
 fn egui_colour(c: [f32; 3]) -> egui::Color32 {
-    egui::Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8)
+    egui::Color32::from_rgba_unmultiplied((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, 255)
 }
 
 fn short(value: f64) -> String {
@@ -585,7 +587,7 @@ impl RegionView {
         let step = |ui: &mut egui::Ui, done: bool, active: bool, text: String| {
             ui.horizontal(|ui| {
                 if done {
-                    ui.label(egui::RichText::new("✔").color(egui::Color32::from_rgb(90, 190, 110)));
+                    ui.label(egui::RichText::new("✔").color(crate::theme::Theme::of(ui).colors.success));
                 } else if active {
                     ui.spinner();
                 } else {
@@ -648,7 +650,7 @@ impl RegionView {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.strong("Regions");
-                let filter = ui.checkbox(&mut self.only_faceted, "only those left as triangles");
+                let filter = crate::ui_kit::checkbox(ui, &mut self.only_faceted, "only those left as triangles");
                 rects.insert("regionsFaceted".into(), filter.rect);
             });
             let mut clicked = None;
@@ -665,7 +667,7 @@ impl RegionView {
                     );
                     let row = ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("■").color(egui_colour(colour)));
-                        ui.selectable_label(self.selected == Some(id), text)
+                        crate::ui_kit::surface::table_row(ui, &[crate::ui_kit::surface::Cell { text: &text, width: 0.0, number: false }], false, self.selected == Some(id))
                     });
                     rects.insert(format!("regionrow:{id}"), row.inner.rect);
                     if row.inner.clicked() {
@@ -694,7 +696,7 @@ impl RegionView {
             } else if !self.chosen.is_empty() {
                 let list: Vec<String> = self.chosen.iter().map(|id| format!("#{id}")).collect();
                 ui.label(format!("Chosen as NURBS faces: {}", list.join(", ")));
-                let button = ui.add_enabled(built && !reconstructing, egui::Button::new("Apply chosen fits"));
+                let button = ui.add(crate::ui_kit::Button::primary("Apply chosen fits").enabled(built && !reconstructing));
                 rects.insert("regionsApply".into(), button.rect);
                 if button.clicked() {
                     self.apply_requested = true;

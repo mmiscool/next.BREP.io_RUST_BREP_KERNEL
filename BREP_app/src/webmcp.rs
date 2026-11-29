@@ -378,9 +378,9 @@ mod web {
                     // A capture is the app's own `screenshot` command (egui's
                     // viewport screenshot, completed on a later frame); the
                     // PNG rides in the reply blob — as the window embed does.
-                    HostRequest::Screenshot { region, reply } => {
+                    HostRequest::Screenshot { region, resolution, reply } => {
                         spawn_local(async move {
-                            let r = forward(&q, "screenshot".into(), json!({ "region": region })).await;
+                            let r = forward(&q, "screenshot".into(), crate::automation::cmd_capture::screenshot_args(region, resolution)).await;
                             let _ = reply.send(if !r.ok {
                                 Err(r.error.unwrap_or_else(|| "screenshot failed".into()))
                             } else {

@@ -44,6 +44,7 @@
 //! Everything the panel knows comes from the engine (`pmi_state`,
 //! `pmi_report`); this struct holds the widget's transient state only.
 
+use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use crate::column_tree::{self, CellKind, ColumnLayout, ColumnSpec, ColumnTreeSpec, RowAction, RowNode};
 use crate::form_view::{form_view, FormBanner, FormViewSpec};
@@ -418,7 +419,7 @@ impl PmiPanel {
         if let Some(schema) = schema {
             ui.add_enabled_ui(!pending && self.locked.is_none(), |ui| {
                 crate::plugins::schema_fields(ui, state, &schema["inputParamsSchema"], &mut form.params);
-                let apply = ui.button(if form.id.is_some() { "Apply annotation" } else { "Create annotation" });
+                let apply = ui.add(ui_kit::Button::new(if form.id.is_some() { "Apply annotation" } else { "Create annotation" }));
                 self.hits.insert("pmi:plugin:apply".into(), apply.rect);
                 if apply.clicked() {
                     let result = if let Some(id) = &form.id { state.plugin_update_annotation(id, form.params.clone()) }
@@ -431,7 +432,7 @@ impl PmiPanel {
             ui.monospace(serde_json::to_string_pretty(&form.params).unwrap_or_default());
         }
         if let Some(id) = &form.id {
-            let delete = ui.add_enabled(!pending && self.locked.is_none(), egui::Button::new("Delete annotation"));
+            let delete = ui_kit::button::add_enabled(ui, !pending && self.locked.is_none(), ui_kit::Button::danger("Delete annotation"));
             self.hits.insert("pmi:plugin:delete".into(), delete.rect);
             if delete.clicked() {
                 match state.plugin_delete_annotation(id) { Ok(id) => { form.pending = Some(id); form.error = None; }, Err(e) => form.error = Some(e) }
@@ -441,7 +442,7 @@ impl PmiPanel {
         let status = state.plugin_action_status();
         if let Some(error) = status["error"].as_str() { ui.colored_label(egui::Color32::LIGHT_RED, error); }
         if pending { ui.spinner(); ui.ctx().request_repaint_after(std::time::Duration::from_millis(30)); }
-        let back = ui.button("Return to tree");
+        let back = ui.add(ui_kit::Button::new("Return to tree"));
         self.hits.insert("pmi:plugin:return".into(), back.rect);
         if back.clicked() { if form.pending.is_some() { state.cancel_plugin_action(); } close = true; }
         if close { self.plugin_form = None; state.pmi_set_annotation_open(None); }
@@ -723,7 +724,7 @@ impl PmiPanel {
             fields: &fields,
             hidden: Some(&hidden),
             // A Plane section whose face or plane does not resolve cuts nothing: say why.
-            banner: (!section_error.is_empty()).then(|| FormBanner::error(section_error, egui::Color32::from_rgb(0xf8, 0x51, 0x49))),
+            banner: (!section_error.is_empty()).then(|| FormBanner::error(section_error, ui_kit::status::danger(ui.ctx()))),
             trailing: None,
             exit_label: "Return to tree",
             extra: None,
@@ -799,8 +800,8 @@ impl PmiPanel {
         let def = pmi_type(&annotation.kind);
         let title = format!("{} {}", def.map(|d| d.label).unwrap_or(&annotation.kind), id);
         let (banner_text, banner_color, banner_is_error) = match report.annotation(&id) {
-            Some(row) if row.status == PmiStatus::Ok => (row.text.replace('\n', " / "), egui::Color32::from_rgb(0x3f, 0xb9, 0x50), false),
-            Some(row) => (row.message.clone(), egui::Color32::from_rgb(0xf8, 0x51, 0x49), true),
+            Some(row) if row.status == PmiStatus::Ok => (row.text.replace('\n', " / "), ui_kit::status::success(ui.ctx()), false),
+            Some(row) => (row.message.clone(), ui_kit::status::danger(ui.ctx()), true),
             None => ("not resolved yet".to_string(), egui::Color32::GRAY, false),
         };
         let spec = FormViewSpec {

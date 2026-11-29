@@ -54,6 +54,7 @@
 //! Each field carries its own COALESCE KEY, so typing a name is one undo entry
 //! and not one per keystroke — the same key the eCAD editors hand the history.
 
+use crate::ui_kit;
 use std::collections::HashMap;
 
 use eframe::egui;
@@ -79,12 +80,9 @@ const GLYPH_ABSENT: &str = "\u{25CB}"; // ○ it does not
 /// offered beside these rather than silently rewritten.
 const PURPOSES: [&str; 3] = ["pcb", "wiring", "piping"];
 
-/// A problem's amber and a refusal's red, as the harness panel uses them.
-const WARN_COLOR: egui::Color32 = egui::Color32::from_rgb(0xd2, 0x99, 0x22);
-const ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(0xf8, 0x51, 0x49);
-const OK_COLOR: egui::Color32 = egui::Color32::from_rgb(0x3f, 0xb9, 0x50);
-/// The destructive red the other panels use for a remove affordance.
-const REMOVE_RED: egui::Color32 = egui::Color32::from_rgb(0xd8, 0x54, 0x4f);
+// A problem's amber, a refusal's red, a pass's green and the remove
+// affordance's red are the theme's warning, danger and success roles
+// (ui_kit::status).
 
 /// The 3D workbench a jump from an eCAD editor lands in. A part's connection
 /// points are the harness's wire ends, so this is where looking at one in 3D
@@ -588,7 +586,7 @@ impl QualifyPanel {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let remove = ui
-                    .add(crate::icon_text::icon_button_colored(ui, GLYPH_REMOVE, Some(REMOVE_RED)).small())
+                    .add(crate::icon_text::icon_button_colored(ui, GLYPH_REMOVE, Some(ui_kit::status::danger(ui.ctx()))).small())
                     .on_hover_text("Remove this group and every point in it — and the pins bound to them");
                 self.hits.insert(format!("qualify:group:{gi}:remove"), remove.rect);
                 if remove.clicked() {
@@ -633,7 +631,7 @@ impl QualifyPanel {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let remove = ui
-                    .add(crate::icon_text::icon_button_colored(ui, GLYPH_REMOVE, Some(REMOVE_RED)).small())
+                    .add(crate::icon_text::icon_button_colored(ui, GLYPH_REMOVE, Some(ui_kit::status::danger(ui.ctx()))).small())
                     .on_hover_text("Remove this connection point — and the pin bound to it");
                 self.hits.insert(format!("qualify:point:{gi}:{pi}:remove"), remove.rect);
                 if remove.clicked() {
@@ -727,7 +725,7 @@ impl QualifyPanel {
                     let clear = ui
                         .add_enabled(
                             has,
-                            crate::icon_text::icon_button_colored(ui, GLYPH_REMOVE, Some(REMOVE_RED)).small(),
+                            crate::icon_text::icon_button_colored(ui, GLYPH_REMOVE, Some(ui_kit::status::danger(ui.ctx()))).small(),
                         )
                         .on_hover_text("Unseat it — the offset below stays as it is, read from the part origin");
                     self.hits.insert(format!("qualify:point:{gi}:{pi}:{key}:clear"), clear.rect);
@@ -800,8 +798,7 @@ impl QualifyPanel {
                 }
             });
             let mut reverse = point.reverse_direction;
-            let toggle = ui
-                .checkbox(&mut reverse, "Leaves the other way")
+            let toggle = ui_kit::checkbox(ui, &mut reverse, "Leaves the other way")
                 .on_hover_text("Flip the direction a wire leaves along, without disturbing the seat");
             self.hits.insert(format!("qualify:point:{gi}:{pi}:reverse"), toggle.rect);
             if toggle.changed() {
@@ -870,7 +867,7 @@ impl QualifyPanel {
                 Ok(mount) => mount.map(|mount| brep_kernel::transform_to_pose_params(&mount)),
                 Err(error) => {
                     let line = ui.label(
-                        egui::RichText::new(format!("The mount block does not read as a pose ({error}), so no pin is checked. Reset it.")).color(WARN_COLOR).small(),
+                        egui::RichText::new(format!("The mount block does not read as a pose ({error}), so no pin is checked. Reset it.")).color(ui_kit::status::warning(ui.ctx())).small(),
                     );
                     self.hits.insert("qualify:mount:status".into(), line.rect);
                     None
@@ -968,7 +965,7 @@ impl QualifyPanel {
                 lines.extend(outcome.notes.iter().map(|note| (format!("Note: {note}."), true)));
                 for (i, (text, warn)) in lines.into_iter().enumerate() {
                     let text = egui::RichText::new(text).small();
-                    let line = ui.label(if warn { text.color(WARN_COLOR) } else { text.weak() });
+                    let line = ui.label(if warn { text.color(ui_kit::status::warning(ui.ctx())) } else { text.weak() });
                     self.hits.insert(format!("qualify:mount:align_report:{i}"), line.rect);
                 }
             }
@@ -1012,8 +1009,8 @@ impl QualifyPanel {
     /// finding in amber, or a quiet line when it does.
     fn pin_seat_line(&mut self, ui: &mut egui::Ui, seat: &super::pin_seats::PinSeat) {
         let text = match &seat.message {
-            Some(message) => egui::RichText::new(message).color(WARN_COLOR).small(),
-            None => egui::RichText::new(format!("Pin {} is on pad {}", seat.pin, seat.pin)).color(OK_COLOR).small(),
+            Some(message) => egui::RichText::new(message).color(ui_kit::status::warning(ui.ctx())).small(),
+            None => egui::RichText::new(format!("Pin {} is on pad {}", seat.pin, seat.pin)).color(ui_kit::status::success(ui.ctx())).small(),
         };
         let label = ui.label(text);
         self.hits.insert(format!("qualify:pinseat:{}", seat.address), label.rect);
@@ -1074,8 +1071,7 @@ impl QualifyPanel {
             let label = ui.label(egui::RichText::new(text).weak().small());
             self.hits.insert("qualify:contact".into(), label.rect);
             if contact.seats_origin {
-                let flip = ui
-                    .small_button("Other end")
+                let flip = ui.add(ui_kit::Button::new("Other end").size(ui_kit::Size::Sm))
                     .on_hover_text("Attach the wire at the body's other end (Leaves the other way)");
                 self.hits.insert(format!("qualify:point:{gi}:{pi}:contact:flip"), flip.rect);
                 if flip.clicked() {
@@ -1150,8 +1146,8 @@ impl QualifyPanel {
             ),
         ] {
             let (glyph, color, hover) = match state {
-                Some(true) => (GLYPH_PRESENT, OK_COLOR, present),
-                Some(false) => (GLYPH_ABSENT, WARN_COLOR, absent),
+                Some(true) => (GLYPH_PRESENT, ui_kit::status::success(ui.ctx()), present),
+                Some(false) => (GLYPH_ABSENT, ui_kit::status::warning(ui.ctx()), absent),
                 // No symbol at all: the question does not arise, and an amber
                 // lamp on a 3D-only part would be a fault where there is none.
                 None => (
@@ -1182,8 +1178,7 @@ impl QualifyPanel {
                     Jump::Pads => target == Some(Target::Pads),
                     Jump::Model => target.is_none(),
                 };
-                let button = ui
-                    .add_enabled(!here, egui::Button::new(label).small())
+                let button = ui_kit::button::add_enabled(ui, !here, ui_kit::Button::new(&label).size(ui_kit::Size::Sm))
                     .on_hover_text(format!("{hover} ({address})"))
                     .on_disabled_hover_text("You are looking at it");
                 self.hits.insert(format!("qualify:jump:{key}"), button.rect);
@@ -1224,10 +1219,10 @@ impl QualifyPanel {
                         if pairs.len() == 1 { "" } else { "s" }
                     ))
                     .weak()
-                    .color(if problems.is_empty() { OK_COLOR } else { WARN_COLOR }),
+                    .color(if problems.is_empty() { ui_kit::status::success(ui.ctx()) } else { ui_kit::status::warning(ui.ctx()) }),
                 );
                 for entry in &problems {
-                    line(ui, &mut self.hits, entry.message(), WARN_COLOR);
+                    line(ui, &mut self.hits, entry.message(), ui_kit::status::warning(ui.ctx()));
                 }
             }
         }
@@ -1235,7 +1230,7 @@ impl QualifyPanel {
         // document: the last keystroke could not be carried to the other side,
         // and the next one will be diffed from the same base again.
         if let Some(hold) = engine.history.pin_port_hold() {
-            line(ui, &mut self.hits, format!("not carried to the pins: {hold}"), WARN_COLOR);
+            line(ui, &mut self.hits, format!("not carried to the pins: {hold}"), ui_kit::status::warning(ui.ctx()));
         }
 
         ui.add_space(2.0);
@@ -1257,7 +1252,7 @@ impl QualifyPanel {
                         },
                     ))
                     .weak()
-                    .color(if report.problems.is_empty() { OK_COLOR } else { ERROR_COLOR }),
+                    .color(if report.problems.is_empty() { ui_kit::status::success(ui.ctx()) } else { ui_kit::status::danger(ui.ctx()) }),
                 )
                 .on_hover_text(if report.boundary {
                     "A board hides its components behind the ports it declares itself (`portBoundary`, or a `pcb` block)."
@@ -1265,7 +1260,7 @@ impl QualifyPanel {
                     "An enclosure does not hide the parts in it: their points are exported namespaced."
                 });
                 for entry in &report.problems {
-                    line(ui, &mut self.hits, entry.clone(), ERROR_COLOR);
+                    line(ui, &mut self.hits, entry.clone(), ui_kit::status::danger(ui.ctx()));
                 }
             }
         }

@@ -340,9 +340,11 @@ impl RecoveryPanel {
         let count = self.entries.len();
         let mut restore = false;
         let mut discard = false;
-        egui::Modal::new(egui::Id::new("brep-recovery")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::new("brep-recovery"))
+            .frame(crate::ui_kit::chrome_parts::dialog_frame(&crate::theme::current(ctx)))
+            .show(ctx, |ui| {
             ui.set_width(440.0);
-            ui.heading("Recover unsaved work?");
+            ui.label(egui::RichText::new("Recover unsaved work?").font(crate::theme::current(ctx).font(crate::theme::Text::Title)).color(crate::theme::current(ctx).colors.text_primary));
             ui.add_space(4.0);
             ui.label(format!(
                 "The last session ended with {count} document{} unsaved. \
@@ -368,12 +370,12 @@ impl RecoveryPanel {
                 });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let r = ui.button("Restore");
+                let r = ui.add(crate::ui_kit::Button::primary("Restore"));
                 self.hits.insert("recovery:restore".into(), r.rect);
                 if r.clicked() {
                     restore = true;
                 }
-                let d = ui.button("Discard");
+                let d = ui.add(crate::ui_kit::Button::danger("Discard"));
                 self.hits.insert("recovery:discard".into(), d.rect);
                 if d.clicked() {
                     discard = true;

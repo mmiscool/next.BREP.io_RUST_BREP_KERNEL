@@ -260,8 +260,8 @@ async fn forward(queue: &Arc<AutomationQueue>, envelope: Envelope) -> Reply {
 
 /// A capture is the app's own `screenshot` command (egui's viewport
 /// screenshot, completed on a later frame); the PNG rides in the reply blob.
-async fn capture(queue: &Arc<AutomationQueue>, region: Value) -> Result<(Value, Vec<u8>), String> {
-    let reply = forward(queue, Envelope { id: 0, cmd: "screenshot".into(), args: json!({ "region": region }), client: None }).await;
+async fn capture(queue: &Arc<AutomationQueue>, args: Value) -> Result<(Value, Vec<u8>), String> {
+    let reply = forward(queue, Envelope { id: 0, cmd: "screenshot".into(), args, client: None }).await;
     if !reply.ok {
         return Err(reply.error.unwrap_or_else(|| "screenshot failed".into()));
     }
@@ -356,9 +356,9 @@ pub fn embedded(queue: &Arc<AutomationQueue>, adapter: &str, record: bool) -> Re
                                 let _ = reply.send(forward(&q, envelope).await);
                             });
                         }
-                        HostRequest::Screenshot { region, reply } => {
+                        HostRequest::Screenshot { region, resolution, reply } => {
                             tokio::spawn(async move {
-                                let _ = reply.send(capture(&q, region).await);
+                                let _ = reply.send(capture(&q, crate::automation::cmd_capture::screenshot_args(region, resolution)).await);
                             });
                         }
                         // The DOCS ANNOTATION overlay belongs to the

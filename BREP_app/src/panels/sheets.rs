@@ -69,6 +69,7 @@
 //! Everything the panel knows comes from the engine (`sheet_state`,
 //! `sheet_drawing`); this struct holds the widget's transient state only.
 
+use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use crate::column_tree::{self, CellKind, ColumnLayout, ColumnSpec, ColumnTreeSpec, RowAction, RowNode};
 use crate::form_view::{form_view, FormBanner, FormViewSpec};
@@ -820,7 +821,7 @@ impl SheetsPanel {
             ui.label("BOM table");
             let mut table = bom.borrow_mut();
             let mut enabled = table.is_some();
-            let response = ui.checkbox(&mut enabled, "Show BOM table");
+            let response = ui_kit::checkbox(ui, &mut enabled, "Show BOM table");
             revision_hits.borrow_mut().push(("sheets:bom:enabled".into(), response.rect));
             if response.changed() {
                 *table = enabled.then(brep_render::sheets::BomTable::default); bom_changed.set(true);
@@ -835,7 +836,7 @@ impl SheetsPanel {
                 egui::ScrollArea::vertical().id_salt(("bom-columns", id)).max_height(180.0).show(ui, |ui| {
                 for column in &columns {
                     let mut selected = table.columns.contains(column);
-                    let response = ui.checkbox(&mut selected, column.replace('_', " "));
+                    let response = ui_kit::checkbox(ui, &mut selected, &(column.replace('_', " ")));
                     revision_hits.borrow_mut().push((format!("sheets:bom:column:{column}"), response.rect));
                     if response.changed() {
                         if selected { table.columns.push(column.clone()); } else { table.columns.retain(|c| c != column); }
@@ -857,7 +858,7 @@ impl SheetsPanel {
             title: &title,
             subtitle: None,
             fields: &fields,
-            banner: note.map(|note| FormBanner::note(note, egui::Color32::from_rgb(0x58, 0xa6, 0xff))),
+            banner: note.map(|note| FormBanner::note(note, ui_kit::status::color(ui.ctx(), ui_kit::surface::Kind::Info))),
             trailing: None,
             exit_label: "Return to tree",
             extra: is_sheet.then_some(("Tables", &draw_revisions as &dyn Fn(&mut egui::Ui))),

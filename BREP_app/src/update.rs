@@ -392,24 +392,24 @@ impl Updater {
             .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -36.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                crate::ui_kit::chrome_parts::overlay_card(&crate::theme::Theme::of(ui)).show(ui, |ui| {
                     ui.set_max_width(360.0);
                     match &self.phase {
                         Phase::Offered(m) => {
-                            ui.strong("A newer BREP build is available");
+                            ui.label(crate::ui_kit::chrome_parts::title("A newer BREP build is available", &crate::theme::Theme::of(ui)));
                             ui.label(m.describe());
                             ui.horizontal(|ui| {
                                 if ui
-                                    .button("Update and restart")
+                                    .add(crate::ui_kit::Button::primary("Update and restart"))
                                     .on_hover_text("Unsaved work is kept and offered again when the app restarts.")
                                     .clicked()
                                 {
                                     next = Some(Action::Install(m.clone()));
                                 }
-                                if ui.button("Later").clicked() {
+                                if ui.add(crate::ui_kit::Button::new("Later")).clicked() {
                                     next = Some(Action::Later(m.sha256.clone()));
                                 }
-                                if ui.button("Don't check again").clicked() {
+                                if ui.add(crate::ui_kit::Button::ghost("Don't check again")).clicked() {
                                     next = Some(Action::Off);
                                 }
                             });
@@ -421,10 +421,10 @@ impl Updater {
                             });
                         }
                         Phase::Failed(e) => {
-                            ui.strong("The update was not installed");
+                            ui.label(crate::ui_kit::chrome_parts::title("The update was not installed", &crate::theme::Theme::of(ui)));
                             ui.label(e);
                             ui.label(format!("You can download it from {}.", server()));
-                            if ui.button("Close").clicked() {
+                            if ui.add(crate::ui_kit::Button::new("Close")).clicked() {
                                 next = Some(Action::Dismiss);
                             }
                         }

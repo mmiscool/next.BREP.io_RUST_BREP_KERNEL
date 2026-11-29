@@ -140,6 +140,7 @@ fn assemble_fragments_impl(
     touch: Option<&TouchCensus>,
     touched_passes: bool,
     declared_kind: crate::BodyKind,
+    inherited_touch: Option<&TouchCensus>,
 ) -> Result<(BrepSolid, Option<AssemblyScope>), KernelRefusal> {
     let _wall = crate::wall_profile::Stage::open("assembly");
     if selected.is_empty() {
@@ -215,11 +216,13 @@ fn assemble_fragments_impl(
             aims.push((assembler.next_face_id, fragment.test_point, normal));
         }
         let mut untouched = false;
-        if let Some(touch) = touch {
-            let touched = touch.is_touched(fragment.operand, fragment.source_face_id);
+        if let Some(census) = touch.or(inherited_touch) {
+            let touched = census.is_touched(fragment.operand, fragment.source_face_id);
             origins.push((assembler.next_face_id, fragment.operand, touched));
             sources.push((assembler.next_face_id, crate::imprint::FaceKey { operand: fragment.operand, face_id: fragment.source_face_id }));
-            untouched = touched_passes && !touched;
+            // Only a scoped assembly hands untouched faces on by key; under
+            // `inherited_touch` alone the census names the challenger's faces.
+            untouched = touch.is_some() && touched_passes && !touched;
         } else if declared_kind == crate::BodyKind::Cellular {
             origins.push((assembler.next_face_id, fragment.operand, true));
         }
@@ -452,6 +455,12 @@ fn assemble_fragments_impl(
         let mut scope = AssemblyScope::build(&origins, &shells, &assembler.edges, &assembler.vertex_aliases, touch.and_then(|touch| touch.operand_edges.as_ref()));
         scope.source_of = sources.iter().copied().collect();
         scope
+    });
+    // The faces the inherited-trim challenger alone reads
+    // ([`assemble_fragments_inherited_scoped`]); every other pass reads the
+    // whole solid.
+    let inherited_examined: Option<HashSet<u64>> = inherited_touch.map(|touch| {
+        AssemblyScope::build(&origins, &shells, &assembler.edges, &assembler.vertex_aliases, touch.operand_edges.as_ref()).examined
     });
     // The geometry checks of a scoped validation read the examined faces
     // only; every structural check still reads the whole solid.
@@ -1024,7 +1033,7 @@ fn assemble_fragments_impl(
         // of operand edges only, restored first if the stage goes back.
         let separated = super::inherited::separated_faces(&solid, solids, &origins, tolerance);
         let inherited = super::inherited::challenge_inherited_trims_scoped(&mut solid, tolerance, &assembler.edge_boundary_key, &assembler.imprint_edges,
-            std::env::var("BREP_INHERITED_TRIM_REFIT").as_deref() != Ok("0"), examined_faces, Some(&separated))?;
+            std::env::var("BREP_INHERITED_TRIM_REFIT").as_deref() != Ok("0"), examined_faces.or(inherited_examined.as_ref()), Some(&separated))?;
         pass_ms("inherited", &mut pass_started);
         if !rebuilt.is_empty() || !settled.is_empty() || !trims.is_empty() || !inherited.is_empty() {
             // Under the changed ring the gate also reads every face these
@@ -1404,7 +1413,7 @@ pub fn assemble_fragments(
     imprint: &ImprintResultRecord,
     tolerance: f64,
 ) -> Result<BrepSolid, KernelRefusal> {
-    assemble_fragments_impl(selected, solids, imprint, tolerance, false, None, false, crate::BodyKind::Solid).map(|(solid, _)| solid)
+    assemble_fragments_impl(selected, solids, imprint, tolerance, false, None, false, crate::BodyKind::Solid, None).map(|(solid, _)| solid)
 }
 
 /// [`assemble_fragments`] reporting which result faces the operation touched
@@ -1423,7 +1432,21 @@ pub(in crate::boolean) fn assemble_fragments_scoped(
     touch: &TouchCensus,
     touched_passes: bool,
 ) -> Result<(BrepSolid, Option<AssemblyScope>), KernelRefusal> {
-    assemble_fragments_impl(selected, solids, imprint, tolerance, false, Some(touch), touched_passes, crate::BodyKind::Solid)
+    assemble_fragments_impl(selected, solids, imprint, tolerance, false, Some(touch), touched_passes, crate::BodyKind::Solid, None)
+}
+
+/// [`assemble_fragments`] whose inherited-trim challenger reads the faces
+/// `touch` names as touched and their ring only (the `examined` set of a
+/// scoped assembly); the weld and every other pass read the whole solid as
+/// [`assemble_fragments`] does. The n-ary arrangement's `BREP_NARY_SCOPED`.
+pub(in crate::boolean) fn assemble_fragments_inherited_scoped(
+    selected: Vec<FaceFragmentRecord>,
+    solids: &HashMap<u8, &BrepSolid>,
+    imprint: &ImprintResultRecord,
+    tolerance: f64,
+    touch: &TouchCensus,
+) -> Result<BrepSolid, KernelRefusal> {
+    assemble_fragments_impl(selected, solids, imprint, tolerance, false, None, false, crate::BodyKind::Solid, Some(touch)).map(|(solid, _)| solid)
 }
 
 pub fn assemble_open_fragments(
@@ -1432,7 +1455,7 @@ pub fn assemble_open_fragments(
     imprint: &ImprintResultRecord,
     tolerance: f64,
 ) -> Result<BrepSolid, KernelRefusal> {
-    assemble_fragments_impl(selected, solids, imprint, tolerance, true, None, false, crate::BodyKind::Solid).map(|(solid, _)| solid)
+    assemble_fragments_impl(selected, solids, imprint, tolerance, true, None, false, crate::BodyKind::Solid, None).map(|(solid, _)| solid)
 }
 
 /// The producer declares the Cellular kind before assembly. It is admitted
@@ -1444,7 +1467,7 @@ pub(in crate::boolean) fn assemble_cellular_fragments(
     tolerance: f64,
 ) -> Result<BrepSolid, KernelRefusal> {
     assemble_fragments_impl(selected, solids, imprint, tolerance, false, None, false,
-        crate::BodyKind::Cellular).map(|(solid, _)| solid)
+        crate::BodyKind::Cellular, None).map(|(solid, _)| solid)
 }
 
 

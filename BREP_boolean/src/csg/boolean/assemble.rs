@@ -23,7 +23,7 @@ pub use pipeline::{assemble_fragments, assemble_open_fragments};
 pub use refusal_welds::refresh_derived_genus;
 pub use inherited::clear_candidate_memo;
 pub(super) use pipeline::assemble_cellular_fragments;
-pub(super) use pipeline::{assemble_fragments_scoped, AssemblyScope};
+pub(super) use pipeline::{assemble_fragments_inherited_scoped, assemble_fragments_scoped, AssemblyScope};
 pub(super) use edges::{reconstruct_edges_from_carriers, reconstruct_edges_from_carriers_in, restore_edges};
 pub use polish::{polish_triple_junction_vertices, polish_triple_junction_vertices_in};
 pub(super) use vertices::{restore_vertices, settle_vertices_onto_carriers, settle_vertices_onto_carriers_in};

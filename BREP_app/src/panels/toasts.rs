@@ -210,7 +210,7 @@ impl Toasts {
                 1 => toast.text.clone(),
                 n => format!("{}  ×{n}", toast.text),
             };
-            let palette = Palette::of(toast.severity);
+            let palette = Palette::of(toast.severity, &crate::theme::current(ctx));
             let (rect, clicked) = card(ctx, egui::Id::new(("brep-toast", index)), pivot, egui::pos2(x, bottom), palette, |ui| {
                 ui.set_min_width(CARD_MIN_WIDTH);
                 ui.set_max_width(CARD_WIDTH);
@@ -225,7 +225,7 @@ impl Toasts {
         if folded > 0 {
             let label = format!("+{folded} older");
             // The chip is the folded cards' count, not a message: drawn neutral.
-            let palette = Palette::CHIP;
+            let palette = Palette::chip(&crate::theme::current(ctx));
             let (rect, clicked) = card(ctx, egui::Id::new("brep-toast-more"), pivot, egui::pos2(x, bottom), palette, |ui| {
                 ui.add(egui::Label::new(egui::RichText::new(label).small().color(palette.text)).selectable(false));
             });
@@ -256,45 +256,33 @@ fn severity_name(severity: Severity) -> &'static str {
     }
 }
 
-/// A card's fill, border and text. Dark in either theme: the cards float over
-/// the canvas, which is dark in both.
+/// A card's kind bar (the coloured left edge) and text colour, from the
+/// theme (ui-refresh-spec section 5, toasts): the card itself is the raised
+/// surface in either theme, and the bar says what kind of message it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Palette {
-    fill: egui::Color32,
-    stroke: egui::Color32,
+    bar: egui::Color32,
     text: egui::Color32,
 }
 
 impl Palette {
-    const ERROR: Self = Self {
-        fill: egui::Color32::from_rgb(0x3a, 0x24, 0x24),
-        stroke: egui::Color32::from_rgb(0xff, 0x6b, 0x6b),
-        text: egui::Color32::from_rgb(0xff, 0x9b, 0x9b),
-    };
-    const WARNING: Self = Self {
-        fill: egui::Color32::from_rgb(0x38, 0x30, 0x1e),
-        stroke: egui::Color32::from_rgb(0xe8, 0xb3, 0x4a),
-        text: egui::Color32::from_rgb(0xf5, 0xd4, 0x8f),
-    };
-    const INFO: Self = Self {
-        fill: egui::Color32::from_rgb(0x1f, 0x33, 0x29),
-        stroke: egui::Color32::from_rgb(0x5c, 0xc0, 0x86),
-        text: egui::Color32::from_rgb(0xb4, 0xe8, 0xc8),
-    };
-    const CHIP: Self = Self {
-        fill: egui::Color32::from_rgb(0x2a, 0x2c, 0x30),
-        stroke: egui::Color32::from_rgb(0x70, 0x76, 0x80),
-        text: egui::Color32::from_rgb(0xc8, 0xcc, 0xd2),
-    };
+    fn of(severity: Severity, theme: &crate::theme::Theme) -> Self {
+        let kind = match severity {
+            Severity::Error => crate::ui_kit::surface::Kind::Error,
+            Severity::Warning => crate::ui_kit::surface::Kind::Warning,
+            Severity::Info => crate::ui_kit::surface::Kind::Success,
+        };
+        Self { bar: kind.color(theme), text: theme.colors.text_primary }
+    }
 
-    fn of(severity: Severity) -> Self {
-        match severity {
-            Severity::Error => Self::ERROR,
-            Severity::Warning => Self::WARNING,
-            Severity::Info => Self::INFO,
-        }
+    /// The `+N older` chip: neutral, a `border.strong` bar and secondary text.
+    fn chip(theme: &crate::theme::Theme) -> Self {
+        Self { bar: theme.colors.border_strong, text: theme.colors.text_secondary }
     }
 }
+
+/// The width of a card's kind bar.
+const BAR: f32 = 4.0;
 
 /// One card in its own foreground area, placed by its `pivot` corner at `at`.
 /// Returns its rect and whether it was clicked.
@@ -306,16 +294,21 @@ fn card(
     palette: Palette,
     add: impl FnOnce(&mut egui::Ui),
 ) -> (egui::Rect, bool) {
+    let theme = crate::theme::current(ctx);
     let response = egui::Area::new(id)
         .order(egui::Order::Foreground)
         .pivot(pivot)
         .fixed_pos(at)
         .sense(egui::Sense::click())
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style())
-                .fill(palette.fill)
-                .stroke(egui::Stroke::new(1.0, palette.stroke))
+            let pad = crate::theme::space::MD as i8;
+            let frame = crate::ui_kit::surface::popup_frame(&theme)
+                .inner_margin(egui::Margin { left: pad + BAR as i8, right: pad, top: pad, bottom: pad })
                 .show(ui, add);
+            let rect = frame.response.rect;
+            let bar = egui::Rect::from_min_max(rect.min + egui::vec2(1.0, 1.0), egui::pos2(rect.left() + 1.0 + BAR, rect.bottom() - 1.0));
+            let r = (crate::theme::radius::CARD as u8).saturating_sub(1);
+            ui.painter().rect_filled(bar, egui::CornerRadius { nw: r, sw: r, ne: 0, se: 0 }, palette.bar);
         })
         .response;
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Click to dismiss");

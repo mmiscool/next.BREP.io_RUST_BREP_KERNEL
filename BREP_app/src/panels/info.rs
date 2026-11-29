@@ -223,7 +223,7 @@ impl InfoPanel {
             McpView::Stopped { .. } => (true, START_MCP_LABEL),
             McpView::Running { .. } => (false, "MCP server running"),
         };
-        let start = ui.add_enabled(enabled, egui::Button::new(label));
+        let start = ui.add(crate::ui_kit::Button::primary(label).enabled(enabled));
         self.hit("mcp:start", &start);
         if start.clicked() {
             self.mcp_start = true;
@@ -256,7 +256,7 @@ impl InfoPanel {
                         .desired_width(f32::INFINITY)
                         .desired_rows(instructions.lines().count()),
                 );
-                let copy = ui.button("Copy agent instructions");
+                let copy = ui.add(crate::ui_kit::Button::new("Copy agent instructions"));
                 self.hit("mcp:copy", &copy);
                 if copy.clicked() {
                     ui.ctx().copy_text(instructions.clone());
@@ -299,7 +299,7 @@ impl InfoPanel {
             }
             McpPersistence::Ephemeral => {}
         }
-        let save = ui.button("Save MCP preference for next launch");
+        let save = ui.add(crate::ui_kit::Button::new("Save MCP preference for next launch"));
         self.hits.insert("mcp:save-preference".into(), save.rect);
         if save.clicked() {
             let policy = brep_mcp_core::launch_state::Policy {
@@ -340,7 +340,7 @@ impl InfoPanel {
                 }
             });
         ui.add_space(6.0);
-        let copy = ui.button("Copy diagnostics");
+        let copy = ui.add(crate::ui_kit::Button::new("Copy diagnostics"));
         self.hit("copy", &copy);
         if copy.clicked() {
             ui.ctx().copy_text(diagnostics.report_text());
@@ -371,7 +371,7 @@ impl InfoPanel {
             .weak()
             .small(),
         );
-        let inventory = ui.button("Open the third-party crate inventory");
+        let inventory = ui.add(crate::ui_kit::Button::new("Open the third-party crate inventory"));
         self.hit("inventory", &inventory);
         if inventory.clicked() {
             ui.ctx().open_url(egui::OpenUrl::new_tab(INVENTORY_URL));

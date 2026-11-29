@@ -1042,11 +1042,16 @@ fn draw_row(
     if row.selected && !root {
         let visible_band = band.intersect(clip);
         if visible_band.is_positive() {
-            ui.painter().rect_filled(
-                visible_band,
-                0.0,
-                ui.visuals().selection.bg_fill.gamma_multiply(0.35),
-            );
+            // `accent.muted`, and the 2 px accent edge on the row's own left
+            // end (the frozen pane's, when the table is split).
+            let theme = crate::theme::Theme::of(ui);
+            ui.painter().rect_filled(visible_band, 0.0, theme.colors.accent_muted);
+            if offset == 0 {
+                let edge = egui::Rect::from_min_max(band.left_top(), egui::pos2(band.left() + crate::theme::RING, band.bottom())).intersect(clip);
+                if edge.is_positive() {
+                    ui.painter().rect_filled(edge, 0.0, theme.colors.accent_ring);
+                }
+            }
         }
     }
 
@@ -1065,6 +1070,10 @@ fn draw_row(
                 .id_salt(("column-tree-cell", spec.id, &row.id, &column.key)),
         );
         child.set_clip_rect(cell_clip);
+        // Tables are DATA (owner 2026-11-28: trees, tables and lists use
+        // same-width characters so their columns line up): every cell's text
+        // and editor in the theme's data role.
+        data_text(&mut child);
 
         if offset + index == 0 {
             // The TREE cell — drawn by `panels::tree::node` itself, so the
@@ -1126,6 +1135,15 @@ fn draw_row(
     }
 }
 
+/// Set `ui`'s body, button and monospace text to the theme's data role.
+fn data_text(ui: &mut egui::Ui) {
+    let font = crate::theme::Theme::of(ui).font(crate::theme::Text::Data);
+    let styles = &mut ui.style_mut().text_styles;
+    for style in [egui::TextStyle::Body, egui::TextStyle::Button, egui::TextStyle::Monospace] {
+        styles.insert(style, font.clone());
+    }
+}
+
 /// Draw ONE non-tree cell's editor and return its rect. A non-editable row
 /// still SHOWS its value and still offers its buttons and its action menu — it
 /// just cannot be typed into.
@@ -1150,7 +1168,7 @@ fn cell_editor(
 
     match &column.kind {
         CellKind::Button { label } => {
-            let button = ui.add_sized([width, ui.available_height()], egui::Button::new(label));
+            let button = crate::ui_kit::chrome_parts::fill_button(ui, egui::vec2(width, ui.available_height()), label, false);
             if button.clicked() {
                 out.buttons.push(CellClick {
                     row_id: row.id.clone(),
@@ -1168,7 +1186,7 @@ fn cell_editor(
             let offered = !row.actions.is_empty();
             let button = ui
                 .add_enabled_ui(offered, |ui| {
-                    ui.add_sized([width, ui.available_height()], egui::Button::new(label))
+                    crate::ui_kit::chrome_parts::fill_button(ui, egui::vec2(width, ui.available_height()), label, false)
                 })
                 .inner;
             if button.clicked() {

@@ -976,10 +976,13 @@ async fn locate_point(session: &Session, args: &Value) -> Result<Spot, String> {
 async fn shot_with_pointer(
     session: &Session,
     region: Value,
+    resolution: Value,
     cursor: bool,
     cursor_scale: u32,
 ) -> Result<(Value, image::RgbaImage), String> {
-    let (info, png) = session.host.screenshot(region).await?;
+    let (info, png) = session.host.screenshot_at(region, resolution).await?;
+    // The pointer is drawn at the capture's density: a 3x render gets a 3x arrow.
+    let cursor_scale = cursor_scale * (info["scale"].as_f64().unwrap_or(1.0).round().max(1.0) as u32);
     let mut img = image::decode_png(&png)?;
     if cursor {
         if let Ok(r) = session.host.call_ok("pointer_state", json!({})).await {
@@ -1069,7 +1072,7 @@ impl Capture {
     }
 
     async fn shoot(&self, session: &Session) -> Result<ToolImage, String> {
-        let (_, img) = shot_with_pointer(session, json!("full"), true, self.cursor_scale).await?;
+        let (_, img) = shot_with_pointer(session, json!("full"), Value::Null, true, self.cursor_scale).await?;
         let inline = image::scale_to_width(&img, self.max_width);
         Ok(ToolImage { png: image::encode_png(&inline)?, mime: "image/png" })
     }
@@ -1403,6 +1406,7 @@ fn screenshot_output_schema() -> Value {
         "properties":{
             "width":{"type":"integer","minimum":1}, "height":{"type":"integer","minimum":1},
             "ppp":{"type":"number","exclusiveMinimum":0},
+            "scale":{"type":"number","exclusiveMinimum":0,"description":"render scale over the window's density; ppp is the density the PNG was drawn at"},
             "region":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},
             "png_bytes":{"type":"integer","minimum":1},
             "document":{"anyOf":[{"type":"null"},{"type":"object","properties":{
@@ -1500,7 +1504,7 @@ pub fn capture_tools(slot: SessionSlot) -> Vec<ToolSpec> {
                             if matches!(cancel_rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed)) { break; }
                             let mapping = session.host.call_ok("illustration_presentation", json!({"action":"view","document_id":document_id,"view":view})).await?.result.unwrap_or(Value::Null);
                             let region = view.get("region").cloned().unwrap_or(json!("viewport"));
-                            let (_, img) = shot_with_pointer(&session, region, false, 1).await?;
+                            let (_, img) = shot_with_pointer(&session, region, Value::Null, false, 1).await?;
                             let full = image::encode_png(&img)?;
                             let inline = image::scale_to_width(&img, u(&args,"max_width",1024).clamp(1,4096) as u32);
                             images.push(ToolImage {png:image::encode_png(&inline)?,mime:"image/png"});
@@ -1539,7 +1543,10 @@ pub fn capture_tools(slot: SessionSlot) -> Vec<ToolSpec> {
          For a clean presentation render pass `settings` and/or `clear_selection`: they apply for THIS capture only and are put back afterwards, so a screenshot never leaves the session looking different than it found it — e.g. `settings: {showVertices: false, showEdges: false}` for a shaded render.",
         object_schema(json!({
             "region": { "oneOf": [{ "type": "string", "enum": ["full", "viewport"] }, { "type": "object", "properties": { "x": {"type":"number"}, "y": {"type":"number"}, "w": {"type":"number"}, "h": {"type":"number"} }, "required": ["x","y","w","h"] }], "default": "full" },
-            "max_width": { "type": "integer", "default": 1024, "minimum": 1, "maximum": 16384 },
+            "max_width": { "type": "integer", "default": 1024, "minimum": 1, "maximum": 16384, "description": "width of the INLINE image only; the kept PNG (`path`, `save_as`) is the full render" },
+            "scale": { "type": "number", "exclusiveMinimum": 0, "maximum": 8, "description": "render natively at this multiple of the window's pixel density (e.g. 3 for print or markup): same layout, camera, PMI and ViewCube positions, proportionally scaled linework, no window resize. At most one of scale, width and height; native desktop and headless hosts" },
+            "width": { "type": "integer", "minimum": 1, "maximum": 16384, "description": "exact PNG width in pixels; the scale over the region's 1x width follows from it, the height keeps the framing" },
+            "height": { "type": "integer", "minimum": 1, "maximum": 16384, "description": "exact PNG height in pixels (the width follows)" },
             "cursor": { "type": "boolean", "default": true },
             "cursor_scale": { "type": "integer", "default": 1, "minimum": 1, "maximum": 32, "description": "size of the drawn pointer, as a multiple of the 12 px arrow — raised for a picture that will be downscaled far enough to lose it" },
             "save_as": { "type": "string", "description": "also copy the full-resolution PNG to this path" },
@@ -1557,9 +1564,11 @@ pub fn capture_tools(slot: SessionSlot) -> Vec<ToolSpec> {
                 // error path too, so a failed capture cannot strand the session
                 // with vertices switched off.
                 let presentation = Presentation::apply(&session, &args).await?;
+                let resolution = json!({ "scale": args.get("scale"), "width": args.get("width"), "height": args.get("height") });
                 let shot = shot_with_pointer(
                     &session,
                     region.clone(),
+                    resolution,
                     b(&args, "cursor", true),
                     u(&args, "cursor_scale", 1).max(1) as u32,
                 )

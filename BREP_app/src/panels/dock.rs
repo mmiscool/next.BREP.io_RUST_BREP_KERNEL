@@ -336,15 +336,31 @@ struct CompactDock {
 
 /// Shared mobile tab artwork, also used by the sketch entity panel.
 pub(crate) fn mobile_tab(ui: &mut egui::Ui, title: &str, selected: bool) -> egui::Response {
-    let font = egui::FontId::proportional(12.0);
+    let font = crate::theme::Theme::of(ui).font(crate::theme::Text::Label);
     let galley = ui.painter().layout_no_wrap(title.to_string(), font, ui.visuals().text_color());
     let height = (galley.size().x + 20.0).max(44.0);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(44.0, height), egui::Sense::click());
     if ui.is_rect_visible(rect) {
-        let visuals = ui.style().interact_selectable(&response, selected);
-        ui.painter().rect(rect, 4.0, visuals.bg_fill, visuals.bg_stroke, egui::StrokeKind::Inside);
+        // The rail's tab look: the active pane on `accent.muted` with a 2 px
+        // accent bar beside it, the others in `text.secondary` on the hover
+        // overlay (ui-refresh-spec section 5, tabs on rails).
+        let theme = crate::theme::Theme::of(ui);
+        let c = &theme.colors;
+        let fill = if selected {
+            c.accent_muted
+        } else if response.hovered() {
+            c.hover
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, crate::theme::radius::INPUT, fill);
+        if selected {
+            let bar = egui::Rect::from_min_max(rect.left_top() + egui::vec2(0.0, 6.0), egui::pos2(rect.left() + crate::theme::RING, rect.bottom() - 6.0));
+            ui.painter().rect_filled(bar, 1.0, c.accent_ring);
+        }
+        let ink = if selected { c.text_primary } else { c.text_secondary };
         let pos = rect.center() + egui::vec2(-galley.size().y / 2.0, galley.size().x / 2.0);
-        ui.painter().add(egui::epaint::TextShape::new(pos, galley, visuals.text_color()).with_angle(-std::f32::consts::FRAC_PI_2));
+        ui.painter().add(egui::epaint::TextShape::new(pos, galley, ink).with_angle(-std::f32::consts::FRAC_PI_2).with_override_text_color(ink));
     }
     response
 }
@@ -1606,6 +1622,79 @@ impl<'a> DockBehavior<'a> {
 
 impl<'a> Behavior<PaneKind> for DockBehavior<'a> {
     fn tab_bar_height(&self, _style: &egui::Style) -> f32 { if self.touch { 44.0 } else { 24.0 } }
+    /// The refreshed tab look (ui-refresh-spec section 5, Tabs), drawn over
+    /// egui_tiles' own geometry: the tab is exactly as wide as the default
+    /// renderer makes it (the title in the Button style, `tab_title_spacing`
+    /// either side, the close square), so `fit_tab_titles` and the `✕` rect
+    /// `on_tab_button` derives stay true. Inactive tabs are `text.secondary`
+    /// with a hover overlay; the active tab is `text.primary` over a 2 px
+    /// accent underline, and a document tab also sits on a raised fill with
+    /// rounded top corners. `on_tab_button` is called exactly as the default
+    /// renderer calls it.
+    fn tab_ui(
+        &mut self,
+        tiles: &mut Tiles<PaneKind>,
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        tile_id: TileId,
+        state: &TabState,
+    ) -> egui::Response {
+        let theme = crate::theme::Theme::of(ui);
+        let c = &theme.colors;
+        let text = self.tab_title_for_tile(tiles, tile_id);
+        let close_size = egui::Vec2::splat(self.close_button_outer_size());
+        let close_left_padding = 4.0;
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let galley = text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, font);
+        let x_margin = self.tab_title_spacing;
+        let width = galley.size().x + 2.0 * x_margin + f32::from(state.closable) * (close_left_padding + close_size.x);
+        let (_, tab_rect) = ui.allocate_space(egui::vec2(width, ui.available_height()));
+        let draggable = self.is_tile_draggable(tiles, tile_id);
+        let sense = if draggable { egui::Sense::click_and_drag() } else { egui::Sense::click() };
+        let tab_response = ui.interact(tab_rect, id, sense);
+        let tab_response = if draggable { tab_response.on_hover_cursor(egui::CursorIcon::Grab) } else { tab_response };
+        if ui.is_rect_visible(tab_rect) && !state.is_being_dragged {
+            let document = is_document_tile(tiles, tile_id);
+            let r = crate::theme::radius::BUTTON as u8;
+            let top = egui::CornerRadius { nw: r, ne: r, sw: 0, se: 0 };
+            let body = tab_rect.shrink2(egui::vec2(0.5, 0.0));
+            if state.active && document {
+                ui.painter().rect(body.with_min_y(body.top() + 2.0), top, c.bg_raised, egui::Stroke::new(crate::theme::BORDER, c.border_subtle), egui::StrokeKind::Inside);
+            } else if tab_response.hovered() {
+                ui.painter().rect_filled(body.shrink2(egui::vec2(0.0, 2.0)), crate::theme::radius::INPUT, c.hover);
+            }
+            if state.active {
+                let bar = egui::Rect::from_min_max(
+                    egui::pos2(tab_rect.left() + 4.0, tab_rect.bottom() - crate::theme::RING),
+                    egui::pos2(tab_rect.right() - 4.0, tab_rect.bottom()),
+                );
+                ui.painter().rect_filled(bar, 1.0, c.accent_ring);
+            }
+            if tab_response.has_focus() {
+                crate::ui_kit::paint::focus_ring(ui, tab_rect.shrink(2.0), crate::theme::radius::BUTTON, &theme);
+            }
+            let ink = if state.active { c.text_primary } else { c.text_secondary };
+            let at = egui::Align2::LEFT_CENTER.align_size_within_rect(galley.size(), tab_rect.shrink(x_margin)).min;
+            ui.painter().galley(at, galley, ink);
+            if state.closable {
+                let close_rect = egui::Align2::RIGHT_CENTER.align_size_within_rect(close_size, tab_rect.shrink(x_margin));
+                let close_id = ui.auto_id_with("tab_close_btn");
+                let close = ui.interact(close_rect, close_id, egui::Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Default);
+                let mark = close_rect.shrink(self.close_button_inner_margin());
+                if close.hovered() {
+                    ui.painter().rect_filled(close_rect.expand(2.0), crate::theme::radius::INPUT, c.pressed);
+                }
+                let ink = if close.hovered() || state.active { c.text_primary } else { c.text_secondary };
+                crate::ui_kit::paint::cross(ui.painter(), mark.center(), mark.width().min(mark.height()) / 2.0, egui::Stroke::new(1.4, ink));
+                if close.clicked() || tab_response.clicked_by(egui::PointerButton::Middle) {
+                    if self.on_tab_close(tiles, tile_id) {
+                        tiles.remove(tile_id);
+                    }
+                }
+            }
+        }
+        self.on_tab_button(tiles, tile_id, tab_response)
+    }
     fn close_button_outer_size(&self) -> f32 { if self.touch { 44.0 } else { 12.0 } }
     fn close_button_inner_margin(&self) -> f32 { if self.touch { 16.0 } else { 2.0 } }
     fn pane_ui(

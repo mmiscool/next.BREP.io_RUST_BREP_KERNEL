@@ -219,6 +219,21 @@ impl EngineState {
             if !self.pending_step_probes.remove(&reply.id) {
                 continue; // cancelled, or a document switch — nobody is waiting
             }
+            if let Some(outline) = reply.outline {
+                let outcome = match outline {
+                    Ok(Some(outline)) => super::StepProbeOutcome::Outline(
+                        super::model_io::StepAssemblyProbe {
+                            parts: outline.parts,
+                            instances: outline.instances,
+                            nested_depth: outline.nested_depth,
+                        },
+                    ),
+                    Ok(None) => super::StepProbeOutcome::Flat,
+                    Err(error) => super::StepProbeOutcome::Failed(error),
+                };
+                self.step_probe_results.push_back((reply.id, outcome));
+                continue;
+            }
             let outcome = match reply.result {
                 Ok(Some(assembly)) => {
                     let probe = super::model_io::probe_counts(&assembly);

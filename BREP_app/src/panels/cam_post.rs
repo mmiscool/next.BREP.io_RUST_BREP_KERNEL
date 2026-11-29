@@ -5,6 +5,7 @@
 //! the one export door (the Save-file chooser on desktop, a download in the
 //! browser); `cam_post_text` returns the same text and file name.
 
+use crate::ui_kit;
 use std::collections::{BTreeMap, HashMap};
 
 use brep_cam::program::{assemble, OperationInput, ProgramInput, SetupInput};
@@ -281,11 +282,11 @@ impl CamPostPanel {
             }
             ui.horizontal(|ui| {
                 if self.posted.is_some() {
-                    let b = ui.button("Save\u{2026}").on_hover_text("Save the NC file (a download in the browser)");
+                    let b = ui.add(ui_kit::Button::new("Save\u{2026}")).on_hover_text("Save the NC file (a download in the browser)");
                     self.hits.insert("cam:post:save".into(), b.rect);
                     save = b.clicked();
                 }
-                let c = ui.button("Close");
+                let c = ui.add(ui_kit::Button::new("Close"));
                 self.hits.insert("cam:post:close".into(), c.rect);
                 close = c.clicked();
             });

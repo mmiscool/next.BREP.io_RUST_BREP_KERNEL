@@ -235,10 +235,11 @@ fn edge_point_at(edge: &crate::topology::EdgeRecord, forward: bool) -> impl Fn(f
 }
 
 /// The old trim's tracking at its use's probes, on [0, 1]; None if unread.
+/// A memoised tracking bound ([`old_tracking`]) within `bar` answers the same.
 pub fn clean_tracking_cached(face: &crate::FaceRecord, edge: &crate::topology::EdgeRecord, coedge: &crate::topology::CoedgeRecord, bar: f64) -> bool {
-    matches!(crate::reading_memo::lookup(crate::reading_memo::Reading::OldTracking,
-        crate::mass_properties::coedge_use_identity(&face.surface, &coedge.pcurve, edge, coedge.forward)),
-        Some(Some(value)) if value.is_finite() && value <= bar)
+    let key = crate::mass_properties::coedge_use_identity(&face.surface, &coedge.pcurve, edge, coedge.forward);
+    let within = |reading| matches!(crate::reading_memo::lookup(reading, key), Some(Some(value)) if value.is_finite() && value <= bar);
+    within(crate::reading_memo::Reading::OldTracking) || (self_bound_enabled() && within(crate::reading_memo::Reading::OldTrackingBound))
 }
 
 /// Reuse the fragmentation proof, with the other operand's full certified
@@ -255,13 +256,42 @@ pub fn separated_faces(solid: &BrepSolid, solids: &HashMap<u8, &BrepSolid>, orig
     }).map(|f| f.id).collect()
 }
 
-fn old_tracking(face: &crate::FaceRecord, edge: &crate::topology::EdgeRecord, coedge: &crate::topology::CoedgeRecord) -> Option<(NurbsCurve, f64)> {
+/// The old trim on [0, 1] and its tracking, or, when the tracking is not
+/// memoised and the seeded-foot bound (`pcurve::self_tracking_upper_bound`)
+/// already lies within `offer`, that bound: the caller only asks whether the
+/// tracking is within `offer`, and where the bound stands the full read
+/// succeeds with a tracking no greater, so the answer is the same. The bound
+/// is never memoised.
+fn old_tracking(face: &crate::FaceRecord, edge: &crate::topology::EdgeRecord, coedge: &crate::topology::CoedgeRecord, offer: f64) -> Option<(NurbsCurve, f64)> {
     let old = on_unit_domain(&coedge.pcurve)?;
+    let key = crate::mass_properties::coedge_use_identity(&face.surface, &coedge.pcurve, edge, coedge.forward);
+    if self_bound_enabled() && crate::reading_memo::lookup(crate::reading_memo::Reading::OldTracking, key).is_none() {
+        let bound = crate::reading_memo::memoized(crate::reading_memo::Reading::OldTrackingBound, key, || {
+            let probes = use_probes(&[&old], edge, coedge.forward)?;
+            crate::pcurve::self_tracking_upper_bound(&face.surface, &edge_point_at(edge, coedge.forward), &old, &probes)
+        });
+        if let Some(bound) = bound.filter(|bound| *bound <= offer) {
+            return Some((old, bound));
+        }
+        // SEEDED TRACKING (`BREP_INHERITED_SEEDED_TRACKING`, default on): a
+        // use whose seeded-foot tracking is within the offer reads clean
+        // without the global foot. This is a local reading: it answers
+        // differently only where the carrier holds a nearer sheet than the
+        // trim's own foot. Never memoised.
+        if seeded_tracking_enabled() {
+            let seeded = use_probes(&[&old], edge, coedge.forward).and_then(|probes| {
+                crate::pcurve::self_tracking_seeded(&face.surface, &edge_point_at(edge, coedge.forward), &old, &probes)
+            });
+            if let Some(seeded) = seeded.filter(|seeded| *seeded <= offer) {
+                return Some((old, seeded));
+            }
+        }
+    }
     // A pure function of this use's content, served from the reading memo
     // when the same use was read before (`reading_memo.rs`).
     let tracking = crate::reading_memo::memoized(
         crate::reading_memo::Reading::OldTracking,
-        crate::mass_properties::coedge_use_identity(&face.surface, &coedge.pcurve, edge, coedge.forward),
+        key,
         || {
             let probes = use_probes(&[&old], edge, coedge.forward)?;
             let evaluate = edge_point_at(edge, coedge.forward);
@@ -352,16 +382,16 @@ pub fn read_pair_gated(
 ) -> Option<PairRead> {
     // The two tracking reads' feet are kept but not hashed unless a candidate
     // read follows (`pcurve::defer_foot_inserts`): most pairs read clean.
-    let first_feet = reuse_feet.then(|| crate::pcurve::FootMemoScope::open(&faces[0].surface));
-    let first = crate::pcurve::defer_foot_inserts(|| old_tracking(faces[0], edge, coedges[0]));
-    let second_feet = reuse_feet.then(|| crate::pcurve::FootMemoScope::open(&faces[1].surface));
-    let second = crate::pcurve::defer_foot_inserts(|| old_tracking(faces[1], edge, coedges[1]));
-    let (Some((first, first_tracking)), Some((second, second_tracking))) = (first, second) else {
-        return Some(PairRead::Unread);
-    };
     // A pair is offered for refit only when a use misses its edge by more
     // than the offer margin x the bar (`BREP_INHERITED_REFIT_MARGIN`).
     let offer = bar * refit_offer_margin();
+    let first_feet = reuse_feet.then(|| crate::pcurve::FootMemoScope::open(&faces[0].surface));
+    let first = crate::pcurve::defer_foot_inserts(|| old_tracking(faces[0], edge, coedges[0], offer));
+    let second_feet = reuse_feet.then(|| crate::pcurve::FootMemoScope::open(&faces[1].surface));
+    let second = crate::pcurve::defer_foot_inserts(|| old_tracking(faces[1], edge, coedges[1], offer));
+    let (Some((first, first_tracking)), Some((second, second_tracking))) = (first, second) else {
+        return Some(PairRead::Unread);
+    };
     if first_tracking <= offer && second_tracking <= offer {
         return Some(PairRead::Clean);
     }
@@ -403,6 +433,22 @@ pub fn read_pair_gated(
 /// the pair's own tracking, so it is the same whatever ran before. Twice the
 /// bar stays four orders inside validation's own pcurve acceptance (its floor
 /// is 4e-3, `KernelTolerances::pcurve_acceptance`).
+/// `BREP_INHERITED_SELF_BOUND` (default on, `=0` reads every old trim's
+/// tracking in full): see [`old_tracking`]. The global projection is the
+/// tracking read's costliest foot and decides nothing on a pair whose seeded
+/// bound is already within the offer.
+fn self_bound_enabled() -> bool {
+    crate::switch!("BREP_INHERITED_SELF_BOUND", true)
+}
+
+/// `BREP_INHERITED_SEEDED_TRACKING` (default on, `=0` reads the global foot
+/// whenever the seeded bound exceeds the offer): see [`old_tracking`].
+/// Promoted 2026-11-29: the benchy STEP, the split census (140 rows) and the
+/// manifest census (98 cases, 352 bodies) read the same with it on and off.
+fn seeded_tracking_enabled() -> bool {
+    crate::switch!("BREP_INHERITED_SEEDED_TRACKING", true)
+}
+
 fn refit_offer_margin() -> f64 {
     if crate::switch!(live "BREP_INHERITED_REFIT_MARGIN", true) { 2.0 } else { 1.0 }
 }
@@ -630,8 +676,15 @@ pub fn challenge_inherited_trims_scoped(
     // residuals read finite BEFORE them, and this loop writes nothing to the
     // solid, so that reading is taken once, when the first pair needs a fit.
     // Unreadable, nothing can be admitted: the fits are not made.
+    // Profile only: where the pass's time goes (scans, pair reads, loop gates).
+    let scan_ms = std::cell::Cell::new(0.0f64);
+    let (mut read_ms, mut gate_ms) = (0.0f64, 0.0f64);
+    let clock = || profile.then(web_time::Instant::now);
+    let since = |start: Option<web_time::Instant>| start.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1000.0);
     let closed_residuals = |solid: &BrepSolid| -> Option<Vec<f64>> {
+        let started = clock();
         let report = crate::shell_vector_areas(solid);
+        scan_ms.set(scan_ms.get() + since(started));
         report.unreadable.is_empty().then(|| report.shells.iter().filter(|shell| shell.closed).map(|shell| shell.trim_residual.length()).collect())
     };
     let mut before: Option<Option<Vec<f64>>> = None;
@@ -688,7 +741,10 @@ pub fn challenge_inherited_trims_scoped(
             &pair_faces[1].loops[edge_uses[1].1].coedges[edge_uses[1].2],
         ];
         let proceed = || !read_early || before.get_or_insert_with(|| closed_residuals(solid)).is_some();
-        let reads = match read_pair_gated(pair_faces, edge, pair_coedges, bar, true, proceed) {
+        let read_started = clock();
+        let read = read_pair_gated(pair_faces, edge, pair_coedges, bar, true, proceed);
+        read_ms += since(read_started);
+        let reads = match read {
             None => {
                 if debug {
                     eprintln!("inherited: edge {} {:?} (operand {operand} edge {source_edge}): the body's closure scan is unreadable before any move, so no refit can be admitted; no fits are made", edge.id, edge.name);
@@ -726,6 +782,7 @@ pub fn challenge_inherited_trims_scoped(
             }
         }
         let mut opens = None;
+        let gate_started = clock();
         for &index in &taken {
             let (face_index, loop_index, _) = edge_uses[index];
             let before = checked_loop_gap(faces[face_index], loop_index, &HashMap::default());
@@ -735,6 +792,7 @@ pub fn challenge_inherited_trims_scoped(
                 break;
             }
         }
+        gate_ms += since(gate_started);
         if let Some((face_id, before, after)) = opens {
             if debug {
                 eprintln!("inherited: edge {} {:?} (operand {operand} edge {source_edge}) pair left unchanged: face {face_id}'s loop gap {before:?} -> {after:?}", edge.id, edge.name);
@@ -758,6 +816,9 @@ pub fn challenge_inherited_trims_scoped(
         profile_line!("assemble.inherited_reads faces={} scoped={} eligible={eligible} far_reused={far_reused} far_read={far_read} endpoints={endpoints} tracking={tracking} candidates={candidates} fits={} fits_served={fits_served} reused={} reread={} halted={halted}",
             faces.len(), scope.map_or(faces.len(), |s| s.len()), candidates - fits_served, after.0 - before_memo.0, after.1 - before_memo.1);
     }
+    if profile {
+        profile_line!("assemble.inherited_split read_ms={read_ms:.2} gate_ms={gate_ms:.2} scan_before_ms={:.2} accepted_uses={}", scan_ms.get(), order.len());
+    }
     drop(faces);
     if halted || order.is_empty() {
         return Ok(Vec::new());
@@ -780,6 +841,9 @@ pub fn challenge_inherited_trims_scoped(
         volume_reference_trace(reads_before, &shell_trace_reads(solid), centroids);
     }
     let admitted = matches!((&before, &after), (Some(b), Some(a)) if shell_residuals_admit(b, a));
+    if profile {
+        profile_line!("assemble.inherited_gate scan_total_ms={:.2} uses={} admitted={admitted}", scan_ms.get(), replaced.len());
+    }
     if !admitted {
         if debug {
             eprintln!("inherited: shell trim residuals {before:?} -> {after:?} not admitted; the {} refit trim(s) go back", replaced.len());

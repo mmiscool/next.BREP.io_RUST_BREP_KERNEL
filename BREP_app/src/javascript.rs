@@ -3,6 +3,7 @@ use crate::{
     document::Documents,
     store::{ModelStore, JAVASCRIPT_DRAFT_KEY},
 };
+use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use eframe::egui;
 use std::collections::HashMap;
@@ -383,7 +384,7 @@ impl JavaScriptEditor {
             ui.horizontal(|ui| {
                 let busy = self.pending.is_some() || docs.engine().run_pending()
                     || docs.engine().plugin_action_status()["state"] == "pending";
-                let run = ui.add_enabled(!busy, egui::Button::new("Run script"));
+                let run = ui_kit::button::add_enabled(ui, !busy, ui_kit::Button::new("Run script"));
                 self.hit("run", &run);
                 // `cad.geometry` (kernel solids in an editor body) is the
                 // plugin runner's; such a script stays there.
@@ -397,7 +398,7 @@ impl JavaScriptEditor {
                         Err(e) => self.output = e,
                     }
                 }
-                let cancel = ui.add_enabled(self.pending.is_some(), egui::Button::new("Cancel"));
+                let cancel = ui_kit::button::add_enabled(ui, self.pending.is_some(), ui_kit::Button::new("Cancel"));
                 self.hit("cancel", &cancel);
                 if cancel.clicked() && self.script.is_some() {
                     self.halt_script(docs, "Cancelled.".into());
@@ -408,7 +409,7 @@ impl JavaScriptEditor {
                         }
                     }
                 }
-                let save = ui.button("Save draft");
+                let save = ui.add(ui_kit::Button::new("Save draft"));
                 self.hit("save", &save);
                 if save.clicked() {
                     self.output = match store.write(JAVASCRIPT_DRAFT_KEY, &self.source) {
@@ -421,7 +422,7 @@ impl JavaScriptEditor {
                 // so it is always offered: gated with Open, desktop had no
                 // way to export a script at all.
                 if store.supports_file_interchange() {
-                    let open = ui.add_enabled(!self.importing, egui::Button::new("Open .js…"));
+                    let open = ui_kit::button::add_enabled(ui, !self.importing, ui_kit::Button::new("Open .js…"));
                     self.hit("open", &open);
                     if open.clicked() {
                         match store.begin_import_filtered(("JavaScript", &["js"])) {
@@ -429,7 +430,7 @@ impl JavaScriptEditor {
                         }
                     }
                 }
-                let export = ui.button("Export .js…");
+                let export = ui.add(ui_kit::Button::new("Export .js…"));
                 self.hit("export", &export);
                 if export.clicked() {
                     self.exports.push(crate::panels::file::SaveRequest::text("Export the script", "script.js", self.source.clone()));
@@ -442,7 +443,7 @@ impl JavaScriptEditor {
                 if self.host.is_some() {
                     ui.label("Every app command is a function too: await sdk.<namespace>.<action>(args), the same functions an agent's run program gets (the MCP sdk tool lists and types them). The script is a plain body: await at the top level, and return a value to see it as Result. A failed or cancelled run is rolled back.");
                 }
-                let example = ui.button("Load box example");
+                let example = ui.add(ui_kit::Button::new("Load box example"));
                 if example.clicked() { self.source = EXAMPLE.into(); }
                 example
             });

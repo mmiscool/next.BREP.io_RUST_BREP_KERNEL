@@ -14,6 +14,7 @@
 //! `instructions_*` automation commands call — so undo, save and reload come
 //! from the document. A field being typed in is one undo step per field.
 
+use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use brep_instructions::edit;
 use brep_instructions::fields::{FieldKind as StepFieldKind, StepField};
@@ -392,7 +393,7 @@ impl InstructionsPanel {
             for (key, label) in [("parts", "Parts list"), ("tools", "Tools list")] {
                 let parts = key == "parts";
                 let mut on = if parts { block.front.parts_list } else { block.front.tools_list };
-                let check = ui.checkbox(&mut on, label);
+                let check = ui_kit::checkbox(ui, &mut on, &label);
                 self.hit(format!("instructions:print:{key}"), check.rect);
                 if check.changed() {
                     *change = Some(Change::Print(Box::new(move |block| {
@@ -441,12 +442,12 @@ impl InstructionsPanel {
             }
         });
         ui.horizontal(|ui| {
-            let approve = ui.button("Approve the new revision");
+            let approve = ui.add(ui_kit::Button::new("Approve the new revision"));
             self.hit("instructions:retarget:approve", approve.rect);
             if approve.clicked() {
                 *change = Some(Change::ApproveRetarget);
             }
-            let reject = ui.button("Reject: take the revision back").on_hover_text(
+            let reject = ui.add(ui_kit::Button::new("Reject: take the revision back")).on_hover_text(
                 "The one undo that takes the new revision and these changes back together, so the instructions keep describing the revision they did",
             );
             self.hit("instructions:retarget:reject", reject.rect);
@@ -473,7 +474,7 @@ impl InstructionsPanel {
                 }
                 self.hit(format!("instructions:unplanned:{occurrence}"), row.rect);
                 if let Some(selected) = self.selected.clone() {
-                    let button = ui.small_button("Add to selected step");
+                    let button = ui.add(ui_kit::Button::new("Add to selected step").size(ui_kit::Size::Sm));
                     self.hit(format!("instructions:unplanned:{occurrence}:add"), button.rect);
                     if button.clicked() {
                         *change = Some(Change::AddParts { step: selected, occurrences: vec![occurrence.clone()] });
@@ -486,7 +487,7 @@ impl InstructionsPanel {
 
     fn step_list(&mut self, ui: &mut egui::Ui, block: &Instructions, shown: Option<&str>, change: &mut Option<Change>) {
         let root = ui
-            .add(egui::Button::new(egui::RichText::new("Steps (top level)").strong()).min_size(egui::vec2(ui.available_width(), 0.0)))
+            .add(ui_kit::Button::new("Steps (top level)").min_width(ui.available_width()))
             .on_hover_text("Drop a step here to move it and its children to the end of the top level");
         self.hit("instructions:root", root.rect);
         if root.dnd_hover_payload::<StepDrag>().is_some() {
@@ -529,7 +530,8 @@ impl InstructionsPanel {
             // and a drop target for parts and steps. Its own response
             // carries the drag: egui's drag-source helper lays a drag-only
             // widget over the row, which took the click away from it.
-            let row = ui.add(egui::Button::selectable(selected, &text).sense(egui::Sense::click_and_drag()));
+            let width = ui.available_width();
+            let row = ui_kit::surface::table_row(ui, &[ui_kit::surface::Cell { text: &text, width, number: false }], false, selected).interact(egui::Sense::click_and_drag());
             row.dnd_set_drag_payload(StepDrag(step.id.clone()));
             if row.dragged() {
                 drag_label(ui, &text);
@@ -565,19 +567,18 @@ impl InstructionsPanel {
     fn step_actions(&mut self, ui: &mut egui::Ui, block: &Instructions, step: &Step, change: &mut Option<Change>) {
         let Some((steps, s)) = block.siblings(&step.id) else { return };
         ui.horizontal_wrapped(|ui| {
-            let up = ui.add_enabled(s > 0, egui::Button::new("Move up"));
+            let up = ui_kit::button::add_enabled(ui, s > 0, ui_kit::Button::new("Move up"));
             self.hit("instructions:up", up.rect);
             if up.clicked() {
                 *change = Some(Change::Restructure(Restructure::MoveStep { step: step.id.clone(), index: s - 1 }));
             }
-            let down = ui.add_enabled(s + 1 < steps.len(), egui::Button::new("Move down"));
+            let down = ui_kit::button::add_enabled(ui, s + 1 < steps.len(), ui_kit::Button::new("Move down"));
             self.hit("instructions:down", down.rect);
             if down.clicked() {
                 *change = Some(Change::Restructure(Restructure::MoveStep { step: step.id.clone(), index: s + 1 }));
             }
             let previous = s.checked_sub(1).map(|p| steps[p].id.clone());
-            let nest = ui
-                .add_enabled(previous.is_some(), egui::Button::new("Nest under previous"))
+            let nest = ui_kit::button::add_enabled(ui, previous.is_some(), ui_kit::Button::new("Nest under previous"))
                 .on_hover_text("This step, and the steps under it, build the previous step's group: they come before it and it installs them");
             self.hit("instructions:nest_previous", nest.rect);
             if nest.clicked() {
@@ -586,7 +587,7 @@ impl InstructionsPanel {
                 }
             }
             let parent = block.parent_id(&step.id).flatten().map(str::to_string);
-            let unnest = ui.add_enabled(parent.is_some(), egui::Button::new("Unnest")).on_hover_text("Out of its group: a sibling of its parent, right after it");
+            let unnest = ui_kit::button::add_enabled(ui, parent.is_some(), ui_kit::Button::new("Unnest")).on_hover_text("Out of its group: a sibling of its parent, right after it");
             self.hit("instructions:unnest", unnest.rect);
             if unnest.clicked() {
                 if let Some(parent) = parent {
@@ -596,15 +597,14 @@ impl InstructionsPanel {
                 }
             }
             let next = steps.get(s + 1).map(|next| next.id.clone());
-            let merge = ui.add_enabled(next.is_some(), egui::Button::new("Merge with next")).on_hover_text("The next step's parts join this one");
+            let merge = ui_kit::button::add_enabled(ui, next.is_some(), ui_kit::Button::new("Merge with next")).on_hover_text("The next step's parts join this one");
             self.hit("instructions:merge_next", merge.rect);
             if merge.clicked() {
                 if let Some(next) = next {
                     *change = Some(Change::Restructure(Restructure::MergeWithNext { step: step.id.clone(), next }));
                 }
             }
-            let delete = ui
-                .add_enabled(step.adds.is_empty() && step.steps.is_empty(), egui::Button::new("Delete"))
+            let delete = ui_kit::button::add_enabled(ui, step.adds.is_empty() && step.steps.is_empty(), ui_kit::Button::danger("Delete"))
                 .on_disabled_hover_text("Move this step's parts, and the steps under it, elsewhere first");
             self.hit("instructions:delete", delete.rect);
             if delete.clicked() {
@@ -612,13 +612,12 @@ impl InstructionsPanel {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            let capture = ui.button("Capture camera").on_hover_text("The view keeps the camera as you see it now, through every edit, until Reset view");
+            let capture = ui.add(ui_kit::Button::new("Capture camera")).on_hover_text("The view keeps the camera as you see it now, through every edit, until Reset view");
             self.hit("instructions:capture_camera", capture.rect);
             if capture.clicked() {
                 *change = Some(Change::CaptureCamera(step.id.clone()));
             }
-            let reset = ui
-                .add_enabled(step.camera_captured, egui::Button::new("Reset view"))
+            let reset = ui_kit::button::add_enabled(ui, step.camera_captured, ui_kit::Button::new("Reset view"))
                 .on_hover_text("Back to the generated camera: everything this step shows, from its parent step's direction")
                 .on_disabled_hover_text("The camera is generated from the step's parts; Capture camera keeps your own");
             self.hit("instructions:reset_view", reset.rect);
@@ -666,27 +665,27 @@ impl InstructionsPanel {
                 }
                 let label = ui.label(text);
                 self.hit(format!("instructions:add:{index}"), label.rect);
-                let unplan = ui.small_button("Unplan").on_hover_text("Out of every step: the part goes back to Not yet planned");
+                let unplan = ui.add(ui_kit::Button::new("Unplan").size(ui_kit::Size::Sm)).on_hover_text("Out of every step: the part goes back to Not yet planned");
                 self.hit(format!("instructions:add:{index}:unplan"), unplan.rect);
                 if unplan.clicked() {
                     *change = Some(Change::RemoveAdd { step: id.clone(), add: index });
                 }
                 if let Some(previous) = s.checked_sub(1).map(|p| steps[p].id.clone()) {
-                    let button = ui.small_button("To previous step");
+                    let button = ui.add(ui_kit::Button::new("To previous step").size(ui_kit::Size::Sm));
                     self.hit(format!("instructions:add:{index}:previous"), button.rect);
                     if button.clicked() {
                         *change = Some(Change::Restructure(Restructure::MoveAdd { from: id.clone(), add: index, to: previous }));
                     }
                 }
                 if let Some(next) = steps.get(s + 1).map(|n| n.id.clone()) {
-                    let button = ui.small_button("To next step");
+                    let button = ui.add(ui_kit::Button::new("To next step").size(ui_kit::Size::Sm));
                     self.hit(format!("instructions:add:{index}:next"), button.rect);
                     if button.clicked() {
                         *change = Some(Change::Restructure(Restructure::MoveAdd { from: id.clone(), add: index, to: next }));
                     }
                 }
                 if step.adds.len() > 1 {
-                    let button = ui.small_button("Split out").on_hover_text("This part gets a step of its own, right after this one");
+                    let button = ui.add(ui_kit::Button::new("Split out").size(ui_kit::Size::Sm)).on_hover_text("This part gets a step of its own, right after this one");
                     self.hit(format!("instructions:add:{index}:split"), button.rect);
                     if button.clicked() {
                         *change = Some(Change::Restructure(Restructure::Split { step: id.clone(), add: index }));
@@ -729,7 +728,7 @@ impl InstructionsPanel {
                     text.push_str(" (not in the tools library)");
                 }
                 ui.label(text);
-                let remove = ui.small_button("✕").on_hover_text("Remove this tool from the step");
+                let remove = ui.add(ui_kit::Button::new("✕").size(ui_kit::Size::Sm)).on_hover_text("Remove this tool from the step");
                 self.hit(format!("instructions:tool:{index}:remove"), remove.rect);
                 if remove.clicked() {
                     *change = Some(step_change(&id, "", move |step| {
@@ -743,7 +742,7 @@ impl InstructionsPanel {
             self.hit("instructions:tool:name", name.rect);
             let spec = ui.add(egui::TextEdit::singleline(&mut self.tool_draft.1).hint_text("Spec").desired_width(110.0));
             self.hit("instructions:tool:spec", spec.rect);
-            let add = ui.add_enabled(!self.tool_draft.0.trim().is_empty(), egui::Button::new("Add tool"));
+            let add = ui_kit::button::add_enabled(ui, !self.tool_draft.0.trim().is_empty(), ui_kit::Button::new("Add tool"));
             self.hit("instructions:tool:add", add.rect);
             if add.clicked() {
                 let (name, spec) = std::mem::take(&mut self.tool_draft);
@@ -768,7 +767,7 @@ impl InstructionsPanel {
                         }
                     }));
                 }
-                let remove = ui.small_button("✕");
+                let remove = ui.add(ui_kit::Button::new("✕").size(ui_kit::Size::Sm));
                 self.hit(format!("instructions:callout:{index}:remove"), remove.rect);
                 if remove.clicked() {
                     *change = Some(step_change(&id, "", move |step| {
@@ -787,7 +786,7 @@ impl InstructionsPanel {
         }
         ui.horizontal(|ui| {
             for kind in [CalloutKind::Caution, CalloutKind::Note, CalloutKind::Check] {
-                let button = ui.small_button(format!("+ {}", kind.label()));
+                let button = ui.add(ui_kit::Button::new(&format!("+ {}", kind.label())).size(ui_kit::Size::Sm));
                 self.hit(format!("instructions:callout:add:{}", kind.label().to_lowercase()), button.rect);
                 if button.clicked() {
                     *change = Some(Change::Step {
@@ -839,7 +838,7 @@ impl InstructionsPanel {
                         }
                     }));
                 }
-                let remove = ui.small_button("✕");
+                let remove = ui.add(ui_kit::Button::new("✕").size(ui_kit::Size::Sm));
                 self.hit(format!("instructions:arrow:{index}:remove"), remove.rect);
                 if remove.clicked() {
                     *change = Some(step_change(&id, "", move |step| {
@@ -864,7 +863,7 @@ impl InstructionsPanel {
             .flat_map(|add| add.occurrences.iter())
             .find(|occurrence| !step.arrows.iter().any(|arrow| &arrow.occurrence == *occurrence))
             .cloned();
-        let add = ui.add_enabled(free.is_some(), egui::Button::new("+ Arrow")).on_hover_text("The part slides in from above; pick the side and distance");
+        let add = ui_kit::button::add_enabled(ui, free.is_some(), ui_kit::Button::new("+ Arrow")).on_hover_text("The part slides in from above; pick the side and distance");
         self.hit("instructions:arrow:add", add.rect);
         if add.clicked() {
             if let Some(occurrence) = free {
@@ -901,7 +900,7 @@ impl InstructionsPanel {
             let combo = egui::ComboBox::from_id_salt("instructions-motion").width(width).truncate().selected_text(label).show_ui(ui, |ui| {
                 for (index, motion) in self.published.iter().enumerate() {
                     let text = if motion.current { format!("{} ({} frames)", motion.name, motion.frames) } else { format!("{} (published before the assembly changed)", motion.name) };
-                    let option = ui.add_enabled(motion.current, egui::Button::selectable(attached.as_deref() == Some(motion.study.as_str()), text));
+                    let option = ui_kit::button::add_enabled(ui, motion.current, ui_kit::Button::new(&text).selected(attached.as_deref() == Some(motion.study.as_str())));
                     self.hits.insert(format!("instructions:menuitem:motion:{index}"), option.rect);
                     if option.clicked() {
                         picked = Some(motion.study.clone());
@@ -913,7 +912,7 @@ impl InstructionsPanel {
                 *change = Some(Change::AttachMotion { step: id.clone(), study });
             }
             if attached.is_some() {
-                let remove = ui.small_button("✕").on_hover_text("Take the motion off: the insertion arrows play again");
+                let remove = ui.add(ui_kit::Button::new("✕").size(ui_kit::Size::Sm)).on_hover_text("Take the motion off: the insertion arrows play again");
                 self.hits.insert("instructions:motion:remove".into(), remove.rect);
                 if remove.clicked() {
                     *change = Some(step_change(&id, "", |step| step.motion = None));
@@ -932,7 +931,7 @@ impl InstructionsPanel {
             *change = Some(step_change(&id, "notes", move |step| step.notes = notes));
         }
         let mut required = step.signoff.required;
-        let check = ui.checkbox(&mut required, "Sign-off required on the shop floor");
+        let check = ui_kit::checkbox(ui, &mut required, "Sign-off required on the shop floor");
         self.hit("instructions:field:signoff", check.rect);
         if check.changed() {
             *change = Some(step_change(&id, "", move |step| step.signoff.required = required));
@@ -989,14 +988,14 @@ impl InstructionsPanel {
                     self.hit(k, rect);
                 }
                 let mut required = field.required;
-                let check = ui.checkbox(&mut required, "Required").on_hover_text("The step cannot be signed off or marked done until this is filled in");
+                let check = ui_kit::checkbox(ui, &mut required, "Required").on_hover_text("The step cannot be signed off or marked done until this is filled in");
                 self.hit(format!("{key}:required"), check.rect);
                 if check.changed() {
                     *change = Some(edit_field("", Box::new(move |f| f.required = required)));
                 }
-                let up = ui.add_enabled(index > 0, egui::Button::new("▲").small()).on_hover_text("Move this field up");
+                let up = ui_kit::button::add_enabled(ui, index > 0, ui_kit::Button::new("▲").size(ui_kit::Size::Sm)).on_hover_text("Move this field up");
                 self.hit(format!("{key}:up"), up.rect);
-                let down = ui.add_enabled(index + 1 < count, egui::Button::new("▼").small()).on_hover_text("Move this field down");
+                let down = ui_kit::button::add_enabled(ui, index + 1 < count, ui_kit::Button::new("▼").size(ui_kit::Size::Sm)).on_hover_text("Move this field down");
                 self.hit(format!("{key}:down"), down.rect);
                 for (button, to) in [(up, index.wrapping_sub(1)), (down, index + 1)] {
                     if button.clicked() {
@@ -1009,7 +1008,7 @@ impl InstructionsPanel {
                         }));
                     }
                 }
-                let remove = ui.small_button("✕").on_hover_text("Remove this field from the step");
+                let remove = ui.add(ui_kit::Button::new("✕").size(ui_kit::Size::Sm)).on_hover_text("Remove this field from the step");
                 self.hit(format!("{key}:remove"), remove.rect);
                 if remove.clicked() {
                     let field_id = field.id.clone();
@@ -1034,7 +1033,7 @@ impl InstructionsPanel {
                                     }
                                 })));
                             }
-                            let remove = ui.add_enabled(options.len() > 1, egui::Button::new("✕").small()).on_hover_text("Remove this option");
+                            let remove = ui_kit::button::add_enabled(ui, options.len() > 1, ui_kit::Button::new("✕").size(ui_kit::Size::Sm)).on_hover_text("Remove this option");
                             self.hit(format!("{key}:option:{k}:remove"), remove.rect);
                             if remove.clicked() {
                                 *change = Some(edit_field("", Box::new(move |f| {
@@ -1050,7 +1049,7 @@ impl InstructionsPanel {
                     ui.horizontal_wrapped(|ui| {
                         ui.add_space(12.0);
                         let full = options.len() >= brep_instructions::fields::MAX_OPTIONS;
-                        let add = ui.add_enabled(!full, egui::Button::new("+ Option").small());
+                        let add = ui_kit::button::add_enabled(ui, !full, ui_kit::Button::new("+ Option").size(ui_kit::Size::Sm));
                         self.hit(format!("{key}:option:add"), add.rect);
                         if add.clicked() {
                             let name = format!("Option {}", options.len() + 1);
@@ -1061,7 +1060,7 @@ impl InstructionsPanel {
                             })));
                         }
                         let mut several = *multiple;
-                        let check = ui.checkbox(&mut several, "Pick several").on_hover_text("Any number of the options may be picked (on paper: mark all that apply)");
+                        let check = ui_kit::checkbox(ui, &mut several, "Pick several").on_hover_text("Any number of the options may be picked (on paper: mark all that apply)");
                         self.hit(format!("{key}:multiple"), check.rect);
                         if check.changed() {
                             *change = Some(edit_field("", Box::new(move |f| {
@@ -1071,7 +1070,7 @@ impl InstructionsPanel {
                             })));
                         }
                         let mut allow = *other;
-                        let check = ui.checkbox(&mut allow, "Allow Other").on_hover_text("A free-text Other value beside the options");
+                        let check = ui_kit::checkbox(ui, &mut allow, "Allow Other").on_hover_text("A free-text Other value beside the options");
                         self.hit(format!("{key}:other"), check.rect);
                         if check.changed() {
                             *change = Some(edit_field("", Box::new(move |f| {
@@ -1167,8 +1166,7 @@ impl InstructionsPanel {
                             self.hit(k, rect);
                         }
                         let mut strict = *required_in_limits;
-                        let check = ui
-                            .checkbox(&mut strict, "Must be in limits")
+                        let check = ui_kit::checkbox(ui, &mut strict, "Must be in limits")
                             .on_hover_text("A value outside the limits keeps the step from being completed; off: it is flagged and accepted");
                         self.hit(format!("{key}:in_limits"), check.rect);
                         if check.changed() {
@@ -1197,7 +1195,7 @@ impl InstructionsPanel {
         }
         ui.horizontal_wrapped(|ui| {
             for (kind, label) in StepFieldKind::CHOICES {
-                let button = ui.small_button(format!("+ {label}"));
+                let button = ui.add(ui_kit::Button::new(&format!("+ {label}")).size(ui_kit::Size::Sm));
                 self.hit(format!("instructions:stepfield:add:{kind}"), button.rect);
                 if button.clicked() {
                     let name = match kind {

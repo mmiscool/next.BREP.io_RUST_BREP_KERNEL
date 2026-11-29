@@ -125,7 +125,7 @@ impl FileDialog {
             } else {
                 ui.label(format!("Folder: {}", store.browser_location()));
                 ui.label("File name");
-                let field = ui.add(egui::TextEdit::singleline(&mut self.name_buf).hint_text("part name"));
+                let field = crate::ui_kit::text_input(&mut self.name_buf).placeholder("part name").show(ui).framed();
                 self.hit("field:name", &field);
                 if self.want_focus {
                     field.request_focus();
@@ -141,27 +141,27 @@ impl FileDialog {
                         model_display_name(&free)
                     ));
                     ui.horizontal(|ui| {
-                        let button = ui.button(format!("Save as '{}'", model_display_name(&free)));
+                        let button = ui.add(crate::ui_kit::Button::new(&format!("Save as '{}'", model_display_name(&free))));
                         self.hit("createpart:free", &button);
                         if button.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             choice = Some(false);
                         }
-                        let button = ui.button(format!("Overwrite '{}'", model_display_name(&existing)));
+                        let button = ui.add(crate::ui_kit::Button::new(&format!("Overwrite '{}'", model_display_name(&existing))));
                         self.hit("createpart:overwrite", &button);
                         if button.clicked() {
                             choice = Some(true);
                         }
-                        let button = ui.button("Cancel");
+                        let button = ui.add(crate::ui_kit::Button::new("Cancel"));
                         self.hit("cancel", &button);
                         cancel = button.clicked();
                     });
                 }
                 None => {
                     ui.horizontal(|ui| {
-                        let button = ui.button("Create part file");
+                        let button = ui.add(crate::ui_kit::Button::new("Create part file"));
                         self.hit("createpart", &button);
                         create = button.clicked();
-                        let button = ui.button("Cancel");
+                        let button = ui.add(crate::ui_kit::Button::new("Cancel"));
                         self.hit("cancel", &button);
                         cancel = button.clicked();
                     });

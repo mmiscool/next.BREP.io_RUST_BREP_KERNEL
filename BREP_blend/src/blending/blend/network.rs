@@ -953,7 +953,25 @@ pub fn blend_star_network_laws(
     if second_pass {
         OVERSHOOT_REQUESTS.with(|requests| requests.borrow_mut().clear());
     }
+    let outer_shallow = !super::miter::shallow_reach_active();
+    if outer_shallow {
+        SHALLOW_REACH.with(|requests| requests.borrow_mut().clear());
+    }
     let mut result = blend_star_network_building(solid, edge_ids, laws, chamfer, edge_names, corner_name, wrap_concave);
+    // A shallow miter whose connector ran past its follower's marched rows
+    // asked for those rows to reach further (`request_shallow_reach`): the
+    // network is built once more with them; a retry that also refuses keeps
+    // the first refusal.
+    if outer_shallow && result.is_err() && SHALLOW_REACH.with(|requests| !requests.borrow().is_empty()) {
+        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+            eprintln!("shallow miter: retrying the network with reach {:?}", SHALLOW_REACH.with(|requests| requests.borrow().clone()));
+        }
+        let retried = super::miter::with_shallow_reach(|| blend_star_network_building(solid, edge_ids, laws, chamfer, edge_names, corner_name, wrap_concave));
+        if retried.is_ok() {
+            result = retried;
+        }
+        SHALLOW_REACH.with(|requests| requests.borrow_mut().clear());
+    }
     // OVERSHOOT RE-MARCH: the stripes whose shipped windows reached past their vertex, refined out
     // to that reach, in one second pass; the first pass's notes are taken back first. A second
     // pass that refuses keeps the first pass's body (rebuilt, for its notes).
@@ -993,6 +1011,27 @@ pub fn blend_star_network_laws(
 thread_local! {
     /// The first network pass's overshoot reach requests, per edge id.
     static OVERSHOOT_REQUESTS: std::cell::RefCell<rustc_hash::FxHashMap<u64, [f64; 2]>> = std::cell::RefCell::new(Default::default());
+}
+
+thread_local! {
+    /// Per edge id, the overshoot (a fraction of the edge's span) a shallow
+    /// miter's connector asked its stripe's rows to reach past the vertex
+    /// (`BREP_BLEND_SHALLOW_MITER`); read by [`ladder_reach`] on the retry.
+    static SHALLOW_REACH: std::cell::RefCell<rustc_hash::FxHashMap<u64, f64>> = std::cell::RefCell::new(Default::default());
+}
+
+/// Ask that `edge_id`'s stripe be marched `reach` (a fraction of its span)
+/// past its vertices on the network's retry.
+pub(super) fn request_shallow_reach(edge_id: u64, reach: f64) {
+    SHALLOW_REACH.with(|requests| {
+        let mut requests = requests.borrow_mut();
+        let entry = requests.entry(edge_id).or_insert(0.0);
+        *entry = entry.max(reach);
+    });
+}
+
+fn shallow_reach(edge_id: u64) -> f64 {
+    SHALLOW_REACH.with(|requests| requests.borrow().get(&edge_id).copied().unwrap_or(0.0))
 }
 
 /// The refusal code of a stripe pinched between a corner setback and the
@@ -3188,6 +3227,7 @@ fn blend_star_network_building(
                     };
                     let at_start = stripe.at_start(*vertex_id);
                     Ok(MiterStripe {
+                        edge_id: stripe.edge.id,
                         rows: &stripe.rows,
                         shared_first,
                         at_start,
@@ -3249,7 +3289,11 @@ fn blend_star_network_building(
                         described = [describe(ia)?, describe(ib)?];
                         solve(&described)?
                     }
-                    other => other?,
+                    other => other.inspect_err(|refusal| {
+                        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                            eprintln!("miter at vertex {vertex_id} (edges {} and {}) refused: {}", stripes[ia].edge.id, stripes[ib].edge.id, refusal.message);
+                        }
+                    })?,
                 };
                 if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
                     let seam = match &closure {
@@ -6348,7 +6392,7 @@ fn ladder_reach(edge: &EdgeRecord, corners: &[(u64, Vec<usize>, VertexKind<'_>)]
     [(edge.start_vertex_id, true), (edge.end_vertex_id, false)]
         .into_iter()
         .filter_map(|(vertex, at_start)| concave_corner_reach(edge, corners, vertex, at_start))
-        .fold(flush_reach.max(0.0), f64::max)
+        .fold(flush_reach.max(shallow_reach(edge.id)).max(0.0), f64::max)
 }
 
 /// The overshoot ladder for one stripe of the network: [`OVERSHOOTS`], and
@@ -6916,11 +6960,32 @@ pub(in crate::blend) fn curved_cap_reentrant_on() -> bool {
     switch!(live "BREP_BLEND_CURVED_CAP_REENTRANT", false)
 }
 
+thread_local! {
+    /// Set for the duration of a [`crate::fillet_edges_reentrant_miter`] call.
+    static REENTRANT_MITER_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `action` with the re-entrant miter corner style asked for on this
+/// thread (the [`crate::fillet_edges_reentrant_miter`] call), then restores
+/// what was asked before.
+pub(crate) fn with_reentrant_miter<T>(action: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REENTRANT_MITER_CALL.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(REENTRANT_MITER_CALL.with(|cell| cell.replace(true)));
+    action()
+}
+
 /// Whether two convex fillets over an unselected concave edge meet in a
-/// miter seam instead of wrapping it: off unless
-/// `BREP_BLEND_REENTRANT_MITER` is `1`/`on`.
+/// miter seam instead of wrapping it: inside a
+/// [`crate::fillet_edges_reentrant_miter`] call, or with
+/// `BREP_BLEND_REENTRANT_MITER` `1`/`on` (default off: the rolling ball wraps
+/// the concave edge).
 pub(in crate::blend) fn reentrant_miter_on() -> bool {
-    switch!(live "BREP_BLEND_REENTRANT_MITER", false)
+    REENTRANT_MITER_CALL.with(|cell| cell.get()) || switch!(live "BREP_BLEND_REENTRANT_MITER", false)
 }
 
 /// Whether a CHAMFER's re-entrant corner the exact cone cannot close is

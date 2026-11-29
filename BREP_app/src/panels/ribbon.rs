@@ -1,5 +1,6 @@
 //! Ribbon layout only. All command state and dispatch are shared with Classic.
 use super::toolbar_button;
+use crate::ui_kit::chrome_toolbar;
 use crate::workbench::{command_groups, CommandSize, CommandTarget, OfferedCommand, RIBBON_TABS};
 use eframe::egui;
 use std::collections::HashMap;
@@ -104,6 +105,11 @@ pub fn hit_key(command: &OfferedCommand) -> String {
 /// of them (measured: 31 test-mcp scripts pin those positions).
 pub const CHROME_CAPTION_SIZE: f32 = 9.0;
 
+/// The overflow button: a Large button, as tall as the groups' (lane U audit
+/// item 14), the menu chevron over "More".
+const MORE_LABEL: &str = "More";
+const MORE_GLYPH: &str = "\u{25BE}";
+
 pub fn group_key(name: &str) -> String {
     format!("ribbon:group:{name}")
 }
@@ -120,12 +126,7 @@ pub fn draw_command(
     let response = if menu {
         ui.add_enabled(
             enabled,
-            toolbar_button::menu_row_button(&command.glyph, command.label())
-                .selected(command.pressed)
-                .min_size(egui::vec2(
-                    ui.available_width(),
-                    toolbar_button::TOOLBAR_BTN,
-                )),
+            toolbar_button::menu_row_widget(&command.glyph, command.label(), ui.available_width(), command.pressed),
         )
     } else if compact {
         // The bare glyph button: the tooltip is attached once, below, with the
@@ -210,7 +211,7 @@ fn draw_group(
     hits: &mut HashMap<String, egui::Rect>,
 ) -> Option<CommandTarget> {
     let mut target = None;
-    let frame = egui::Frame::group(ui.style()).show(ui, |ui| {
+    let frame = chrome_toolbar::group_frame(ui).show(ui, |ui| {
         ui.vertical(|ui| {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
                 ui.set_min_height(LARGE_BTN);
@@ -237,7 +238,7 @@ fn draw_group(
                     target = Some(t);
                 }
             });
-            ui.label(egui::RichText::new(name).weak().size(CHROME_CAPTION_SIZE));
+            ui.label(egui::RichText::new(name).size(CHROME_CAPTION_SIZE).color(crate::theme::Theme::of(ui).colors.text_secondary));
         });
     });
     hits.insert(group_key(name), frame.response.rect);
@@ -265,7 +266,7 @@ impl RibbonPanel {
             if !crate::workbench::ribbon_tab_shown(tab, commands) {
                 continue;
             }
-            let response = ui.selectable_label(self.selected == index, *tab);
+            let response = chrome_toolbar::wrapping_tab(ui, tab, self.selected == index);
             hits.insert(format!("ribbon:tab:{tab}"), response.rect);
             if response.clicked() {
                 self.selected = index;
@@ -313,20 +314,7 @@ impl RibbonPanel {
         let force_large = measure(SizeMode::ForceLarge);
         let mixed = measure(SizeMode::Mixed);
         let compact = measure(SizeMode::AllCompact);
-        let mut overflow_probe = egui::Ui::new(
-            ui.ctx().clone(),
-            ui.id().with("overflow-measure"),
-            egui::UiBuilder::new()
-                .sizing_pass()
-                .invisible()
-                .style(ui.style().clone())
-                .layer_id(ui.layer_id())
-                .max_rect(egui::Rect::from_min_size(
-                    egui::pos2(1.0e5, 1.0e5),
-                    egui::Vec2::splat(1.0e4),
-                )),
-        );
-        let overflow_width = overflow_probe.button("More ▾").rect.width();
+        let overflow_width = chrome_toolbar::LargeButton::width(ui, MORE_LABEL);
         let layout = fit_groups(
             &force_large,
             &mixed,
@@ -346,15 +334,15 @@ impl RibbonPanel {
                 // As tall as the groups' Large buttons, so it stands with them
                 // instead of a small chip floating at mid-height (lane U audit
                 // item 14). Its width — what `fit_groups` reserved — is the same.
-                let more = ui.add(egui::Button::new("More ▾").min_size(egui::vec2(0.0, LARGE_BTN)));
+                let more = ui.add(chrome_toolbar::LargeButton::new(MORE_GLYPH, MORE_LABEL, LARGE_BTN));
                 hits.insert("ribbon:overflow".into(), more.rect);
                 egui::Popup::menu(&more).show(|ui| {
                     egui::ScrollArea::vertical()
                         .max_height(ui.ctx().content_rect().height() * 0.75)
                         .show(ui, |ui| {
                             for (name, members) in groups.iter().skip(layout.visible) {
-                                let frame = egui::Frame::group(ui.style()).show(ui, |ui| {
-                                    ui.weak(*name);
+                                let frame = chrome_toolbar::group_frame(ui).show(ui, |ui| {
+                                    crate::ui_kit::surface::menu_header(ui, name);
                                     for c in members {
                                         if let Some(t) = draw_command(ui, c, true, true, hits) {
                                             target = Some(t);

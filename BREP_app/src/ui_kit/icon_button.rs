@@ -83,11 +83,13 @@ pub fn tooltip_card(ui: &mut egui::Ui, name: &str, description: Option<&str>, sh
 }
 
 impl egui::Widget for IconButton<'_> {
-    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+    fn ui(mut self, ui: &mut egui::Ui) -> egui::Response {
+        self.enabled = self.enabled && ui.is_enabled();
         let theme = Theme::of(ui);
         let c = &theme.colors;
         let sense = if self.enabled { egui::Sense::click() } else { egui::Sense::hover() };
-        let (rect, response) = ui.allocate_exact_size(Vec2::splat(self.size), sense);
+        // At least the touch target on a touch browser (0 with a mouse).
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(self.size.max(theme.min_target)), sense);
         response.widget_info(|| {
             let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Button, self.enabled, self.name);
             info.selected = Some(self.active);

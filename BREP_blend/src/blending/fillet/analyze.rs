@@ -3102,6 +3102,9 @@ pub fn edge_piece(curve: &NurbsCurve, low: f64, high: f64) -> Option<NurbsCurve>
 pub struct NearestFaceSide<'a> {
     solid: &'a BrepSolid,
     faces: Vec<&'a FaceRecord>,
+    /// Each face's trim-test record, taken on its first test
+    /// (`parameter_point_in_face_prepared`).
+    prepared: Vec<std::cell::OnceCell<std::rc::Rc<crate::classification::PreparedFace>>>,
     boxes: Vec<crate::Aabb>,
     bounds: crate::Aabb,
     on_band: f64,
@@ -3116,7 +3119,8 @@ impl<'a> NearestFaceSide<'a> {
         for face_box in &boxes {
             bounds.include(*face_box);
         }
-        Ok(Self { solid, faces, boxes, bounds, on_band: tolerance * 10.0 })
+        let prepared = faces.iter().map(|_| std::cell::OnceCell::new()).collect();
+        Ok(Self { solid, faces, prepared, boxes, bounds, on_band: tolerance * 10.0 })
     }
 
     /// Distance from `point` to a box (zero inside it).
@@ -3184,7 +3188,9 @@ impl<'a> NearestFaceSide<'a> {
                 return Err("a carrier projection read a non-finite distance");
             }
             let band = crate::classification::surface_uv_band(&face.surface, projection.u, projection.v, self.on_band);
-            let inside = parameter_point_in_face(face, Vec2 { x: projection.u, y: projection.v }, band).map_err(|_| "a trim test failed")?;
+            let prepared = self.prepared[index].get_or_init(|| crate::classification::prepared_face(face));
+            let inside = crate::classification::parameter_point_in_face_prepared(face, prepared, Vec2 { x: projection.u, y: projection.v }, band)
+                .map_err(|_| "a trim test failed")?;
             if inside == PolygonClass::Inside {
                 if nearest.as_ref().map_or(true, |(distance, _, _)| projection.distance < *distance) {
                     nearest = Some((projection.distance, index, projection));

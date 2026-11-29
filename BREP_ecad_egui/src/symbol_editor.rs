@@ -850,7 +850,7 @@ impl SymbolEditor {
                     Binding::Point(address) => {
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Connection point");
-                            ui.label(egui::RichText::new(address).monospace().color(ACCENT))
+                            ui.label(egui::RichText::new(address).monospace().color(crate::accent(ui)))
                                 .on_hover_text(POINT_HINT);
                         });
                     }

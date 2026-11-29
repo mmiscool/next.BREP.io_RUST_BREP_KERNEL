@@ -119,6 +119,11 @@ impl Tube {
     /// hold the point, are read as competitors.
     pub fn own_basin(&self, q: Vec3, own: f64, window: f64) -> (f64, f64) {
         let range = self.to - self.from;
+        // A fall counts only past the reads' rounding: at a sheet point the
+        // distance is stationary at own (it rises as ½f''h², ~1e-15 at the
+        // first step), so a rounding-level dip would end the basin at once and
+        // leave the far read to find own itself (depth = r, a false tie).
+        let noise = 1e-13 * (self.major + self.minor);
         // Each side's edge is the distance's local maximum, found exactly: the
         // doubling steps bracket it (it rose to the last step and fell at the
         // next), and a golden section on that bracket places it, so a far read
@@ -133,12 +138,25 @@ impl Tube {
             // rises to the range's end is basin throughout.
             let _ = window;
             while h <= 2.0 * range {
-                let t = own + sign * h;
-                if t < self.from || t > self.to {
-                    return if sign > 0.0 { self.to - own } else { own - self.from } + 1e-12 * range;
+                let mut t = own + sign * h;
+                // A step past the range's end reads the end pose itself: the
+                // basin runs to the end only if the distance still rises there,
+                // else its edge lies before the end and the end pose (an end
+                // torus that may hold the point) is a competitor.
+                let past = t < self.from || t > self.to;
+                if past {
+                    let end = if sign > 0.0 { self.to - own } else { own - self.from };
+                    if !(end > last.0) {
+                        return end + 1e-12 * range;
+                    }
+                    h = end;
+                    t = own + sign * h;
                 }
                 let value = self.reach(q, t);
-                if value < last.1 {
+                if past && !(value < last.1 - noise) {
+                    return h + 1e-12 * range;
+                }
+                if value < last.1 - noise {
                     let (mut a, mut b) = (before, h);
                     let ratio = 0.5 * (5f64.sqrt() - 1.0);
                     for _ in 0..60 {
@@ -540,6 +558,20 @@ pub fn trim_loops(tube: &Tube, lattice: &Lattice, window: f64, tolerance: f64) -
     Ok(loops)
 }
 
+/// Whether `point` lies within one and a half lattice cells of the domain path
+/// `path` (its stations and the chords between them).
+fn path_near(path: &[(f64, f64)], point: (f64, f64), cell_gap: &dyn Fn((f64, f64), (f64, f64)) -> f64) -> bool {
+    if path.iter().any(|q| cell_gap(*q, point) <= 1.5) {
+        return true;
+    }
+    path.windows(2).any(|w| {
+        // the chord's middle and quarter points (chords are about a cell long)
+        let unwrap = |value: f64, near: f64, period: f64| value + ((near - value) / period).round() * period;
+        let b = (unwrap(w[1].0, w[0].0, 4.0), unwrap(w[1].1, w[0].1, std::f64::consts::TAU));
+        [0.25, 0.5, 0.75].iter().any(|f| cell_gap((w[0].0 + (b.0 - w[0].0) * f, w[0].1 + (b.1 - w[0].1) * f), point) <= 1.5)
+    })
+}
+
 /// A point of K's domain with where it is in 3D (shared by every face that uses it).
 #[derive(Clone, Copy, Debug)]
 struct Node {
@@ -691,55 +723,73 @@ pub fn trimmed_tube(
         let found = tube.mate_of(point, exact).map(|m| (m, exact));
         found
     };
-    // Pair the loops by their mates.
+    // A mate followed from the last one: the other preimage of `point` on K
+    // solved by Gauss-Newton on |K(σ, ψ) - point| from the last mate, so mates
+    // along a curve stay on one branch where independent far reads can flip
+    // between two near-equal competitors (a fold's double curve). None where it
+    // does not converge onto the point; the caller then reads it afresh.
+    let size = tube.major + tube.minor;
+    let follow = |point: Vec3, from: (f64, f64)| -> Option<(f64, f64)> {
+        let (mut s, mut p) = from;
+        let h = 1e-7;
+        for _ in 0..30 {
+            let at = tube.k_at(s.rem_euclid(4.0), p.rem_euclid(TAU))?;
+            let r = at.sub(point);
+            if r.length() <= 1e-10 * size {
+                return Some((s, p));
+            }
+            let ks = tube.k_at((s + h).rem_euclid(4.0), p.rem_euclid(TAU))?.sub(tube.k_at((s - h).rem_euclid(4.0), p.rem_euclid(TAU))?).scale(0.5 / h);
+            let kp = tube.k_at(s.rem_euclid(4.0), (p + h).rem_euclid(TAU))?.sub(tube.k_at(s.rem_euclid(4.0), (p - h).rem_euclid(TAU))?).scale(0.5 / h);
+            // normal equations of the 3 x 2 least squares
+            let (a, b, c) = (ks.dot(ks), ks.dot(kp), kp.dot(kp));
+            let (u, v) = (-ks.dot(r), -kp.dot(r));
+            let det = a * c - b * b;
+            if !(det.abs() > 1e-30) {
+                return None;
+            }
+            let (ds, dp) = ((c * u - b * v) / det, (a * v - b * u) / det);
+            if !(ds.is_finite() && dp.is_finite()) {
+                return None;
+            }
+            s += ds;
+            p += dp;
+        }
+        let at = tube.k_at(s.rem_euclid(4.0), p.rem_euclid(TAU))?;
+        (at.sub(point).length() <= 1e-9 * size).then_some((s, p))
+    };
     let wrap = |a: f64, b: f64, period: f64| {
         let d = (a - b).rem_euclid(period);
         d.min(period - d)
     };
-    let mut mate_loop = vec![usize::MAX; loops.len()];
-    for (k, l) in loops.iter().enumerate() {
-        let first = l[0];
-        let ((ms, mp), _) = mate_read(first.point, first.mate_time, first.sigma).ok_or("a mate is singular [0]")?;
-        let owner = loops
-            .iter()
-            .enumerate()
-            .flat_map(|(o, other)| other.iter().map(move |x| (o, x)))
-            .map(|(o, x)| (o, wrap(x.sigma, ms, 4.0).hypot(wrap(x.psi, mp, TAU))))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .ok_or("no loop")?
-            .0;
-        mate_loop[k] = owner;
-    }
-    for k in 0..loops.len() {
-        if mate_loop[mate_loop[k]] != k {
-            return Err("the trim loops do not pair".into());
-        }
-    }
-    // The curves to build: each mated pair's first loop (closed), and each
-    // loop mated onto itself (a fold's double curve: its two branches join at
-    // the cusps, the fixed points of the mate map) cut there into one open
-    // branch whose mate is the other.
     let domain_gap = |a: (f64, f64), b: (f64, f64)| wrap(a.0, b.0, 4.0).hypot(wrap(a.1, b.1, TAU));
-    let mut curves: Vec<(Vec<TrimPoint>, bool)> = Vec::new();
-    for (k, l) in loops.iter().enumerate() {
-        if mate_loop[k] > k {
-            curves.push((l.clone(), false));
-            continue;
-        }
-        if mate_loop[k] < k {
-            continue;
-        }
+    // A gap in lattice cells (σ and ψ cells differ in size).
+    let cell_gap = |a: (f64, f64), b: (f64, f64)| (wrap(a.0, b.0, 4.0) / cell_sigma(a.0)).hypot(wrap(a.1, b.1, TAU) / cell_psi);
+    // The curves to build, as arcs of the loops along which the mate moves
+    // continuously. A loop is cut at a cusp (a fixed point of the mate map,
+    // where a fold's covered lens ends in a tip) and at a junction (the
+    // covering pose changes family: two competitors reach the point at r
+    // together, a vertex where three faces meet). An arc whose points lie on
+    // the mate path of an arc already kept is that arc's other side and is
+    // not built again. A loop with neither is one closed curve.
+    // (points, open, [first end a cusp, last end a cusp])
+    let mut curves: Vec<(Vec<TrimPoint>, bool, [bool; 2])> = Vec::new();
+    let mut kept_mates: Vec<Vec<(f64, f64)>> = Vec::new();
+    // Each kept curve's twin: the points of the arcs dropped as its other side
+    // (the same curve in space on the other preimage), where mates are found.
+    let mut twins: Vec<Vec<TrimPoint>> = Vec::new();
+    for l in loops.iter() {
         let n = l.len();
-        let gaps: Vec<f64> = l.iter().map(|p| mate_read(p.point, p.mate_time, p.sigma).map(|(m, _)| domain_gap(m, (p.sigma, p.psi))).unwrap_or(f64::INFINITY)).collect();
-        let a = (0..n).min_by(|x, y| gaps[*x].total_cmp(&gaps[*y])).ok_or("an empty loop")?;
-        let far = |i: usize| { let d = (i + n - a) % n; d.min(n - d) };
-        let b = (0..n).filter(|i| far(*i) >= n / 4).min_by(|x, y| gaps[*x].total_cmp(&gaps[*y])).ok_or("a self-mated loop has one fixed point")?;
-        // Each fixed point (a cusp, where the covered lens ends in a tip) found
-        // by walking the contour from its nearest station: the tangent (the
-        // gradient of g turned a quarter, in cell units) predicts a step, a
-        // search along the normal brings it back onto g = 0, and the walk
-        // follows whichever way the mate gap falls, halving its step when the
-        // gap stops falling, until the step is 1e-9 of a cell.
+        if n < 2 {
+            return Err("a trim loop of fewer than two points".into());
+        }
+        let mates: Vec<Option<(f64, f64)>> = l.iter().map(|p| mate_read(p.point, p.mate_time, p.sigma).map(|(m, _)| m)).collect();
+        let gaps: Vec<f64> = (0..n).map(|i| mates[i].map(|m| cell_gap((l[i].sigma, l[i].psi), m)).unwrap_or(f64::INFINITY)).collect();
+        // Each fixed point (a cusp) found by walking the contour from its
+        // nearest station: the tangent (the gradient of g turned a quarter, in
+        // cell units) predicts a step, a search along the normal brings it back
+        // onto g = 0, and the walk follows whichever way the mate gap falls,
+        // halving its step when the gap stops falling, until the step is 1e-9
+        // of a cell.
         let walk = |i: usize| -> Result<TrimPoint, String> {
             let p0 = l[i];
             let guess = p0.mate_time;
@@ -787,7 +837,10 @@ pub fn trimmed_tube(
             let (mut best, mut best_point) = gap_of(s0, q0)?;
             let mut step: f64 = 0.25;
             let mut direction = 0.0f64;
-            while step > 1e-9 {
+            // Bounded: a walk that keeps gaining by slivers stops after 2000 steps.
+            let mut steps = 0usize;
+            while step > 1e-9 && steps < 2000 {
+                steps += 1;
                 let (gs, gp) = gradient(s0, q0, (0.1 * step).max(1e-7))?;
                 let (ts, tp) = (-gp, gs);
                 let length = ts.hypot(tp);
@@ -817,13 +870,224 @@ pub fn trimmed_tube(
             }
             Ok(best_point)
         };
-        let refine = |i: usize| walk(i);
-        let (start, end) = (a.min(b), a.max(b));
-        let mut branch: Vec<TrimPoint> = l[start..=end].to_vec();
-        branch[0] = refine(start)?;
-        let last = branch.len() - 1;
-        branch[last] = refine(end)?;
-        curves.push((branch, true));
+        // Cusp candidates: a least of the gap along the loop within four cells
+        // (the fixed point can lie between stations a few cells from either);
+        // the walk below decides.
+        let cusp: Vec<bool> = (0..n).map(|i| gaps[i] < 4.0 && gaps[i] <= gaps[(i + n - 1) % n] && gaps[i] <= gaps[(i + 1) % n]).collect();
+        // Junctions: consecutive stations whose mates jump by more than the
+        // stations move (four cells beyond four times their own step).
+        let jump = |i: usize| -> bool {
+            let j = (i + 1) % n;
+            match (mates[i], mates[j]) {
+                (Some(a), Some(b)) => !cusp[i] && !cusp[j] && cell_gap(a, b) > 4.0 + 4.0 * cell_gap((l[i].sigma, l[i].psi), (l[j].sigma, l[j].psi)),
+                _ => false,
+            }
+        };
+        // The junction between stations i and i + 1, by bisection on the
+        // contour between them: the last point whose mate follows i's and the
+        // first whose mate follows i + 1's (the same point to 1e-12 of the chord).
+        let junction = |i: usize| -> Result<Option<(TrimPoint, TrimPoint)>, String> {
+            let j = (i + 1) % n;
+            let (a, b) = (l[i], l[j]);
+            let pa = (a.sigma, a.psi);
+            let pb = (unwrap(b.sigma, pa.0, 4.0), unwrap(b.psi, pa.1, TAU));
+            let (ma, mb) = (mates[i].ok_or("a mate is singular [j]")?, mates[j].ok_or("a mate is singular [j]")?);
+            let read = |f: f64, guess: f64| -> Result<(TrimPoint, Option<(f64, f64)>), String> {
+                let (s, p, time, point) = contour(pa, pb, f, guess).map_err(|e| format!("{e} [junction]"))?;
+                let m = mate_read(point, time, s).map(|(m, _)| m);
+                Ok((TrimPoint { sigma: s.rem_euclid(4.0), psi: p.rem_euclid(TAU), mate_time: time, point }, m))
+            };
+            let (mut lo, mut hi) = (0.0f64, 1.0f64);
+            let (mut left, mut right) = (a, b);
+            let (mut left_mate, mut right_mate) = (Some(ma), Some(mb));
+            for _ in 0..40 {
+                let mid = 0.5 * (lo + hi);
+                let (point, m) = read(mid, left.mate_time)?;
+                let follows_a = m.is_some_and(|m| cell_gap(m, ma) <= cell_gap(m, mb));
+                if follows_a {
+                    lo = mid;
+                    left = point;
+                    left_mate = m;
+                } else {
+                    hi = mid;
+                    right = point;
+                    right_mate = m;
+                }
+            }
+            // A mate that only moves fast (the stations far apart in its
+            // chart) closes up under bisection: no junction.
+            match (left_mate, right_mate) {
+                (Some(x), Some(y)) if cell_gap(x, y) <= 0.05 => Ok(None),
+                _ => Ok(Some((left, right))),
+            }
+        };
+        let junctions: Vec<Option<(TrimPoint, TrimPoint)>> = (0..n).map(|i| if jump(i) { junction(i) } else { Ok(None) }).collect::<Result<_, _>>()?;
+        // A station only near its mate is a cusp if the walk reaches the
+        // fixed point (the gap closes); else the contour merely passes close
+        // to its mate path there.
+        let walked: Vec<Option<TrimPoint>> = (0..n)
+            .map(|i| -> Result<Option<TrimPoint>, String> {
+                if !cusp[i] {
+                    return Ok(None);
+                }
+                let w = walk(i)?;
+                let closed = mate_read(w.point, w.mate_time, w.sigma).is_some_and(|(m, _)| cell_gap(m, (w.sigma, w.psi)) <= 0.05);
+                Ok(closed.then_some(w))
+            })
+            .collect::<Result<_, _>>()?;
+        // A fixed point between stations that no walk reaches: where the loop
+        // is its own mate there, the mate map reverses the loop's direction, so
+        // its fixed points are where a station's mate passes from ahead of it
+        // (along the loop) to behind it. Each such crossing is bisected on its
+        // chord by the sign of the mate's offset along the chord, and kept where
+        // the gap closes (off chart seams, where a curve can run with its mate).
+        let mut walked = walked;
+        {
+            let on_seam = |sigma: f64| {
+                let f = sigma.rem_euclid(1.0);
+                f.min(1.0 - f) <= 1e-6
+            };
+            // each station's mate as an index along the loop (a cell or so off it at most)
+            let along: Vec<Option<f64>> = (0..n)
+                .map(|i| {
+                    let m = mates[i]?;
+                    let (k, d) = (0..n).map(|k| (k, cell_gap(m, (l[k].sigma, l[k].psi)))).min_by(|x, y| x.1.total_cmp(&y.1))?;
+                    if d > 1.5 {
+                        return None;
+                    }
+                    // signed steps from i to k round the loop, in (-n/2, n/2]
+                    let mut steps = (k as i64 - i as i64).rem_euclid(n as i64);
+                    if steps > n as i64 / 2 {
+                        steps -= n as i64;
+                    }
+                    Some(steps as f64)
+                })
+                .collect();
+            for i in 0..n {
+                let j = (i + 1) % n;
+                let (Some(x), Some(y)) = (along[i], along[j]) else { continue };
+                // ahead then behind (or the reverse), both within a few stations;
+                // a station read as its own mate (near a cusp the far read can
+                // land on the own pose) says nothing
+                if !(x.abs() <= 3.0 && y.abs() <= 3.0 && x * y < 0.0) || walked[i].is_some() || walked[j].is_some() {
+                    continue;
+                }
+                let (a, b) = (l[i], l[j]);
+                let pa = (a.sigma, a.psi);
+                let pb = (unwrap(b.sigma, pa.0, 4.0), unwrap(b.psi, pa.1, TAU));
+                let (cs, cp) = ((pb.0 - pa.0) / cell_sigma(pa.0), (pb.1 - pa.1) / cell_psi);
+                let offset = |f: f64, guess: f64| -> Option<(f64, f64, TrimPoint)> {
+                    let (s, p, time, point) = contour(pa, pb, f, guess).ok()?;
+                    let (m, _) = mate_read(point, time, s)?;
+                    let m = (unwrap(m.0, s, 4.0), unwrap(m.1, p, TAU));
+                    let ahead = ((m.0 - s) / cell_sigma(s)) * cs + ((m.1 - p) / cell_psi) * cp;
+                    Some((ahead, cell_gap(m, (s, p)), TrimPoint { sigma: s.rem_euclid(4.0), psi: p.rem_euclid(TAU), mate_time: time, point }))
+                };
+                let (Some((h0, ..)), Some((h1, ..))) = (offset(0.0, a.mate_time), offset(1.0, b.mate_time)) else { continue };
+                if (h0 < 0.0) == (h1 < 0.0) {
+                    continue;
+                }
+                let (mut lo, mut hi, mut guess) = (0.0f64, 1.0f64, a.mate_time);
+                let mut last = None;
+                for _ in 0..50 {
+                    let mid = 0.5 * (lo + hi);
+                    let Some((h, gap, point)) = offset(mid, guess) else { break };
+                    guess = point.mate_time;
+                    last = Some((gap, point));
+                    if (h < 0.0) == (h0 < 0.0) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if let Some((gap, point)) = last {
+                    if gap <= 0.05 && !on_seam(point.sigma) {
+                        walked[i] = Some(point);
+                    }
+                }
+            }
+        }
+        // Two candidates whose walks reach one fixed point: one cusp.
+        let mut seen: Vec<(f64, f64)> = Vec::new();
+        for w in walked.iter_mut() {
+            if let Some(p) = *w {
+                if seen.iter().any(|q| cell_gap(*q, (p.sigma, p.psi)) <= 1e-3) {
+                    *w = None;
+                } else {
+                    seen.push((p.sigma, p.psi));
+                }
+            }
+        }
+        let cusp: Vec<bool> = walked.iter().map(|w| w.is_some()).collect();
+        let events = (0..n).any(|i| cusp[i] || junctions[i].is_some());
+        if !events {
+            let middle = (l[n / 2].sigma, l[n / 2].psi);
+            if let Some(k) = kept_mates.iter().position(|path| path_near(path, middle, &cell_gap)) {
+                twins[k].extend(l.iter().copied());
+                continue;
+            }
+            kept_mates.push(mates.iter().flatten().copied().collect());
+            twins.push(Vec::new());
+            curves.push((l.clone(), false, [false, false]));
+            continue;
+        }
+        // The loop as one sequence with its cuts: (point, cut) where cut is 0
+        // none, 1 a cusp (ends one arc and starts the next), 2 a junction's
+        // last point of an arc, 3 its first point of the next.
+        let mut sequence: Vec<(TrimPoint, u8)> = Vec::with_capacity(n + 8);
+        for i in 0..n {
+            if cusp[i] {
+                sequence.push((walked[i].expect("walked"), 1));
+            } else {
+                sequence.push((l[i], 0));
+            }
+            if let Some((left, right)) = junctions[i] {
+                sequence.push((left, 2));
+                sequence.push((right, 3));
+            }
+        }
+        // Start at the first cut that begins an arc.
+        let first = sequence.iter().position(|(_, c)| *c == 1 || *c == 3).ok_or("a trim loop's cuts start no arc")?;
+        sequence.rotate_left(first);
+        let total = sequence.len();
+        let mut k = 0;
+        while k < total {
+            let (start, start_cut) = sequence[k];
+            let mut arc = vec![start];
+            let mut j = k + 1;
+            let end_cut = loop {
+                let (point, cut) = sequence[j % total];
+                if cut == 1 || cut == 2 {
+                    arc.push(point);
+                    break cut;
+                }
+                if cut == 3 {
+                    return Err("a junction's next arc starts before the last ends".into());
+                }
+                arc.push(point);
+                j += 1;
+                if j > k + total {
+                    return Err("a trim loop's arc never ends".into());
+                }
+            };
+            // the next arc starts where this one ended (a cusp) or just after (a junction)
+            k = if end_cut == 1 { j } else { j + 1 };
+            if arc.len() < 2 {
+                continue;
+            }
+            let arc_mates: Vec<(f64, f64)> = arc.iter().filter_map(|p| mate_read(p.point, p.mate_time, p.sigma).map(|(m, _)| m)).collect();
+            let middle = (arc[arc.len() / 2].sigma, arc[arc.len() / 2].psi);
+            if let Some(k) = kept_mates.iter().position(|path| path_near(path, middle, &cell_gap)) {
+                twins[k].extend(arc.iter().copied());
+                continue;
+            }
+            kept_mates.push(arc_mates);
+            twins.push(Vec::new());
+            curves.push((arc, true, [start_cut == 1, end_cut == 1]));
+            if k >= total {
+                break;
+            }
+        }
     }
 
     // Each primary loop: dense exact points with mates, split marks, pieces.
@@ -835,24 +1099,55 @@ pub fn trimmed_tube(
         time: Vec<f64>,
     }
     let mut dense_loops: Vec<(usize, Dense, bool)> = Vec::new();
-    for (k, (l, open)) in curves.iter().enumerate() {
-        let open = *open;
+    for (k, (l, open, cusps)) in curves.iter().enumerate() {
+        let (open, cusps) = (*open, *cusps);
         let mut dense = Dense { own: Vec::new(), mate: Vec::new(), point: Vec::new(), split: Vec::new(), time: Vec::new() };
         let n = l.len();
         let mut previous: Option<(f64, f64)> = None;
+        // The last (own, mate) pair: a mate is followed from it where the two
+        // stood apart (from a cusp, where they coincide, Newton would settle on
+        // the point itself), and kept where it lands apart from its own point.
+        let mut last: Option<((f64, f64), (f64, f64))> = None;
+        // The mate on the curve's twin: from the twin's point nearest in space,
+        // solved onto this point (always the other preimage's branch).
+        let twin = &twins[k];
+        let on_twin = |point: Vec3| -> Option<(f64, f64)> {
+            let near = twin.iter().min_by(|a, b| a.point.sub(point).length().total_cmp(&b.point.sub(point).length()))?;
+            let m = follow(point, (near.sigma, near.psi))?;
+            Some((m.0.rem_euclid(4.0), m.1.rem_euclid(TAU)))
+        };
+        let mate_next = |point: Vec3, time: f64, own: (f64, f64), last: Option<((f64, f64), (f64, f64))>| -> Option<((f64, f64), f64)> {
+            if let Some(m) = on_twin(point) {
+                return Some((m, tube.own_time(m.0)));
+            }
+            if let Some((lo, lm)) = last {
+                let apart = cell_gap(lo, lm);
+                if apart > 0.05 {
+                    if let Some(m) = follow(point, lm) {
+                        let m = (m.0.rem_euclid(4.0), m.1.rem_euclid(TAU));
+                        if cell_gap(m, own) > 0.25 * apart.min(2.0) {
+                            return Some((m, tube.own_time(m.0)));
+                        }
+                    }
+                }
+            }
+            mate_read(point, time, own.0)
+        };
         for i in 0..n {
             if open && i + 1 == n {
-                // the open branch's last point (a cusp): a split, its own mate
+                // the open arc's last point (a cusp, its own mate, or a
+                // junction, mated across): a split
                 let a = l[i];
                 let pa = match previous {
                     Some(p) => (unwrap(a.sigma, p.0, 4.0), unwrap(a.psi, p.1, TAU)),
                     None => (a.sigma, a.psi),
                 };
+                let (mate, time) = if cusps[1] { (pa, a.mate_time) } else { mate_read(a.point, a.mate_time, a.sigma).ok_or("a mate is singular [5]")? };
                 dense.own.push(pa);
                 dense.point.push(a.point);
-                dense.mate.push(pa);
+                dense.mate.push(mate);
                 dense.split.push(true);
-                dense.time.push(a.mate_time);
+                dense.time.push(time);
                 break;
             }
             let (a, b) = (l[i], l[(i + 1) % n]);
@@ -870,8 +1165,9 @@ pub fn trimmed_tube(
             let on_psi_side = (0..4).any(|q| wrap(q as f64 * FRAC_PI_2, a.psi, TAU) <= 1e-12);
             dense.own.push(pa);
             dense.point.push(a.point);
-            // an open branch's first point is a cusp: its own mate
-            let (mate, time) = if open && i == 0 { (pa, a.mate_time) } else { mate_read(a.point, a.mate_time, a.sigma).ok_or("a mate is singular [1]")? };
+            // an open arc's first point that is a cusp: its own mate
+            let (mate, time) = if open && i == 0 && cusps[0] { (pa, a.mate_time) } else { mate_next(a.point, a.mate_time, (a.sigma, a.psi), last).ok_or("a mate is singular [1]")? };
+            last = Some(((a.sigma, a.psi), mate));
             dense.mate.push(mate);
             dense.split.push(on_sigma_side || on_psi_side || (open && i == 0));
             dense.time.push(time);
@@ -879,7 +1175,8 @@ pub fn trimmed_tube(
                 let (s, p, time, point) = contour(pa, pb, f, time).map_err(|e| format!("{e} [densify]"))?;
                 dense.own.push((unwrap(s, pa.0, 4.0), unwrap(p, pa.1, TAU)));
                 dense.point.push(point);
-                let (mate, time) = mate_read(point, time, s).ok_or("a mate is singular [2]")?;
+                let (mate, time) = mate_next(point, time, (s.rem_euclid(4.0), p.rem_euclid(TAU)), last).ok_or("a mate is singular [2]")?;
+                last = Some(((s.rem_euclid(4.0), p.rem_euclid(TAU)), mate));
                 dense.mate.push(mate);
                 dense.split.push(false);
                 dense.time.push(time);
@@ -892,7 +1189,15 @@ pub fn trimmed_tube(
             dense.mate[i] = (unwrap(dense.mate[i].0, before.0, 4.0), unwrap(dense.mate[i].1, before.1, TAU));
         }
         let mut i = 0;
+        // A patch side crossed by the mates more often than the contour has
+        // points is no crossing but a mate that will not settle: declined
+        // before the splits grow without end.
+        let split_cap = 2 * dense.own.len() + 64;
+        let mut splits = 0usize;
         while i < dense.own.len() {
+            if splits > split_cap {
+                return Err(format!("a trim curve's mates cross patch sides more than {split_cap} times"));
+            }
             if open && i + 1 >= dense.own.len() {
                 break;
             }
@@ -910,7 +1215,13 @@ pub fn trimmed_tube(
                 let guess = dense.time[i];
                 let mate_coord = |f: f64| -> Result<(f64, (f64, f64), (f64, f64), Vec3), String> {
                     let (s, p, time, point) = contour(oa, ob, f, guess).map_err(|e| format!("{e} [mate-split]"))?;
-                    let (m, _) = mate_read(point, time, s).ok_or("a mate is singular [3]")?;
+                    // followed from the chord's first mate (it stays on that branch),
+                    // read afresh only where that does not converge
+                    let followed = on_twin(point).or_else(|| follow(point, ma).filter(|m| cell_gap((m.0.rem_euclid(4.0), m.1.rem_euclid(TAU)), (s.rem_euclid(4.0), p.rem_euclid(TAU))) > 0.5));
+                    let m = match followed {
+                        Some(m) => m,
+                        None => mate_read(point, time, s).ok_or("a mate is singular [3]")?.0,
+                    };
                     let m = (unwrap(m.0, ma.0, 4.0), unwrap(m.1, ma.1, TAU));
                     Ok((if axis == 0 { m.0 } else { m.1 } - bound, (unwrap(s, oa.0, 4.0), unwrap(p, oa.1, TAU)), m, point))
                 };
@@ -935,6 +1246,7 @@ pub fn trimmed_tube(
                 dense.point.insert(i + 1, point);
                 dense.split.insert(i + 1, true);
                 dense.time.insert(i + 1, guess);
+                splits += 1;
             }
             i += 1;
         }
@@ -998,6 +1310,23 @@ pub fn trimmed_tube(
             start = end;
             if start == first || (*open && start + 1 >= n) {
                 break;
+            }
+        }
+    }
+    // A point reached as the end of arcs of different loops (a junction, or a
+    // cusp met from both sides) is named by each arc's own split: one name
+    // per point, so the faces chain through it.
+    {
+        let weld = 1e-7 * (tube.major + tube.minor);
+        let mut names: Vec<(Mark, Vec3)> = Vec::new();
+        for raw in raws.iter_mut() {
+            for end in 0..2 {
+                let Mark::Split(l, i) = raw.marks[end] else { continue };
+                let point = dense_loops[l].1.point[i];
+                match names.iter().find(|(_, q)| q.sub(point).length() <= weld) {
+                    Some((name, _)) => raw.marks[end] = *name,
+                    None => names.push((raw.marks[end], point)),
+                }
             }
         }
     }
@@ -1116,10 +1445,15 @@ pub fn trimmed_tube(
     };
     let mut held: std::collections::HashMap<(usize, usize), Vec<Piece>> = std::collections::HashMap::new();
     for (e, raw) in raws.iter().enumerate() {
-        for (patch, line) in [(raw.own_patch, &raw.own), (raw.mate_patch, &raw.mate)] {
+        // The piece's two uses (its own side and its mate's) are the two
+        // coedges of one edge of an oriented shell, so they run opposite ways:
+        // the own side is read for its kept side, the mate side follows (a
+        // reading there can land past a thin lens near a cusp).
+        let own_forward = kept_left(&localise(&raw.own, raw.own_patch.0, raw.own_patch.1))?;
+        for (side, (patch, line)) in [(raw.own_patch, &raw.own), (raw.mate_patch, &raw.mate)].into_iter().enumerate() {
             let mut domain = localise(line, patch.0, patch.1);
             let mut marks = raw.marks;
-            let forward = kept_left(&domain)?;
+            let forward = if side == 0 { own_forward } else { !own_forward };
             if !forward {
                 domain.reverse();
                 marks.swap(0, 1);
@@ -1215,7 +1549,13 @@ pub fn trimmed_tube(
             // the perimeter.
             let mut chains: Vec<Vec<usize>> = Vec::new();
             {
-                let starts: std::collections::HashMap<Mark, usize> = pieces.iter().enumerate().map(|(k, p)| (p.marks[0], k)).collect();
+                // One point of K can have two preimages in a patch (a fold's
+                // double curve): its mark then starts two pieces, and the run
+                // goes on with the one that starts where the last ended.
+                let near = |x: (f64, f64), y: (f64, f64)| (x.0 - y.0).hypot(x.1 - y.1);
+                let next_after = |tail: Mark, at: (f64, f64), taken: &[bool]| -> Option<usize> {
+                    (0..pieces.len()).filter(|&k| !taken[k] && pieces[k].marks[0] == tail).min_by(|&x, &y| near(pieces[x].domain[0], at).total_cmp(&near(pieces[y].domain[0], at)))
+                };
                 let ends: std::collections::HashSet<Mark> = pieces.iter().map(|p| p.marks[1]).collect();
                 let mut taken = vec![false; pieces.len()];
                 for k in 0..pieces.len() {
@@ -1226,10 +1566,12 @@ pub fn trimmed_tube(
                     taken[k] = true;
                     let mut tail = pieces[k].marks[1];
                     while position(*pieces[*chain.last().unwrap()].domain.last().unwrap()).is_err() {
-                        let next = *starts.get(&tail).ok_or_else(|| format!("a trim run stops inside patch ({a}, {b})"))?;
-                        if taken[next] {
-                            return Err(format!("a trim run closes inside patch ({a}, {b})"));
-                        }
+                        let at = *pieces[*chain.last().unwrap()].domain.last().unwrap();
+                        let next = match next_after(tail, at, &taken) {
+                            Some(next) => next,
+                            None if pieces.iter().any(|p| p.marks[0] == tail) => return Err(format!("a trim run closes inside patch ({a}, {b})")),
+                            None => return Err(format!("a trim run stops inside patch ({a}, {b})")),
+                        };
                         taken[next] = true;
                         chain.push(next);
                         tail = pieces[next].marks[1];
@@ -1279,10 +1621,31 @@ pub fn trimmed_tube(
                 }
                 let mut chain = vec![start];
                 used[start] = true;
+                // Each segment's ends in the patch's domain: a mark can name
+                // two points of one patch (a fold's double curve), so a loop
+                // goes on from where its last segment ended.
+                let ends_of = |k: usize| -> ((f64, f64), (f64, f64)) {
+                    match segments[k].2 {
+                        Run::Piece(i) => (pieces[i].domain[0], *pieces[i].domain.last().unwrap()),
+                        Run::Side(t0, t1) => (at_position(t0.rem_euclid(4.0)), at_position(t1.rem_euclid(4.0))),
+                    }
+                };
+                let gap = |x: (f64, f64), y: (f64, f64)| (x.0 - y.0).hypot(x.1 - y.1);
                 let first = segments[start].0;
+                let first_at = ends_of(start).0;
                 let mut tail = segments[start].1;
-                while tail != first {
-                    let next = (0..segments.len()).find(|&k| !used[k] && segments[k].0 == tail).ok_or_else(|| format!("a face loop of patch ({a}, {b}) does not close"))?;
+                let mut tail_at = ends_of(start).1;
+                while !(tail == first && gap(tail_at, first_at) <= 1e-6) {
+                    let next = (0..segments.len())
+                        .filter(|&k| !used[k] && segments[k].0 == tail)
+                        .min_by(|&x, &y| gap(ends_of(x).0, tail_at).total_cmp(&gap(ends_of(y).0, tail_at)));
+                    let next = match next {
+                        Some(next) => next,
+                        // the loop's start is the only way on: closed (its ends one mark)
+                        None if tail == first => break,
+                        None => return Err(format!("a face loop of patch ({a}, {b}) does not close")),
+                    };
+                    tail_at = ends_of(next).1;
                     used[next] = true;
                     chain.push(next);
                     tail = segments[next].1;
@@ -1407,6 +1770,29 @@ pub fn trimmed_tube(
     let shells: Vec<ShellRecord> = shells.into_values().map(|faces| ShellRecord { id: id(), faces }).collect();
     let genus = shells.len() as i64;
     let _ = face_charts;
+    // Vertices that are one point (a junction reached from arcs of different
+    // loops, each naming it by its own split) welded into one.
+    let weld = 1e-7 * (tube.major + tube.minor);
+    let mut alias: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    let mut kept_vertices: Vec<VertexRecord> = Vec::with_capacity(vertices.len());
+    for v in vertices.into_iter() {
+        match kept_vertices.iter().find(|k| k.point.sub(v.point).length() <= weld) {
+            Some(k) => {
+                alias.insert(v.id, k.id);
+            }
+            None => kept_vertices.push(v),
+        }
+    }
+    let vertices = kept_vertices;
+    let mut edges = edges;
+    for e in edges.iter_mut() {
+        if let Some(&to) = alias.get(&e.start_vertex_id) {
+            e.start_vertex_id = to;
+        }
+        if let Some(&to) = alias.get(&e.end_vertex_id) {
+            e.end_vertex_id = to;
+        }
+    }
     let mut solid = crate::BrepSolid { mass_properties_cache: Default::default(), id: id(), vertices, edges, shells, genus, kind: Default::default(), cells: Vec::new() };
     // Outward on the sheet Σ + r·N is +N: a whole chart-0 face's normal at its
     // middle says whether the faces turn out.

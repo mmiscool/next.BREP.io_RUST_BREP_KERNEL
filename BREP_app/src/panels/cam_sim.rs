@@ -10,6 +10,7 @@
 //! (`budget_per_frame` motions) so the pane stays responsive; the runner
 //! Command/Reply that moves it to the worker is requested from C1.
 
+use crate::ui_kit;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use brep_cam::collision::{simulate_checked, simulate_checked_on_machine, CollisionOptions};
@@ -938,34 +939,34 @@ impl CamSimPanel {
         self.hits.clear();
         let header = egui::CollapsingHeader::new("Simulation").default_open(true).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                let load = ui.button(if self.session.is_some() { "Reload" } else { "Load" }).on_hover_text("Simulate the generated operations of the selected setup");
+                let load = ui.add(ui_kit::Button::new(if self.session.is_some() { "Reload" } else { "Load" })).on_hover_text("Simulate the generated operations of the selected setup");
                 self.hits.insert("cam:sim:load".into(), load.rect);
                 if load.clicked() {
                     let _ = self.load(state, doc, setup_hint);
                 }
                 let busy = self.session.as_ref().map_or(false, |s| !s.caught_up());
-                let stop = ui.add_enabled(busy, egui::Button::new("Stop")).on_hover_text("Stop simulating: keep the stock of the last finished motion");
+                let stop = ui_kit::button::add_enabled(ui, busy, ui_kit::Button::new("Stop")).on_hover_text("Stop simulating: keep the stock of the last finished motion");
                 self.hits.insert("cam:sim:cancel".into(), stop.rect);
                 if stop.clicked() {
                     self.cancel(state);
                 }
                 let has = self.session.is_some();
                 let playing = self.session.as_ref().map_or(false, |s| s.player.state == PlayState::Playing);
-                let play = ui.add_enabled(has, egui::Button::new(if playing { "Pause" } else { "Play" }));
+                let play = ui_kit::button::add_enabled(ui, has, ui_kit::Button::new(if playing { "Pause" } else { "Play" }));
                 self.hits.insert("cam:sim:play".into(), play.rect);
                 if play.clicked() {
                     if let Some(s) = self.session.as_mut() {
                         s.player.toggle();
                     }
                 }
-                let back = ui.add_enabled(has, egui::Button::new("|<"));
+                let back = ui_kit::button::add_enabled(ui, has, ui_kit::Button::new("|<"));
                 self.hits.insert("cam:sim:step:back".into(), back.rect);
                 if back.clicked() {
                     if let Some(s) = self.session.as_mut() {
                         s.player.step_back();
                     }
                 }
-                let fwd = ui.add_enabled(has, egui::Button::new(">|"));
+                let fwd = ui_kit::button::add_enabled(ui, has, ui_kit::Button::new(">|"));
                 self.hits.insert("cam:sim:step:forward".into(), fwd.rect);
                 if fwd.clicked() {
                     if let Some(s) = self.session.as_mut() {
@@ -988,7 +989,7 @@ impl CamSimPanel {
                     if drag.changed() && s.player.set_speed(speed).is_ok() {
                         self.speed = speed;
                     }
-                    let stop = ui.checkbox(&mut self.stop_at_collision, "stop at collision");
+                    let stop = ui_kit::checkbox(ui, &mut self.stop_at_collision, "stop at collision");
                     self.hits.insert("cam:sim:stop".into(), stop.rect);
                     s.player.stop_at_collision = self.stop_at_collision;
                 });
@@ -1007,13 +1008,13 @@ impl CamSimPanel {
                 ));
                 self.hits.insert("cam:sim:readout".into(), line.rect);
                 if !s.marks.is_empty() {
-                    ui.colored_label(egui::Color32::from_rgb(230, 90, 60), format!("{} collision / gouge marks (red points)", s.marks.len()));
+                    ui_kit::status::error(ui, format!("{} collision / gouge marks (red points)", s.marks.len()));
                 }
                 if !s.driver.unsupported.is_empty() {
-                    ui.colored_label(egui::Color32::from_rgb(230, 160, 60), format!("{} tilted motions not cut by the Z-dexel", s.driver.unsupported.len()));
+                    ui_kit::status::warn(ui, format!("{} tilted motions not cut by the Z-dexel", s.driver.unsupported.len()));
                 }
                 ui.horizontal_wrapped(|ui| {
-                    let compare = ui.button("Compare to part").on_hover_text("Deviation of the simulated stock from the part: excess blue, gouge red");
+                    let compare = ui.add(ui_kit::Button::new("Compare to part")).on_hover_text("Deviation of the simulated stock from the part: excess blue, gouge red");
                     self.hits.insert("cam:sim:deviation".into(), compare.rect);
                     if compare.clicked() {
                         match s.compare(&DeviationOptions::default(), 1.0) {
@@ -1027,7 +1028,7 @@ impl CamSimPanel {
                         .add_enabled(s.part.is_some(), egui::Checkbox::new(&mut self.show_remaining, "Remaining stock"))
                         .on_hover_text("Colour the stock at the playback point by the material left over the part: red gouge, green within the operation tolerance, blue up to 10× it, yellow beyond");
                     self.hits.insert("cam:sim:remaining".into(), remaining.rect);
-                    let export = ui.button("Export stock (STL)");
+                    let export = ui.add(ui_kit::Button::new("Export stock (STL)"));
                     self.hits.insert("cam:sim:export".into(), export.rect);
                     if export.clicked() {
                         let name = format!("stock-{}.stl", s.setup);

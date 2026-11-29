@@ -35,6 +35,7 @@ use std::sync::mpsc::Receiver;
 
 use brep_render::engine_state::EngineState;
 use crate::icon_text::IconTextUi as _;
+use crate::ui_kit::Button;
 use eframe::egui;
 
 /// The public reports endpoint the button posts to (fronted
@@ -225,7 +226,7 @@ impl BugReportPanel {
         let marking = self.phase == Phase::Marking;
         let mut finish = false;
         let window = ctx.content_rect();
-        let frame = egui::Frame::popup(&ctx.global_style());
+        let frame = crate::ui_kit::chrome_parts::dialog_frame(&crate::theme::current(ctx));
         let content_size = egui::vec2(
             window.width() * DIALOG_WIDTH_FRACTION,
             window.height() * DIALOG_HEIGHT_FRACTION,
@@ -236,7 +237,7 @@ impl BugReportPanel {
                 ui.set_width(content_size.x);
                 let content_rect = egui::Rect::from_min_size(ui.min_rect().min, content_size);
                 if marking {
-                    let finish_btn = ui.button("Finish");
+                    let finish_btn = ui.add(Button::primary("Finish"));
                     self.hit("markup:finish", &finish_btn);
                     finish = finish_btn.clicked();
                     ui.separator();
@@ -299,12 +300,12 @@ impl BugReportPanel {
                     } else {
                         "Submit report"
                     };
-                    let submit_btn = ui.add_enabled(can_submit, egui::Button::new(label));
+                    let submit_btn = ui.add(Button::primary(label).enabled(can_submit));
                     self.hit("submit", &submit_btn);
                     if submit_btn.clicked() {
                         submit = true;
                     }
-                    let cancel_btn = ui.add_enabled(!sending, egui::Button::new("Cancel"));
+                    let cancel_btn = ui.add(Button::new("Cancel").enabled(!sending));
                     self.hit("cancel", &cancel_btn);
                     if cancel_btn.clicked() {
                         cancel = true;
@@ -368,10 +369,7 @@ impl BugReportPanel {
             ui.label("Attached screenshot:");
             ui.add_space(2.0);
             if self.markup.is_some() {
-                let button = ui.add_enabled(
-                    self.phase != Phase::Sending,
-                    egui::Button::new("Mark up screenshot"),
-                );
+                let button = ui.add(Button::new("Mark up screenshot").enabled(self.phase != Phase::Sending));
                 self.hits
                     .insert("markup:toggle".into(), button.interact_rect);
                 if button.clicked() {
@@ -453,7 +451,7 @@ impl BugReportPanel {
             ("menu:paste", "Paste", egui::ViewportCommand::RequestPaste),
         ];
         for (key, label, command) in entries {
-            let item = ui.add_enabled(MENU_REACHES_CLIPBOARD, egui::Button::new(label));
+            let item = ui.add_enabled_ui(MENU_REACHES_CLIPBOARD, |ui| crate::ui_kit::chrome_parts::menu_entry(ui, label)).inner;
             self.hit(key, &item);
             if item.clicked() {
                 field.request_focus();

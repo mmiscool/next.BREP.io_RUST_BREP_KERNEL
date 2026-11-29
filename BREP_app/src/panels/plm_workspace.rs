@@ -1082,7 +1082,7 @@ impl WorkspaceBrowser {
     fn open_row(&mut self, ui: &mut egui::Ui, plm: &dyn Workspaces, prefix: &str, outcome: &mut WorkspaceOutcome) {
         ui.horizontal(|ui| {
             ui.label("Part");
-            let part = ui.add(egui::TextEdit::singleline(&mut self.open_part).desired_width(110.0).hint_text("number or id"));
+            let part = crate::ui_kit::text_input(&mut self.open_part).width(110.0).placeholder("number or id").show(ui).framed();
             self.hit(prefix, "open-part", &part);
             if part.lost_focus() && !self.open_part.trim().is_empty() {
                 // Typing a part fills Revision with its newest (D13).
@@ -1095,14 +1095,14 @@ impl WorkspaceBrowser {
                 .map(|p| p.revision_views.iter().map(|r| (r.label.clone(), format!("{} ({})", r.label, r.lifecycle))).collect())
                 .unwrap_or_default();
             let revision = if labels.is_empty() {
-                ui.add_sized(
-                    [Self::REVISION_FIELD_WIDTH, ui.spacing().interact_size.y],
-                    egui::TextEdit::singleline(&mut self.open_revision).hint_text("newest"),
-                )
+                crate::ui_kit::text_input(&mut self.open_revision).placeholder("newest").width(Self::REVISION_FIELD_WIDTH).show(ui).framed()
             } else {
                 let text = self.open_revision.clone();
+                // The combo's width is its inner width; its frame adds the
+                // button padding on both sides. The kit text box is exactly
+                // REVISION_FIELD_WIDTH outside, so take the padding off here.
                 egui::ComboBox::from_id_salt((prefix, "ws-open-revision"))
-                    .width(Self::REVISION_FIELD_WIDTH)
+                    .width(Self::REVISION_FIELD_WIDTH - 2.0 * ui.spacing().button_padding.x)
                     .selected_text(text)
                     .show_ui(ui, |ui| {
                         for (label, shown) in labels.iter().rev() {
@@ -1112,7 +1112,7 @@ impl WorkspaceBrowser {
                     .response
             };
             self.hit(prefix, "open-revision", &revision);
-            let go = ui.add_enabled(!self.open_part.trim().is_empty(), egui::Button::new("Open"));
+            let go = ui.add(crate::ui_kit::Button::new("Open").enabled(!self.open_part.trim().is_empty()));
             self.hit(prefix, "open-go", &go);
             if go.clicked() {
                 self.open_by_number(plm, outcome);
@@ -1261,7 +1261,7 @@ impl WorkspaceBrowser {
         ui.horizontal_wrapped(|ui| {
             // A finger has no double click: a selected link opens here.
             if entry.kind == "link" && crate::viewport::touch::enabled(ui.ctx()) {
-                let open = ui.button("Open");
+                let open = ui.add(crate::ui_kit::Button::new("Open"));
                 self.hit(prefix, "sel:open", &open);
                 if open.clicked() {
                     self.activate(plm, &entry, outcome);
@@ -1339,7 +1339,7 @@ impl WorkspaceBrowser {
         if let Some(mut name) = self.rename.take() {
             let mut keep = true;
             ui.horizontal(|ui| {
-                let field = ui.text_edit_singleline(&mut name);
+                let field = crate::ui_kit::text_input(&mut name).show(ui).framed();
                 self.hit(prefix, "sel:rename-name", &field);
                 let go = ui.small_button("Rename");
                 self.hit(prefix, "sel:rename-go", &go);
@@ -1382,14 +1382,14 @@ impl WorkspaceBrowser {
             let mut keep = true;
             ui.horizontal_wrapped(|ui| {
                 ui.label("Part");
-                let part = ui.add(egui::TextEdit::singleline(&mut to.part).desired_width(100.0).hint_text("number"));
+                let part = crate::ui_kit::text_input(&mut to.part).width(100.0).placeholder("number").show(ui).framed();
                 self.hit(prefix, "sel:promote-part", &part);
                 ui.label("Revision");
-                let revision = ui.add(egui::TextEdit::singleline(&mut to.revision).desired_width(50.0).hint_text("part"));
+                let revision = crate::ui_kit::text_input(&mut to.revision).width(50.0).placeholder("part").show(ui).framed();
                 self.hit(prefix, "sel:promote-revision", &revision);
                 let kinds = ["drawing", "datasheet", "spec", "image", "other"].map(|kind| (kind.to_string(), kind, kind));
                 crate::form::enum_dropdown(ui, &format!("{prefix}ws:sel:promote-kind"), &kinds, &mut to.kind, None, Some(&mut self.hits));
-                let go = ui.add_enabled(!to.part.trim().is_empty(), egui::Button::new("Promote"));
+                let go = ui.add(crate::ui_kit::Button::new("Promote").enabled(!to.part.trim().is_empty()));
                 self.hit(prefix, "sel:promote-go", &go);
                 if go.clicked() {
                     self.promote(plm, &entry.id, &to);
@@ -1406,9 +1406,9 @@ impl WorkspaceBrowser {
 
     fn make_row(&mut self, ui: &mut egui::Ui, plm: &dyn Workspaces, prefix: &str) {
         ui.horizontal(|ui| {
-            let name = ui.add(egui::TextEdit::singleline(&mut self.new_folder_name).desired_width(120.0).hint_text("folder name"));
+            let name = crate::ui_kit::text_input(&mut self.new_folder_name).width(120.0).placeholder("folder name").show(ui).framed();
             self.hit(prefix, "new-folder-name", &name);
-            let go = ui.add_enabled(!self.new_folder_name.trim().is_empty(), egui::Button::new("New folder"));
+            let go = ui.add(crate::ui_kit::Button::new("New folder").enabled(!self.new_folder_name.trim().is_empty()));
             self.hit(prefix, "new-folder", &go);
             if go.clicked() {
                 let name = std::mem::take(&mut self.new_folder_name);
@@ -1416,11 +1416,11 @@ impl WorkspaceBrowser {
             }
         });
         ui.horizontal(|ui| {
-            let part = ui.add(egui::TextEdit::singleline(&mut self.link_part).desired_width(100.0).hint_text("part number"));
+            let part = crate::ui_kit::text_input(&mut self.link_part).width(100.0).placeholder("part number").show(ui).framed();
             self.hit(prefix, "link-part", &part);
-            let revision = ui.add(egui::TextEdit::singleline(&mut self.link_revision).desired_width(50.0).hint_text("newest"));
+            let revision = crate::ui_kit::text_input(&mut self.link_revision).width(50.0).placeholder("newest").show(ui).framed();
             self.hit(prefix, "link-revision", &revision);
-            let go = ui.add_enabled(!self.link_part.trim().is_empty(), egui::Button::new("Link here"));
+            let go = ui.add(crate::ui_kit::Button::new("Link here").enabled(!self.link_part.trim().is_empty()));
             self.hit(prefix, "link-go", &go);
             if go.clicked() {
                 let (part, revision) = (std::mem::take(&mut self.link_part), std::mem::take(&mut self.link_revision));
@@ -1429,7 +1429,7 @@ impl WorkspaceBrowser {
         });
         ui.horizontal_wrapped(|ui| {
             if self.can_pick_files {
-                let add = ui.button("Add file\u{2026}").on_hover_text("Choose a file on this machine to add to this folder");
+                let add = ui.add(crate::ui_kit::Button::new("Add file\u{2026}")).on_hover_text("Choose a file on this machine to add to this folder");
                 self.hit(prefix, "add-file", &add);
                 self.pick_asked |= add.clicked();
             }

@@ -1190,6 +1190,8 @@ impl EngineState {
         match self.take_step_probe() {
             Some((answered, outcome)) if answered == id => match outcome {
                 super::StepProbeOutcome::Structure(probe) => Ok(Some(probe)),
+                // Only `submit_step_outline` asks for one; this is the full read.
+                super::StepProbeOutcome::Outline(_) => Ok(None),
                 super::StepProbeOutcome::Flat => Ok(None),
                 super::StepProbeOutcome::Failed(error) => Err(error),
             },
@@ -1217,6 +1219,23 @@ impl EngineState {
     /// test is a superset of the entity test: a stray mention in a comment
     /// merely runs the parse.)
     pub fn submit_step_probe(&mut self, step_text: &str) -> u64 {
+        self.submit_step_read(step_text, false)
+    }
+
+    /// SUBMIT the QUICK half of a structured import: read the STEP text's
+    /// product structure on the runner WITHOUT building a body
+    /// (`brep_kernel::read_step_assembly_outline`), so the import dialog can
+    /// ask its question within the parse time instead of after every
+    /// product's geometry. Answered through [`Self::take_step_probe`] as
+    /// [`super::StepProbeOutcome::Outline`] (nothing stashed: the full read is
+    /// [`Self::submit_step_probe`], once the user has chosen), `Flat` or
+    /// `Failed`. Drops any earlier stash, as the full probe does. An IGES text
+    /// has no outline reader and is read in full, answering `Structure`.
+    pub fn submit_step_outline(&mut self, step_text: &str) -> u64 {
+        self.submit_step_read(step_text, true)
+    }
+
+    fn submit_step_read(&mut self, step_text: &str, outline_only: bool) -> u64 {
         self.pending_step_assembly = None;
         let id = self.next_step_probe_id;
         self.next_step_probe_id = self.next_step_probe_id.wrapping_add(1);
@@ -1238,9 +1257,18 @@ impl EngineState {
         self.runner.submit_step_probe(crate::runner::StepProbeRequest {
             id,
             text: step_text.to_string(),
+            outline_only,
         });
         self.pump();
         id
+    }
+
+    /// Stop waiting for probe `id`: its answer, when it comes, is dropped
+    /// rather than stashed (an assembly import superseded before its read
+    /// landed). Idempotent.
+    pub fn forget_step_probe(&mut self, id: u64) {
+        self.pending_step_probes.remove(&id);
+        self.step_probe_results.retain(|(answered, _)| *answered != id);
     }
 
     /// The oldest answered probe, if any: its submission id and what it found.

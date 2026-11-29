@@ -775,6 +775,61 @@ fn junction_find(parent: &mut HashMap<u64, u64>, mut x: u64) -> u64 {
 /// The principled future bound is `sep ≤ band / sin θ` (θ the surface crossing
 /// angle); until that is plumbed, `sep_cap` is intentionally narrow and the
 /// escape hatch exists.
+/// The box of a curve's control points, padded past any rounding of an
+/// evaluated point: no point of the curve lies outside it.
+struct HullFloor {
+    low: Vec3,
+    high: Vec3,
+    pad: f64,
+}
+
+impl HullFloor {
+    /// Whether `point` lies farther than `reach` from every point of the
+    /// curve, read from the box alone (false when that cannot be told).
+    fn beyond(&self, point: Vec3, reach: f64) -> bool {
+        let gap = |value: f64, low: f64, high: f64| (low - value).max(value - high).max(0.0);
+        let outside = Vec3::new(gap(point.x, self.low.x, self.high.x), gap(point.y, self.low.y, self.high.y), gap(point.z, self.low.z, self.high.z));
+        let floor = outside.length() - self.pad;
+        reach.is_finite() && floor.is_finite() && floor > reach
+    }
+}
+
+/// [`HullFloor`] per edge whose control points are all finite with positive
+/// weights (the evaluator's domain is clamped, so its points are convex
+/// combinations of them); an edge without one is always projected.
+fn edge_hull_floors(edge_curves: &HashMap<(u8, u64), &EdgeRecord>) -> HashMap<(u8, u64), HullFloor> {
+    let mut floors = HashMap::default();
+    for (&key, edge) in edge_curves {
+        let mut low = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut high = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let mut sound = !edge.curve.control_points.is_empty();
+        for control in &edge.curve.control_points {
+            if !(control.w.is_finite() && control.w > 0.0) {
+                sound = false;
+                break;
+            }
+            let Ok(point) = control.point() else {
+                sound = false;
+                break;
+            };
+            if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
+                sound = false;
+                break;
+            }
+            low = Vec3::new(low.x.min(point.x), low.y.min(point.y), low.z.min(point.z));
+            high = Vec3::new(high.x.max(point.x), high.y.max(point.y), high.z.max(point.z));
+        }
+        if !sound {
+            continue;
+        }
+        // Rounding of a convex combination, the homogeneous divide and the
+        // distance: far below 1e-9 of the coordinates' scale.
+        let scale = [low.x, low.y, low.z, high.x, high.y, high.z].iter().fold(1.0f64, |m, v| m.max(v.abs()));
+        floors.insert(key, HullFloor { low, high, pad: 1e-9 * scale });
+    }
+    floors
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn merge_residual_coincident_vertices(
     result: &mut ImprintResultRecord,
@@ -813,10 +868,26 @@ pub(super) fn merge_residual_coincident_vertices(
     // cut onto the other's ends.
     let edge_guard = crate::switch!("BREP_RESIDUAL_MERGE_EDGE_GUARD", true);
     let evidence_reach = crate::switch!("BREP_RESIDUAL_MERGE_EDGE_GUARD_EVIDENCE", true);
-    let on_edges = |point: Vec3, radius: f64| -> Vec<(u8, u64)> {
+    // HULL BOUND (exact): every point of a curve, and so every foot the
+    // projector returns, lies in the box of its control points (positive
+    // weights, a clamped domain), so a point farther than a reach from that
+    // box is farther than it from the curve, and the projection it would
+    // have taken is skipped. The guards below project each junction onto
+    // every operand edge; on a body of thousands of edges against a few
+    // junction pairs that was most of the merge (10 s of the benchy's 232).
+    let hull_floor = edge_hull_floors(edge_curves);
+    let beyond = |key: &(u8, u64), point: Vec3, reach: f64| hull_floor.get(key).is_some_and(|floor| floor.beyond(point, reach));
+    // Each junction's edges and nearest edges, read once per junction (the
+    // pair loop asks for the same junction against every other).
+    let on_edges_memo: std::cell::RefCell<HashMap<u64, Vec<(u8, u64)>>> = Default::default();
+    let nearest_memo: std::cell::RefCell<HashMap<(u64, u8), Option<((u8, u64), f64)>>> = Default::default();
+    let on_edges_read = |point: Vec3, radius: f64| -> Vec<(u8, u64)> {
         let mut found = Vec::new();
         for (&(operand, edge_id), edge) in edge_curves.iter() {
             if edge.degenerate {
+                continue;
+            }
+            if beyond(&(operand, edge_id), point, radius) {
                 continue;
             }
             let Ok(foot) = project_point_to_curve(&edge.curve, point) else { continue };
@@ -827,6 +898,14 @@ pub(super) fn merge_residual_coincident_vertices(
         }
         found
     };
+    let on_edges = |id: u64, point: Vec3, radius: f64| -> Vec<(u8, u64)> {
+        if let Some(found) = on_edges_memo.borrow().get(&id) {
+            return found.clone();
+        }
+        let found = on_edges_read(point, radius);
+        on_edges_memo.borrow_mut().insert(id, found.clone());
+        found
+    };
     let edge_distance = |edge: (u8, u64), point: Vec3| -> f64 {
         edge_curves.get(&edge).and_then(|edge| project_point_to_curve(&edge.curve, point).ok()).map_or(0.0, |foot| foot.distance)
     };
@@ -835,17 +914,33 @@ pub(super) fn merge_residual_coincident_vertices(
         if !edge_guard {
             return false;
         }
-        let (on_a, on_b) = (on_edges(p_a, radius_of(id_a)), on_edges(p_b, radius_of(id_b)));
+        let (on_a, on_b) = (on_edges(id_a, p_a, radius_of(id_a)), on_edges(id_b, p_b, radius_of(id_b)));
         // A junction on no edge of an operand stands beside the nearest one
         // (a marched section's end run 7e-3 past a rim it ends on): it is on
         // another edge than a junction on `edges` when that nearest edge is
         // not among them and every one of them is farther than the band.
-        let beside_another = |operand: u8, point: Vec3, edges: &[(u8, u64)]| -> bool {
-            let nearest = edge_curves
-                .iter()
-                .filter(|(&(owner, _), edge)| owner == operand && !edge.degenerate)
-                .filter_map(|(&key, edge)| project_point_to_curve(&edge.curve, point).ok().map(|foot| (key, foot.distance)))
-                .min_by(|x, y| x.1.total_cmp(&y.1));
+        let beside_another = |id: u64, operand: u8, point: Vec3, edges: &[(u8, u64)]| -> bool {
+            let held = nearest_memo.borrow().get(&(id, operand)).copied();
+            let nearest = held.unwrap_or_else(|| {
+                // The first nearest in the map's order, as `min_by` takes it;
+                // an edge whose hull lies past the nearest so far cannot be
+                // nearer or tie, so it is not projected.
+                let mut nearest: Option<((u8, u64), f64)> = None;
+                for (&key, edge) in edge_curves.iter() {
+                    if key.0 != operand || edge.degenerate {
+                        continue;
+                    }
+                    if nearest.is_some_and(|(_, best)| beyond(&key, point, best)) {
+                        continue;
+                    }
+                    let Ok(foot) = project_point_to_curve(&edge.curve, point) else { continue };
+                    if nearest.is_none_or(|(_, best)| foot.distance.total_cmp(&best).is_lt()) {
+                        nearest = Some((key, foot.distance));
+                    }
+                }
+                nearest_memo.borrow_mut().insert((id, operand), nearest);
+                nearest
+            });
             nearest.is_some_and(|(key, distance)| {
                 !edges.contains(&key) && edges.iter().all(|&edge| {
                     let off = edge_distance(edge, point);
@@ -868,8 +963,8 @@ pub(super) fn merge_residual_coincident_vertices(
                     let reach = if evidence_reach { 2.0 * (radius_of(id_a) + radius_of(id_b)) } else { band };
                     a.iter().all(|&edge| edge_distance(edge, p_b) > reach) && b.iter().all(|&edge| edge_distance(edge, p_a) > reach)
                 }
-                (false, true) => beside_another(operand, p_b, &a),
-                (true, false) => beside_another(operand, p_a, &b),
+                (false, true) => beside_another(id_b, operand, p_b, &a),
+                (true, false) => beside_another(id_a, operand, p_a, &b),
                 (true, true) => false,
             }
         })

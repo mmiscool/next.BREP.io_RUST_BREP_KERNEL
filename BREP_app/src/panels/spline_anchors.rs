@@ -14,6 +14,7 @@
 //! after the draw. An attached anchor's placement belongs to its port, so its
 //! position and flip are shown read-only there and the gizmo refuses it.
 
+use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use brep_render::brep_kernel::PortSide;
 use brep_render::engine_state::{EngineState, SplineAnchorRow};
@@ -52,7 +53,6 @@ pub enum AnchorIntent {
 }
 
 /// The destructive red the other panels use for a remove affordance.
-const REMOVE_RED: egui::Color32 = egui::Color32::from_rgb(0xd8, 0x54, 0x4f);
 
 /// Draw the anchor list into `ui`. Every widget rect is recorded under
 /// `anchor:{index}:{what}` (and `anchors:add` for the footer) in `hits`.
@@ -135,7 +135,7 @@ pub fn draw(
                         let remove = ui
                             .add_enabled(
                                 count > 2,
-                                icon_button_colored(ui, GLYPH_REMOVE, Some(REMOVE_RED)).small(),
+                                icon_button_colored(ui, GLYPH_REMOVE, Some(ui_kit::status::danger(ui.ctx()))).small(),
                             )
                             .on_hover_text("Remove this anchor (a spline keeps at least two)");
                         hit(format!("anchor:{i}:remove"), remove.rect);

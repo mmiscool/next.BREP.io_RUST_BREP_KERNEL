@@ -19,6 +19,7 @@
 //! are a build's record, not the document's, so they never dirty it or
 //! enter its undo. The jobs floor queue keeps the record for a real build.
 
+use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use crate::panels::instructions::PartsDrag;
 use brep_instructions::fields::{self, FieldKind, StepField};
@@ -182,18 +183,18 @@ impl InstructionsPlayerPanel {
         }
         let height = if self.mode == Mode::Shop { TOUCH_HEIGHT } else { 0.0 };
         ui.horizontal_wrapped(|ui| {
-            let back = ui.add_enabled(at.is_some_and(|i| i > 0), egui::Button::new("◀ Back").min_size(egui::vec2(0.0, height)));
+            let back = ui_kit::button::add_enabled(ui, at.is_some_and(|i| i > 0), ui_kit::Button::new("◀ Back").height(height));
             self.hits.insert("player:back".into(), back.rect);
             if back.clicked() {
                 go = Some(PlayTo::Back);
             }
             let next_label = if at.is_none() { "Start ▶" } else { "Next ▶" };
-            let next = ui.add_enabled(at.is_none_or(|i| i + 1 < order.len()), egui::Button::new(next_label).min_size(egui::vec2(0.0, height)));
+            let next = ui_kit::button::add_enabled(ui, at.is_none_or(|i| i + 1 < order.len()), ui_kit::Button::new(&next_label).height(height));
             self.hits.insert("player:next".into(), next.rect);
             if next.clicked() {
                 go = Some(if at.is_none() { PlayTo::First } else { PlayTo::Next });
             }
-            let replay = ui.add_enabled(at.is_some(), egui::Button::new("Replay").min_size(egui::vec2(0.0, height))).on_hover_text("Show this step's parts coming in again");
+            let replay = ui_kit::button::add_enabled(ui, at.is_some(), ui_kit::Button::new("Replay").height(height)).on_hover_text("Show this step's parts coming in again");
             self.hits.insert("player:replay".into(), replay.rect);
             if replay.clicked() {
                 go = Some(PlayTo::Replay);
@@ -336,8 +337,7 @@ impl InstructionsPlayerPanel {
                 // What still keeps the step open, said on the button's hover.
                 let reasons = self.reasons(step);
                 let label = if step.signoff.required { "Sign off step" } else { "Mark step done" };
-                let sign = ui
-                    .add_enabled(reasons.is_empty(), egui::Button::new(label).min_size(egui::vec2(0.0, TOUCH_HEIGHT)))
+                let sign = ui_kit::button::add_enabled(ui, reasons.is_empty(), ui_kit::Button::new(&label).height(TOUCH_HEIGHT))
                     .on_disabled_hover_text(format!("First: {}", reasons.join("; ")));
                 self.hits.insert("player:signoff".into(), sign.rect);
                 if !reasons.is_empty() {
@@ -378,7 +378,7 @@ impl InstructionsPlayerPanel {
                 let mut changed = false;
                 for (k, option) in options.iter().enumerate() {
                     let mut on = picked.iter().any(|p| p == option);
-                    let tick = ui.checkbox(&mut on, *option);
+                    let tick = ui_kit::checkbox(ui, &mut on, option);
                     self.hits.insert(format!("{key}:option:{k}"), tick.rect);
                     changed |= tick.changed();
                     if on {

@@ -324,6 +324,12 @@ impl Viewport {
 mod blit;
 pub(crate) mod ecad;
 mod interaction;
+
+/// The ViewCube hit test the viewport routes a press with: `Some` with the
+/// cube-local point when viewport-local `(x, y)` is on the drawn cube.
+pub(crate) fn viewcube_local(state: &brep_render::engine_state::EngineState, x: f64, y: f64) -> Option<(f64, f64)> {
+    interaction::viewcube_local(state, x, y)
+}
 mod labels;
 mod mount_frame;
 mod sketch_freedom;

@@ -555,11 +555,11 @@ impl HelpDownloader {
             .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -150.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                crate::ui_kit::chrome_parts::overlay_card(&crate::theme::Theme::of(ui)).show(ui, |ui| {
                     ui.set_max_width(360.0);
                     match &self.phase {
                         Phase::Downloading => {
-                            ui.strong("Downloading the help");
+                            ui.label(crate::ui_kit::chrome_parts::title("Downloading the help", &crate::theme::Theme::of(ui)));
                             let mb = |b: u64| b as f64 / 1_000_000.0;
                             let (fraction, text) = if total > 0 {
                                 (received as f32 / total as f32, format!("{:.1} of {:.1} MB", mb(received), mb(total)))
@@ -568,22 +568,22 @@ impl HelpDownloader {
                             };
                             ui.add(egui::ProgressBar::new(fraction).text(text));
                             ui.label("Once, for this version: later it opens from this computer, offline.");
-                            let r = ui.button("Cancel");
+                            let r = ui.add(crate::ui_kit::Button::new("Cancel"));
                             hits.insert("help:cancel".into(), r.rect);
                             if r.clicked() {
                                 act = Some(Act::Cancel);
                             }
                         }
                         Phase::Failed { error } => {
-                            ui.strong("The help could not be downloaded");
+                            ui.label(crate::ui_kit::chrome_parts::title("The help could not be downloaded", &crate::theme::Theme::of(ui)));
                             ui.label(error);
                             ui.horizontal(|ui| {
-                                let r = ui.button("Open the online help");
+                                let r = ui.add(crate::ui_kit::Button::primary("Open the online help"));
                                 hits.insert("help:online".into(), r.rect);
                                 if r.clicked() {
                                     act = Some(Act::Online);
                                 }
-                                let r = ui.button("Close");
+                                let r = ui.add(crate::ui_kit::Button::new("Close"));
                                 hits.insert("help:close".into(), r.rect);
                                 if r.clicked() {
                                     act = Some(Act::Close);
@@ -594,7 +594,7 @@ impl HelpDownloader {
                             if let Some(note) = &self.note {
                                 ui.label(note);
                             }
-                            let r = ui.button("Close");
+                            let r = ui.add(crate::ui_kit::Button::new("Close"));
                             hits.insert("help:close".into(), r.rect);
                             if r.clicked() {
                                 act = Some(Act::Close);

@@ -10,7 +10,7 @@
 //! acceptance passes examine.
 use super::*;
 
-/// The per-face touch census of one binary boolean.
+/// The per-face touch census of one boolean (binary or n-ary).
 pub(super) struct TouchCensus {
     touched: HashSet<FaceKey>,
     /// Faces of both operands, touched or not.
@@ -43,6 +43,14 @@ impl TouchCensus {
     /// `solids[operand]` are the operands as the imprint read them (prepared,
     /// not yet split): the census keys on their face and edge ids.
     pub(super) fn build(solids: [&BrepSolid; 2], imprint: &ImprintResultRecord) -> Self {
+        Self::build_all(&solids, imprint, &[])
+    }
+
+    /// [`TouchCensus::build`] over any number of operands, operand `k` being
+    /// `solids[k]` (the n-ary arrangement's numbering).
+    /// `cosurface` adds pairs read as one surface that `imprint` does not
+    /// carry (the n-ary fold keeps them out of its record).
+    pub(super) fn build_all(solids: &[&BrepSolid], imprint: &ImprintResultRecord, cosurface_extra: &[(FaceKey, FaceKey)]) -> Self {
         let mut with_pieces: HashSet<FaceKey> = HashSet::default();
         for entry in &imprint.by_face {
             if !entry.piece_ids.is_empty() {
@@ -74,7 +82,7 @@ impl TouchCensus {
             }
         }
         let mut cosurface: HashSet<FaceKey> = HashSet::default();
-        for (first, second) in &imprint.cosurface_pairs {
+        for (first, second) in imprint.cosurface_pairs.iter().chain(cosurface_extra) {
             cosurface.insert(*first);
             cosurface.insert(*second);
         }

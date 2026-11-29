@@ -202,7 +202,7 @@ pub use brep_blend::blend::{
 pub use brep_blend::fillet::{
     chamfer_edge, chamfer_edge_angle, chamfer_edge_asymmetric, chamfer_edges_angle,
     chamfer_edges_asymmetric, chamfer_edges_asymmetric_linear, fillet_edge, fillet_edge_conic, fillet_edges, fillet_edges_conic, fillet_edges_conic_distances, fillet_edges_conic_setback, fillet_edges_reported, fillet_edges_reported_at_offset,
-    fillet_edge_g2, fillet_edges_g2, fillet_faces, full_round, fillet_edges_radii, fillet_edges_setback, fillet_edges_setback_g2, fillet_edges_variable, fillet_edges_variable_law, fillet_edges_variable_vertex_radii,
+    fillet_edge_g2, fillet_edges_g2, fillet_edges_reentrant_miter, fillet_faces, full_round, fillet_edges_radii, fillet_edges_setback, fillet_edges_setback_g2, fillet_edges_variable, fillet_edges_variable_law, fillet_edges_variable_vertex_radii,
     BlendSelection,
 };
 pub use brep_blend::law::{LawSegment, RadiusLaw};
@@ -640,9 +640,9 @@ pub use plane_section::{solid_section, solid_section_area};
 mod step_import;
 pub use step_import::{
     import_step, import_step_bodies, import_step_report, sew_step, import_step_trim_readings, import_step_with_appearance,
-    occurrence_ref_parts, read_step_assembly, read_step_pmi, rewrite_occurrence_refs,
+    occurrence_ref_parts, read_step_assembly, read_step_assembly_outline, read_step_pmi, rewrite_occurrence_refs,
     ImportedStep, StepAssembly, StepBodyError, StepBodyTrimReadings, StepEdgeReading, StepFaceReading, StepImportReport,
-    StepOccurrence, StepProduct, StepSuppliedTrim, StepTrimReadings, OCCURRENCE_REF_PREFIX,
+    StepAssemblyOutline, StepOccurrence, StepProduct, StepSuppliedTrim, StepTrimReadings, OCCURRENCE_REF_PREFIX,
     STATED_PRECISION_INCONSISTENCY_RATIO,
 };
 /// Test seams for the Part 21 text codec of the PMI writer / reader.

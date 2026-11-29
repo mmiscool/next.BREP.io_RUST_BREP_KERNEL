@@ -19,6 +19,7 @@
 
 use crate::automation::hit_keys::HitKeyDoc;
 use crate::document::Documents;
+use crate::ui_kit::chrome_parts as chrome;
 use eframe::egui;
 
 /// What the user did in the document tab bar this frame. At most one of each —
@@ -84,15 +85,15 @@ pub(crate) fn menu(ui: &mut egui::Ui, state: &MenuState) -> (TabsOutcome, egui::
     let response = ui.add_enabled_ui(state.enabled, |ui| {
         ui.menu_button("Docs", |ui| {
             ui.set_width((ui.ctx().content_rect().width() - 40.0).min(360.0).max(160.0));
-            ui.strong("Open documents");
+            ui.label(chrome::title("Open documents", &crate::theme::Theme::of(ui)));
             egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 120.0).max(88.0)).show(ui, |ui| {
                 for (index, title) in state.titles.iter().enumerate() {
                     ui.horizontal(|ui| {
                         let width = (ui.available_width() - 44.0 - ui.spacing().item_spacing.x).max(44.0);
-                        let row = ui.add_sized([width, 44.0], egui::Button::selectable(index == state.active, title).truncate());
+                        let row = chrome::select_row(ui, egui::vec2(width, 44.0), title, index == state.active);
                         outcome.hits.push((format!("doctab:{index}"), row.rect));
                         if row.clicked() { outcome.activate = Some(index); ui.close(); }
-                        let close = ui.add_sized([44.0, 44.0], egui::Button::new("×")).on_hover_text("Close document");
+                        let close = chrome::close_square(ui, 44.0, "Close document").on_hover_text("Close document");
                         outcome.hits.push((format!("doctab:{index}:close"), close.rect));
                         if close.clicked() { outcome.close = Some(index); ui.close(); }
                     });

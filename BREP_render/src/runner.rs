@@ -47,14 +47,21 @@ pub struct RunProgress {
     pub feature_type: String,
 }
 
-/// A STEP text to PROBE for product structure on the runner — the parse that
+/// A STEP text to PROBE for product structure on the runner: the full read
 /// `brep_kernel::read_step_assembly` performs, which builds every product's
 /// bodies and takes seconds on a real assembly (8.3 s natively for a 5 MB,
-/// 140-product file), so it must not run on the browser's main thread.
+/// 140-product file), or with `outline_only` the structure alone. Either must
+/// stay off the browser's main thread.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StepProbeRequest {
     pub id: u64,
     pub text: String,
+    /// Read the product structure only (`brep_kernel::read_step_assembly_outline`):
+    /// counts, no bodies built. The import dialog arms on this answer within
+    /// the parse time, and the full read runs once the user has chosen. A STEP
+    /// text only; an IGES text is always read in full.
+    #[serde(default)]
+    pub outline_only: bool,
 }
 
 /// The probe's answer: the parsed assembly (`Some`), no structure (`None`),
@@ -65,6 +72,10 @@ pub struct StepProbeRequest {
 pub struct StepProbeReply {
     pub id: u64,
     pub result: Result<Option<brep_kernel::StepAssembly>, String>,
+    /// The answer to an `outline_only` request (`result` is then `Ok(None)`);
+    /// `None` for a full read.
+    #[serde(default)]
+    pub outline: Option<Result<Option<brep_kernel::StepAssemblyOutline>, String>>,
 }
 
 /// Which exact measurement a [`MeasureQuery`] wants, mirroring the object-info
@@ -1436,11 +1447,20 @@ pub enum Reply {
 /// The probe itself — the one parse of a structured STEP import (see
 /// `EngineState::submit_step_probe`), run wherever the runner runs.
 fn probe_step(request: StepProbeRequest) -> StepProbeReply {
+    let iges = crate::engine_state::is_iges_text(&request.text);
+    if request.outline_only && !iges {
+        return StepProbeReply {
+            id: request.id,
+            result: Ok(None),
+            outline: Some(brep_kernel::read_step_assembly_outline(&request.text)),
+        };
+    }
     StepProbeReply {
         id: request.id,
+        outline: None,
         // The same probe answers an IGES file, whose structure is subfigure
         // instances; the app's choice and import consume either alike.
-        result: if crate::engine_state::is_iges_text(&request.text) {
+        result: if iges {
             brep_kernel::read_iges_assembly(&request.text)
         } else {
             brep_kernel::read_step_assembly(&request.text)

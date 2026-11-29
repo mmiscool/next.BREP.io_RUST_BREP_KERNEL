@@ -783,7 +783,7 @@ impl PlmPanel {
         ui.horizontal_wrapped(|ui| {
             for verb in offered.iter().copied().filter(|v| *v != Verb::NewRevision) {
                 let label = verb.label();
-                let button = ui.button(label);
+                let button = ui.add(crate::ui_kit::Button::new(&label));
                 hits.put(&format!("verb:{}", verb.key()), button.rect);
                 if button.clicked() {
                     self.press(server, verb);
@@ -792,9 +792,9 @@ impl PlmPanel {
         });
         if offered.contains(&Verb::NewRevision) {
             ui.horizontal(|ui| {
-                let field = ui.add(egui::TextEdit::singleline(&mut self.new_label).hint_text(part.suggested_label.as_str()).desired_width(80.0));
+                let field = crate::ui_kit::text_input(&mut self.new_label).placeholder(part.suggested_label.as_str()).width(80.0).show(ui).framed();
                 hits.put("new-label", field.rect);
-                let button = ui.button(format!("{}…", Verb::NewRevision.label()));
+                let button = ui.add(crate::ui_kit::Button::new(&format!("{}…", Verb::NewRevision.label())));
                 hits.put(&format!("verb:{}", Verb::NewRevision.key()), button.rect);
                 if button.clicked() {
                     self.confirm_new = true;
@@ -806,13 +806,13 @@ impl PlmPanel {
                     before_new_revision(ui);
                     ui.horizontal(|ui| {
                         let label = if self.new_label.trim().is_empty() { part.suggested_label.clone() } else { self.new_label.trim().to_string() };
-                        let start = ui.button(format!("Start revision {label}"));
+                        let start = ui.add(crate::ui_kit::Button::new(&format!("Start revision {label}")));
                         hits.put("new-revision:start", start.rect);
                         if start.clicked() {
                             self.confirm_new = false;
                             self.press(server, Verb::NewRevision);
                         }
-                        let cancel = ui.button("Cancel");
+                        let cancel = ui.add(crate::ui_kit::Button::new("Cancel"));
                         hits.put("new-revision:cancel", cancel.rect);
                         if cancel.clicked() {
                             self.confirm_new = false;
@@ -824,7 +824,7 @@ impl PlmPanel {
             self.confirm_new = false;
         }
         ui.horizontal(|ui| {
-            let refresh = ui.add_enabled(!self.busy() || self.refreshing(), egui::Button::new("Refresh"));
+            let refresh = ui.add(crate::ui_kit::Button::new("Refresh").enabled(!self.busy() || self.refreshing()));
             hits.put("refresh", refresh.rect);
             if refresh.clicked() {
                 self.refresh(server);
@@ -840,7 +840,7 @@ impl PlmPanel {
         egui::CollapsingHeader::new("History").id_salt("plm-lifecycle-history").show(ui, |ui| {
             match &self.history {
                 None => {
-                    let button = ui.button("Load history");
+                    let button = ui.add(crate::ui_kit::Button::new("Load history"));
                     hits.put("history:load", button.rect);
                     if button.clicked() {
                         self.load_history(server);

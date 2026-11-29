@@ -2324,8 +2324,12 @@ impl eframe::App for BrepApp {
             ThemeMode::Light => egui::ThemePreference::Light,
             ThemeMode::Dark => egui::ThemePreference::Dark,
         });
-        // The UI refresh's developer preview: nothing unless the gallery is
-        // open or its preview is on (it returns at once otherwise).
+        // The Appearance settings (accent, density, reduce motion) as the
+        // app's style, in both themes. The gallery's preview is a loan on top
+        // of it: while it is on, the styles and the stored theme are its own.
+        if !self.ui_gallery.previewing() {
+            crate::theme::install(&ctx, &self.docs.engine().settings);
+        }
         self.ui_gallery.sync(&ctx);
 
         // --- global UI size scale --------------------------------------------
@@ -2568,6 +2572,10 @@ impl eframe::App for BrepApp {
         if crate::viewport::touch::compact(&ctx) {
             self.toolbar.documents = document_tabs::MenuState::from_documents(&self.docs);
         }
+        // The top toolbar and the status bar keep their pre-theme metrics
+        // (`theme::classic_bar_metrics`): restored below, before the dock.
+        let themed_style = ui.style().clone();
+        crate::theme::classic_bar_metrics(&ctx, ui.style_mut());
         let toolbar_outcome = if focused_pick {
             self.toolbar.clear_hits();
             crate::panels::toolbar::ToolbarOutcome::default()
@@ -2797,6 +2805,8 @@ impl eframe::App for BrepApp {
                 doc.engine.cancel_run();
             }
         }
+
+        ui.set_style(themed_style);
 
         // --- central region: the dock tree, OR (special modes) the bare 3D view
         // ---------------------------------------------------------------------
@@ -3277,7 +3287,7 @@ impl eframe::App for BrepApp {
                     if compact {
                         if has_actions {
                             ui.set_min_width(110.0);
-                            let button = ui.add_sized([110.0, 44.0], egui::Button::new("Actions"));
+                            let button = crate::ui_kit::chrome_parts::fill_button(ui, egui::vec2(110.0, 44.0), "Actions", false);
                             if button.clicked() { crate::panels::action_rail::open_mobile_actions(ui.ctx()); }
                             draw_actions(ui);
                             #[cfg(all(feature = "automation", target_arch = "wasm32"))]

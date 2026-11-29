@@ -7,7 +7,7 @@
 //! from `?uiGallery` in the browser. It is not in any menu: nothing in the
 //! app's chrome changes until the owner has signed off on the look.
 use super::preview::{theme_for, Choices, FontChoice, LightScope, Preview, PreviewFonts, View};
-use super::surface::{self, Kind, TreeRow};
+use super::surface::{self, Cell, Kind, TreeRow};
 use super::{chips, dropdown, icon_button, input, paint, tabs, toggle, Button, Chip, DocumentTab, IconButton, Show, Size, Variant};
 use crate::automation::hit_keys::HitKeyDoc;
 use crate::theme::{self, contrast, over, space, Density, Mode, Text, Theme, ACCENTS};
@@ -43,6 +43,8 @@ struct Demo {
     picking: bool,
     panel_collapsed: bool,
     tree_selected: usize,
+    table_selected: usize,
+    list_selected: usize,
     tool: usize,
 }
 
@@ -68,6 +70,8 @@ impl Default for Demo {
             picking: false,
             panel_collapsed: false,
             tree_selected: 2,
+            table_selected: 1,
+            list_selected: 0,
             tool: 1,
         }
     }
@@ -150,6 +154,11 @@ impl Gallery {
 
     fn theme(&self, ctx: &egui::Context, mode: Mode) -> Theme {
         theme_for(self.choices, mode, &self.fonts.families(ctx), self.reduce_motion)
+    }
+
+    /// Whether the whole-app preview is on or still installed.
+    pub fn previewing(&self) -> bool {
+        self.preview || self.applied.active()
     }
 
     /// Bring the context in line with the gallery's state: bind or restore the
@@ -260,6 +269,7 @@ impl Gallery {
                         self.toggles(right, &theme);
                         self.references(right, &theme);
                         self.surfaces(right, &theme);
+                        self.data(right, &theme);
                     });
                 });
             });
@@ -441,6 +451,7 @@ impl Gallery {
                 (Text::Label, "Label 12 semibold", "Depth"),
                 (Text::Caption, "Caption 11", "Measured along the sketch normal"),
                 (Text::Code, "Code 12 monospace", "depth = width / 2 + 0.5"),
+                (Text::Data, "Data 12 monospace", "Extrude 1     12.500 mm"),
             ] {
                 ui.horizontal(|ui| {
                     let g = paint::galley(ui, name, theme.font(Text::Caption));
@@ -793,6 +804,46 @@ impl Gallery {
                     surface::toast(ui, Kind::Error, "Shell 1 failed: the wall is thicker than the body.", 300.0);
                 });
             });
+        });
+    }
+}
+
+impl Gallery {
+    /// Owner 2026-11-28: tables, trees and lists draw in the monospace data
+    /// face whichever UI font is chosen, so their characters line up.
+    fn data(&mut self, ui: &mut egui::Ui, theme: &Theme) {
+        self.card(ui, "data", "Tables and lists: monospace rows", |this, ui| {
+            ui.horizontal_top(|ui| {
+                let frame = egui::Frame::new().fill(theme.colors.bg_panel).stroke(egui::Stroke::new(1.0, theme.colors.border_subtle)).corner_radius(6.0);
+                ui.vertical(|ui| {
+                    ui.set_width(330.0);
+                    frame.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let widths = [130.0, 100.0, 100.0];
+                        let cells = |row: [&'static str; 3]| [0, 1, 2].map(|i| Cell { text: row[i], width: widths[i], number: i > 0 });
+                        surface::table_row(ui, &cells(["Name", "Value", "Mass kg"]), true, false);
+                        let rows = [["width", "120.000 mm", "1.250"], ["depth", "62.500 mm", "0.875"], ["wall", "2.000 mm", "11.004"], ["holes", "8", "0.000"], ["draft", "1.500 deg", "110.310"]];
+                        for (i, row) in rows.into_iter().enumerate() {
+                            if surface::table_row(ui, &cells(row), false, this.demo.table_selected == i).clicked() {
+                                this.demo.table_selected = i;
+                            }
+                        }
+                    });
+                });
+                ui.add_space(space::LG);
+                ui.vertical(|ui| {
+                    ui.set_width(220.0);
+                    frame.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (i, text) in ["R1   10k   0603", "R12  4k7   0603", "C3   100n  0402", "U1   MCU   QFN32", "J2   USB-C"].into_iter().enumerate() {
+                            if surface::table_row(ui, &[Cell { text, width: 220.0, number: false }], false, this.demo.list_selected == i).clicked() {
+                                this.demo.list_selected = i;
+                            }
+                        }
+                    });
+                });
+            });
+            Self::caption(ui, theme, "Tree rows (in Surfaces), table rows and list rows always use the monospace face, with font A or B: digits and columns line up.");
         });
     }
 }

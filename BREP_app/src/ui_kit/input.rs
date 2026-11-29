@@ -85,7 +85,8 @@ impl<'a> TextInput<'a> {
         self
     }
 
-    pub fn show(self, ui: &mut egui::Ui) -> InputOutput {
+    pub fn show(mut self, ui: &mut egui::Ui) -> InputOutput {
+        self.enabled = self.enabled && ui.is_enabled();
         let theme = Theme::of(ui);
         let c = &theme.colors;
         let width = self.width.unwrap_or_else(|| ui.spacing().text_edit_width.min(ui.available_width()));
@@ -306,8 +307,13 @@ pub fn evaluate(text: &str, unit: &str) -> Result<f64, String> {
 
 /// A value as a field shows it: up to six decimals, no trailing zeros.
 pub fn format_number(value: f64) -> String {
-    let text = format!("{value:.6}");
-    let text = text.trim_end_matches('0').trim_end_matches('.');
+    format_number_to(value, 6)
+}
+
+/// A value with up to `decimals` decimals, no trailing zeros.
+pub fn format_number_to(value: f64, decimals: usize) -> String {
+    let text = format!("{value:.decimals$}");
+    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
     if text == "-0" { "0".into() } else { text.into() }
 }
 
@@ -320,12 +326,13 @@ pub struct NumberInput<'a> {
     width: Option<f32>,
     speed: f64,
     enabled: bool,
+    decimals: usize,
     id: Option<egui::Id>,
 }
 
 /// `number_input(&mut depth).unit("mm").label("Depth").show(ui)`.
 pub fn number_input(value: &mut f64) -> NumberInput<'_> {
-    NumberInput { value, unit: "", label: None, width: None, speed: 0.1, enabled: true, id: None }
+    NumberInput { value, unit: "", label: None, width: None, speed: 0.1, enabled: true, decimals: 6, id: None }
 }
 
 pub struct NumberOutput {
@@ -360,12 +367,19 @@ impl<'a> NumberInput<'a> {
         self.enabled = enabled;
         self
     }
+    /// The most decimals the field shows (6 by default); raise it for small
+    /// tolerances, which would otherwise read and commit as 0.
+    pub fn decimals(mut self, decimals: usize) -> Self {
+        self.decimals = decimals;
+        self
+    }
     pub fn id(mut self, id: egui::Id) -> Self {
         self.id = Some(id);
         self
     }
 
-    pub fn show(self, ui: &mut egui::Ui) -> NumberOutput {
+    pub fn show(mut self, ui: &mut egui::Ui) -> NumberOutput {
+        self.enabled = self.enabled && ui.is_enabled();
         let theme = Theme::of(ui);
         let id = self.id.unwrap_or_else(|| ui.next_auto_id().with("ui-kit-number"));
         let buffer_id = id.with("buffer");
@@ -403,7 +417,7 @@ impl<'a> NumberInput<'a> {
                 // The buffer is the user's text while they edit and while it is
                 // in error; otherwise the field shows the value.
                 let stored = ui.data(|d| d.get_temp::<String>(buffer_id));
-                let mut text = stored.clone().unwrap_or_else(|| format_number(*self.value));
+                let mut text = stored.clone().unwrap_or_else(|| format_number_to(*self.value, self.decimals));
                 let error = ui.data(|d| d.get_temp::<String>(error_id));
                 let mut input = text_input(&mut text).id(id).right_aligned(true).enabled(self.enabled).error(error.as_deref());
                 if !self.unit.is_empty() {
@@ -444,5 +458,14 @@ impl<'a> NumberInput<'a> {
             .inner
         })
         .inner
+    }
+}
+
+impl InputOutput {
+    /// The text edit's response (focus, changed, lost_focus) with the rect of
+    /// the whole framed field, so a caller that published a hit key from a
+    /// `TextEdit`'s response keeps publishing the field it can click.
+    pub fn framed(self) -> egui::Response {
+        self.response.with_new_rect(self.rect)
     }
 }

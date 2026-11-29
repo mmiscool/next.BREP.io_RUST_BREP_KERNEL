@@ -28,7 +28,7 @@ pub struct ProjectionArgs {
 // (BREP_render/src/view.rs). Its two projection kinds share this flat shape;
 // `scale` means half-height for orthographic and vertical FOV in degrees for
 // perspective. Near may be negative; these are not visibility bounds.
-fn camera_result_schema() -> Value {
+pub(crate) fn camera_result_schema() -> Value {
     let vector = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
     let camera = json!({
         "type":"object",
@@ -48,6 +48,58 @@ fn camera_result_schema() -> Value {
 
 fn camera_get(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     read_engine(ctx, args, |e| json!({ "camera": e.camera_state_value() }))
+}
+
+/// The camera and the PMI view it is shown through, read in ONE frame, so a
+/// host that just forwarded a gesture never pairs a camera with another
+/// frame's view (`camera_get` then `pmi_state` straddle a pass).
+fn view_frame(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let _: NoArgs = parse_args(args)?;
+    Ok(Outcome::Done(view_frame_value(ctx)))
+}
+
+/// The `view_frame` object: camera, viewport rect, PMI view and document,
+/// read together (`camera_navigate` returns it too).
+pub(crate) fn view_frame_value(ctx: &Ctx<'_>) -> Value {
+    let engine = ctx.app.docs.engine();
+    let pmi = engine.pmi_state_value();
+    let active = pmi.get("activeView").cloned().unwrap_or(Value::Null);
+    let view = active
+        .as_str()
+        .and_then(|id| pmi.get("views")?.as_array()?.iter().find(|v| v.get("id").and_then(Value::as_str) == Some(id)).cloned())
+        .unwrap_or(Value::Null);
+    let doc = ctx.app.docs.active();
+    let viewport = ctx.app.view_rect().map_or(Value::Null, |r| json!([r.min.x, r.min.y, r.width(), r.height()]));
+    json!({
+        "camera": engine.camera_state_value(),
+        "viewport": viewport,
+        "pmi": { "activeView": active, "view": view },
+        "document": { "documentId": doc.handle(), "revision": doc.committed_revision().to_string(), "dirty": doc.dirty_marker() },
+    })
+}
+
+pub(crate) fn view_frame_schema() -> Value {
+    let camera = camera_result_schema()["properties"]["camera"].clone();
+    let pmi = super::pmi_output_schema::pmi_state_schema();
+    json!({
+        "type":"object",
+        "properties":{
+            "camera":camera,
+            "viewport":{"anyOf":[{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},{"type":"null"}],
+                "description":"The 3D viewport rect [x, y, w, h] in egui points (the origin of `touch`'s viewport space); null before it is drawn."},
+            "pmi":{"type":"object","properties":{
+                "activeView":{"type":["string","null"],"description":"The PMI view the viewport is shown through, null in modeling."},
+                "view":{"anyOf":[{"$ref":"#/$defs/View"},{"type":"null"}],"description":"That view as saved in the document (its stored camera is what reopening shows; `pmi_update_view_camera` stores the live one)."}
+            },"required":["activeView","view"],"additionalProperties":false},
+            "document":{"type":"object","properties":{
+                "documentId":{"type":"string"},"revision":{"type":"string"},
+                "dirty":{"type":"boolean","description":"Unsaved changes, as the document tab's dot shows them (refreshed each frame, without serializing the document here): navigating the camera alone leaves it as it was."}
+            },"required":["documentId","revision","dirty"],"additionalProperties":false}
+        },
+        "required":["camera","viewport","pmi","document"],
+        "additionalProperties":false,
+        "$defs":pmi["$defs"].clone()
+    })
 }
 
 fn camera_set(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
@@ -140,6 +192,7 @@ fn spacemouse_state(_ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> 
 
 pub static COMMANDS: &[CommandSpec] = &[
     app_command!("camera", "camera_get", "The camera state: projection kind/scale, eye, target, up, near/far, viewport width/height and worldPerPixel.", NoArgs, camera_get, Read, READ, camera_result_schema),
+    app_command!("camera", "view_frame", "The camera, the 3D viewport rect, the active PMI view (with its saved camera and display) and the document's revision and dirty flag, all read in one frame: what a host forwarding `touch` gestures reads back. Navigating never changes the document; `pmi_update_view_camera` stores the live camera into the view, and saving keeps it.", NoArgs, view_frame, Read, READ, view_frame_schema),
     app_command!("camera", "camera_set", "Apply a camera state (the shape `camera_get` returns).", CameraSetArgs, camera_set, Mutate, MUTATE_NOWAIT, camera_result_schema),
     app_command!("camera", "zoom_to_fit", "Frame the whole model \u{2014} or, while a drawing sheet is open, the sheet's whole paper (the toolbar's Zoom-to-fit button is this same branch).", NoArgs, zoom_to_fit, Mutate, MUTATE_NOWAIT, camera_result_schema),
     app_command!("camera", "standard_view", "Snap to a standard view and fit: FRONT BACK LEFT RIGHT TOP BOTTOM ISO.", ViewArgs, standard_view, Mutate, MUTATE_NOWAIT, camera_result_schema),

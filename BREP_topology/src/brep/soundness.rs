@@ -4356,6 +4356,180 @@ where
 /// is also what finds a surface KNOT crossing for free: the pcurve knows
 /// nothing of the surface's knot lines, and a span that straddles one has a
 /// kink in its integrand that the difference sees and the recursion resolves.
+/// What one curve's adaptive reading did, replayable bit for bit: its total,
+/// every accepted leaf's difference and exhausted flag in the order the
+/// recursion met them, and the interval `[lo, hi)` of `share` under which the
+/// recursion takes exactly these decisions.
+///
+/// Every node compares its difference with `max(fixed, share)`, `fixed` the
+/// node's own relative and per-arc targets; a node whose difference is inside
+/// `fixed` decides alike for every share, and any other node accepts exactly
+/// when `share >= difference`. So the tree, and with it the total and the
+/// leaf sequence, is the same for every share in the interval those nodes
+/// leave, and a reading served there adds the same addends to the scan's
+/// error, span and exhaustion counts in the same order as a fresh one.
+struct AreaTrace {
+    total: Vec3,
+    leaves: Vec<(f64, bool)>,
+    lo: f64,
+    hi: f64,
+}
+
+impl AreaTrace {
+    fn new() -> Self {
+        Self { total: Vec3::new(0.0, 0.0, 0.0), leaves: Vec::new(), lo: f64::NEG_INFINITY, hi: f64::INFINITY }
+    }
+
+    /// Whether the recorded decisions are the ones `share` takes.
+    fn serves(&self, share: f64) -> bool {
+        self.lo <= share && share < self.hi
+    }
+
+    /// The scan's counters as the recursion advanced them.
+    fn replay(&self, error: &mut f64, spans: &mut usize, exhausted: &mut usize) {
+        for &(difference, ran_out) in &self.leaves {
+            *error += difference;
+            *spans += 2;
+            if ran_out {
+                *exhausted += 2;
+            }
+        }
+    }
+}
+
+/// [`vector_area_adaptive`] recording into `trace` instead of the counters.
+fn vector_area_adaptive_traced<F>(
+    at: &F,
+    t0: f64,
+    t1: f64,
+    reference: Vec3,
+    depth: usize,
+    share: f64,
+    trace: &mut AreaTrace,
+) -> Result<Vec3, String>
+where
+    F: Fn(f64) -> Result<(Vec3, Vec3), String>,
+{
+    let (whole, magnitude, arc) = vector_area_span(at, t0, t1, reference)?;
+    let middle = 0.5 * (t0 + t1);
+    let (left, _, _) = vector_area_span(at, t0, middle, reference)?;
+    let (right, _, _) = vector_area_span(at, middle, t1, reference)?;
+    let halves = left.add(right);
+    let difference = halves.sub(whole).length();
+    let fixed = (vector_area_quadrature_relative() * magnitude).max(vector_area_quadrature_floor() * arc);
+    let target = fixed.max(share);
+    // A node outside its own targets decides by `share` alone.
+    if !(difference <= fixed) && !difference.is_nan() {
+        if difference <= share {
+            trace.lo = trace.lo.max(difference);
+        } else {
+            trace.hi = trace.hi.min(difference);
+        }
+    }
+    if depth == 0 || difference <= target {
+        trace.leaves.push((difference, depth == 0 && difference > target));
+        return Ok(halves);
+    }
+    let first = vector_area_adaptive_traced(at, t0, middle, reference, depth - 1, share, trace)?;
+    let second = vector_area_adaptive_traced(at, middle, t1, reference, depth - 1, share, trace)?;
+    Ok(first.add(second))
+}
+
+/// `BREP_VECTOR_AREA_MEMO` (default on; `=0` reads every curve): the closure
+/// scan's per-curve readings served by content. A gate scans a body before
+/// and after a few trims move, and an operation scans the body the last one
+/// left: each untouched trim and edge is the same reading about the same
+/// reference, which [`AreaTrace`] replays exactly. 17 s of
+/// the benchy's booleans were these scans.
+fn vector_area_memo_on() -> bool {
+    crate::switch!("BREP_VECTOR_AREA_MEMO", true)
+}
+
+/// Entries kept before the memo is cleared whole (memory only, never a
+/// decision: a cleared memo reads again, bit for bit).
+const VECTOR_AREA_MEMO_ENTRIES: usize = 1 << 15;
+
+thread_local! {
+    static VECTOR_AREA_MEMO: std::cell::RefCell<HashMap<[u64; 2], std::rc::Rc<AreaTrace>>> = std::cell::RefCell::new(HashMap::default());
+}
+
+/// Drops every memoised closure reading (with the reading memo's clear).
+pub fn clear_vector_area_memo() {
+    VECTOR_AREA_MEMO.with(|memo| memo.borrow_mut().clear());
+}
+
+/// [`vector_area_of`], served from the memo under `key` (the content of the
+/// curve and of everything `at` reads, and the reference) when a stored
+/// reading's decisions are the ones `share` takes. A reading that fails is
+/// not kept; the counters it advanced before failing are advanced the same.
+#[allow(clippy::too_many_arguments)]
+fn vector_area_of_keyed<F>(
+    at: &F,
+    breaks: &[f64],
+    reference: Vec3,
+    share: f64,
+    error: &mut f64,
+    spans: &mut usize,
+    exhausted: &mut usize,
+    key: Option<[u64; 2]>,
+) -> Result<Vec3, String>
+where
+    F: Fn(f64) -> Result<(Vec3, Vec3), String>,
+{
+    let Some(key) = key.filter(|_| vector_area_memo_on()) else {
+        return vector_area_of(at, breaks, reference, share, error, spans, exhausted);
+    };
+    if let Some(trace) = VECTOR_AREA_MEMO.with(|memo| memo.borrow().get(&key).cloned()).filter(|trace| trace.serves(share)) {
+        trace.replay(error, spans, exhausted);
+        return Ok(trace.total);
+    }
+    let depth = vector_area_quadrature_depth();
+    let mut trace = AreaTrace::new();
+    let mut read = || -> Result<(), String> {
+        for pair in breaks.windows(2) {
+            if pair[1] <= pair[0] {
+                continue;
+            }
+            let value = vector_area_adaptive_traced(at, pair[0], pair[1], reference, depth, share, &mut trace)?;
+            trace.total = trace.total.add(value);
+        }
+        Ok(())
+    };
+    let outcome = read();
+    trace.replay(error, spans, exhausted);
+    outcome?;
+    let total = trace.total;
+    VECTOR_AREA_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if memo.len() >= VECTOR_AREA_MEMO_ENTRIES {
+            memo.clear();
+        }
+        memo.insert(key, std::rc::Rc::new(trace));
+    });
+    Ok(total)
+}
+
+/// The memo key of one curve's closure reading: a tag for the reader, the
+/// curve, the carrier it is read through (if any), the span ends, the
+/// reference and the evaluation switches `at` consults.
+fn vector_area_key(tag: u8, curve: &NurbsCurve, surface: Option<&NurbsSurface>, span: [f64; 2], reference: Vec3, switches: [bool; 2]) -> [u64; 2] {
+    let mut lane = crate::mass_properties::TwoLane::new();
+    lane.u64(tag as u64);
+    crate::mass_properties::hash_curve(&mut lane, curve);
+    lane.bool(surface.is_some());
+    if let Some(surface) = surface {
+        crate::mass_properties::hash_surface(&mut lane, surface);
+    }
+    lane.f64(span[0]);
+    lane.f64(span[1]);
+    lane.f64(reference.x);
+    lane.f64(reference.y);
+    lane.f64(reference.z);
+    lane.bool(switches[0]);
+    lane.bool(switches[1]);
+    lane.finish()
+}
+
 fn vector_area_adaptive<F>(
     at: &F,
     t0: f64,
@@ -4752,7 +4926,8 @@ fn shell_vector_areas_scan(solid: &BrepSolid, span_budget: usize, advice: &str) 
                                 false,
                             )?;
                         }
-                        let value = vector_area_of(
+                        let key = vector_area_key(0, &coedge.pcurve, Some(&face.surface), domain, reference, [trim_basis, extension_partials]);
+                        let value = vector_area_of_keyed(
                             &on_trim,
                             &breaks,
                             reference,
@@ -4760,6 +4935,7 @@ fn shell_vector_areas_scan(solid: &BrepSolid, span_budget: usize, advice: &str) 
                             &mut quadrature_error,
                             &mut spans,
                             &mut exhausted,
+                            Some(key),
                         )?;
                         Ok((value, on_trim(domain[0])?.0, on_trim(domain[1])?.0))
                     });
@@ -4802,7 +4978,8 @@ fn shell_vector_areas_scan(solid: &BrepSolid, span_budget: usize, advice: &str) 
                             (record.t1, record.t0)
                         };
                         let term = vector_area_breaks(&record.curve, lo, hi).and_then(|breaks| {
-                            let value = vector_area_of(
+                            let key = vector_area_key(1, &record.curve, None, [lo, hi], reference, [false, false]);
+                            let value = vector_area_of_keyed(
                                 &on_edge,
                                 &breaks,
                                 reference,
@@ -4810,6 +4987,7 @@ fn shell_vector_areas_scan(solid: &BrepSolid, span_budget: usize, advice: &str) 
                                 &mut quadrature_error,
                                 &mut spans,
                                 &mut exhausted,
+                                Some(key),
                             )?;
                             let length = vector_area_length(&on_edge, &breaks)?;
                             Ok((value, length, on_edge(lo)?.0, on_edge(hi)?.0))
@@ -5003,5 +5181,6 @@ pub mod network_acceptance_memo {
     }
 
 }
+
 
 

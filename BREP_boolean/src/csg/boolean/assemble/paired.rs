@@ -1450,6 +1450,9 @@ fn reconstruct_impl(
 ) -> (Vec<ReplacedTrim>, HashSet<usize>) {
     let debug = std::env::var("BREP_DEBUG_JOINTS").is_ok();
     let faces: Vec<_> = solid.shells.iter().flat_map(|s| &s.faces).collect();
+    // Every clearance sweep below reads these faces' carrier regions once
+    // (they cannot change while borrowed here).
+    let regions = super::super::clearance::face_region_scope(&faces);
     let edge_indices: HashMap<_, _> = solid
         .edges
         .iter()
@@ -2294,6 +2297,7 @@ fn reconstruct_impl(
     {
         return (Vec::new(), HashSet::default());
     }
+    drop(regions);
     drop(faces);
     let mut replaced = Vec::new();
     let mut updated = HashSet::default();

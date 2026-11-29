@@ -136,7 +136,7 @@ impl SelectionPanel {
             self.start_rename(kind, &id);
         }
         let Some(edit) = self.rename.as_mut() else {
-            let button = ui.add(egui::Button::new(format!("\u{270E} {id}")).small())
+            let button = crate::ui_kit::chrome_parts::bar_button(ui, "\u{270E}", &id)
                 .on_hover_text(format!("Rename this {} (F2)", kind.as_str()));
             hits.push(("selection:rename".into(), button.rect));
             if button.clicked() {

@@ -1382,6 +1382,33 @@ fn preserves_branch_prefix(
     })
 }
 
+thread_local! {
+    /// [`span_hulls_memoized`]'s readings by carrier content.
+    static SPAN_HULL_MEMO: std::cell::RefCell<HashMap<[u64; 2], std::rc::Rc<Option<crate::SpanHullSet>>>> = std::cell::RefCell::new(HashMap::default());
+}
+
+/// [`crate::SpanHullSet::of`] served by the carrier's content: a pure
+/// function of the surface, so a body's unchanged faces keep their hulls from
+/// one boolean to the next (the benchy's body was decomposed again on every
+/// one of its forty booleans). Bounded; cleared whole when full.
+fn span_hulls_memoized(surface: &crate::NurbsSurface) -> std::rc::Rc<Option<crate::SpanHullSet>> {
+    let mut lane = crate::mass_properties::TwoLane::new();
+    crate::mass_properties::hash_surface(&mut lane, surface);
+    let key = lane.finish();
+    if let Some(hulls) = SPAN_HULL_MEMO.with(|memo| memo.borrow().get(&key).cloned()) {
+        return hulls;
+    }
+    let hulls = std::rc::Rc::new(crate::SpanHullSet::of(surface));
+    SPAN_HULL_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if memo.len() >= 4096 {
+            memo.clear();
+        }
+        memo.insert(key, hulls.clone());
+    });
+    hulls
+}
+
 pub fn build_imprints(
     solid_a: &BrepSolid,
     solid_b: &BrepSolid,
@@ -1617,9 +1644,9 @@ fn build_imprints_with_carrier_seeds(
         .map(|tagged| SurfaceClassifyData::memoized(&tagged.face.surface, options.tolerance))
         .collect::<Result<Vec<_>, _>>().or_refuse(KernelStage::Intersect, "csg.imprint.driver")?;
     // Per-face span hulls for the separation prefilter, built on first use.
-    let first_hulls: Vec<std::cell::OnceCell<Option<crate::SpanHullSet>>> =
+    let first_hulls: Vec<std::cell::OnceCell<std::rc::Rc<Option<crate::SpanHullSet>>>> =
         (0..first_faces.len()).map(|_| std::cell::OnceCell::new()).collect();
-    let second_hulls: Vec<std::cell::OnceCell<Option<crate::SpanHullSet>>> =
+    let second_hulls: Vec<std::cell::OnceCell<std::rc::Rc<Option<crate::SpanHullSet>>>> =
         (0..second_faces.len()).map(|_| std::cell::OnceCell::new()).collect();
     let mut face_edge_lists: HashMap<FaceKey, Vec<&EdgeRecord>> = HashMap::default();
     for tagged in first_faces.iter().chain(second_faces.iter()) {
@@ -2304,9 +2331,9 @@ fn build_imprints_with_carrier_seeds(
             // that reach the march pay for the proof (each face's hulls are
             // built once).
             let proved_apart = crate::separation_prefilter_enabled() && {
-                let hulls_a = first_hulls[first_index].get_or_init(|| crate::SpanHullSet::of(first_march));
-                let hulls_b = second_hulls[second_index].get_or_init(|| crate::SpanHullSet::of(second_march));
-                matches!((hulls_a, hulls_b), (Some(a), Some(b)) if crate::hull_sets_proved_apart(a, b, options.tolerance * 10.0))
+                let hulls_a = first_hulls[first_index].get_or_init(|| span_hulls_memoized(first_march));
+                let hulls_b = second_hulls[second_index].get_or_init(|| span_hulls_memoized(second_march));
+                matches!((hulls_a.as_ref(), hulls_b.as_ref()), (Some(a), Some(b)) if crate::hull_sets_proved_apart(a, b, options.tolerance * 10.0))
             };
             if proved_apart {
                 proved_apart_pairs.insert((first_index, second_index));

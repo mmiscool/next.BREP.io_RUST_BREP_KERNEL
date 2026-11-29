@@ -52,7 +52,9 @@ pub enum Outcome {
     /// The reply completes when `Event::Screenshot` with this token arrives.
     /// `document` is the visible document's handle when the capture was asked
     /// for; the capture is refused if another one is showing when it lands.
-    AwaitScreenshot { token: u64, region: crate::automation::cmd_capture::Region, document: Option<String> },
+    /// `ppp` is the window's density and `scale` the render scale over it
+    /// (1: the window's own frame).
+    AwaitScreenshot { token: u64, region: crate::automation::cmd_capture::Region, document: Option<String>, ppp: f32, scale: f32 },
     /// Long work the command has STARTED without waiting for it: the queue
     /// calls the poller once per frame in the command's phase, from the frame
     /// thread, until it answers. A handler never waits inside a frame —
@@ -220,6 +222,7 @@ pub fn registry() -> Vec<&'static CommandSpec> {
         cmd_history::COMMANDS,
         cmd_scene::COMMANDS,
         cmd_camera::COMMANDS,
+        cmd_navigate::COMMANDS,
         cmd_settings::COMMANDS,
         cmd_sketch::COMMANDS,
         cmd_shell::COMMANDS,

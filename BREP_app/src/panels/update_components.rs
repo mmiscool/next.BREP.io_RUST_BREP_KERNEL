@@ -175,12 +175,12 @@ impl UpdateComponents {
             ));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let file = ui.button("Take the file's version");
+                let file = ui.add(crate::ui_kit::Button::primary("Take the file's version"));
                 hits["update:file"] = rect(file.rect);
                 if file.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     choice = Some(true);
                 }
-                let mine = ui.button("Keep mine");
+                let mine = ui.add(crate::ui_kit::Button::new("Keep mine"));
                 hits["update:mine"] = rect(mine.rect);
                 if mine.clicked() {
                     choice = Some(false);

@@ -683,6 +683,11 @@ pub enum StepProbeOutcome {
     /// Product structure: the parsed assembly is stashed for
     /// [`EngineState::import_probed_step_assembly`]; these are its counts.
     Structure(model_io::StepAssemblyProbe),
+    /// Product structure DECLARED, from an outline read
+    /// ([`EngineState::submit_step_outline`]): the counts the file promises,
+    /// with nothing built and nothing stashed. Importing it as an assembly
+    /// still takes the full read ([`EngineState::submit_step_probe`]).
+    Outline(model_io::StepAssemblyProbe),
     /// No structure worth keeping — take the flat lane.
     Flat,
     /// The text did not parse as Part 21; the flat lane refuses it with its

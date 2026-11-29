@@ -526,22 +526,35 @@ fn close_trim_loop_joints_impl(
     profile.lap("paired");
     replaced.extend(initial);
     for _round in 0..4 {
-        let previous = solid.clone();
         let mut this_round = close_trim_loop_joints_once(solid, tolerance, &exact_curved, scope)?;
         profile.lap("round");
+        // A round only swaps trims (`close_trim_loop_joints_once` records
+        // each one it replaced), so a face as the round found it is the face
+        // as it stands with this round's previous trims put back, latest
+        // first: no copy of the whole solid is needed to read or restore it.
+        let face_before = |solid: &BrepSolid, face_index: usize| -> crate::FaceRecord {
+            let mut face = face_at(&solid.shells, face_index).clone();
+            for item in this_round.iter().rev().filter(|item| item.face == face_index) {
+                face.loops[item.loop_index].coedges[item.coedge].pcurve = item.previous.clone();
+            }
+            face
+        };
         let bar = trim_joint_bar(solid, tolerance);
         let mut rejected_faces = Vec::new();
+        let mut restored: Vec<(usize, crate::FaceRecord)> = Vec::new();
         for face_index in this_round.iter().map(|item| item.face) {
             if rejected_faces.contains(&face_index) {
                 continue;
             }
-            let old = face_at(&previous.shells, face_index);
+            let old_face = face_before(solid, face_index);
+            let old = &old_face;
             let new = face_at(&solid.shells, face_index);
             // A closed curved loop can switch the integrator out of its band
             // lane and expose inherited interior error. Never accept that
             // material change as an endpoint repair (§13 of the diagnosis).
             if !face_joints_not_worse(old, new, bar) {
                 rejected_faces.push(face_index);
+                restored.push((face_index, old_face));
                 continue;
             }
             if !old.surface.is_affine().unwrap_or(false) {
@@ -560,11 +573,13 @@ fn close_trim_loop_joints_impl(
                     rejected_faces.push(face_index);
                 }
             }
+            if rejected_faces.last() == Some(&face_index) {
+                restored.push((face_index, old_face));
+            }
         }
         this_round.retain(|item| !rejected_faces.contains(&item.face));
-        for face_index in rejected_faces {
-            *face_at_mut(&mut solid.shells, face_index) =
-                face_at(&previous.shells, face_index).clone();
+        for (face_index, old_face) in restored {
+            *face_at_mut(&mut solid.shells, face_index) = old_face;
             if std::env::var("BREP_DEBUG_JOINTS").is_ok() {
                 eprintln!(
                     "joints: restored face {face_index}: joint or curved material area changed"

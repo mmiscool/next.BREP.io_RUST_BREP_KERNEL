@@ -44,6 +44,9 @@ fn settings_result_schema() -> Value {
         properties.insert(key.into(), json!({"type":"string"}));
     }
     properties.insert("theme".into(), json!({"type":"string","enum":["auto","light","dark"]}));
+    properties.insert("uiAccent".into(), json!({"type":"string","enum":brep_render::style::UI_ACCENTS}));
+    properties.insert("uiDensity".into(), json!({"type":"string","enum":["compact","comfortable"]}));
+    properties.insert("reduceMotion".into(), json!({"type":"boolean"}));
     properties.insert("faceColorMode".into(), json!({"type":"string","enum":["uniform","hashedBySolid"]}));
     properties.insert("toolbarStyle".into(), json!({"type":"string","enum":["Ribbon","Classic"]}));
     properties.insert("multiSelect".into(), json!({"type":"string","enum":["Ctrl+Click","Click toggles"]}));

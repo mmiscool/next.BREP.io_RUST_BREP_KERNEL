@@ -299,9 +299,9 @@ fn models_folder(store: &dyn ModelStore) -> Option<String> {
 /// the §3.9 modal work across frames (egui draws every frame; the click can
 /// land many frames after the upload).
 ///
-/// The PARSED assembly itself is NOT here: it lives in the engine's stash
-/// (`EngineState::probe_step_assembly` put it there), and the import consumes
-/// that stash. This holds only what the prompt says and the `text` the flat
+/// The PARSED assembly itself is NOT here: after a STEP outline nothing is
+/// parsed yet (`built == false`, the click starts the full read); after an
+/// IGES read it lives in the engine's stash, which the import consumes. This holds only what the prompt says and the `text` the flat
 /// lane needs — the two lanes that re-import from source rather than from the
 /// parse ("Import as bodies", and the structured lane's own failure fallback).
 struct PendingStepImport {
@@ -317,16 +317,37 @@ struct PendingStepImport {
     /// only meaningful) when `probe.nested_depth > 1`; a depth-1 file imports
     /// identically either way.
     flatten: bool,
+    /// The engine is holding the full parse (an IGES file, read in full to
+    /// answer). `false` after a STEP outline: the counts came from the
+    /// structure alone, and "Import as assembly" starts the full read.
+    built: bool,
 }
 
-/// A `.step` upload whose structure probe is RUNNING on the document's
-/// background runner (native thread / browser worker — the parse builds every
-/// product's bodies and takes seconds on a real assembly, so it left the UI
-/// thread). Resolved by [`FileDialog::poll_step_probe`] into either the §3.9
+/// "Import as assembly" chosen on an outline: the full read (every product's
+/// bodies) is running on the runner, and the import consumes it when it lands.
+/// The dialog has closed; the user can keep working meanwhile.
+struct PendingStepBuild {
+    /// The engine's probe id of the full read.
+    id: u64,
+    /// The document view whose engine runs the read ([`Documents::view_id`]):
+    /// polled only while it is the one shown, so a tab switch neither loses
+    /// the answer nor reads another engine's ids for it.
+    owner: u64,
+    /// The choice as the user made it (name, text, counts, flatten).
+    import: PendingStepImport,
+    /// The read's answer, once [`FileDialog::poll_step_probe`] has taken it.
+    answer: Option<StepProbeOutcome>,
+}
+
+/// A `.step` upload whose structure read is RUNNING on the document's
+/// background runner (native thread / browser worker): the outline for a STEP
+/// file, the full read for an IGES one. Resolved by [`FileDialog::poll_step_probe`] into either the §3.9
 /// choice ([`PendingStepImport`]) or the flat lane.
 struct PendingStepProbe {
     /// The engine's probe id, so a stale answer (a superseded upload) is ignored.
     id: u64,
+    /// The document view whose engine runs it (see [`PendingStepBuild::owner`]).
+    owner: u64,
     name: String,
     /// The file text, kept for the flat lane the outcome may route to.
     text: String,
@@ -911,14 +932,21 @@ pub struct FileDialog {
     pending_component_import: bool,
     /// The tab index a pending [`Mode::ConfirmClose`] will close on "Discard".
     pending_close: Option<(u64, u64)>,
-    /// A probed STEP assembly waiting on the §3.9 choice modal. `Some` means the
-    /// ENGINE is holding a parsed assembly for us (with every product's solids
+    /// A probed STEP assembly waiting on the §3.9 choice modal. With `built`
+    /// the ENGINE is holding a parsed assembly for us (every product's solids
     /// resident), so every exit from that modal must end its life: import it,
     /// discard it, or be superseded by the next upload.
     pending_step_import: Option<PendingStepImport>,
     /// A `.step` upload whose probe has not answered yet (see
     /// [`PendingStepProbe`]); the status line says "reading…" meanwhile.
     pending_step_probe: Option<PendingStepProbe>,
+    /// An assembly import chosen before its full read finished (see
+    /// [`PendingStepBuild`]).
+    pending_step_build: Option<PendingStepBuild>,
+    /// The document view being drawn this frame ([`Documents::view_id`]), set
+    /// before the STEP polls: probe ids are per engine, so each pending read
+    /// is polled only against the engine that runs it.
+    step_view: u64,
     /// A step-images or offline-player export held until its geometry or tool
     /// pictures arrive. PDFs use their own incremental job below.
     pending_instructions_export: Option<String>,
@@ -1035,6 +1063,8 @@ impl FileDialog {
             pending_close: None,
             pending_step_import: None,
             pending_step_probe: None,
+            pending_step_build: None,
+            step_view: 0,
             pending_instructions_export: None,
             instructions_pdf: None,
             pending_stl_import: None,
@@ -1331,7 +1361,21 @@ impl FileDialog {
 
         // A STEP probe the runner has answered since last frame resolves into
         // the assembly choice or the flat import now, before drawing.
+        self.step_view = docs.view_id();
+        // A deferred assembly import whose document was closed has nobody left
+        // to import into.
+        if let Some(owner) = self.pending_step_build.as_ref().map(|build| build.owner) {
+            if owner != self.step_view && docs.index_of_id(owner).is_none() {
+                let build = self.pending_step_build.take().unwrap();
+                docs.engine_mut().push_notice(format!(
+                    "import of \"{}\" was cancelled: its document was closed",
+                    build.import.name
+                ));
+            }
+        }
         self.poll_step_probe(docs.engine_mut());
+        // An assembly import chosen on the outline lands once its read has.
+        self.poll_step_build(docs.engine_mut(), store);
         self.poll_instructions_pdf(ctx, docs, store);
         // An instructions export held for the exact solids runs once they
         // have landed (the busy line says "Loading exact geometry" meanwhile).
@@ -1360,6 +1404,7 @@ impl FileDialog {
             // CAD/mesh imports target the active document. STL waits for
             // preview acceptance; model documents open in a separate tab.
             if let Some(kind) = import_kind(&name) {
+                self.step_view = docs.view_id();
                 if !self.import_file(kind, docs.engine_mut(), store, name, bytes) {
                     return;
                 }
@@ -1654,12 +1699,12 @@ impl FileDialog {
             ui.label(format!("\"{title}\" has unsaved changes. Close it?"));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let d = ui.button("Discard and close");
+                let d = ui.add(crate::ui_kit::Button::new("Discard and close"));
                 self.hit("confirm:discard", &d);
                 if d.clicked() {
                     discard = true;
                 }
-                let c = ui.button("Cancel");
+                let c = ui.add(crate::ui_kit::Button::new("Cancel"));
                 self.hit("confirm:cancel", &c);
                 if c.clicked() {
                     cancel = true;
@@ -1709,6 +1754,7 @@ impl FileDialog {
         };
         let name = pending.name.clone();
         let probe = pending.probe;
+        let built = pending.built;
         let mut flatten = pending.flatten;
         let mut choice: Option<StepChoice> = None;
         let modal = egui::Modal::new(egui::Id::new("brep-file-step-assembly")).show(ctx, |ui| {
@@ -1726,9 +1772,14 @@ impl FileDialog {
                     depth => format!(", {depth} levels deep"),
                 }
             ));
+            if !built {
+                // Asked from the structure alone: the bodies are read after the
+                // choice, in the background.
+                ui.weak("Its parts are read after you choose; you can keep working meanwhile.");
+            }
             if probe.nested_depth > 1 {
                 ui.add_space(4.0);
-                let check = ui.checkbox(&mut flatten, "Flatten sub-assemblies");
+                let check = crate::ui_kit::checkbox(ui, &mut flatten, "Flatten sub-assemblies");
                 self.hit("stepassembly:flatten", &check);
                 check.on_hover_text(
                     "Off: each sub-assembly becomes one rigid component you can \
@@ -1738,17 +1789,17 @@ impl FileDialog {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let a = ui.button("Import as assembly");
+                let a = ui.add(crate::ui_kit::Button::new("Import as assembly"));
                 self.hit("stepassembly:assembly", &a);
                 if a.clicked() {
                     choice = Some(StepChoice::Assembly);
                 }
-                let b = ui.button("Import as bodies");
+                let b = ui.add(crate::ui_kit::Button::new("Import as bodies"));
                 self.hit("stepassembly:bodies", &b);
                 if b.clicked() {
                     choice = Some(StepChoice::Bodies);
                 }
-                let c = ui.button("Cancel");
+                let c = ui.add(crate::ui_kit::Button::new("Cancel"));
                 self.hit("stepassembly:cancel", &c);
                 if c.clicked() {
                     choice = Some(StepChoice::Cancel);
@@ -1795,11 +1846,7 @@ impl FileDialog {
                 // under the browser, which fills whatever is left.
                 file_explorer::dialog_footer(ui, "saveas", |ui| {
                     ui.label("File name");
-                    let field = ui.add(
-                        egui::TextEdit::singleline(&mut self.name_buf).margin(crate::viewport::touch::text_edit_margin(ui)).min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO))
-                            .hint_text("model name")
-                            .desired_width(f32::INFINITY),
-                    );
+                    let field = crate::ui_kit::text_input(&mut self.name_buf).placeholder("model name").width(ui.available_width()).show(ui).framed();
                     self.hit("field:name", &field);
                     if self.want_focus {
                         field.request_focus();
@@ -1822,12 +1869,12 @@ impl FileDialog {
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        let save = ui.button("Save");
+                        let save = ui.add(crate::ui_kit::Button::new("Save"));
                         self.hit("save", &save);
                         if save.clicked() || enter {
                             do_save = true;
                         }
-                        let c = ui.button("Cancel");
+                        let c = ui.add(crate::ui_kit::Button::new("Cancel"));
                         self.hit("cancel", &c);
                         if c.clicked() {
                             cancel = true;
@@ -1915,11 +1962,7 @@ impl FileDialog {
             ui.heading("Export model");
             ui.add_space(4.0);
             Self::preview_export_line(ui, docs);
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.name_buf).margin(crate::viewport::touch::text_edit_margin(ui)).min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO))
-                    .hint_text("file name")
-                    .desired_width(f32::INFINITY),
-            );
+            let field = crate::ui_kit::text_input(&mut self.name_buf).placeholder("file name").width(ui.available_width()).show(ui).framed();
             self.hit("field:name", &field);
             if self.want_focus {
                 field.request_focus();
@@ -1934,39 +1977,39 @@ impl FileDialog {
             };
             group(ui, "3D model");
             ui.horizontal_wrapped(|ui| {
-                let step = ui.button("STEP (.step)");
+                let step = ui.add(crate::ui_kit::Button::new("STEP (.step)"));
                 self.hit("export:step", &step);
                 if step.clicked() {
                     chosen = Some("step");
                 }
-                let iges = ui.button("IGES (.igs)");
+                let iges = ui.add(crate::ui_kit::Button::new("IGES (.igs)"));
                 self.hit("export:iges", &iges);
                 if iges.clicked() {
                     chosen = Some("iges");
                 }
                 // Parasolid is what SolidWorks, NX and Solid Edge open
                 // natively: the route to SolidWorks.
-                let xt = ui.button("Parasolid (.x_t)").on_hover_text("For SolidWorks, NX and Solid Edge: they open Parasolid natively");
+                let xt = ui.add(crate::ui_kit::Button::new("Parasolid (.x_t)")).on_hover_text("For SolidWorks, NX and Solid Edge: they open Parasolid natively");
                 self.hit("export:parasolid", &xt);
                 if xt.clicked() {
                     chosen = Some("parasolid");
                 }
-                let xb = ui.button("Parasolid binary (.x_b)");
+                let xb = ui.add(crate::ui_kit::Button::new("Parasolid binary (.x_b)"));
                 self.hit("export:parasolidbinary", &xb);
                 if xb.clicked() {
                     chosen = Some("parasolidbinary");
                 }
-                let stl = ui.button("STL (.stl)");
+                let stl = ui.add(crate::ui_kit::Button::new("STL (.stl)"));
                 self.hit("export:stl", &stl);
                 if stl.clicked() {
                     chosen = Some("stl");
                 }
-                let obj = ui.button("OBJ (.obj)");
+                let obj = ui.add(crate::ui_kit::Button::new("OBJ (.obj)"));
                 self.hit("export:obj", &obj);
                 if obj.clicked() {
                     chosen = Some("obj");
                 }
-                let glb = ui.button("GLB (.glb)");
+                let glb = ui.add(crate::ui_kit::Button::new("GLB (.glb)"));
                 self.hit("export:glb", &glb);
                 if glb.clicked() {
                     chosen = Some("glb");
@@ -1974,8 +2017,7 @@ impl FileDialog {
                 // The slicer format: the display mesh as a 3MF package, one
                 // object per body, with the document's colours carried as
                 // base materials so a multi-colour print arrives painted.
-                let three_mf = ui
-                    .button("3MF (.3mf)")
+                let three_mf = ui.add(crate::ui_kit::Button::new("3MF (.3mf)"))
                     .on_hover_text("For slicers: one object per body, with the model's colours");
                 self.hit("export:3mf", &three_mf);
                 if three_mf.clicked() {
@@ -1984,8 +2026,7 @@ impl FileDialog {
                 // The same package shaped for Bambu Studio: touching bodies
                 // as one multipart object, each body a part on its own
                 // filament number (model_settings.config).
-                let bambu = ui
-                    .button("3MF for Bambu Studio (.3mf)")
+                let bambu = ui.add(crate::ui_kit::Button::new("3MF for Bambu Studio (.3mf)"))
                     .on_hover_text("Touching bodies as one multipart object, a filament per colour that the slicer's part list can change");
                 self.hit("export:3mfbambu", &bambu);
                 if bambu.clicked() {
@@ -1994,7 +2035,7 @@ impl FileDialog {
                 // The full model RECIPE (`.nbrep`) — for saving a document to
                 // disk / sharing a failing model for a bug report. Re-openable via
                 // Open / Import.
-                let json = ui.button("Model (.nbrep)");
+                let json = ui.add(crate::ui_kit::Button::new("Model (.nbrep)"));
                 self.hit("export:json", &json);
                 if json.clicked() {
                     chosen = Some("json");
@@ -2005,12 +2046,12 @@ impl FileDialog {
                 // The BOM: one row per parts-library entry with the live
                 // instance count, then one per harness wire with its cut
                 // length. Disabled while the document has neither.
-                let csv = ui.add_enabled(has_bom, egui::Button::new("BOM (CSV)"));
+                let csv = ui.add(crate::ui_kit::Button::new("BOM (CSV)").enabled(has_bom));
                 self.hit("export:bomcsv", &csv);
                 if csv.clicked() {
                     bom_chosen = Some("csv");
                 }
-                let json = ui.add_enabled(has_bom, egui::Button::new("BOM (JSON)"));
+                let json = ui.add(crate::ui_kit::Button::new("BOM (JSON)").enabled(has_bom));
                 self.hit("export:bomjson", &json);
                 if json.clicked() {
                     bom_chosen = Some("json");
@@ -2020,8 +2061,7 @@ impl FileDialog {
             ui.horizontal_wrapped(|ui| {
                 // The DRAWING SHEET: the paper as an SVG of lines and text.
                 // Not the sheet-METAL flat pattern, which is its own dialog.
-                let sheet = ui
-                    .add_enabled(has_sheets, egui::Button::new("Sheet (SVG)"))
+                let sheet = ui.add_enabled(has_sheets, crate::ui_kit::Button::new("Sheet (SVG)").enabled(has_sheets))
                     .on_disabled_hover_text("Add a drawing sheet in the Drawing workbench first");
                 self.hit("export:sheetsvg", &sheet);
                 if sheet.clicked() {
@@ -2030,8 +2070,7 @@ impl FileDialog {
                 // EVERY sheet as one PDF: a page per sheet, in sheet order, each
                 // at its own paper size — the drawing set, not the page on
                 // screen. The SVG beside it stays one file per sheet.
-                let pdf = ui
-                    .add_enabled(has_sheets, egui::Button::new("Sheets (PDF)"))
+                let pdf = ui.add_enabled(has_sheets, crate::ui_kit::Button::new("Sheets (PDF)").enabled(has_sheets))
                     .on_hover_text("Every drawing sheet of the document as one PDF, a page per sheet")
                     .on_disabled_hover_text("Add a drawing sheet in the Drawing workbench first");
                 self.hit("export:sheetpdf", &pdf);
@@ -2042,8 +2081,7 @@ impl FileDialog {
                 // every placement marked "Live 3D in PDF", and a last page
                 // given over to the model with a button per saved PMI view.
                 // Its own file, so the plain drawing set is never replaced.
-                let pdf3d = ui
-                    .add_enabled(has_sheets, egui::Button::new("Sheets + 3D (PDF)"))
+                let pdf3d = ui.add_enabled(has_sheets, crate::ui_kit::Button::new("Sheets + 3D (PDF)").enabled(has_sheets))
                     .on_hover_text("The drawing set with the live 3D model: Acrobat and Foxit turn and zoom it and switch PMI views; other PDF readers show the drawings")
                     .on_disabled_hover_text("Add a drawing sheet in the Drawing workbench first");
                 self.hit("export:sheetpdf3d", &pdf3d);
@@ -2068,8 +2106,7 @@ impl FileDialog {
                         Output::Netlist => (has_schematic, "Put parts on the PCB diagram first"),
                         _ => (has_board, no_board),
                     };
-                    let button = ui
-                        .add_enabled(enabled, egui::Button::new(label))
+                    let button = ui.add_enabled(enabled, crate::ui_kit::Button::new(&label).enabled(enabled))
                         .on_hover_text(hover)
                         .on_disabled_hover_text(why);
                     self.hit(key, &button);
@@ -2083,24 +2120,21 @@ impl FileDialog {
                 // The printed instructions on the page template the Instructions
                 // pane sets, and every step's picture as PNG and SVG in one zip.
                 let not_instructions = "Open manufacturing instructions first (New from assembly in the Instructions workbench)";
-                let pdf = ui
-                    .add_enabled(has_instructions, egui::Button::new("Instructions (PDF)"))
+                let pdf = ui.add_enabled(has_instructions, crate::ui_kit::Button::new("Instructions (PDF)").enabled(has_instructions))
                     .on_hover_text("The cover, the parts list, the tools list and the steps, on the page template set in the Instructions pane")
                     .on_disabled_hover_text(not_instructions);
                 self.hit("export:instructionspdf", &pdf);
                 if pdf.clicked() {
                     chosen = Some("instructionspdf");
                 }
-                let images = ui
-                    .add_enabled(has_instructions, egui::Button::new("Step images"))
+                let images = ui.add_enabled(has_instructions, crate::ui_kit::Button::new("Step images").enabled(has_instructions))
                     .on_hover_text("Every step's picture as PNG and SVG, in one zip")
                     .on_disabled_hover_text(not_instructions);
                 self.hit("export:instructionsimages", &images);
                 if images.clicked() {
                     chosen = Some("instructionsimages");
                 }
-                let html = ui
-                    .add_enabled(has_instructions, egui::Button::new("Player (HTML)"))
+                let html = ui.add_enabled(has_instructions, crate::ui_kit::Button::new("Player (HTML)").enabled(has_instructions))
                     .on_hover_text("The interactive player in one self-contained page: Next/Back, a live 3D view per step and a step checklist, with no server")
                     .on_disabled_hover_text(not_instructions);
                 self.hit("export:instructionshtml", &html);
@@ -2114,7 +2148,7 @@ impl FileDialog {
             }
             ui.add_space(6.0);
             ui.separator();
-            let c = ui.button("Cancel");
+            let c = ui.add(crate::ui_kit::Button::new("Cancel"));
             self.hit("cancel", &c);
             if c.clicked() {
                 cancel = true;
@@ -2159,11 +2193,7 @@ impl FileDialog {
             Self::preview_export_line(ui, docs);
             ui.weak("Unfolds the sheet-metal body to a 2D vector file.");
             ui.add_space(4.0);
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.name_buf).margin(crate::viewport::touch::text_edit_margin(ui)).min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO))
-                    .hint_text("file name")
-                    .desired_width(f32::INFINITY),
-            );
+            let field = crate::ui_kit::text_input(&mut self.name_buf).placeholder("file name").width(ui.available_width()).show(ui).framed();
             self.hit("field:name", &field);
             if self.want_focus {
                 field.request_focus();
@@ -2171,17 +2201,17 @@ impl FileDialog {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let dxf = ui.button("DXF (.dxf)");
+                let dxf = ui.add(crate::ui_kit::Button::new("DXF (.dxf)"));
                 self.hit("flat:dxf", &dxf);
                 if dxf.clicked() {
                     chosen = Some("dxf");
                 }
-                let svg = ui.button("SVG (.svg)");
+                let svg = ui.add(crate::ui_kit::Button::new("SVG (.svg)"));
                 self.hit("flat:svg", &svg);
                 if svg.clicked() {
                     chosen = Some("svg");
                 }
-                let c = ui.button("Cancel");
+                let c = ui.add(crate::ui_kit::Button::new("Cancel"));
                 self.hit("cancel", &c);
                 if c.clicked() {
                     cancel = true;
@@ -2288,7 +2318,7 @@ impl FileDialog {
                         ui.add_space(4.0);
                         ui.weak(&self.status);
                     }
-                    let button = ui.button("Cancel");
+                    let button = ui.add(crate::ui_kit::Button::new("Cancel"));
                     self.hits.insert("open:cancel".into(), button.rect);
                     cancel = button.clicked();
                 });
@@ -3502,11 +3532,7 @@ impl FileDialog {
                 ui.add_space(4.0);
                 file_explorer::dialog_footer(ui, "savefile", |ui| {
                     ui.label("File name");
-                    let field = ui.add(
-                        egui::TextEdit::singleline(&mut self.save_name).margin(crate::viewport::touch::text_edit_margin(ui)).min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO))
-                            .hint_text("file name")
-                            .desired_width(f32::INFINITY),
-                    );
+                    let field = crate::ui_kit::text_input(&mut self.save_name).placeholder("file name").width(ui.available_width()).show(ui).framed();
                     self.hit("savefile:name", &field);
                     if self.want_focus {
                         field.request_focus();
@@ -3517,12 +3543,12 @@ impl FileDialog {
                     ui.horizontal(|ui| {
                         // Written already (the chooser stays up on a warning):
                         // nothing is left to save, only to read and close.
-                        let save = ui.add_enabled(pending, egui::Button::new("Save"));
+                        let save = ui.add(crate::ui_kit::Button::new("Save").enabled(pending));
                         self.hit("save", &save);
                         if save.clicked() || (enter && pending) {
                             do_save = true;
                         }
-                        let c = ui.button(if pending { "Cancel" } else { "Close" });
+                        let c = ui.add(crate::ui_kit::Button::new(if pending { "Cancel" } else { "Close" }));
                         self.hit("cancel", &c);
                         if c.clicked() {
                             cancel = true;
@@ -3714,10 +3740,11 @@ impl FileDialog {
         }
     }
 
-    /// Route an imported STEP file: **probe first**. The probe
-    /// IS the parse — it stashes the structure in the engine for the import to
-    /// consume — so a structured file arms the choice modal and is imported on
-    /// the click, never parsed a second time.
+    /// Route an imported STEP file: **outline first**. The outline reads the
+    /// product structure without building a body, so a structured file arms
+    /// the choice modal within the parse time; "Import as assembly" then runs
+    /// the full read ([`Self::step_assembly_import`]) and "Import as bodies"
+    /// the flat lane, so the bodies are built once, by the lane chosen.
     ///
     /// Everything else goes straight to today's flat lane, unchanged:
     ///
@@ -3733,9 +3760,23 @@ impl FileDialog {
         // a button whose parse is already gone. A probe still running for an
         // earlier upload is superseded the same way (its answer is ignored).
         self.pending_step_import = None;
-        let id = state.submit_step_probe(contents);
+        // An assembly import still reading its parts is superseded too: the
+        // stash it is waiting for is the one this upload replaces. Said out
+        // loud, since its dialog closed long ago.
+        if let Some(build) = self.pending_step_build.take_if(|build| build.owner == self.step_view) {
+            // Its answer must not stash the old file's parse after this one.
+            state.forget_step_probe(build.id);
+            state.push_notice(format!(
+                "import of \"{}\" as an assembly was cancelled by the next import",
+                build.import.name
+            ));
+        }
+        // The OUTLINE, not the full read: the structure alone is a parse, the
+        // bodies are seconds more, and the user should be asked before that.
+        let id = state.submit_step_outline(contents);
         self.pending_step_probe = Some(PendingStepProbe {
             id,
+            owner: self.step_view,
             name: name.to_string(),
             text: contents.to_string(),
         });
@@ -3750,16 +3791,27 @@ impl FileDialog {
     /// takes the flat lane. A probe the engine no longer holds — a document
     /// switch or a cancelled run dropped it — is reported and forgotten.
     fn poll_step_probe(&mut self, state: &mut EngineState) {
+        let view = self.step_view;
+        let scan_here = self.pending_step_probe.as_ref().is_some_and(|scan| scan.owner == view);
+        let build_here = self.pending_step_build.as_ref().is_some_and(|build| build.owner == view);
+        if !scan_here && !build_here {
+            return; // nothing of ours runs on this engine
+        }
         while let Some((id, outcome)) = state.take_step_probe() {
-            let Some(pending) = self.pending_step_probe.as_ref() else {
+            if let Some(build) = self.pending_step_build.as_mut().filter(|build| build_here && build.id == id) {
+                build.answer = Some(outcome);
+                continue;
+            }
+            let Some(pending) = self.pending_step_probe.as_ref().filter(|_| scan_here) else {
                 continue;
             };
             if pending.id != id {
                 continue; // an earlier upload's answer; a newer probe replaced it
             }
             let PendingStepProbe { name, text, .. } = self.pending_step_probe.take().unwrap();
+            let built = matches!(outcome, StepProbeOutcome::Structure(_));
             match outcome {
-                StepProbeOutcome::Structure(probe) => {
+                StepProbeOutcome::Structure(probe) | StepProbeOutcome::Outline(probe) => {
                     self.status = format!(
                         "\"{name}\" contains an assembly — {} part{}, {} instance{}",
                         probe.parts,
@@ -3774,6 +3826,7 @@ impl FileDialog {
                         // Default = keep the tree (§3.9). Flattening is the escape
                         // hatch for a deep or pathological file, not the norm.
                         flatten: false,
+                        built,
                     });
                     // The routing site's `close_after_import` ran frames ago,
                     // while the probe was still out, and closed the modal: the
@@ -3787,12 +3840,52 @@ impl FileDialog {
                 }
             }
         }
-        if self.pending_step_probe.is_some() && !state.step_probes_pending() {
+        if scan_here && self.pending_step_probe.is_some() && !state.step_probes_pending() {
             // Nothing is running and no answer came: the engine dropped the
             // probe (document switch / cancel). Say so rather than reading
             // "reading…" forever.
             let pending = self.pending_step_probe.take().unwrap();
             self.status = format!("import of \"{}\" was cancelled", pending.name);
+        }
+        if build_here
+            && self.pending_step_build.as_ref().is_some_and(|build| build.answer.is_none())
+            && !state.step_probes_pending()
+        {
+            let build = self.pending_step_build.take().unwrap();
+            let message = format!("import of \"{}\" was cancelled", build.import.name);
+            self.status = message.clone();
+            state.push_notice(message);
+        }
+    }
+
+    /// Finish an assembly import chosen on the outline, once its full read has
+    /// answered: the structure is consumed exactly as a click on a built parse
+    /// would; a read that found no buildable structure after all comes in as
+    /// bodies, and says so.
+    fn poll_step_build(&mut self, state: &mut EngineState, store: &dyn ModelStore) {
+        if !self
+            .pending_step_build
+            .as_ref()
+            .is_some_and(|build| build.owner == self.step_view && build.answer.is_some())
+        {
+            return;
+        }
+        let PendingStepBuild { import, answer, .. } = self.pending_step_build.take().unwrap();
+        match answer {
+            Some(StepProbeOutcome::Structure(_)) => {
+                self.consume_step_assembly(state, store, PendingStepImport { built: true, ..import });
+            }
+            _ => {
+                let message = match state.import_model_text_feature(&import.text) {
+                    Ok(_) => format!(
+                        "imported {} as bodies \u{2014} the assembly structure could not be built",
+                        import.name
+                    ),
+                    Err(error) => format!("import failed: {error}"),
+                };
+                self.status = message.clone();
+                state.push_notice(message);
+            }
         }
     }
 
@@ -3825,6 +3918,41 @@ impl FileDialog {
         let Some(pending) = self.pending_step_import.take() else {
             return;
         };
+        if pending.built {
+            self.consume_step_assembly(state, store, pending);
+            return;
+        }
+        // Chosen on the outline: start the full read now and import when it
+        // lands. The dialog closes on this click, so the user is told what is
+        // running (the busy line shows it too).
+        let id = state.submit_step_probe(&pending.text);
+        let message = format!(
+            "importing {} as an assembly \u{2014} reading its {} part{}\u{2026}",
+            pending.name,
+            pending.probe.parts,
+            plural(pending.probe.parts)
+        );
+        self.status = message.clone();
+        state.push_notice(message);
+        self.pending_step_build = Some(PendingStepBuild {
+            id,
+            owner: self.step_view,
+            import: pending,
+            answer: None,
+        });
+        // The synchronous Inline runner has answered inside the submit.
+        self.poll_step_probe(state);
+        self.poll_step_build(state, store);
+    }
+
+    /// Consume a full parse the engine holds into the assembly (the click on a
+    /// built parse, or a deferred import whose read has landed).
+    fn consume_step_assembly(
+        &mut self,
+        state: &mut EngineState,
+        store: &dyn ModelStore,
+        pending: PendingStepImport,
+    ) {
         // Read BEFORE the import: afterwards its own ACOMP features make the
         // answer unconditionally "yes" and the workbench switch never fires.
         let was_assembly = state.history_has_assembly();
@@ -4021,6 +4149,8 @@ impl FileDialog {
         self.status.clear();
         // A SolidWorks assembly reads its parts from beside it: it keeps its path.
         let given = if kind == ImportKind::SolidWorksAssembly { file_name.to_string() } else { base };
+        // The new tab is the view this import's STEP read belongs to.
+        self.step_view = docs.view_id();
         if self.import_file(kind, docs.engine_mut(), store, given, bytes) {
             self.close_after_import();
         }
@@ -4247,10 +4377,7 @@ impl FileDialog {
                         } else {
                             format!("{} \u{2014} {}", row.part_number, row.description)
                         };
-                        let button = ui.add_enabled(
-                            row.exists,
-                            egui::Button::new(text).min_size(egui::vec2(220.0, 0.0)),
-                        );
+                        let button = ui.add(crate::ui_kit::Button::new(&text).min_width(220.0).enabled(row.exists));
                         self.hit(&format!("member:{}", row.part_number), &button);
                         if button.clicked() {
                             chosen = Some(index);
@@ -4270,7 +4397,7 @@ impl FileDialog {
                 ui.weak(&self.status);
                 ui.add_space(4.0);
             }
-            let c = ui.button("Cancel");
+            let c = ui.add(crate::ui_kit::Button::new("Cancel"));
             self.hit("member:cancel", &c);
             cancel = c.clicked();
         });
@@ -4329,16 +4456,12 @@ impl FileDialog {
             ui.add_space(6.0);
             egui::Grid::new("brep-spin-out-grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("New part name");
-                let field = ui.add(egui::TextEdit::singleline(&mut spin.name).margin(crate::viewport::touch::text_edit_margin(ui)).min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO)).desired_width(240.0));
+                let field = crate::ui_kit::text_input(&mut spin.name).width(240.0).show(ui).framed();
                 self.hit("spinout:name", &field);
                 ui.end_row();
                 if spin.plm_template.is_some() {
                     ui.label("Part number");
-                    let field = ui.add(
-                        egui::TextEdit::singleline(&mut spin.number).margin(crate::viewport::touch::text_edit_margin(ui)).min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO))
-                            .hint_text("empty: the part type numbers it")
-                            .desired_width(240.0),
-                    );
+                    let field = crate::ui_kit::text_input(&mut spin.number).placeholder("empty: the part type numbers it").width(240.0).show(ui).framed();
                     self.hit("spinout:number", &field);
                     ui.end_row();
                 }
@@ -4347,7 +4470,7 @@ impl FileDialog {
                     ui.vertical(|ui| {
                         let value = spin.values.entry(input.name.clone()).or_default();
                         if input.choices.is_empty() {
-                            let field = ui.add(egui::TextEdit::singleline(value).margin(crate::viewport::touch::text_edit_margin(ui)).min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO)).desired_width(240.0));
+                            let field = crate::ui_kit::text_input(value).width(240.0).show(ui).framed();
                             self.hit(&format!("spinout:input:{}", input.name), &field);
                         } else {
                             // The input's choices as one dropdown: spinout:choice:<name>,
@@ -4400,10 +4523,10 @@ impl FileDialog {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let ok = name_problem.is_none() && problems.iter().all(Option::is_none) && self.plm_work.is_none();
-                let c = ui.add_enabled(ok, egui::Button::new("Create and insert"));
+                let c = ui.add(crate::ui_kit::Button::new("Create and insert").enabled(ok));
                 self.hit("spinout:create", &c);
                 create = c.clicked();
-                let x = ui.button("Cancel");
+                let x = ui.add(crate::ui_kit::Button::new("Cancel"));
                 self.hit("spinout:cancel", &x);
                 cancel = x.clicked();
             });
@@ -4533,7 +4656,7 @@ impl FileDialog {
                     continue;
                 }
                 let question = row.question();
-                let tick = ui.checkbox(&mut row.proceed, question);
+                let tick = crate::ui_kit::toggle::checkbox_wrapped(ui, &mut row.proceed, &question);
                 self.hit(&format!("owned:row:{i}"), &tick);
                 if row.issue == Some(crate::document::owned_save::Issue::Conflict) && row.proceed {
                     ui.indent(("owned-conflict", i), |ui| {
@@ -4556,7 +4679,7 @@ impl FileDialog {
             }
             if prompt.plan.rows.iter().any(|row| matches!(row.issue, Some(crate::document::owned_save::Issue::CheckOut { .. }))) {
                 ui.add_space(4.0);
-                let remember = ui.checkbox(&mut self.checkout_remembered, "Check out without asking again in this session");
+                let remember = crate::ui_kit::checkbox(ui, &mut self.checkout_remembered, "Check out without asking again in this session");
                 self.hit("owned:remember", &remember);
             }
             for promotion in &prompt.plan.promotions {
@@ -4569,12 +4692,12 @@ impl FileDialog {
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let save = ui.button("Save");
+                let save = ui.add(crate::ui_kit::Button::new("Save"));
                 self.hit("owned:save", &save);
                 if save.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     choice = Some(true);
                 }
-                let cancel = ui.button("Cancel");
+                let cancel = ui.add(crate::ui_kit::Button::new("Cancel"));
                 self.hit("owned:cancel", &cancel);
                 if cancel.clicked() {
                     choice = Some(false);
@@ -4626,12 +4749,12 @@ impl FileDialog {
             ));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let yes = ui.button(format!("Yes, use '{new_name}'"));
+                let yes = ui.add(crate::ui_kit::Button::new(&format!("Yes, use '{new_name}'")));
                 self.hit("retarget:yes", &yes);
                 if yes.clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     choice = Some(true);
                 }
-                let no = ui.button(format!("No, keep '{old_name}'"));
+                let no = ui.add(crate::ui_kit::Button::new(&format!("No, keep '{old_name}'")));
                 self.hit("retarget:no", &no);
                 if no.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     choice = Some(false);
@@ -4690,7 +4813,7 @@ impl FileDialog {
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let a = ui.button("Save as a new part\u{2026}");
+                let a = ui.add(crate::ui_kit::Button::new("Save as a new part\u{2026}"));
                 self.hit("member-edit:saveas", &a);
                 if a.clicked() {
                     choice = Some("saveas");
@@ -4701,13 +4824,13 @@ impl FileDialog {
                     None => true,
                 };
                 if offer_family {
-                    let b = ui.button("Open the family");
+                    let b = ui.add(crate::ui_kit::Button::new("Open the family"));
                     self.hit("member-edit:family", &b);
                     if b.clicked() {
                         choice = Some("family");
                     }
                 }
-                let c = ui.button(if prompt.from_save { "Cancel" } else { "Cancel (undo the change)" });
+                let c = ui.add(crate::ui_kit::Button::new(if prompt.from_save { "Cancel" } else { "Cancel (undo the change)" }));
                 self.hit("member-edit:cancel", &c);
                 if c.clicked() {
                     choice = Some("cancel");
@@ -5009,6 +5132,9 @@ impl FileDialog {
             // A `.step` upload whose structure probe is still running on the
             // background runner (the "reading…" state).
             "probing": self.pending_step_probe.as_ref().map(|pending| pending.name.clone()),
+            // An assembly import chosen on the outline whose parts are still
+            // being read (the dialog has closed).
+            "importingAssembly": self.pending_step_build.as_ref().map(|build| build.import.name.clone()),
             "stepAssembly": self.pending_step_import.as_ref().map(|pending| {
                 serde_json::json!({
                     "name": pending.name,
@@ -5272,12 +5398,7 @@ pub fn file_menu(
                                     }),
                                 }
                                 .fit_to_exact_size(side);
-                                let row = ui
-                                    .add(
-                                        egui::Button::new((image, model_display_name(name)))
-                                            .wrap_mode(egui::TextWrapMode::Truncate)
-                                            .min_size(egui::vec2(width, row_height)),
-                                    )
+                                let row = crate::ui_kit::surface::image_row(ui, image, &model_display_name(name), egui::vec2(width, row_height))
                                     .on_hover_text(name);
                                 hits.insert(format!("file:recent:{name}"), row.rect);
                                 let padding = ui.spacing().button_padding;

@@ -50,6 +50,10 @@ struct Awaiting {
     token: u64,
     region: crate::automation::cmd_capture::Region,
     document: Option<String>,
+    /// The window's density when the capture was asked for, and the render
+    /// scale over it (1: the window's own frame).
+    ppp: f32,
+    scale: f32,
     pending: Pending,
 }
 
@@ -67,6 +71,13 @@ struct Polling {
 struct Inner {
     pending: VecDeque<Pending>,
     awaiting: Vec<Awaiting>,
+    /// Scaled captures waiting for their host to draw a pass at `scale` ×
+    /// the window's density: `(token, scale)` ([`AutomationQueue::take_scaled_capture`]).
+    scaled: Vec<(u64, f32)>,
+    /// The host draws scaled captures ([`AutomationQueue::set_scaled_capture`]).
+    scaled_supported: bool,
+    /// The render scale of the pass now running (1 outside a scaled pass).
+    pass_scale: Option<f32>,
     polling: Vec<Polling>,
     notices: Vec<Notice>,
     /// How many of `notices` have already ridden out on a command REPLY.
@@ -180,10 +191,11 @@ pub enum Need {
 /// answers from the next pass (the composite tools step the app with it).
 pub const PASS_BOUND: &[&str] = &["screenshot", "illustration_presentation", "ping"];
 
-/// App commands that read the layout a pass publishes. `state_get` and
+/// App commands that read the layout a pass publishes (`camera_navigate`
+/// maps its path through the last pass's viewport rect). `state_get` and
 /// `state_schema` are here only for a name that is not a plain-state blob
 /// (`automation::state_blobs`): those are built from the app at dispatch.
-pub const LAYOUT_BOUND: &[&str] = &["hit_rects", "state_list", "state_get", "state_schema", "locate", "pick"];
+pub const LAYOUT_BOUND: &[&str] = &["hit_rects", "state_list", "state_get", "state_schema", "locate", "pick", "camera_navigate"];
 
 /// How long the last pass's layout stands for a layout read when nothing has
 /// changed since: one frame at 60 Hz, the age a drawn window's layout has.
@@ -433,6 +445,7 @@ impl AutomationQueue {
         let mut inner = self.inner.lock().unwrap();
         inner.frame = frame;
         inner.pointer.now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time) + f64::from(raw.predicted_dt));
+        inner.pointer.view = view;
 
         // Screenshots that landed in this frame's input.
         if !inner.awaiting.is_empty() {
@@ -461,7 +474,12 @@ impl AutomationQueue {
                 let result = if switched {
                     Err("document_not_active: the visible document changed between the request and the capture".to_string())
                 } else {
-                    crate::automation::cmd_capture::encode_capture(&image, ppp, view, &a.region).map(|(mut json, png)| {
+                    let encoded = if a.scale == 1.0 {
+                        crate::automation::cmd_capture::encode_capture(&image, ppp, view, &a.region)
+                    } else {
+                        crate::automation::cmd_capture::encode_capture_scaled(&image, a.ppp, a.scale, view, &a.region)
+                    };
+                    encoded.map(|(mut json, png)| {
                         if let Some((handle, revision)) = &shown {
                             json["document"] = serde_json::json!({ "documentId": handle, "revision": revision.to_string() });
                         }
@@ -697,6 +715,57 @@ impl AutomationQueue {
         }
     }
 
+    /// The host can draw a pass at a multiple of the window's density for a
+    /// scaled capture (the desktop loop does; the browser pump does not).
+    pub fn set_scaled_capture(&self, supported: bool) {
+        self.inner.lock().unwrap().scaled_supported = supported;
+    }
+
+    /// Ask the host for a capture drawn at `scale` × the window's density;
+    /// false when the host cannot draw one.
+    pub fn request_scaled_capture(&self, token: u64, scale: f32) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.scaled_supported {
+            inner.scaled.push((token, scale));
+        }
+        inner.scaled_supported
+    }
+
+    /// The next scaled capture the host owes: `(token, scale)`. The host
+    /// draws one pass at that scale ([`Self::set_pass_scale`]) and delivers
+    /// its picture as an `Event::Screenshot` carrying `token`.
+    pub fn take_scaled_capture(&self) -> Option<(u64, f32)> {
+        let mut inner = self.inner.lock().unwrap();
+        (!inner.scaled.is_empty()).then(|| inner.scaled.remove(0))
+    }
+
+    /// A scaled capture is owed: the host runs a pass for it.
+    pub fn wants_scaled_capture(&self) -> bool {
+        !self.inner.lock().unwrap().scaled.is_empty()
+    }
+
+    /// Mark the pass about to run as drawn at `scale` × the window's density
+    /// (`None` after it).
+    pub fn set_pass_scale(&self, scale: Option<f32>) {
+        self.inner.lock().unwrap().pass_scale = scale;
+    }
+
+    /// The render scale of the pass now running: 1 outside a scaled pass.
+    pub fn pass_scale(&self) -> f32 {
+        self.inner.lock().unwrap().pass_scale.unwrap_or(1.0)
+    }
+
+    /// Answer the capture waiting on `token` with `error`.
+    pub fn fail_capture(&self, token: u64, error: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        let frame = inner.frame;
+        if let Some(pos) = inner.awaiting.iter().position(|a| a.token == token) {
+            let a = inner.awaiting.remove(pos);
+            let notices = inner.reply_notices();
+            let _ = a.pending.reply.send(Reply::err(a.pending.envelope.id, frame, error.to_string(), notices));
+        }
+    }
+
     /// A fresh token for a screenshot request.
     pub fn next_token(&self) -> u64 {
         let mut inner = self.inner.lock().unwrap();
@@ -856,8 +925,8 @@ fn answer(inner: &mut Inner, p: Pending, phase: Phase, frame: u64, result: Resul
         }
         // No reply yet — the capture answers when its image arrives, and
         // takes the notices then (the cursor must not move here).
-        Ok(Outcome::AwaitScreenshot { token, region, document }) => {
-            inner.awaiting.push(Awaiting { token, region, document, pending: p });
+        Ok(Outcome::AwaitScreenshot { token, region, document, ppp, scale }) => {
+            inner.awaiting.push(Awaiting { token, region, document, ppp, scale, pending: p });
         }
         Ok(Outcome::Poll(poller)) => inner.polling.push(Polling { pending: p, phase, poller, bound }),
         Err(e) => {

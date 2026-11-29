@@ -232,6 +232,7 @@ pub(crate) mod reseat;
 mod ball_align;
 mod rejoin;
 mod window_retry;
+mod isotropic_chart;
 
 pub use rim::*;
 use select::*;
@@ -330,8 +331,16 @@ pub fn boolean_operation(
                 .and_then(|solid| scaled.back(&solid)),
         );
     }
-    boolean_operation_unscaled(first, second, operation, options)
-        .or_else(|refused| window_retry::retry(first, second, operation, options, refused, boolean_operation_unscaled))
+    // Inside the isotropic-chart attempt (`isotropic_chart.rs`) the window
+    // retry is not run: that attempt is itself a retry, cheap or refused.
+    if isotropic_chart::active() {
+        return boolean_operation_unscaled(first, second, operation, options);
+    }
+    boolean_operation_unscaled(first, second, operation, options).or_else(|refused| {
+        // The isotropic-chart attempt was made on the first refusal; the
+        // window retry's own attempts do not repeat it.
+        isotropic_chart::suppressed(|| window_retry::retry(first, second, operation, options, refused, boolean_operation_unscaled))
+    })
 }
 
 /// [`boolean_operation`] on operands already at their working scale.
@@ -388,6 +397,40 @@ fn boolean_operation_unscaled(
                     }
                     return Err(refusal);
                 }
+            }
+            // `BREP_BOOLEAN_ISOTROPIC_CHART` (default on since 2026-11-28; `=0` off): a refusal on operands
+            // whose face charts are far from isotropic is retried FIRST with those
+            // charts rescaled (an exact reparametrisation, `isotropic_chart.rs`),
+            // ahead of the perturbation and window ladders, which on the benchy's
+            // port cut spent 71 s failing before it. A boolean that builds is
+            // never re-run; a rescaled attempt that refuses (it runs without the
+            // perturbation and window retries) leaves this refusal to the
+            // ladders below exactly as before.
+            if isotropic_chart::isotropic_chart_on() && !isotropic_chart::active() && !isotropic_chart::is_suppressed() {
+                let (a, b) = (isotropic_chart::isotropic(first), isotropic_chart::isotropic(second));
+                if a.is_some() || b.is_some() {
+                    let (a, b) = (a.as_ref().unwrap_or(first), b.as_ref().unwrap_or(second));
+                    match isotropic_chart::with_active(|| boolean_operation(a, b, operation, options)) {
+                        Ok(result) => match isotropic_chart_identity(first, second, a, b, operation, options, &result) {
+                            Ok(()) => return Ok(result),
+                            Err(why) => {
+                                if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+                                    eprintln!("isotropic chart: the rescaled boolean is not admitted ({why}); on to the perturbation ladder");
+                                }
+                            }
+                        },
+                        Err(second_refusal) => {
+                            if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+                                eprintln!("isotropic chart: the rescaled boolean refused too ({second_refusal}); on to the perturbation ladder");
+                            }
+                        }
+                    }
+                }
+            }
+            // Inside the isotropic-chart attempt the perturbation ladder is not
+            // run (the outer refusal reaches it if the attempt refuses).
+            if isotropic_chart::active() {
+                return Err(error);
             }
             // Perturbation-fallback lane (Simulation of Simplicity). The exact
             // arrangement only errs on a DEGENERACY here (coincident /
@@ -1997,6 +2040,45 @@ struct InclusionExclusion {
     expected: f64,
 }
 
+/// Whether a rescaled-chart boolean's body (`isotropic_chart.rs`) is admitted:
+/// its volume inside the CSG bound and on the inclusion-exclusion identity the
+/// perturbation ladder holds its rungs to, the identity read from an exact-lane
+/// boolean of the original operands or, when none of them clears, of the
+/// rescaled ones (a volume does not depend on the chart). With no identity
+/// readable the body is not admitted. A sound body is not enough: on the slab
+/// corner wedge (`slab_corner_wedge`, wedge lane off) the rescaled union built
+/// sound at 0.5831 against the identity's 0.5298.
+fn isotropic_chart_identity(
+    first: &BrepSolid,
+    second: &BrepSolid,
+    rescaled_first: &BrepSolid,
+    rescaled_second: &BrepSolid,
+    operation: BooleanOperation,
+    options: &BooleanOptions,
+    result: &BrepSolid,
+) -> Result<(), String> {
+    let _caller = crate::mass_caller("boolean.isotropic_chart_identity");
+    let va = solid_signed_volume(first).ok().map(f64::abs);
+    let vb = solid_signed_volume(second).ok().map(f64::abs);
+    let volume = body_volume(result).ok_or("its body has no volume")?;
+    if let (Some(va), Some(vb)) = (va, vb) {
+        if !volume_within_csg_bounds(operation, va, vb, volume) {
+            return Err(format!("volume {volume:.9} outside the CSG bound of {va:.9} and {vb:.9}"));
+        }
+    }
+    let identity = inclusion_exclusion_volume(first, second, operation, options, va, vb, false)
+        .or_else(|| isotropic_chart::with_active(|| inclusion_exclusion_volume(rescaled_first, rescaled_second, operation, options, va, vb, false)))
+        .ok_or("no exact-lane boolean of the operands clears to read the inclusion-exclusion identity")?;
+    let bar = crate::VOLUME_DRIFT_ABS.max(crate::VOLUME_DRIFT_REL * identity.expected.abs());
+    if (volume - identity.expected).abs() > bar {
+        return Err(format!(
+            "volume {volume:.9} against the identity {} = {:.9} (the {} reads {:.9}), bar {bar:.3e}",
+            identity.formula, identity.expected, identity.reading, identity.read
+        ));
+    }
+    Ok(())
+}
+
 /// The volume `operation` on these operands must have, by inclusion–exclusion.
 /// Any one exact-lane boolean of the same two operands fixes V(first ∩ second),
 /// and with the operands' own volumes that fixes all four operations. The
@@ -2203,11 +2285,14 @@ fn reverse_fragment(fragment: &mut FaceFragmentRecord) -> Result<(), KernelRefus
 /// globally unique; `by_face` piece lists and `edge_splits` parameter lists are
 /// MERGED per key so `fragment_face` (which takes the first `by_face` match) and
 /// `apply_edge_splits` (which collects one entry per edge) see every cut.
+/// Also returns every pair's cosurface reading in global operand numbers,
+/// which the record itself does not carry (read by the touch census only).
 fn build_nary_imprint(
     operands: &[BrepSolid],
     options: &ImprintOptions,
-) -> Result<ImprintResultRecord, KernelRefusal> {
+) -> Result<(ImprintResultRecord, Vec<(FaceKey, FaceKey)>), KernelRefusal> {
     let mut section_evidence = false;
+    let mut cosurface: Vec<(FaceKey, FaceKey)> = Vec::new();
     let mut vertices: Vec<ImprintVertex> = Vec::new();
     let mut pieces: Vec<ImprintPieceRecord> = Vec::new();
     let mut by_face: HashMap<(u8, u64), Vec<u64>> = HashMap::default();
@@ -2215,9 +2300,23 @@ fn build_nary_imprint(
     let mut next_vertex_id: u64 = 1;
     let mut next_piece_id: u64 = 1;
 
+    // Profile only: the pairs whose imprint came back empty, and their cost.
+    let profile = crate::profile::profile_enabled();
+    let (mut empty_pairs, mut empty_ms, mut full_pairs, mut full_ms) = (0usize, 0.0f64, 0usize, 0.0f64);
     for i in 0..operands.len() {
         for j in (i + 1)..operands.len() {
+            let pair_started = profile.then(web_time::Instant::now);
             let pair = build_imprints(&operands[i], &operands[j], options)?;
+            if let Some(started) = pair_started {
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                if pair.pieces.is_empty() && pair.vertices.is_empty() && pair.edge_splits.is_empty() {
+                    empty_pairs += 1;
+                    empty_ms += ms;
+                } else {
+                    full_pairs += 1;
+                    full_ms += ms;
+                }
+            }
             let remap = |operand: u8| -> u8 {
                 if operand == 0 {
                     i as u8
@@ -2227,6 +2326,10 @@ fn build_nary_imprint(
             };
 
             section_evidence = section_evidence || pair.section_evidence;
+            for (first, second) in &pair.cosurface_pairs {
+                let global = |key: &FaceKey| FaceKey { operand: remap(key.operand), face_id: key.face_id };
+                cosurface.push((global(first), global(second)));
+            }
             let mut vertex_map: HashMap<u64, u64> = HashMap::default();
             for vertex in &pair.vertices {
                 let global = next_vertex_id;
@@ -2287,8 +2390,11 @@ fn build_nary_imprint(
             }
         }
     }
+    if profile {
+        profile_line!("boolean.nary.imprint_pairs empty={empty_pairs} empty_ms={empty_ms:.2} full={full_pairs} full_ms={full_ms:.2}");
+    }
 
-    Ok(ImprintResultRecord {
+    Ok((ImprintResultRecord {
         faces_in_unproved_pairs: None,
         vertices,
         pieces,
@@ -2314,7 +2420,7 @@ fn build_nary_imprint(
                 parameters,
             })
             .collect(),
-    })
+    }, cosurface))
 }
 
 /// N-ary union / intersect / subtract of `operands` in ONE imprint+fragment
@@ -2406,6 +2512,22 @@ fn nary_chunks_on() -> bool {
     crate::switch!("BREP_NARY_CHUNKS", true)
 }
 
+/// `BREP_NARY_SCOPED` (default on, `=0` reads the whole result): the n-ary arrangement's inherited-trim
+/// challenger reads only the faces its operands touched (a piece, a split
+/// edge or a cosurface partner) and their ring, instead of the whole result;
+/// the weld and every other assembly pass still read the whole solid. An
+/// inherited trim on a face no operand touched is handed on as its operand
+/// held it, unrefit. (Scoping every pass, as `touched_assembly` does, moved
+/// an untouched triple-junction vertex 1.7e-9 on the benchy's glyph cut: the
+/// whole-solid junction polish puts it back, a scoped one never reaches it.) The benchy's
+/// body is cut and joined some forty times, and each call re-read every one
+/// of its thousand faces. Promoted 2026-11-28: the benchy STEP, the split
+/// census (140 rows) and the manifest census (98 cases, 352 bodies) read the
+/// same with it on and off.
+fn nary_scoped_on() -> bool {
+    crate::switch!("BREP_NARY_SCOPED", true)
+}
+
 fn nary_sequential_fallback_enabled() -> bool {
     crate::switch!("BREP_NARY_SEQUENTIAL_FALLBACK", true)
 }
@@ -2456,21 +2578,56 @@ fn boolean_operation_nary_arranged(
 
     // Per-operand fuse-first healing, exactly as the binary path (a no-op on
     // clean input, so clean operands are untouched).
+    let nary_clock = NaryClock::start();
     let mut healed = operands.to_vec();
-    for operand in &mut healed {
+    // NARY SCOPED (`BREP_NARY_SCOPED_REFIT=0` leaves the refit whole for an
+    // A/B): each operand's refit reads only its faces that are not
+    // separated (exact control hulls, past the search band) from every other
+    // operand; a separated face carries no section and keeps its trims.
+    let refit_scopes: Option<Vec<std::collections::HashSet<u64>>> = (nary_scoped_on() && crate::switch!("BREP_NARY_SCOPED_REFIT", true)).then(|| {
+        let bounds: Vec<Option<crate::Aabb>> = operands
+            .iter()
+            .map(|operand| crate::fragment::bounded_carriers(operand).then(|| operand_bounds(operand)))
+            .collect();
+        operands
+            .iter()
+            .enumerate()
+            .map(|(index, operand)| {
+                operand
+                    .shells
+                    .iter()
+                    .flat_map(|shell| &shell.faces)
+                    .filter(|face| {
+                        !bounds.iter().enumerate().filter(|(other, _)| *other != index).all(|(_, other)| {
+                            other.as_ref().is_some_and(|other| crate::fragment::face_separated(face, *other, policy.sew_search))
+                        })
+                    })
+                    .map(|face| face.id)
+                    .collect()
+            })
+            .collect()
+    });
+    for (index, operand) in healed.iter_mut().enumerate() {
         crate::heal::heal_operands(operand, &policy)?;
+        nary_clock.lap("nary.heal.operands_ms");
         // Then refit any inherited trim off the pcurve construction contract
         // whose edge lies on every carrier (a no-op without one).
-        crate::heal::refit_inherited_trims_reused(operand, &policy)?;
+        match &refit_scopes {
+            Some(scopes) => crate::heal::with_refit_face_scope(scopes[index].clone(), || crate::heal::refit_inherited_trims_reused(operand, &policy))?,
+            None => crate::heal::refit_inherited_trims_reused(operand, &policy)?,
+        }
+        nary_clock.lap("nary.heal.refit_ms");
         // Same operand normalization as the binary path: seam edges for
         // seamless full-period band faces.
         normalize_operand_band_seams(operand)?;
+        nary_clock.lap("nary.heal.seams_ms");
     }
 
     // 1. Imprint every pair into one global imprint.
     let mut imprint_options = options.imprint.clone();
     imprint_options.tolerance = tolerance;
-    let imprint = build_nary_imprint(&healed, &imprint_options)?;
+    let (imprint, cosurface) = build_nary_imprint(&healed, &imprint_options)?;
+    nary_clock.lap("nary.imprint_ms");
 
     // 2. Split every operand's edges, then fragment its faces, by that imprint.
     let mut split = Vec::with_capacity(healed.len());
@@ -2481,9 +2638,11 @@ fn boolean_operation_nary_arranged(
     for (index, solid) in split.iter().enumerate() {
         fragments.push(fragment_solid(solid, index as u8, &imprint)?);
     }
+    nary_clock.lap("nary.split_fragment_ms");
 
     // 3. Select fragments in one pass against the set of other operands.
     let selected = select_fragments_nary(&fragments, &healed, operation, tolerance, debug)?;
+    nary_clock.lap("nary.select_ms");
 
     // 4. Assemble + normalize + validate, mirroring the binary tail.
     let solids: HashMap<u8, &BrepSolid> = split
@@ -2491,7 +2650,17 @@ fn boolean_operation_nary_arranged(
         .enumerate()
         .map(|(index, solid)| (index as u8, solid))
         .collect();
-    let solid = assemble_fragments(selected, &solids, &imprint, tolerance)?;
+    let solid = if nary_scoped_on() {
+        // NARY SCOPED: the inherited-trim challenger reads the faces the
+        // operation touched and their ring only; every other pass reads the
+        // whole result as before.
+        let prepared: Vec<&BrepSolid> = healed.iter().collect();
+        let touch = touch::TouchCensus::build_all(&prepared, &imprint, &cosurface);
+        assemble::assemble_fragments_inherited_scoped(selected, &solids, &imprint, tolerance, &touch)?
+    } else {
+        assemble_fragments(selected, &solids, &imprint, tolerance)?
+    };
+    nary_clock.lap("nary.assemble_ms");
     let solid = if options.merge_coplanar_faces
         && std::env::var("BREP_COPLANAR_MERGE").as_deref() != Ok("0")
     {
@@ -2505,7 +2674,9 @@ fn boolean_operation_nary_arranged(
     } else {
         solid
     };
+    nary_clock.lap("nary.merge_ms");
     let validation = solid.validate_detailed(&policy);
+    nary_clock.lap("nary.validate_ms");
     if !validation.issues.is_empty() {
         return Err(KernelRefusal::new(
             RefusalClass::InvalidResultTopology { issues: validation.issues.len() as u32 },
@@ -3002,6 +3173,24 @@ fn boolean_translated(
     let outcome = boolean_operation_with_diagnostics(&moved_first, &moved_second, operation, options)?;
     let value = translate(&outcome.value, offset.scale(-1.0))?;
     Ok(KernelOutcome { value, diagnostics: outcome.diagnostics })
+}
+
+/// The n-ary arrangement's stage clock: a `boolean.nary.*_ms` line per stage
+/// under `BREP_PROFILE`, and no clock read without it.
+struct NaryClock(Option<std::cell::Cell<web_time::Instant>>);
+
+impl NaryClock {
+    fn start() -> Self {
+        Self(crate::profile::profile_enabled().then(|| std::cell::Cell::new(web_time::Instant::now())))
+    }
+
+    fn lap(&self, code: &str) {
+        if let Some(cell) = &self.0 {
+            let now = web_time::Instant::now();
+            profile_stage(code, (now - cell.get()).as_secs_f64() * 1000.0);
+            cell.set(now);
+        }
+    }
 }
 
 /// Stage wall-clock line on stderr when `BREP_PROFILE` is set — the same switch

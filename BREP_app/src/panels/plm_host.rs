@@ -883,12 +883,12 @@ impl PlmHost {
         if self.tab_follow.asking(active) {
             ui.colored_label(ui.visuals().warn_fg_color, "Another client saved this revision while you have unsaved edits here.");
             ui.horizontal(|ui| {
-                let keep = ui.button("Keep my edits");
+                let keep = ui.add(crate::ui_kit::Button::new("Keep my edits"));
                 self.hits.insert("follow:keep".into(), keep.rect);
                 if keep.clicked() {
                     self.tab_follow_asked.push((active, false));
                 }
-                let take = ui.button("Take their version");
+                let take = ui.add(crate::ui_kit::Button::new("Take their version"));
                 self.hits.insert("follow:take".into(), take.rect);
                 if take.on_hover_text("Discards your unsaved edits in this tab").clicked() {
                     self.tab_follow_asked.push((active, true));
@@ -904,12 +904,13 @@ impl PlmHost {
                 .collect();
             ui.colored_label(ui.visuals().warn_fg_color, lines.join("\n"));
             ui.horizontal(|ui| {
-                let update = ui.button(if found.len() == 1 { format!("Update to rev {}", found[0].to) } else { "Update them".to_string() });
+                let label = if found.len() == 1 { format!("Update to rev {}", found[0].to) } else { "Update them".to_string() };
+                let update = ui.add(crate::ui_kit::Button::primary(&label));
                 self.hits.insert("superseded:update".into(), update.rect);
                 if update.on_hover_text("Replace with the current release; mates are kept as Replace keeps them. One undo step per part.").clicked() {
                     self.superseded_asked.push((active, true));
                 }
-                let keep = ui.button("Not now");
+                let keep = ui.add(crate::ui_kit::Button::new("Not now"));
                 self.hits.insert("superseded:keep".into(), keep.rect);
                 if keep.clicked() {
                     self.superseded_asked.push((active, false));
@@ -927,7 +928,7 @@ impl PlmHost {
             if self.superseded.creating(active) {
                 ui.horizontal(|ui| { ui.spinner(); ui.label("Making its next revision…"); });
             } else {
-                let make = ui.button(format!("Make a new revision using {}", to.join(", ")));
+                let make = ui.add(crate::ui_kit::Button::new(&format!("Make a new revision using {}", to.join(", "))));
                 self.hits.insert("superseded:new-revision".into(), make.rect);
                 if make.on_hover_text("Its next revision, checked out to you, opens with the current revisions in place; this one is not changed").clicked() {
                     self.superseded_new.push(active);
@@ -941,12 +942,12 @@ impl PlmHost {
                 format!("{} changed on the PLM, and you have unsaved edits to it in this assembly.", paths.join(", ")),
             );
             ui.horizontal(|ui| {
-                let keep = ui.button("Keep my edits");
+                let keep = ui.add(crate::ui_kit::Button::new("Keep my edits"));
                 self.hits.insert("follow:copies-keep".into(), keep.rect);
                 if keep.clicked() {
                     self.copies_asked.push((active, false));
                 }
-                let take = ui.button("Take their version");
+                let take = ui.add(crate::ui_kit::Button::new("Take their version"));
                 self.hits.insert("follow:copies-take".into(), take.rect);
                 if take.on_hover_text("Discards your unsaved edits to those parts in this assembly").clicked() {
                     self.copies_asked.push((active, true));
@@ -989,7 +990,7 @@ impl PlmHost {
                     }
                 });
                 if panel.offered().contains(&crate::panels::plm::Verb::CheckOut) {
-                    let button = ui.button("Check out");
+                    let button = ui.add(crate::ui_kit::Button::new("Check out"));
                     hits.put("verb:check-out", button.rect);
                     if button.clicked() { panel.press(&client, crate::panels::plm::Verb::CheckOut); }
                 }

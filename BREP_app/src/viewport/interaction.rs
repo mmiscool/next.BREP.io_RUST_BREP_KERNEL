@@ -2106,7 +2106,7 @@ pub(super) fn route_drag_start(state: &mut EngineState, x: f64, y: f64) -> DragS
 
 /// The ViewCube corner rect hit test (viewport-local logical px) — `Some` with
 /// the CUBE-local coords when `(x, y)` is inside the drawn cube, else `None`.
-fn viewcube_local(state: &EngineState, x: f64, y: f64) -> Option<(f64, f64)> {
+pub(super) fn viewcube_local(state: &EngineState, x: f64, y: f64) -> Option<(f64, f64)> {
     let v: serde_json::Value = serde_json::from_str(&state.viewcube_rect_json()).ok()?;
     let (rx, ry, rw, rh) = (
         v["x"].as_f64()?,

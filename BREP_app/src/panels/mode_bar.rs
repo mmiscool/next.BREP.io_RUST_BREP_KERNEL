@@ -10,6 +10,8 @@
 //! stacks the context-action rail below it), and owns no model state.
 
 use crate::automation::hit_keys::HitKeyDoc;
+use crate::theme::Theme;
+use crate::ui_kit::{chrome_parts as chrome, Button};
 use brep_render::engine_state::EngineState;
 use eframe::egui;
 use std::collections::HashMap;
@@ -54,17 +56,17 @@ impl ModeBar {
     /// 3D sketch mode's exit: Finish commits, Cancel discards (deleting a sketch
     /// this session created).
     fn sketch3d_card(&mut self, ui: &mut egui::Ui, state: &mut EngineState) {
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
+        let theme = Theme::of(ui);
+        chrome::overlay_card(&theme).show(ui, |ui| {
             let id = state.sketch3d_edit_feature_id().unwrap_or("").to_string();
-            ui.label(egui::RichText::new(format!("3D sketch: {id}")).strong());
+            ui.label(chrome::title(format!("3D sketch: {id}"), &theme));
             ui.horizontal(|ui| {
-                let finish = ui.button("Finish").on_hover_text("Commit the 3D sketch");
+                let finish = ui.add(Button::primary("Finish")).on_hover_text("Commit the 3D sketch");
                 self.hits.insert("sketch3d:finish".into(), finish.rect);
                 if finish.clicked() {
                     let _ = state.exit_sketch3d_mode(true);
                 }
-                let cancel = ui
-                    .button("Cancel")
+                let cancel = ui.add(Button::new("Cancel"))
                     .on_hover_text("Discard changes (deletes a new 3D sketch)");
                 self.hits.insert("sketch3d:cancel".into(), cancel.rect);
                 if cancel.clicked() {
@@ -78,10 +80,11 @@ impl ModeBar {
     /// it) + Finish / Cancel. Picking itself happens by clicking in the viewport;
     /// this card is the whole picker UI now (the side panel is hidden).
     fn reference_card(&mut self, ui: &mut egui::Ui, state: &mut EngineState) {
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
+        let theme = Theme::of(ui);
+        chrome::overlay_card(&theme).show(ui, |ui| {
             ui.set_max_width(260.0);
-            ui.label(egui::RichText::new("Select reference").strong());
-            ui.label(egui::RichText::new(state.ref_select_prompt()).weak().small());
+            ui.label(chrome::title("Select reference", &theme));
+            ui.label(chrome::caption(state.ref_select_prompt(), &theme));
             // The same card for a pick on a drawing sheet, where the picks are
             // the anchors marked on the paper and a drag pans rather than orbits.
             let hint = if state.ref_select_is_sheet() {
@@ -89,17 +92,17 @@ impl ModeBar {
             } else {
                 "Click in the viewport to pick; drag to orbit."
             };
-            ui.label(egui::RichText::new(hint).weak().small());
+            ui.label(chrome::caption(hint, &theme));
             ui.separator();
             // Finish / Cancel sit ABOVE the picks: a long pick list below them
             // must never push the way out of the picker off the screen.
             ui.horizontal(|ui| {
-                let finish = ui.button("Finish");
+                let finish = ui.add(Button::primary("Finish"));
                 self.hits.insert("refsel:finish".into(), finish.rect);
                 if finish.clicked() {
                     state.finish_ref_select();
                 }
-                let cancel = ui.button("Cancel");
+                let cancel = ui.add(Button::new("Cancel"));
                 self.hits.insert("refsel:cancel".into(), cancel.rect);
                 if cancel.clicked() {
                     state.cancel_ref_select();
@@ -114,7 +117,7 @@ impl ModeBar {
             // grabbed.
             let mut hover: Option<String> = None;
             if names.is_empty() {
-                ui.label(egui::RichText::new("(nothing picked yet)").weak());
+                ui.label(chrome::muted("(nothing picked yet)", &theme));
             }
             let mut remove = None;
             // The picks scroll inside what is left of the screen below this
@@ -183,17 +186,17 @@ impl ModeBar {
     /// actions live in the shared context rail below this card. This card is the
     /// EXIT, not a tool — which is why it stayed here when the tools moved.
     fn sketch_card(&mut self, ui: &mut egui::Ui, state: &mut EngineState) {
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
+        let theme = Theme::of(ui);
+        chrome::overlay_card(&theme).show(ui, |ui| {
             let id = state.sketch_edit_feature_id().unwrap_or("").to_string();
-            ui.label(egui::RichText::new(format!("Sketch: {id}")).strong());
+            ui.label(chrome::title(format!("Sketch: {id}"), &theme));
             ui.horizontal(|ui| {
-                let finish = ui.button("Finish").on_hover_text("Commit the sketch");
+                let finish = ui.add(Button::primary("Finish")).on_hover_text("Commit the sketch");
                 self.hits.insert("sketch:finish".into(), finish.rect);
                 if finish.clicked() {
                     let _ = state.exit_sketch_mode(true);
                 }
-                let cancel = ui
-                    .button("Cancel")
+                let cancel = ui.add(Button::new("Cancel"))
                     .on_hover_text("Discard changes (deletes a new sketch)");
                 self.hits.insert("sketch:cancel".into(), cancel.rect);
                 if cancel.clicked() {

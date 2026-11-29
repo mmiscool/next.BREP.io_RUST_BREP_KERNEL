@@ -242,11 +242,120 @@ pub fn tree_row(ui: &mut egui::Ui, row: TreeRow<'_>) -> egui::Response {
             paint::icon(ui, row.glyph, Rect::from_min_size(egui::pos2(x, rect.center().y - 8.0), Vec2::splat(16.0)), ink);
             x += 16.0 + space::SM;
         }
-        let g = paint::galley(ui, row.label, theme.font(Text::Body));
+        let g = paint::galley(ui, row.label, theme.font(Text::Data));
         ui.painter().galley(egui::pos2(x, rect.center().y - g.size().y / 2.0), g, ink);
         if let Some(kind) = row.badge {
             badge(ui, egui::pos2(rect.right() - space::LG, rect.center().y), kind);
         }
     }
     response
+}
+
+/// One column of a [`table_row`]: its text, its width, and whether it is a
+/// number (right-aligned).
+pub struct Cell<'a> {
+    pub text: &'a str,
+    pub width: f32,
+    pub number: bool,
+}
+
+/// A table or list row in the monospace data face ([`Text::Data`]): a header
+/// row reads in `text.secondary` over `bg.raised` with a rule under it, a
+/// selected row sits on `accent.muted`. A list is a table of one column.
+pub fn table_row(ui: &mut egui::Ui, cells: &[Cell<'_>], header: bool, selected: bool) -> egui::Response {
+    let theme = Theme::of(ui);
+    let c = &theme.colors;
+    let width = cells.iter().map(|cell| cell.width).sum::<f32>().max(ui.available_width());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, theme.row_height()), if header { egui::Sense::hover() } else { egui::Sense::click() });
+    let label = cells.iter().map(|cell| cell.text).collect::<Vec<_>>().join(" ");
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &label));
+    if ui.is_rect_visible(rect) {
+        if header {
+            ui.painter().rect_filled(rect, 0.0, c.bg_raised);
+            ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, c.border_subtle));
+        } else if selected {
+            ui.painter().rect_filled(rect, 0.0, c.accent_muted);
+        }
+        if !header && response.hovered() {
+            ui.painter().rect_filled(rect, 0.0, c.hover);
+        }
+        if response.has_focus() {
+            paint::focus_ring(ui, rect.shrink(2.0), radius::INPUT, &theme);
+        }
+        let ink = if header { c.text_secondary } else { c.text_primary };
+        let mut x = rect.left();
+        for cell in cells {
+            let g = paint::galley(ui, cell.text, theme.font(Text::Data));
+            let left = if cell.number { x + cell.width - space::LG - g.size().x } else { x + space::LG };
+            ui.painter().with_clip_rect(Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(cell.width, rect.height())).intersect(ui.clip_rect())).galley(egui::pos2(left, rect.center().y - g.size().y / 2.0), g, ink);
+            x += cell.width;
+        }
+    }
+    response
+}
+
+/// A list row with a picture before its text (the File menu's recent
+/// documents): `size` is the whole row, the image sits `ui.spacing().button_padding.x`
+/// in from the left and is centred vertically, the text follows in the data
+/// face ([`crate::theme::Text::Data`], lists are monospaced), cut with an
+/// ellipsis when it does not fit. Hover and press draw the kit's overlays.
+pub fn image_row(ui: &mut egui::Ui, image: egui::Image<'_>, text: &str, size: egui::Vec2) -> egui::Response {
+    use super::{paint, Interact, Show};
+    use crate::theme::{radius, space, Text, Theme};
+    let theme = Theme::of(ui);
+    let c = &theme.colors;
+    let enabled = ui.is_enabled();
+    let (rect, response) = ui.allocate_exact_size(size, if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, text));
+    if ui.is_rect_visible(rect) {
+        let state = Interact::of(&response, Show::Live, enabled);
+        let hover = ui.ctx().animate_bool_with_time(response.id.with("hover"), state.hovered, theme.motion_fast());
+        let press = ui.ctx().animate_bool_with_time(response.id.with("press"), state.pressed, theme.motion_fast());
+        let overlay = paint::lerp_color(paint::lerp_color(egui::Color32::TRANSPARENT, c.hover, hover), c.pressed, press);
+        ui.painter().rect_filled(rect, radius::INPUT, overlay);
+        if state.focused {
+            paint::focus_ring(ui, rect, radius::INPUT, &theme);
+        }
+        let pad = ui.spacing().button_padding.x;
+        let side = image.size().unwrap_or(egui::Vec2::splat(rect.height() - 2.0 * pad));
+        let image_rect = egui::Rect::from_min_size(rect.min + egui::vec2(pad, (rect.height() - side.y) / 2.0), side);
+        image.paint_at(ui, image_rect);
+        let left = image_rect.right() + space::SM;
+        let room = (rect.right() - pad - left).max(0.0);
+        let mut job = egui::text::LayoutJob::single_section(
+            text.to_owned(),
+            egui::TextFormat::simple(theme.font(Text::Data), if enabled { c.text_primary } else { c.text_disabled }),
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+        let galley = ui.painter().layout_job(job);
+        ui.painter().galley(egui::pos2(left, rect.center().y - galley.size().y / 2.0), galley, c.text_primary);
+    }
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// One line of a file list's Name column: the leading catalogued icon (if any)
+/// as artwork, then the name, cut with an ellipsis when the column is too
+/// narrow. Never wraps: [`crate::icon_text::IconText`] lays icon + text out in
+/// a wrapping row, so a long name dropped to a second line that the table row
+/// clipped (the name vanished and its hit rect spanned two rows).
+pub fn icon_name_cell(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let (icon, rest) = crate::icon_text::split_caption(text);
+    let Some(icon) = icon else {
+        return ui.add(egui::Label::new(text).selectable(false).truncate());
+    };
+    egui_extras::install_image_loaders(ui.ctx());
+    ui.horizontal(|ui| {
+        let height = ui.text_style_height(&egui::TextStyle::Body);
+        let mut image = crate::icon_text::image(icon, height);
+        if icon.mono {
+            image = image.tint(ui.visuals().text_color());
+        }
+        let r = ui.add(image);
+        r | ui.add(egui::Label::new(rest.trim_start()).selectable(false).truncate())
+    })
+    .inner
 }

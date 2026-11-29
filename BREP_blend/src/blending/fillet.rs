@@ -84,13 +84,15 @@ mod outline_extend;
 mod vanishing;
 #[path = "fillet/g1_support.rs"]
 mod g1_support;
+#[path = "fillet/pinned_ball.rs"]
+mod pinned_ball;
 #[path = "fillet/spine_first.rs"]
 mod spine_first;
 
 pub use edges::{
     chamfer_edge, chamfer_edge_angle, chamfer_edge_asymmetric, chamfer_edges_angle,
     chamfer_edges_asymmetric, fillet_edge, fillet_edge_conic, fillet_edges, fillet_edges_conic, fillet_edges_conic_distances, fillet_edges_conic_setback, fillet_edges_reported, fillet_edges_reported_at_offset,
-    fillet_edge_g2, fillet_edges_g2, fillet_edges_radii, fillet_edges_setback, fillet_edges_variable, fillet_edges_variable_law, fillet_edges_variable_vertex_radii,
+    fillet_edge_g2, fillet_edges_g2, fillet_edges_reentrant_miter, fillet_edges_radii, fillet_edges_setback, fillet_edges_variable, fillet_edges_variable_law, fillet_edges_variable_vertex_radii,
     BlendSelection,
 };
 pub use analyze::into_face_direction;

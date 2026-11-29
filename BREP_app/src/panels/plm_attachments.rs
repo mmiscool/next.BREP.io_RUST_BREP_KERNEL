@@ -312,11 +312,11 @@ impl PlmAttachmentsPanel {
 
         ui.horizontal(|ui| {
             if self.can_pick_files {
-                let pick = ui.add_enabled(self.upload_pending.is_none(), egui::Button::new("Attach a file…"));
+                let pick = ui.add(crate::ui_kit::Button::new("Attach a file…").enabled(self.upload_pending.is_none()));
                 self.hits.insert("plm_attachments:pick".into(), pick.rect);
                 outcome.pick_file |= pick.clicked();
             }
-            let reload = ui.add_enabled(self.list_pending.is_none(), egui::Button::new("Reload"));
+            let reload = ui.add(crate::ui_kit::Button::new("Reload").enabled(self.list_pending.is_none()));
             self.hits.insert("plm_attachments:reload".into(), reload.rect);
             if reload.clicked() {
                 self.problem = None;
@@ -355,7 +355,7 @@ impl PlmAttachmentsPanel {
                         if attachment.note.is_empty() { String::new() } else { format!("\n{}", attachment.note) }
                     ));
                     self.hits.insert(format!("plm_attachments:file:{}", attachment.id), row.rect);
-                    let button = ui.add_enabled(self.download_pending.is_none(), egui::Button::new("Download"));
+                    let button = ui.add(crate::ui_kit::Button::new("Download").enabled(self.download_pending.is_none()));
                     self.hits.insert(format!("plm_attachments:download:{}", attachment.id), button.rect);
                     if button.clicked() || row.double_clicked() {
                         self.download(plm, attachment);
@@ -394,13 +394,13 @@ impl PlmAttachmentsPanel {
                 let rev = ui.radio_value(target, Target::Revision, if revision_editable { "on this revision" } else { "on this revision (frozen)" });
                 hits.insert("plm_attachments:staged:revision".into(), rev.rect);
             });
-            let note = ui.add(egui::TextEdit::singleline(&mut upload.note).hint_text("note (optional)"));
+            let note = crate::ui_kit::text_input(&mut upload.note).placeholder("note (optional)").show(ui).framed();
             hits.insert("plm_attachments:staged:note".into(), note.rect);
             ui.horizontal(|ui| {
-                let attach = ui.button("Attach");
+                let attach = ui.add(crate::ui_kit::Button::new("Attach"));
                 hits.insert("plm_attachments:staged:attach".into(), attach.rect);
                 send = attach.clicked();
-                let no = ui.button("Cancel");
+                let no = ui.add(crate::ui_kit::Button::new("Cancel"));
                 hits.insert("plm_attachments:staged:cancel".into(), no.rect);
                 cancel = no.clicked();
             });
@@ -558,13 +558,13 @@ impl AttachmentsSection {
         let mut export = None;
         ui.horizontal(|ui| {
             let busy = panel.busy() || panel.staged.is_some();
-            let pdf = ui.add_enabled(!busy, egui::Button::new("Attach drawing (PDF)"))
+            let pdf = ui.add(crate::ui_kit::Button::new("Attach drawing (PDF)").enabled(!busy))
                 .on_hover_text("This document's drawing sheets as one PDF, onto this revision");
             put("export:pdf", pdf.rect);
             if pdf.clicked() {
                 export = Some(Export::DrawingPdf);
             }
-            let step = ui.add_enabled(!busy, egui::Button::new("Attach STEP"))
+            let step = ui.add(crate::ui_kit::Button::new("Attach STEP").enabled(!busy))
                 .on_hover_text("This document's model as STEP, onto this revision");
             put("export:step", step.rect);
             if step.clicked() {

@@ -86,13 +86,13 @@ impl Markup {
             crate::form::enum_dropdown(ui, "markup:tool", &choices, &mut self.tool, None, Some(hits));
             ui.label("Color:");
             ui.color_edit_button_srgba(&mut self.color);
-            let undo = ui.add_enabled(!self.marks.is_empty(), egui::Button::new("Undo"));
+            let undo = ui.add(crate::ui_kit::Button::new("Undo").enabled(!self.marks.is_empty()));
             hits.insert("markup:undo".into(), undo.interact_rect);
             if undo.clicked() {
                 self.marks.pop();
                 changed = true;
             }
-            let clear = ui.add_enabled(!self.marks.is_empty(), egui::Button::new("Clear"));
+            let clear = ui.add(crate::ui_kit::Button::new("Clear").enabled(!self.marks.is_empty()));
             hits.insert("markup:clear".into(), clear.interact_rect);
             if clear.clicked() {
                 self.marks.clear();

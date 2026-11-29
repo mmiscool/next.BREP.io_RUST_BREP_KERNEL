@@ -47,8 +47,11 @@ use std::collections::{HashMap, HashSet};
 
 /// The amber a BOM-column parse problem is listed in — the status map's
 /// warning amber, the same one the structure tree's outdated badge uses. A
-/// problem is a note about ONE line, not a failure, so it is not error red.
-const PROBLEM_AMBER: egui::Color32 = egui::Color32::from_rgb(0xff, 0x9f, 0x0a);
+/// problem is a note about ONE line, not a failure, so it is not error red:
+/// the theme's warning token.
+fn problem_amber(ui: &egui::Ui) -> egui::Color32 {
+    crate::theme::Theme::of(ui).colors.warning
+}
 
 /// The tabs of the Settings window — one per section. Each draws its own tree;
 /// nothing is shared between them but the window.
@@ -483,7 +486,7 @@ impl SettingsPanel {
         if let Some(outcome) = &self.url_outcome {
             let (text, color) = match outcome {
                 Outcome::Done(text) => (text.clone(), ui.visuals().text_color()),
-                Outcome::Failed(text) => (text.clone(), PROBLEM_AMBER),
+                Outcome::Failed(text) => (text.clone(), problem_amber(ui)),
             };
             let said = ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
             self.hits.insert("plm:url-outcome".into(), said.rect);
@@ -539,10 +542,7 @@ impl SettingsPanel {
                             .hint_text("plm_…"),
                     );
                     hits.insert("plm:token".into(), token.rect);
-                    let use_token = ui.add_enabled(
-                        idle && !plm.token_input.trim().is_empty(),
-                        egui::Button::new("Use token"),
-                    );
+                    let use_token = ui.add(crate::ui_kit::Button::new("Use token").enabled(idle && !plm.token_input.trim().is_empty()));
                     hits.insert("plm:use-token".into(), use_token.rect);
                     if use_token.clicked() {
                         plm.use_token();
@@ -550,7 +550,7 @@ impl SettingsPanel {
                     ui.separator();
                     ui.label("Or sign in, and this machine keeps a token (not the password):");
                     let username =
-                        ui.add(egui::TextEdit::singleline(&mut plm.username).hint_text("username"));
+                        crate::ui_kit::text_input(&mut plm.username).placeholder("username").show(ui).framed();
                     hits.insert("plm:username".into(), username.rect);
                     let password = ui.add(
                         egui::TextEdit::singleline(&mut plm.password)
@@ -560,7 +560,7 @@ impl SettingsPanel {
                     hits.insert("plm:password".into(), password.rect);
                     let can_sign_in =
                         idle && !plm.username.trim().is_empty() && !plm.password.is_empty();
-                    let sign_in = ui.add_enabled(can_sign_in, egui::Button::new("Sign in"));
+                    let sign_in = ui.add(crate::ui_kit::Button::new("Sign in").enabled(can_sign_in));
                     hits.insert("plm:sign-in".into(), sign_in.rect);
                     if sign_in.clicked() {
                         plm.use_password();
@@ -582,7 +582,7 @@ impl SettingsPanel {
         if native && matches!(plm.status, Status::NotConnected { .. }) && plm.connectable() {
             let blocked = self.reconnect_blocker.clone();
             let connect =
-                ui.add_enabled(idle && blocked.is_none(), egui::Button::new("Connect now"));
+                ui.add(crate::ui_kit::Button::new("Connect now").enabled(idle && blocked.is_none()));
             hits.insert("plm:connect".into(), connect.rect);
             if self.reconnecting {
                 ui.horizontal(|ui| {
@@ -591,7 +591,7 @@ impl SettingsPanel {
                 });
             }
             if let Some(why) = &blocked {
-                ui.label(egui::RichText::new(why).color(PROBLEM_AMBER));
+                ui.label(egui::RichText::new(why).color(problem_amber(ui)));
             }
             if connect.clicked() {
                 if let Keep::Files(root) = plm.keep() {
@@ -600,14 +600,14 @@ impl SettingsPanel {
             }
         }
         ui.horizontal(|ui| {
-            let check = ui.add_enabled(idle, egui::Button::new("Check connection"));
+            let check = ui.add(crate::ui_kit::Button::new("Check connection").enabled(idle));
             hits.insert("plm:check".into(), check.rect);
             if check.clicked() {
                 plm.check();
             }
             if native {
                 let forget =
-                    ui.add_enabled(idle, egui::Button::new("Forget this machine's sign-in"));
+                    ui.add(crate::ui_kit::Button::new("Forget this machine's sign-in").enabled(idle));
                 hits.insert("plm:forget".into(), forget.rect);
                 if forget.clicked() {
                     plm.forget();
@@ -623,7 +623,7 @@ impl SettingsPanel {
         if let Some(outcome) = &plm.last {
             let (text, color) = match outcome {
                 Outcome::Done(text) => (text.clone(), ui.visuals().text_color()),
-                Outcome::Failed(text) => (text.clone(), PROBLEM_AMBER),
+                Outcome::Failed(text) => (text.clone(), problem_amber(ui)),
             };
             let said = ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
             hits.insert("plm:outcome".into(), said.rect);
@@ -740,10 +740,10 @@ impl SettingsPanel {
             );
         } else {
             for problem in &parsed.problems {
-                ui.label(egui::RichText::new(problem).color(PROBLEM_AMBER));
+                ui.label(egui::RichText::new(problem).color(problem_amber(ui)));
             }
         }
-        let reset = ui.button("Reset BOM columns");
+        let reset = ui.add(crate::ui_kit::Button::new("Reset BOM columns"));
         self.hits.insert("bom-columns:reset".into(), reset.rect);
         if reset.clicked() {
             self.bom_columns_buf = None;
@@ -876,7 +876,7 @@ impl SettingsPanel {
         // resets the DISPLAY settings only, which is why it belongs to this tab.
         if root_open {
             ui.add_space(2.0);
-            if ui.button("Reset to defaults").clicked() {
+            if ui.add(crate::ui_kit::Button::new("Reset to defaults")).clicked() {
                 // Full reset: rebase to defaults, then apply the serialized defaults
                 // (so every key returns, not just the overridden ones) + persist.
                 state.settings = RenderSettings::default();
@@ -924,7 +924,7 @@ impl SettingsPanel {
         let mut button = egui::Rect::NOTHING;
         let row = tree::node(ui, TreeRow::leaf(guides, true, "Device"), |ui| {
             if cfg!(target_arch = "wasm32") {
-                let response = ui.button("Connect…").on_hover_text("Choose a SpaceMouse / Spaceball for this page");
+                let response = ui.add(crate::ui_kit::Button::new("Connect…")).on_hover_text("Choose a SpaceMouse / Spaceball for this page");
                 if response.clicked() {
                     crate::spacemouse::request_device();
                 }
@@ -971,7 +971,7 @@ fn browser_sign_in(
             return;
         }
         ui.label("Sign in with your PLM account in your web browser. This machine keeps a token, never your password.");
-        let start = ui.add_enabled(idle, egui::Button::new("Sign in with your browser"));
+        let start = ui.add(crate::ui_kit::Button::new("Sign in with your browser").enabled(idle));
         hits.insert("plm:browser-sign-in".into(), start.rect);
         if start.clicked() {
             plm.sign_in_with_browser();
@@ -987,19 +987,19 @@ fn browser_sign_in(
     hits.insert("plm:link-url".into(), url.rect);
     let (url_text, note) = (link.url.clone(), link.note.clone());
     ui.horizontal(|ui| {
-        let copy = ui.button("Copy link");
+        let copy = ui.add(crate::ui_kit::Button::new("Copy link"));
         hits.insert("plm:copy-link".into(), copy.rect);
         if copy.clicked() {
             ui.ctx().copy_text(url_text);
         }
-        let cancel = ui.button("Cancel");
+        let cancel = ui.add(crate::ui_kit::Button::new("Cancel"));
         hits.insert("plm:cancel-link".into(), cancel.rect);
         if cancel.clicked() {
             plm.cancel_link();
         }
     });
     if let Some(note) = note {
-        ui.label(egui::RichText::new(note).color(PROBLEM_AMBER));
+        ui.label(egui::RichText::new(note).color(problem_amber(ui)));
     }
     if plm.link.is_some() {
         ui.horizontal(|ui| {

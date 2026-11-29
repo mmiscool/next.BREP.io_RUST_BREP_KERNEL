@@ -2,6 +2,7 @@
 //! Exact topology arrives through the existing runner request, including in
 //! the browser. The preview is invalidated when its document or bodies change.
 
+use crate::ui_kit;
 use crate::panels::{cam, cam_setup};
 use crate::document::cam::CamDocument;
 use brep_cam::autoprogram::{self, AutoInput, Plan, PlannedOperation};
@@ -426,7 +427,7 @@ impl AutoProgramPanel {
         ui.heading("Program part automatically");
         ui.label("Preview every feature before creating operations. Builtin tools are proposed only where document tools do not fit. Cutting data: aluminium.");
         if self.pending.is_some() { ui.spinner(); ui.label("Reading exact part geometry…"); }
-        if let Some(why) = &self.error { ui.colored_label(egui::Color32::RED, why); }
+        if let Some(why) = &self.error { ui_kit::status::error(ui, why.as_str()); }
         if let Some(p) = &mut self.preview {
             ui.label("Select setups before creating operations. Later setups continue from the preceding selected setup's stock.");
             let mut groups = vec![(p.setup.as_str(), "Current setup", &mut p.enabled, &p.recognized, &p.plan, &mut p.selected)];
@@ -435,7 +436,7 @@ impl AutoProgramPanel {
                     &extra.proposal.recognized, &extra.proposal.plan, &mut extra.selected));
             }
             for (id, name, enabled, recognized, plan, selected) in groups {
-                let response = ui.checkbox(enabled, name);
+                let response = ui_kit::checkbox(ui, enabled, &name);
                 hits.insert(format!("cam:auto:setup:{id}"), response.rect);
                 if id != p.setup { ui.small("Stock: result of the preceding selected setup. Refixture and verify the work offset before running this setup."); }
                 ui.add_enabled_ui(*enabled, |ui| {
@@ -470,13 +471,13 @@ impl AutoProgramPanel {
             }
         }
         if let Err(why) = self.current(state) {
-            if self.preview.is_some() { ui.colored_label(egui::Color32::YELLOW, why); }
+            if self.preview.is_some() { ui_kit::status::warn(ui, why.as_str()); }
         }
         ui.horizontal(|ui| {
-            let create = ui.add_enabled(self.current(state).is_ok(), egui::Button::new("Create selected operations"));
+            let create = ui_kit::button::add_enabled(ui, self.current(state).is_ok(), ui_kit::Button::new("Create selected operations"));
             hits.insert("cam:auto:create".into(), create.rect);
             if create.clicked() { if let Err(why) = self.create(state) { self.error = Some(why); } }
-            let close = ui.button("Close");
+            let close = ui.add(ui_kit::Button::new("Close"));
             hits.insert("cam:auto:close".into(), close.rect);
             if close.clicked() { self.close(); }
         });

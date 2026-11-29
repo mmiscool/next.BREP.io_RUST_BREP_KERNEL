@@ -12,6 +12,7 @@
 //! shows that face's draft (and the near-limit note for a sampled face close
 //! to the minimum).
 
+use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use crate::form_view::{form_view, FormViewSpec};
 use brep_render::draft_analysis::DraftClass;
@@ -179,7 +180,7 @@ impl DraftAnalysisWindow {
             let row = ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                 ui.painter().rect_filled(rect, 2.0, egui::Color32::from_rgb(r, g, b));
-                ui.add(egui::Button::new(format!("{}  {count}", class.label())).frame(false))
+                ui.add(ui_kit::Button::ghost(&format!("{}  {count}", class.label())))
             });
             let response = row.inner.on_hover_text("Select these faces");
             self.hits.insert(format!("draftAnalysis:legend:{}", class.key()), response.rect);

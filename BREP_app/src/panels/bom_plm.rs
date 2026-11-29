@@ -188,7 +188,7 @@ impl PlmBomView {
             if flat.clicked() {
                 self.flat = true;
             }
-            let again = ui.button("Refresh").on_hover_text("Ask the PLM again");
+            let again = ui.add(crate::ui_kit::Button::new("Refresh")).on_hover_text("Ask the PLM again");
             hits.insert("bom:plm:refresh".into(), again.rect);
             refresh = again.clicked();
         });
@@ -196,13 +196,13 @@ impl PlmBomView {
         if let Some(outcome) = &self.last_edit {
             match outcome {
                 Ok(text) => ui.label(text),
-                Err(text) => ui.label(egui::RichText::new(text).color(crate::panels::assembly_components::OUTDATED_AMBER)),
+                Err(text) => ui.label(egui::RichText::new(text).color(crate::theme::Theme::of(ui).colors.warning)),
             };
         }
         let Some(fetched) = &self.fetched else { return };
         if fetched.fetching.get() { ui.ctx().request_repaint(); }
         if let Some(error) = fetched.refresh_error.borrow().as_ref() {
-            ui.colored_label(crate::panels::assembly_components::OUTDATED_AMBER, error);
+            ui.colored_label(crate::theme::Theme::of(ui).colors.warning, error);
         }
         let answer = fetched.slot.borrow();
         let bom = match answer.as_ref() {
@@ -215,7 +215,7 @@ impl PlmBomView {
                 return;
             }
             Some(Err(error)) => {
-                ui.label(egui::RichText::new(error).color(crate::panels::assembly_components::OUTDATED_AMBER));
+                ui.label(egui::RichText::new(error).color(crate::theme::Theme::of(ui).colors.warning));
                 return;
             }
             Some(Ok(bom)) => bom,
@@ -228,14 +228,14 @@ impl PlmBomView {
                     if differences.is_empty() {
                         ui.label(format!("The PLM's BOM is this document's, line for line ({} lines).", lines.len()));
                     } else {
-                        ui.label(egui::RichText::new(format!("{} difference(s) from this document:", differences.len())).color(crate::panels::assembly_components::OUTDATED_AMBER));
+                        ui.label(egui::RichText::new(format!("{} difference(s) from this document:", differences.len())).color(crate::theme::Theme::of(ui).colors.warning));
                         for difference in &differences {
                             ui.label(difference);
                         }
                     }
                 }
                 Err(refused) => {
-                    ui.label(egui::RichText::new("This document places parts that are no PLM revisions:").color(crate::panels::assembly_components::OUTDATED_AMBER));
+                    ui.label(egui::RichText::new("This document places parts that are no PLM revisions:").color(crate::theme::Theme::of(ui).colors.warning));
                     for why in refused {
                         ui.label(why);
                     }
@@ -269,7 +269,7 @@ impl PlmBomView {
             ui.label(format!("{} line(s) have no price, and the totals miss them.", bom.unpriced));
         }
         for warning in &bom.warnings {
-            ui.label(egui::RichText::new(warning).color(crate::panels::assembly_components::OUTDATED_AMBER));
+            ui.label(egui::RichText::new(warning).color(crate::theme::Theme::of(ui).colors.warning));
         }
         drop(answer);
         for (line,field,value) in edits {
@@ -377,7 +377,7 @@ impl WhereUsedSection {
         if self.part.as_deref() != Some(part) {
             self.fetch(client, part);
         }
-        let refresh = ui.button("Refresh").on_hover_text("Ask the PLM again");
+        let refresh = ui.add(crate::ui_kit::Button::new("Refresh")).on_hover_text("Ask the PLM again");
         put("refresh", refresh.rect);
         if refresh.clicked() {
             self.fetch(client, part);
@@ -392,7 +392,7 @@ impl WhereUsedSection {
                 ui.ctx().request_repaint();
             }
             Some(Err(error)) => {
-                ui.label(egui::RichText::new(error).color(crate::panels::assembly_components::OUTDATED_AMBER));
+                ui.label(egui::RichText::new(error).color(crate::theme::Theme::of(ui).colors.warning));
             }
             Some(Ok(used)) => {
                 let shown = ui.scope(|ui| bom::show_where_used(ui, used)).response;

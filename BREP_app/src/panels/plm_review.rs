@@ -742,12 +742,12 @@ impl ReviewPanel {
             ui.label(line);
         }
         if round.can_decide {
-            let comment = ui.add(egui::TextEdit::singleline(&mut self.decision_comment).hint_text("Comment with your decision"));
+            let comment = crate::ui_kit::text_input(&mut self.decision_comment).placeholder("Comment with your decision").show(ui).framed();
             self.hits.insert("decide:comment".into(), comment.rect);
             ui.horizontal(|ui| {
-                let approve = ui.button("Approve");
+                let approve = ui.add(crate::ui_kit::Button::new("Approve"));
                 self.hits.insert("decide:approve".into(), approve.rect);
-                let reject = ui.button("Reject");
+                let reject = ui.add(crate::ui_kit::Button::new("Reject"));
                 self.hits.insert("decide:reject".into(), reject.rect);
                 if approve.clicked() {
                     self.decide(server, Verdict::Approve);
@@ -765,14 +765,14 @@ impl ReviewPanel {
         } else {
             format!("Submit for review. This part's rule needs {} approval(s) to release.", rule.required_approvals)
         });
-        let reviewers = ui.add(egui::TextEdit::singleline(&mut self.reviewers).hint_text("More reviewers: ada, group:quality"));
+        let reviewers = crate::ui_kit::text_input(&mut self.reviewers).placeholder("More reviewers: ada, group:quality").show(ui).framed();
         self.hits.insert("submit:reviewers".into(), reviewers.rect);
         let due_hint = if rule.due_days > 0 { format!("Due in days (the rule: {})", rule.due_days) } else { "Due in days".to_string() };
-        let due = ui.add(egui::TextEdit::singleline(&mut self.due_days).hint_text(due_hint));
+        let due = crate::ui_kit::text_input(&mut self.due_days).placeholder(&due_hint).show(ui).framed();
         self.hits.insert("submit:due".into(), due.rect);
         let note = ui.add(egui::TextEdit::multiline(&mut self.note).hint_text("Note for the reviewers").desired_rows(2));
         self.hits.insert("submit:note".into(), note.rect);
-        let go = ui.add_enabled(self.action.is_none(), egui::Button::new("Submit for review"));
+        let go = ui.add(crate::ui_kit::Button::new("Submit for review").enabled(self.action.is_none()));
         self.hits.insert("submit:go".into(), go.rect);
         if go.clicked() {
             self.submit(server, now);
@@ -798,9 +798,9 @@ impl ReviewPanel {
         }
         if can_comment {
             ui.horizontal(|ui| {
-                let field = ui.add(egui::TextEdit::singleline(&mut self.new_comment).hint_text("Add a comment"));
+                let field = crate::ui_kit::text_input(&mut self.new_comment).placeholder("Add a comment").show(ui).framed();
                 self.hits.insert("comment:body".into(), field.rect);
-                let post = ui.button("Post");
+                let post = ui.add(crate::ui_kit::Button::new("Post"));
                 self.hits.insert("comment:post".into(), post.rect);
                 if post.clicked() {
                     self.post_comment(server);
@@ -909,7 +909,7 @@ impl ReviewSection {
         };
         let events = panel.show(ui, server);
         self.hits.extend(panel.hits().iter().map(|(k, r)| (k.clone(), *r)));
-        let close = ui.button("Close");
+        let close = ui.add(crate::ui_kit::Button::new("Close"));
         self.hits.insert("close".into(), close.rect);
         if close.clicked() {
             self.panel = None;
@@ -1013,11 +1013,9 @@ impl InboxBadge {
             Some(0) | None => "Inbox".to_string(),
             Some(n) => format!("Inbox ({n})"),
         };
-        let mut button = egui::Button::new(text);
-        if self.count().unwrap_or(0) > 0 {
-            button = button.fill(ui.visuals().selection.bg_fill);
-        }
-        let badge = ui.add(button);
+        // Waiting reviews make the badge the accent (primary) button.
+        let variant = if self.count().unwrap_or(0) > 0 { crate::ui_kit::Variant::Primary } else { crate::ui_kit::Variant::Secondary };
+        let badge = ui.add(crate::ui_kit::Button::new(&text).variant(variant));
         let badge = match &self.problem {
             Some(problem) => badge.on_hover_text(problem),
             None => badge,

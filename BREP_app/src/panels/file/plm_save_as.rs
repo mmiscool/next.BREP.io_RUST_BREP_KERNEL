@@ -385,12 +385,12 @@ impl FileDialog {
                     ] {
                         ui.label(label);
                         let hint = if key == "saveas:name" { "the new part's name" } else { "" };
-                        let r = ui.add(egui::TextEdit::singleline(field).hint_text(hint));
+                        let r = crate::ui_kit::text_input(field).placeholder(hint).enabled(ui.is_enabled()).show(ui).framed();
                         self.hits.insert(key.into(), r.rect);
                     }
                 } else {
                     ui.label("Part number");
-                    let r = ui.text_edit_singleline(&mut state.part);
+                    let r = crate::ui_kit::text_input(&mut state.part).enabled(ui.is_enabled()).show(ui).framed();
                     self.hits.insert("saveas:part".into(), r.rect);
                 }
                 ui.label(if state.destination == Destination::Existing {
@@ -398,7 +398,7 @@ impl FileDialog {
                 } else {
                     "Revision label (blank for automatic)"
                 });
-                let r = ui.text_edit_singleline(&mut state.revision);
+                let r = crate::ui_kit::text_input(&mut state.revision).enabled(ui.is_enabled()).show(ui).framed();
                 self.hits.insert("saveas:revision".into(), r.rect);
                 if state.destination == Destination::Existing {
                     ui.label(
@@ -410,7 +410,7 @@ impl FileDialog {
                 } else {
                     !state.part.trim().is_empty()
                 };
-                let button = ui.add_enabled(ready, egui::Button::new("Save"));
+                let button = ui.add(crate::ui_kit::Button::primary("Save").enabled(ready && ui.is_enabled()));
                 self.hits.insert("saveas:save".into(), button.rect);
                 save = button.clicked();
             });
@@ -420,7 +420,7 @@ impl FileDialog {
             if !self.status.is_empty() {
                 ui.label(&self.status);
             }
-            let cancel = ui.button(if busy { "Keep editing" } else { "Cancel" });
+            let cancel = ui.add(crate::ui_kit::Button::new(if busy { "Keep editing" } else { "Cancel" }));
             self.hits.insert("saveas:cancel".into(), cancel.rect);
             cancel.clicked()
         });

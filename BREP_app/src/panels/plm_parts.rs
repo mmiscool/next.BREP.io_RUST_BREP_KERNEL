@@ -693,7 +693,7 @@ impl SaveAsChooser {
                 SaveAsDecision::NewPart => ("plm_parts:saveas:new_part", "A new part"),
                 SaveAsDecision::NewRevision { .. } => ("plm_parts:saveas:new_revision", "A new revision of this part"),
             };
-            let button = ui.button(text);
+            let button = ui.add(crate::ui_kit::Button::new(&text));
             hits.insert(key.into(), button.rect);
             if button.clicked() {
                 chosen = Some(choice.clone());
@@ -874,7 +874,7 @@ impl PlmPartsPanel {
     }
 
     fn show_catalog(&mut self, ui: &mut egui::Ui, catalog: &dyn PartCatalog, outcome: &mut PlmPartsOutcome) {
-        let search = ui.add(egui::TextEdit::singleline(&mut self.browser.query.q).hint_text("Search number, name, MPN…"));
+        let search = crate::ui_kit::text_input(&mut self.browser.query.q).placeholder("Search number, name, MPN…").show(ui).framed();
         self.hits.insert("plm_parts:search".into(), search.rect);
         if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             self.browser.search(catalog);
@@ -887,7 +887,7 @@ impl PlmPartsPanel {
         // is two single clicks (plm-parts-catalog's Insert, headless).
         let selected = self.browser.selected.as_ref().and_then(|id| self.browser.rows.iter().find(|r| &r.id == id)).cloned();
         ui.horizontal(|ui| {
-            let refresh = ui.button("Refresh");
+            let refresh = ui.add(crate::ui_kit::Button::new("Refresh"));
             self.hits.insert("plm_parts:refresh".into(), refresh.rect);
             if refresh.clicked() {
                 self.browser.reload(catalog);
@@ -896,7 +896,7 @@ impl PlmPartsPanel {
                 ui.weak("Loading…");
             } else if self.browser.next.is_some() {
                 ui.weak(format!("{} shown", crate::panels::count(self.browser.rows.len(), "part", "parts")));
-                let more = ui.add_enabled(self.browser.refresh.is_none(), egui::Button::new("Load more"));
+                let more = ui.add(crate::ui_kit::Button::new("Load more").enabled(self.browser.refresh.is_none()));
                 self.hits.insert("plm_parts:more".into(), more.rect);
                 if more.clicked() {
                     self.browser.load_more(catalog);
@@ -907,13 +907,13 @@ impl PlmPartsPanel {
             if let Some(row) = selected {
                 // A finger has no double click: the selected part inserts here.
                 if crate::viewport::touch::enabled(ui.ctx()) {
-                    let insert = ui.button(format!("Insert {}", row.number));
+                    let insert = ui.add(crate::ui_kit::Button::new(&format!("Insert {}", row.number)));
                     self.hits.insert("plm_parts:insert".into(), insert.rect);
                     if insert.clicked() {
                         outcome.insert = Some(row.clone());
                     }
                 }
-                let link = ui.button(format!("Link {} to workspace", row.number));
+                let link = ui.add(crate::ui_kit::Button::new(&format!("Link {} to workspace", row.number)));
                 self.hits.insert("plm_parts:link".into(), link.rect);
                 if link.clicked() {
                     outcome.link = Some(row);
@@ -1021,7 +1021,7 @@ impl PlmPartsPanel {
                 }
                 let filter = filters.iter_mut().find(|f| f.key == *key && f.bound == *bound).unwrap();
                 ui.label(label);
-                let field = ui.add(egui::TextEdit::singleline(&mut filter.value).desired_width(80.0));
+                let field = crate::ui_kit::text_input(&mut filter.value).width(80.0).show(ui).framed();
                 let suffix = match bound {
                     Bound::Equals => "",
                     Bound::Min => ".min",
@@ -1062,15 +1062,12 @@ impl PlmPartsPanel {
             if !enabled {
                 self.form.number.clear();
             }
-            let number = ui.add_enabled(
-                enabled,
-                egui::TextEdit::singleline(&mut self.form.number).hint_text(hint),
-            );
+            let number = crate::ui_kit::text_input(&mut self.form.number).placeholder(&hint).enabled(enabled).show(ui).framed();
             self.hits.insert("plm_parts:new:number".into(), number.rect);
             ui.end_row();
 
             ui.label("Name");
-            let name = ui.text_edit_singleline(&mut self.form.name);
+            let name = crate::ui_kit::text_input(&mut self.form.name).show(ui).framed();
             self.hits.insert("plm_parts:new:name".into(), name.rect);
             ui.end_row();
 
@@ -1104,11 +1101,11 @@ impl PlmPartsPanel {
             ui.end_row();
 
             ui.label("Revision label");
-            ui.add(egui::TextEdit::singleline(&mut self.form.label).hint_text("empty: the server's (A)"));
+            crate::ui_kit::text_input(&mut self.form.label).placeholder("empty: the server's (A)").show(ui).framed();
             ui.end_row();
         });
         let busy = self.create_pending.as_ref().is_some_and(Pending::is_open);
-        let create = ui.add_enabled(!busy, egui::Button::new(if busy { "Creating…" } else { "Create part" }));
+        let create = ui.add(crate::ui_kit::Button::new(if busy { "Creating…" } else { "Create part" }).enabled(!busy));
         self.hits.insert("plm_parts:new:create".into(), create.rect);
         if create.clicked() {
             match self.form.request(&self.types) {

@@ -1119,14 +1119,14 @@ impl KicadImport {
                         ui.weak(&self.status);
                     }
                     ui.horizontal(|ui| {
-                        let cancel = ui.button("Cancel");
+                        let cancel = ui.add(crate::ui_kit::Button::new("Cancel"));
                         hit("cancel", &cancel);
                         if cancel.clicked() {
                             outcome = Outcome::Closed;
                         }
                         step = step.take().or(self.show_buttons(ui, &mut hit));
                         if matches!(self.stage, Stage::Review { .. }) {
-                            let import = ui.add_enabled(!reading, egui::Button::new("Import"));
+                            let import = ui.add(crate::ui_kit::Button::new("Import").enabled(!reading));
                             hit("import", &import);
                             if import.clicked() {
                                 match self.confirm(state) {
@@ -1171,18 +1171,18 @@ impl KicadImport {
         // grid cell is as wide as its widest content ([`path_label`]).
         ui.horizontal(|ui| {
             ui.label("Footprints");
-            let field = ui.text_edit_singleline(&mut self.footprints_buf);
+            let field = crate::ui_kit::text_input(&mut self.footprints_buf).show(ui).framed();
             hit("field:footprints", &field);
         });
         path_label(ui, &library.footprints.from);
         ui.horizontal(|ui| {
             ui.label("3D models");
-            let field = ui.text_edit_singleline(&mut self.models_buf);
+            let field = crate::ui_kit::text_input(&mut self.models_buf).show(ui).framed();
             hit("field:models", &field);
         });
         path_label(ui, &library.models.from);
         let changed = self.footprints_buf != library.footprints.path || self.models_buf != library.models.path;
-        let apply = ui.add_enabled(changed, egui::Button::new("Use these folders"));
+        let apply = ui.add(crate::ui_kit::Button::new("Use these folders").enabled(changed));
         hit("apply-folders", &apply);
         if apply.clicked() {
             self.apply_folders(store, files);
@@ -1251,9 +1251,7 @@ impl KicadImport {
                 ));
             }
         }
-        let search = ui.add(
-            egui::TextEdit::singleline(&mut self.search).hint_text("search: an exact name comes first"),
-        );
+        let search = crate::ui_kit::text_input(&mut self.search).placeholder("search: an exact name comes first").show(ui).framed();
         hit("search", &search);
     }
 
@@ -1324,15 +1322,15 @@ impl KicadImport {
     ) -> Option<Step> {
         match &self.stage {
             Stage::Symbol { symbols, warnings, selected, .. } => {
-                let next = ui.add_enabled(selected.is_some(), egui::Button::new("Next"));
+                let next = ui.add(crate::ui_kit::Button::new("Next").enabled(selected.is_some()));
                 hit("next", &next);
                 let symbol = selected.map(|index| symbols[index].clone())?;
                 next.clicked().then(|| Step::ChooseSymbol(symbol, warnings.clone()))
             }
             Stage::Footprint { symbol, warnings, candidates, selected, .. } => {
-                let use_it = ui.add_enabled(selected.is_some(), egui::Button::new("Use this footprint"));
+                let use_it = ui.add(crate::ui_kit::Button::new("Use this footprint").enabled(selected.is_some()));
                 hit("use-footprint", &use_it);
-                let skip = ui.button("No footprint");
+                let skip = ui.add(crate::ui_kit::Button::new("No footprint"));
                 hit("no-footprint", &skip);
                 let choice = if use_it.clicked() {
                     let (lib, name) = candidates[selected.unwrap()].clone();

@@ -106,6 +106,21 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// The accent colours the Settings "Accent colour" dropdown offers, by key
+/// (owner 2026-11-28: the accent is the user's choice). The first is the
+/// default. The app's `theme::ACCENTS` holds the colour of each key.
+pub const UI_ACCENTS: [&str; 6] = ["blue", "brand", "teal", "violet", "orange", "green"];
+
+/// How tall the app's controls and rows are (the Settings "Density" dropdown;
+/// owner 2026-11-28: the density is the user's choice).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiDensity {
+    /// 24 px controls and rows.
+    Compact,
+    /// 28 px controls and rows.
+    Comfortable,
+}
+
 /// How a plain viewport click builds a MULTI-selection (the Settings "Multi-select"
 /// dropdown). Read by the app's viewport click routing — the engine's selection
 /// primitives (`select_candidate` replace / `toggle_candidate` toggle) are
@@ -182,6 +197,12 @@ pub struct RenderSettings {
     /// GUI chrome theme (egui panels/windows/toolbar/text). Defaults to `Auto`,
     /// following the OS light/dark preference.
     pub theme: ThemeMode,
+    /// The accent colour of the chrome: a key of [`UI_ACCENTS`].
+    pub ui_accent: &'static str,
+    /// Control and row height of the chrome.
+    pub ui_density: UiDensity,
+    /// Turn the chrome's hover, slide and pulse animations off.
+    pub reduce_motion: bool,
     /// Global UI size scale applied to the whole egui chrome via
     /// `egui::Context::set_zoom_factor`. 1.0 = native size; composes with the
     /// device pixel ratio. Clamped to `[0.5, 3.0]`.
@@ -365,6 +386,9 @@ impl Default for RenderSettings {
             // (egui's `ThemePreference::System`; falls back to dark when there is
             // no OS signal).
             theme: ThemeMode::Auto,
+            ui_accent: UI_ACCENTS[0],
+            ui_density: UiDensity::Compact,
+            reduce_motion: false,
             // 1.0 = native UI size (no zoom); scales the whole egui chrome.
             ui_scale: 1.0,
             disable_recovery_prompt: false,
@@ -540,6 +564,22 @@ impl RenderSettings {
                 _ => {}
             }
         }
+        if let Some(v) = value.get("uiAccent").and_then(|v| v.as_str()) {
+            let v = v.trim().to_ascii_lowercase();
+            if let Some(key) = UI_ACCENTS.iter().find(|key| **key == v) {
+                self.ui_accent = key;
+            }
+        }
+        if let Some(v) = value.get("uiDensity").and_then(|v| v.as_str()) {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "compact" => self.ui_density = UiDensity::Compact,
+                "comfortable" => self.ui_density = UiDensity::Comfortable,
+                _ => {}
+            }
+        }
+        if let Some(v) = value.get("reduceMotion").and_then(|v| v.as_bool()) {
+            self.reduce_motion = v;
+        }
         if let Some(v) = value.get("uiScale").and_then(|v| v.as_f64()) {
             self.ui_scale = (v as f32).clamp(0.5, 3.0);
         }
@@ -664,6 +704,12 @@ impl RenderSettings {
                 ThemeMode::Light => "light",
                 ThemeMode::Dark => "dark",
             },
+            "uiAccent": self.ui_accent,
+            "uiDensity": match self.ui_density {
+                UiDensity::Compact => "compact",
+                UiDensity::Comfortable => "comfortable",
+            },
+            "reduceMotion": self.reduce_motion,
             "uiScale": self.ui_scale as f64,
             "disableRecoveryPrompt": self.disable_recovery_prompt,
             "disableStartupModel": self.disable_startup_model,
@@ -974,6 +1020,24 @@ pub fn settings_schema() -> Vec<SettingsField> {
             "Appearance",
             FieldKind::Enum { variants: ["auto", "light", "dark"].iter().map(|s| s.to_string()).collect(), labels: Vec::new() },
         ),
+        // Owner 2026-11-28: accent and density are the user's choice. Both
+        // are enumerations, so both are dropdowns.
+        f(
+            "uiAccent",
+            "Accent colour",
+            "Appearance",
+            FieldKind::Enum {
+                variants: UI_ACCENTS.iter().map(|s| s.to_string()).collect(),
+                labels: ["Blue", "Help-site blue", "Teal", "Violet", "Orange", "Green"].iter().map(|s| s.to_string()).collect(),
+            },
+        ),
+        f(
+            "uiDensity",
+            "Density",
+            "Appearance",
+            FieldKind::Enum { variants: ["compact", "comfortable"].iter().map(|s| s.to_string()).collect(), labels: ["Compact", "Comfortable"].iter().map(|s| s.to_string()).collect() },
+        ),
+        f("reduceMotion", "Reduce motion", "Appearance", FieldKind::Bool),
         // A SLIDER (both `Range` and `Number` render an `egui::Slider` over the
         // given domain) scaling the whole egui UI via `Context::set_zoom_factor`.
         f(

@@ -2540,6 +2540,20 @@ pub fn parameter_point_in_face_scan(
     point_in_face_scanned(face, point, tolerance, scan)
 }
 
+/// [`parameter_point_in_face`] on the face's [`prepared_face`] record, taken
+/// once by a caller that tests many points on one face: the same answer
+/// without the per-call content hash of the face (on a body whose trims carry
+/// thousands of controls, the hash was most of a test's cost).
+pub fn parameter_point_in_face_prepared(
+    face: &FaceRecord,
+    prepared: &PreparedFace,
+    point: Vec2,
+    tolerance: f64,
+) -> Result<PolygonClass, String> {
+    let _wall = crate::wall_profile::Scope::enter(crate::wall_profile::CLASSIFY);
+    point_in_prepared_face(face, prepared, point, tolerance, ChordScan::Auto)
+}
+
 fn point_in_face_scanned(
     face: &FaceRecord,
     point: Vec2,
@@ -2548,9 +2562,19 @@ fn point_in_face_scanned(
 ) -> Result<PolygonClass, String> {
     let _wall = crate::wall_profile::Scope::enter(crate::wall_profile::CLASSIFY);
     let prepared = prepared_face(face);
+    point_in_prepared_face(face, &prepared, point, tolerance, scan)
+}
+
+fn point_in_prepared_face(
+    face: &FaceRecord,
+    prepared: &PreparedFace,
+    point: Vec2,
+    tolerance: f64,
+    scan: ChordScan,
+) -> Result<PolygonClass, String> {
     let mut from = 0;
     loop {
-        let (position, lane) = lane_from(face, &prepared, from)?;
+        let (position, lane) = lane_from(face, prepared, from)?;
         let answer = match lane {
             Lane::SeamBand(band) => {
                 seam_band_point_in_face(band, point, tolerance).map(|class| ("seam_band", class))
@@ -2569,7 +2593,7 @@ fn point_in_face_scanned(
         }
         from = position + 1;
     }
-    let generic = timed_lane(&prepared.generic, || prepare_generic(face, &prepared), |p, ms| {
+    let generic = timed_lane(&prepared.generic, || prepare_generic(face, prepared), |p, ms| {
         p.generic_preps += 1;
         p.generic_ms += ms;
     })?;
@@ -2621,7 +2645,7 @@ fn point_in_face_scanned(
         }
     };
     if parity_decides {
-        if let Some(class) = sphere_chart_point_in_face(face, point, &prepared, &generic.loops)? {
+        if let Some(class) = sphere_chart_point_in_face(face, point, prepared, &generic.loops)? {
             trace_lane(face, point, "sphere_chart", class);
             return Ok(class);
         }

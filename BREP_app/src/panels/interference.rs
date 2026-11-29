@@ -25,6 +25,7 @@
 //! ([`brep_render::assembly_status`]) and volumes from the ONE measurement
 //! formatter (`super::info_windows::num`) — no re-rolled styling.
 
+use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use brep_render::assembly_status;
 use brep_render::engine_state::{ClearancePair, EngineState, InterferencePair, InterferenceReport};
@@ -165,7 +166,7 @@ impl InterferenceWindow {
     fn body(&mut self, ui: &mut egui::Ui, state: &mut EngineState) {
         // Header: the summary + Re-run.
         ui.horizontal(|ui| {
-            let rerun = ui.button("Re-run");
+            let rerun = ui.add(ui_kit::Button::new("Re-run"));
             self.hits.insert("interference:rerun".into(), rerun.rect);
             if rerun.clicked() {
                 self.run(state);

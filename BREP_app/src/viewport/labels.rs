@@ -320,8 +320,8 @@ impl Viewport {
                                 }
                                 if finger {
                                     ui.horizontal(|ui| {
-                                        let ok = ui.button("Apply");
-                                        let no = ui.button("Cancel");
+                                        let ok = ui.add(crate::ui_kit::Button::new("Apply"));
+                                        let no = ui.add(crate::ui_kit::Button::new("Cancel"));
                                         touch_rects.push((format!("apply:{cid_key}"), ok.rect));
                                         touch_rects.push((format!("cancel:{cid_key}"), no.rect));
                                         apply |= ok.clicked();
@@ -336,7 +336,7 @@ impl Viewport {
                                     dim_text_color
                                 };
                                 let resp = ui.add(
-                                    egui::Button::new(
+                                    crate::ui_kit::canvas::chip(
                                         egui::RichText::new(text)
                                             .font(font.clone())
                                             .color(color),
@@ -590,7 +590,7 @@ impl Viewport {
                                     format!("{prefix} {}", fmt_dim_value(value))
                                 };
                                 let resp = ui.add(
-                                    egui::Button::new(
+                                    crate::ui_kit::canvas::chip(
                                         egui::RichText::new(text)
                                             .font(font.clone())
                                             .color(orange),
@@ -798,12 +798,12 @@ impl Viewport {
                                         art = art.tint(color);
                                     }
                                     if rest.is_empty() {
-                                        egui::Button::new(art)
+                                        crate::ui_kit::canvas::chip(art)
                                     } else {
-                                        egui::Button::new((art, rich))
+                                        crate::ui_kit::canvas::chip((art, rich))
                                     }
                                 }
-                                None => egui::Button::new(rich),
+                                None => crate::ui_kit::canvas::chip(rich),
                             };
                             let resp = ui.add(
                                 button
@@ -1031,12 +1031,12 @@ impl Viewport {
                                         art = art.tint(color);
                                     }
                                     if rest.is_empty() {
-                                        egui::Button::new(art)
+                                        crate::ui_kit::canvas::chip(art)
                                     } else {
-                                        egui::Button::new((art, rich))
+                                        crate::ui_kit::canvas::chip((art, rich))
                                     }
                                 }
-                                None => egui::Button::new(rich),
+                                None => crate::ui_kit::canvas::chip(rich),
                             };
                             let button = if balloon {
                                 let size = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), font.clone(), color).size());

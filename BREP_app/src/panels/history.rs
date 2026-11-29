@@ -51,35 +51,13 @@ use std::collections::HashMap;
 /// highlight independent of the Scene tree's and the other form panes'.
 const DIALOG_HOVER_OWNER: &str = "history";
 
-/// The red of the per-feature delete affordance (theme-independent — it must read
-/// as "destructive" in both light and dark).
-const DELETE_RED: egui::Color32 = egui::Color32::from_rgb(0xd8, 0x54, 0x4f);
-
-/// The red of a feature's error message node — a brighter, clearly-legible red for
-/// wrapped body text (the delete red is tuned for a small glyph). Matches the
-/// hardcoded-chrome-red convention of `DELETE_RED`.
-const ERROR_RED: egui::Color32 = egui::Color32::from_rgb(0xff, 0x6b, 0x6b);
-
-/// The amber of a feature's REPAIR note — the feature succeeded, with a result
-/// the kernel changed on its way out (a self-crossing split and re-trimmed
-/// rather than refused). Read as "look at this", not as "this failed", which is
-/// why it is not [`ERROR_RED`].
-const NOTE_AMBER: egui::Color32 = egui::Color32::from_rgb(0xe8, 0xa3, 0x3d);
-
-/// The orange of a feature's PARTIAL FULFILMENT — the feature succeeded, on
-/// fewer references than it was asked for (a face name that resolves to
-/// nothing beside ones that do). Between the repair's amber and the error's
-/// red: not a failure, but a different answer from the one the document asks,
-/// which the user has to see without opening the feature.
-const PARTIAL_ORANGE: egui::Color32 = egui::Color32::from_rgb(0xf2, 0x8c, 0x3c);
-
-/// The blue of a feature's APPROXIMATION node — the result STANDS, and this says
-/// by how much, and why, it is not exact (an imported body whose shell does not
-/// quite close, so its volume is known only to a stated bound). Blue, away from
-/// the red / orange / amber of a failure, a partial and a repair: an
-/// approximation is none of those, and a feature can carry one beside a repair
-/// or a partial, so the three leaves have to read apart at a glance.
-const APPROX_BLUE: egui::Color32 = egui::Color32::from_rgb(0x5f, 0xb3, 0xe8);
+/// A feature's status colours (error red, partial orange, repair amber,
+/// approximation blue) and the delete affordance's red, from the theme
+/// ([`crate::ui_kit::chrome_parts::status_colors`]): each reads apart from
+/// the others at a glance, in both themes.
+fn status(ui: &egui::Ui) -> crate::ui_kit::chrome_parts::StatusColors {
+    crate::ui_kit::chrome_parts::status_colors(&crate::theme::Theme::of(ui))
+}
 
 /// The height of the ROLLBACK BAR row — the horizontal rule painted after the
 /// rolled-to feature ("the model is executed up to HERE"). Tall enough to read as
@@ -522,12 +500,12 @@ impl HistoryPanel {
         };
         let banner = error
             .as_deref()
-            .map(|message| FormBanner::error(message, ERROR_RED))
-            .or_else(|| partial.as_deref().map(|message| FormBanner::note(message, PARTIAL_ORANGE)))
-            .or_else(|| note.as_deref().map(|message| FormBanner::note(message, NOTE_AMBER)))
+            .map(|message| FormBanner::error(message, status(ui).error))
+            .or_else(|| partial.as_deref().map(|message| FormBanner::note(message, status(ui).partial)))
+            .or_else(|| note.as_deref().map(|message| FormBanner::note(message, status(ui).note)))
             .or_else(|| {
                 (!approximation_summaries.is_empty())
-                    .then_some(FormBanner::note(approximation_summaries.as_str(), APPROX_BLUE))
+                    .then_some(FormBanner::note(approximation_summaries.as_str(), status(ui).info))
             });
         let outputs: Vec<String> = report
             .get("featureOutputs")
@@ -790,7 +768,7 @@ impl HistoryPanel {
                     } else {
                         format!("run cancelled at {cancelled} — edit or delete it to rebuild")
                     };
-                    ui.colored_label(ERROR_RED, note);
+                    ui.colored_label(status(ui).error, note);
                 }
             },
         );
@@ -880,9 +858,10 @@ impl HistoryPanel {
                         // right-to-left: X first (rightmost), then the edit pencil,
                         // then the timing. Both buttons are `small()` so a third
                         // control costs the label as little width as possible.
+                        let delete_red = status(ui).error;
                         let del = ui.add(
-                            crate::icon_text::icon_button_colored(ui, "✕", Some(DELETE_RED))
-                                .stroke(egui::Stroke::new(1.0, DELETE_RED))
+                            crate::icon_text::icon_button_colored(ui, "✕", Some(delete_red))
+                                .stroke(egui::Stroke::new(1.0, delete_red))
                                 .small()
                                 .min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO)),
                         );
@@ -958,7 +937,8 @@ impl HistoryPanel {
                 // the feature must not give two accounts of one failure.
                 if let Some(message) = user_errors.get(&id) {
                     let g = tree::child_guides(&[], is_last_feature);
-                    tree::message_leaf(ui, &g, true, message, ERROR_RED);
+                    let color = status(ui).error;
+                    tree::message_leaf(ui, &g, true, message, color);
                 } else {
                     // --- partial node: the feature SUCCEEDED on fewer
                     // references than it was asked for. Its own leaf, in
@@ -966,7 +946,8 @@ impl HistoryPanel {
                     // of one feature and each has to be visible while scanning.
                     if let Some(message) = feature_fulfilment_message(report, &id) {
                         let g = tree::child_guides(&[], is_last_feature);
-                        tree::message_leaf(ui, &g, true, &message, PARTIAL_ORANGE);
+                        let color = status(ui).partial;
+                        tree::message_leaf(ui, &g, true, &message, color);
                     }
                     // --- repair node: the feature SUCCEEDED, with a result the
                     // kernel changed on its way out. Same leaf as the error, in
@@ -974,7 +955,8 @@ impl HistoryPanel {
                     // instead of only to whoever opens the feature.
                     if let Some(message) = feature_note_message(report, &id) {
                         let g = tree::child_guides(&[], is_last_feature);
-                        tree::message_leaf(ui, &g, true, &message, NOTE_AMBER);
+                        let color = status(ui).note;
+                        tree::message_leaf(ui, &g, true, &message, color);
                     }
                     // --- approximation node: the feature SUCCEEDED with the
                     // answer asked for, to a stated bound (an imported shell
@@ -984,7 +966,8 @@ impl HistoryPanel {
                     // is visible while scanning the tree.
                     for (summary, _) in feature_approximations(report, &id) {
                         let g = tree::child_guides(&[], is_last_feature);
-                        tree::message_leaf(ui, &g, true, &summary, APPROX_BLUE);
+                        let color = status(ui).info;
+                        tree::message_leaf(ui, &g, true, &summary, color);
                     }
                 }
             });
@@ -1057,10 +1040,7 @@ impl HistoryPanel {
 
         // --- Add new feature (full-width) → open the searchable palette -------
         ui.add_space(6.0);
-        let add = ui.add_sized(
-            [ui.available_width(), 26.0],
-            egui::Button::new("Add new feature"),
-        );
+        let add = ui.add(crate::ui_kit::Button::new("Add new feature").min_width(ui.available_width()));
         self.hits.insert("add:menu".into(), add.rect);
         if add.clicked() {
             // The active workbench TRIMS the creation palette (a UI filter only —

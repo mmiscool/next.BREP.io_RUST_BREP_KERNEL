@@ -163,10 +163,10 @@ fn icon_tile(
     width: f32,
     tile: TileMetrics,
 ) -> egui::Response {
-    let response = ui.add_sized([width, tile.height], egui::Button::new("").selected(top));
+    let response = crate::ui_kit::chrome_parts::fill_button(ui, egui::vec2(width, tile.height), "", top);
     let (icon, caption) = crate::icon_text::split_caption(label);
     if ui.is_rect_visible(response.rect) {
-        let color = ui.style().interact_selectable(&response, top).text_color();
+        let color = crate::ui_kit::chrome_parts::fill_button_ink(ui, top);
         if let Some(icon) = icon {
             egui_extras::install_image_loaders(ui.ctx());
             let side = tile.side;
@@ -318,7 +318,7 @@ impl Palette {
                 if crate::viewport::touch::enabled(ctx) {
                     ui.horizontal(|ui| {
                         ui.heading(&self.title);
-                        let close = ui.button("Close");
+                        let close = ui.add(crate::ui_kit::Button::new("Close"));
                         self.hits.insert("close".into(), close.rect);
                         cancel = close.clicked();
                     });

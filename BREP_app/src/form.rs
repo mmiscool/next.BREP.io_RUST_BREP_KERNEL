@@ -145,18 +145,58 @@ pub fn field_input(
     field_input_with(ui, field, current, probe, actions, None)
 }
 
-pub use brep_ecad_egui::widgets::enum_dropdown;
+/// ONE dropdown for an enumeration: the form's enum field, and a panel's own
+/// state as much as a schema field (the owner's rule, 2026-10-27: an
+/// enumeration is a dropdown, never a row of radio or segmented buttons).
+/// The contract is `brep_ecad_egui::widgets::enum_dropdown`'s, which this
+/// replaced for the app's panels (that one stays for the eCAD crate, which
+/// cannot see `ui_kit`): `choices` are `(value, id, label)`; the closed control
+/// shows the chosen value's label (nothing when `current` matches no choice)
+/// and is `width` wide (its own width when `None`); `hits` gets the control's
+/// rect under `key` and each OPEN entry's rect under `key#id`. Returns whether
+/// the choice changed and the control's response. Drawn by `ui_kit::dropdown`.
+pub fn enum_dropdown<T: PartialEq + Clone>(
+    ui: &mut egui::Ui,
+    key: &str,
+    choices: &[(T, &str, &str)],
+    current: &mut T,
+    width: Option<f32>,
+    mut hits: Option<&mut HashMap<String, egui::Rect>>,
+) -> (bool, egui::Response) {
+    let labels: Vec<&str> = choices.iter().map(|(_, _, label)| *label).collect();
+    // No match: an index no row has, which the dropdown shows as empty.
+    let mut index = choices.iter().position(|(value, _, _)| value == current).unwrap_or(usize::MAX);
+    let mut dropdown = crate::ui_kit::dropdown(("form-enum", key), &labels);
+    if let Some(width) = width {
+        dropdown = dropdown.width(width);
+    }
+    let out = dropdown.show(ui, &mut index);
+    if out.changed {
+        if let Some((value, _, _)) = choices.get(index) {
+            *current = value.clone();
+        }
+    }
+    if let Some(map) = hits.as_deref_mut() {
+        for (i, rect) in &out.rows {
+            map.insert(format!("{key}#{}", choices[*i].1), *rect);
+        }
+        map.insert(key.to_string(), out.response.rect);
+    }
+    (out.changed, out.response)
+}
 
 /// The form's single-line text box (a [`FieldKind::Text`] field's), for a
 /// panel field that must see its whole response — one that commits on focus
 /// loss rather than on every keystroke.
 pub fn text_input(ui: &mut egui::Ui, text: &mut String, width: f32) -> egui::Response {
-    ui.add(
-        egui::TextEdit::singleline(text)
-            .margin(crate::viewport::touch::text_edit_margin(ui))
-            .desired_width(width)
-            .min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO)),
-    )
+    kit_text(ui, text, width, true)
+}
+
+/// The kit's text field as one response: the edit's own (focus, changed, lost
+/// focus) over the whole framed field's rect, which is what a hit key
+/// publishes. The kit sizes it for touch.
+fn kit_text(ui: &mut egui::Ui, text: &mut String, width: f32, enabled: bool) -> egui::Response {
+    crate::ui_kit::input::text_input(text).width(width).enabled(enabled).show(ui).framed()
 }
 
 /// The width a form input takes in the current layout: see `input_width`.
@@ -187,7 +227,7 @@ pub fn field_input_with(
         }
         FieldKind::Bool => {
             let mut b = value_at(current, path).and_then(Value::as_bool).unwrap_or(false);
-            let r = ui.checkbox(&mut b, "");
+            let r = crate::ui_kit::toggle::checkbox(ui, &mut b, "");
             if r.changed() {
                 set_at(current, path, Value::Bool(b));
             }
@@ -251,11 +291,7 @@ pub fn field_input_with(
                 .to_string();
             let width = input_width(ui, ui.spacing().text_edit_width);
             if *read_only {
-                let r = ui.add_enabled(
-                    false,
-                    egui::TextEdit::singleline(&mut s).margin(crate::viewport::touch::text_edit_margin(ui)).desired_width(width)
-                        .min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO)),
-                );
+                let r = kit_text(ui, &mut s, width, false);
                 (false, r.rect)
             } else {
                 let r = text_input(ui, &mut s, width);
@@ -333,10 +369,7 @@ pub fn field_input_with(
             // with nothing picked: the field keeps its value).
             let focused = picking.is_some_and(|pick| pick.path == path.as_slice());
             let caption = if focused { "Picking: click a vertex, edge or face (press to stop)" } else { label.as_str() };
-            let r = ui.add_sized(
-                [ui.available_width(), ui.spacing().interact_size.y],
-                egui::Button::new(caption).selected(focused),
-            );
+            let r = ui.add(crate::ui_kit::Button::new(caption).min_width(ui.available_width()).max_width(ui.available_width()).selected(focused));
             if r.clicked() {
                 if focused {
                     actions.pick_done = true;
@@ -394,19 +427,17 @@ pub fn field_input_with(
                     // A list keeps taking picks until the user says so; a
                     // single field closes on its one pick (the consumer
                     // finishes it), and Done before that keeps what it has.
-                    "▣ Done".to_string()
+                    "Done".to_string()
                 } else {
                     format!(
-                        "▣ Select {}{}",
+                        "Select {}{}",
                         filter.join("/"),
                         if *multiple { " …" } else { "" }
                     )
                 };
-                let select = crate::icon_text::icon_button(ui, &hint).selected(focused.is_some());
-                let button = ui.add_sized(
-                    [width, ui.spacing().interact_size.y],
-                    select,
-                );
+                // The kit's button, full width, with the pick glyph as its icon;
+                // drawn selected while the pick runs in this field.
+                let button = ui.add(crate::ui_kit::Button::new(&hint).icon("▣").min_width(width).max_width(width).selected(focused.is_some()));
                 activate_rect = button.rect;
                 if button.clicked() {
                     if focused.is_some() {
@@ -672,13 +703,9 @@ fn scalar_widget(
         .data_mut(|d| d.get_temp::<String>(buf_id))
         .unwrap_or_else(|| stored_text.clone());
 
-    let r = ui.add(
-        egui::TextEdit::singleline(&mut buf).margin(crate::viewport::touch::text_edit_margin(ui))
-            .id(buf_id)
-            .desired_width(width)
-            .min_size(crate::viewport::touch::target_size(ui.ctx(), egui::Vec2::ZERO))
-            .vertical_align(if crate::viewport::touch::enabled(ui.ctx()) { egui::Align::Center } else { egui::Align::TOP }),
-    );
+    // The kit's field is only the frame and the look: the buffer, the id and
+    // the engine's expression commit below are this function's own.
+    let r = crate::ui_kit::input::text_input(&mut buf).id(buf_id).width(width).show(ui).framed();
 
     let mut committed = None;
     if r.gained_focus() {

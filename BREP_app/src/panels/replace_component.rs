@@ -1159,14 +1159,14 @@ impl ReplaceDialog {
         }
         if self.instances.len() > 1 {
             let label = format!("Replace all {} instances of {}", self.instances.len(), self.part);
-            let response = ui.checkbox(&mut self.all, label);
+            let response = crate::ui_kit::checkbox(ui, &mut self.all, &label);
             self.hits.insert("replace:all".into(), response.rect);
         }
         ui.horizontal(|ui| {
             ui.label("Filter");
-            let response = ui.text_edit_singleline(&mut self.filter);
+            let response = crate::ui_kit::text_input(&mut self.filter).show(ui).framed();
             self.hits.insert("replace:filter".into(), response.rect);
-            let browse = ui.button("Browse\u{2026}").on_hover_text("List every part file in the store");
+            let browse = ui.add(crate::ui_kit::Button::new("Browse\u{2026}")).on_hover_text("List every part file in the store");
             self.hits.insert("replace:browse".into(), browse.rect);
             if browse.clicked() {
                 self.candidates = candidates(engine, store, &target, true, self.document.as_deref());
@@ -1293,12 +1293,12 @@ impl ReplaceDialog {
         let top_hit = (!filter.is_empty()).then(|| shown.first().copied()).flatten();
         let mut apply = double_clicked.or(if enter { self.chosen.or(top_hit) } else { None });
         ui.horizontal(|ui| {
-            let replace = ui.add_enabled(self.chosen.is_some(), egui::Button::new("Replace"));
+            let replace = ui.add(crate::ui_kit::Button::new("Replace").enabled(self.chosen.is_some()));
             self.hits.insert("replace:apply".into(), replace.rect);
             if replace.clicked() {
                 apply = self.chosen;
             }
-            let cancel = ui.button("Cancel");
+            let cancel = ui.add(crate::ui_kit::Button::new("Cancel"));
             self.hits.insert("replace:cancel".into(), cancel.rect);
             if cancel.clicked() {
                 self.target = None;
@@ -1400,7 +1400,7 @@ impl ReplaceDialog {
                             let tick = self.ticks.entry((id.clone(), reference.clone())).or_insert(pre);
                             let basis = if row["suggestion"]["basis"] == "same-name" { "same name" } else { "nearest" };
                             let label = format!("Use {suggestion} ({basis}{})", if pre { ", same geometry" } else { "" });
-                            let response = ui.checkbox(tick, label);
+                            let response = crate::ui_kit::checkbox(ui, tick, &label);
                             self.hits.insert(format!("replace:tick:{row_key}"), response.rect);
                         }
                         let picking = self.picking.as_ref() == Some(&(id.clone(), reference.clone()));
@@ -1447,12 +1447,12 @@ impl ReplaceDialog {
                 })
                 .filter(|(id, reference, _)| self.ticks.get(&(id.clone(), reference.clone())).copied().unwrap_or(false))
                 .collect();
-            let apply = ui.add_enabled(!ticked.is_empty(), egui::Button::new(format!("Apply ticked ({})", ticked.len())));
+            let apply = ui.add(crate::ui_kit::Button::new(&format!("Apply ticked ({})", ticked.len())).enabled(!ticked.is_empty()));
             self.hits.insert("replace:apply-ticked".into(), apply.rect);
             if apply.clicked() {
                 repairs.extend(ticked);
             }
-            let close = ui.button("Close").on_hover_text("Held mates stay disabled and listed; reopen this from the Constraints panel");
+            let close = ui.add(crate::ui_kit::Button::new("Close")).on_hover_text("Held mates stay disabled and listed; reopen this from the Constraints panel");
             self.hits.insert("replace:close".into(), close.rect);
             if close.clicked() {
                 self.summary = false;

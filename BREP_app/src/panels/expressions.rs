@@ -13,6 +13,7 @@
 //! Apply / focus-loss, where statements typed on one line are split one per
 //! line) and the per-frame widget hit-rects the headed verifier reads.
 
+use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use brep_render::engine_state::EngineState;
 use eframe::egui;
@@ -100,7 +101,7 @@ impl ExpressionsPanel {
         self.hits.insert("expr:editor".into(), editor.rect);
 
         // --- commit: Apply button OR focus-loss; re-run only when text changed --
-        let apply = ui.button("Apply (re-run history)");
+        let apply = ui.add(ui_kit::Button::new("Apply (re-run history)"));
         self.hits.insert("expr:apply".into(), apply.rect);
 
         let commit = editor.lost_focus() || apply.clicked();
@@ -193,7 +194,7 @@ impl ExpressionsPanel {
             let mut marked = index.is_some();
             let defined = vars.iter().any(|v| v.get("name").and_then(Value::as_str) == Some(name));
             ui.horizontal(|ui| {
-                let tick = ui.checkbox(&mut marked, "");
+                let tick = ui_kit::checkbox(ui, &mut marked, "");
                 self.hits.insert(format!("expr:tinput:{name}"), tick.rect);
                 if tick.changed() {
                     match index {

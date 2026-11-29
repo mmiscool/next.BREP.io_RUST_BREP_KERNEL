@@ -57,7 +57,10 @@ use mapped::*;
 use builder::*;
 use geometry::*;
 use styles::*;
-pub use assembly::{read_step_assembly, StepAssembly, StepOccurrence, StepProduct};
+pub use assembly::{
+    read_step_assembly, read_step_assembly_outline, StepAssembly, StepAssemblyOutline, StepOccurrence,
+    StepProduct,
+};
 pub use assembly_pmi::{occurrence_ref_parts, rewrite_occurrence_refs, OCCURRENCE_REF_PREFIX};
 pub use mapped::StepMappedItemError;
 pub use pmi::read_step_pmi;

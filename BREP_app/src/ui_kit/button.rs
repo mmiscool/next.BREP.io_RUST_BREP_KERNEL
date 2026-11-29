@@ -41,12 +41,15 @@ pub struct Button<'a> {
     busy: bool,
     enabled: bool,
     min_width: f32,
+    max_width: Option<f32>,
+    min_height: f32,
+    selected: bool,
     show: Show,
 }
 
 impl<'a> Button<'a> {
     pub fn new(text: &'a str) -> Self {
-        Self { text, variant: Variant::default(), size: Size::default(), icon: None, shortcut: None, busy: false, enabled: true, min_width: 0.0, show: Show::Live }
+        Self { text, variant: Variant::default(), size: Size::default(), icon: None, shortcut: None, busy: false, enabled: true, min_width: 0.0, max_width: None, min_height: 0.0, selected: false, show: Show::Live }
     }
     pub fn primary(text: &'a str) -> Self {
         Self::new(text).variant(Variant::Primary)
@@ -88,6 +91,24 @@ impl<'a> Button<'a> {
         self.min_width = width;
         self
     }
+    /// The button is never wider than this: a label that does not fit is cut
+    /// with an ellipsis (a full-width button in a narrow panel).
+    pub fn max_width(mut self, width: f32) -> Self {
+        self.max_width = Some(width);
+        self
+    }
+    /// The button is at least this tall (a touch-height button); never
+    /// under the theme's own height for its size.
+    pub fn height(mut self, height: f32) -> Self {
+        self.min_height = height;
+        self
+    }
+    /// A toggle or selectable button that is on: a secondary or ghost button
+    /// drawn on `accent.muted` with `accent.text`.
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
     /// Draw a fixed state (the gallery).
     pub fn show(mut self, show: Show) -> Self {
         self.show = show;
@@ -110,24 +131,43 @@ pub(crate) fn rest_colors(theme: &Theme, variant: Variant) -> (Color32, Color32,
 const ICON: f32 = 16.0;
 
 impl egui::Widget for Button<'_> {
-    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+    fn ui(mut self, ui: &mut egui::Ui) -> egui::Response {
+        // A disabled parent Ui disables the button.
+        self.enabled = self.enabled && ui.is_enabled();
         let theme = Theme::of(ui);
         let c = &theme.colors;
         let height = match self.size {
             Size::Auto => theme.control_height(),
             Size::Sm => theme.control_height_sm(),
-            Size::Md => 28.0,
-        };
+            Size::Md => 28.0_f32.max(theme.min_target),
+        }
+        .max(self.min_height);
         let pad = theme.control_padding() + 2.0;
-        let text = paint::galley(ui, self.text, theme.font(Text::Body));
+        let mut text = paint::galley(ui, self.text, theme.font(Text::Body));
         let shortcut = self.shortcut.map(|s| paint::galley(ui, s, theme.font(Text::Caption)));
         let lead = if self.icon.is_some() { ICON + space::SM } else { 0.0 };
         let trail = shortcut.as_ref().map_or(0.0, |g| g.size().x + space::LG);
-        let width = (pad * 2.0 + lead + text.size().x + trail).max(self.min_width).max(height);
+        let mut width = (pad * 2.0 + lead + text.size().x + trail).max(self.min_width).max(height);
+        if let Some(max) = self.max_width.filter(|max| width > *max) {
+            // Cut the label to what the button may take; never under a square.
+            width = max.max(height);
+            let room = (width - pad * 2.0 - lead - trail).max(0.0);
+            if text.size().x > room {
+                let mut job = egui::text::LayoutJob::simple_singleline(self.text.to_owned(), theme.font(Text::Body), Color32::PLACEHOLDER);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+                text = ui.painter().layout_job(job);
+            }
+        }
         let active = self.enabled && !self.busy;
         let sense = if active { egui::Sense::click() } else { egui::Sense::hover() };
         let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), sense);
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, self.enabled, self.text));
+        response.widget_info(|| {
+            if self.selected {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, self.enabled, true, self.text)
+            } else {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, self.enabled, self.text)
+            }
+        });
         if !ui.is_rect_visible(rect) {
             return response;
         }
@@ -136,6 +176,11 @@ impl egui::Widget for Button<'_> {
         let press = ui.ctx().animate_bool_with_time(response.id.with("press"), state.pressed, theme.motion_fast());
 
         let (mut fill, mut border, mut ink) = rest_colors(&theme, self.variant);
+        if self.selected && matches!(self.variant, Variant::Secondary | Variant::Ghost) {
+            fill = crate::theme::over(c.bg_panel, c.accent_muted);
+            border = c.accent_ring;
+            ink = c.accent_text;
+        }
         if !self.enabled {
             ink = c.text_disabled;
             match self.variant {
@@ -149,7 +194,7 @@ impl egui::Widget for Button<'_> {
             let overlay = paint::lerp_color(paint::lerp_color(Color32::TRANSPARENT, c.hover, hover), c.pressed, press);
             fill = match self.variant {
                 // A ghost has no fill: the overlay sits on the panel.
-                Variant::Ghost => overlay,
+                Variant::Ghost if !self.selected => overlay,
                 // A filled button darkens, so its white text keeps its contrast.
                 Variant::Primary | Variant::DangerFilled => {
                     let hovered = paint::lerp_color(fill, crate::theme::Palette::fill_hover(fill), hover);
@@ -197,4 +242,12 @@ impl egui::Widget for Button<'_> {
             response
         }
     }
+}
+
+/// `ui.add_enabled(enabled, button)` for a [`Button`]: the button draws its
+/// disabled look AND egui sees a disabled widget, so `on_disabled_hover_text`
+/// still shows and `on_hover_text` stays hidden while it is off, exactly as
+/// for the `egui::Button` it replaces.
+pub fn add_enabled(ui: &mut egui::Ui, enabled: bool, button: Button<'_>) -> egui::Response {
+    ui.add_enabled(enabled, button.enabled(enabled))
 }

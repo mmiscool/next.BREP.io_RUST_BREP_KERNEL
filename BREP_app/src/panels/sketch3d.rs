@@ -307,7 +307,7 @@ fn dof_readout(ui: &mut egui::Ui, diag: &brep_render::brep_kernel::Sketch3dDiagn
         } else {
             format!("Over-constrained ({} redundant)", diag.redundant)
         };
-        (egui::Color32::from_rgb(0xff, 0xcf, 0x5c), label)
+        (crate::theme::Theme::of(ui).colors.warning, label)
     } else if diag.status == "under" || diag.dof > 0 {
         (colors.movable, format!("Under-constrained \u{2014} {} DOF", diag.dof))
     } else {

@@ -376,16 +376,14 @@ impl BomPanel {
             if unpacked.clicked() {
                 self.packed = false;
             }
-            let expand = ui
-                .button("Expand all")
+            let expand = ui.add(crate::ui_kit::Button::new("Expand all"))
                 .on_hover_text("Expand every row with nested components");
             self.hits.insert("bom:expand-all".into(), expand.rect);
             if expand.clicked() {
                 self.collapsed.clear();
                 self.opened = collapsible_keys(&groups);
             }
-            let collapse = ui
-                .button("Collapse all")
+            let collapse = ui.add(crate::ui_kit::Button::new("Collapse all"))
                 .on_hover_text("Collapse every row with nested components");
             self.hits.insert("bom:collapse-all".into(), collapse.rect);
             if collapse.clicked() {
@@ -436,7 +434,7 @@ impl BomPanel {
             );
         });
         if updates.outdated_count() > 0 {
-            let refresh = ui.button(format!("Update components ({})", updates.outdated_count()))
+            let refresh = ui.add(crate::ui_kit::Button::new(&format!("Update components ({})", updates.outdated_count())))
                 .on_hover_text("Load the latest saved source models and rebuild every affected instance. One undo step.");
             self.hits.insert("bom:update-components".into(), refresh.rect);
             outcome.update_components |= refresh.clicked();

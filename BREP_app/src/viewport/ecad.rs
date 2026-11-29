@@ -39,6 +39,7 @@
 //! single hover text — which now reads `->`. The test below keeps it that way
 //! for every string eCAD adds.
 
+use crate::ui_kit;
 use super::*;
 use crate::document::ecad::{Block, BlockSync};
 use crate::document::Document;
@@ -1250,7 +1251,7 @@ impl EcadViewport {
                 let card = egui::Frame::popup(ui.style()).show(ui, |ui| {
                     if folded {
                         let chip = ui
-                            .add(egui::Button::new(egui::RichText::new(&heading).color(warn)))
+                            .add(ui_kit::Button::new(&heading))
                             .on_hover_text("Show which parts, and the update");
                         if chip.clicked() {
                             fold = Some(None);
@@ -1268,7 +1269,7 @@ impl EcadViewport {
                     };
                     ui.add(line(egui::RichText::new(why).small().weak()));
                     ui.horizontal(|ui| {
-                        let update = ui.button("Update parts").on_hover_text(
+                        let update = ui.add(ui_kit::Button::new("Update parts")).on_hover_text(
                             "Take the saved version of each part into this document, as Assembly > Constraints > \
                              Update components does. One undo step.",
                         );
@@ -1276,8 +1277,7 @@ impl EcadViewport {
                             *requested = true;
                         }
                         hits.insert("outdated:update".into(), update.rect);
-                        let later = ui
-                            .button("Later")
+                        let later = ui.add(ui_kit::Button::new("Later"))
                             .on_hover_text("Keep the placed version. The parts stay marked on the sheet.");
                         if later.clicked() {
                             fold = Some(Some(()));
@@ -1332,11 +1332,7 @@ impl EcadViewport {
                     if let Some(label) = diagnosis.repair_label() {
                         ui.add_space(8.0);
                         let button = ui
-                            .add(
-                                egui::Button::new(egui::RichText::new(&label).strong().color(visuals.selection.stroke.color))
-                                    .fill(visuals.selection.bg_fill)
-                                    .min_size(egui::vec2(0.0, 28.0)),
-                            )
+                            .add(ui_kit::Button::primary(&label).size(ui_kit::Size::Md))
                             .on_hover_text("Give each repeated part the next free reference, as placing a part would. One undo step.");
                         if button.clicked() {
                             clicked = true;

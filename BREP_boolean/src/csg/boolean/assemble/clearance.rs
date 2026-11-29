@@ -315,6 +315,78 @@ fn carrier_region(face: &FaceRecord) -> Result<CarrierRegion, String> {
     Ok(region)
 }
 
+/// A carrier region with its enclosure and its affine-outside test read once:
+/// both are pure functions of the region (and of the one face it belongs to),
+/// so a reading taken again is the same bits.
+struct Region {
+    carrier: CarrierRegion,
+    bounds: std::cell::OnceCell<Option<Bounds>>,
+    outside: std::cell::OnceCell<bool>,
+}
+impl Region {
+    fn new(carrier: CarrierRegion) -> std::rc::Rc<Self> {
+        std::rc::Rc::new(Self { carrier, bounds: Default::default(), outside: Default::default() })
+    }
+    fn bounds(&self) -> Option<Bounds> {
+        *self.bounds.get_or_init(|| self.carrier.bounds())
+    }
+    fn outside(&self, face: &FaceRecord) -> bool {
+        *self.outside.get_or_init(|| self.carrier.outside(face))
+    }
+    fn split(&self, along_u: bool) -> Option<(std::rc::Rc<Self>, std::rc::Rc<Self>)> {
+        self.carrier.split(along_u).map(|(a, b)| (Self::new(a), Self::new(b)))
+    }
+}
+
+type FaceRegionMap = std::collections::HashMap<*const FaceRecord, Option<Result<std::rc::Rc<Region>, String>>>;
+thread_local! {
+    /// The faces of the open [`FaceRegionScope`], by address, with their
+    /// carrier regions once read.
+    static FACE_REGIONS: std::cell::RefCell<Option<FaceRegionMap>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While alive, the clearance sweeps read each of `faces`' carrier regions
+/// once instead of once per motion tested. The scope borrows the faces, so
+/// none of them can change while it is open; a face not in the scope is read
+/// afresh every time, as before. Closing restores the scope it replaced.
+pub(super) struct FaceRegionScope<'a> {
+    previous: Option<FaceRegionMap>,
+    _faces: std::marker::PhantomData<&'a [&'a FaceRecord]>,
+}
+pub(super) fn face_region_scope<'a>(faces: &'a [&'a FaceRecord]) -> FaceRegionScope<'a> {
+    let map: FaceRegionMap = faces.iter().map(|face| (*face as *const FaceRecord, None)).collect();
+    let previous = FACE_REGIONS.with(|cell| cell.borrow_mut().replace(map));
+    FaceRegionScope { previous, _faces: std::marker::PhantomData }
+}
+impl Drop for FaceRegionScope<'_> {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        FACE_REGIONS.with(|cell| *cell.borrow_mut() = previous);
+    }
+}
+
+/// [`carrier_region`], served from the open [`FaceRegionScope`] when `face`
+/// is one of its faces.
+fn face_region(face: &FaceRecord) -> Result<std::rc::Rc<Region>, String> {
+    let key = face as *const FaceRecord;
+    let held = FACE_REGIONS.with(|cell| {
+        cell.borrow().as_ref().and_then(|map| map.get(&key).map(|slot| slot.clone()))
+    });
+    match held {
+        Some(Some(region)) => region,
+        Some(None) => {
+            let region = carrier_region(face).map(Region::new);
+            FACE_REGIONS.with(|cell| {
+                if let Some(slot) = cell.borrow_mut().as_mut().and_then(|map| map.get_mut(&key)) {
+                    *slot = Some(region.clone());
+                }
+            });
+            region
+        }
+        None => carrier_region(face).map(Region::new),
+    }
+}
+
 fn merge(a: Bounds, b: Bounds) -> Bounds {
     let mut c = a;
     for i in 0..3 {
@@ -703,7 +775,7 @@ fn swept_edge_clear_prepared(
             serde_json::json!({"kind":"edge-motion","target":face,"old":a,"new":b,"old_range":ar,"new_range":br,"mapping":mapping}),
         );
     }
-    let sf = carrier_region(face)?;
+    let sf = face_region(face)?;
     let mut pending = vec![(0., 1., sf, 0usize)];
     for count in 0..budget {
         let Some((left, right, sf, depth)) = pending.pop() else {
@@ -732,7 +804,7 @@ fn swept_edge_clear_prepared(
         }
         if depth % 3 == 0 {
             let middle = (left + right) / 2.;
-            pending.push((left, middle, sf.clone(), depth + 1));
+            pending.push((left, middle, std::rc::Rc::clone(&sf), depth + 1));
             pending.push((middle, right, sf, depth + 1));
         } else {
             let along_u = depth % 3 == 1;
@@ -1219,7 +1291,7 @@ pub(super) fn trim_motion_clear(
         if incident {
             continue;
         }
-        let Ok(sf) = carrier_region(face) else {
+        let Ok(sf) = face_region(face) else {
             if std::env::var("BREP_DEBUG_JOINTS").is_ok() {
                 eprintln!(
                     "trim clearance: edge {} target {} held at line {}",
@@ -1281,7 +1353,7 @@ pub(super) fn trim_motion_clear(
             }
             if depth % 3 == 0 {
                 let middle = (left + right) * 0.5;
-                pending.push((left, middle, sf.clone(), depth + 1));
+                pending.push((left, middle, std::rc::Rc::clone(&sf), depth + 1));
                 pending.push((middle, right, sf, depth + 1));
             } else {
                 let along_u = depth % 3 == 1;
