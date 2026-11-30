@@ -418,7 +418,7 @@ impl InstructionsPanel {
                     Some(was) => format!("{label}: {} ({was} → {})", occurrence.occurrence, occurrence.part),
                     None => format!("{label}: {} ({})", occurrence.occurrence, occurrence.part),
                 };
-                let row = ui.label(text);
+                let row = ui.label(crate::theme::data(text));
                 self.hit(format!("instructions:retarget:{key}:{index}"), row.rect);
             }
         }
@@ -431,7 +431,7 @@ impl InstructionsPanel {
             for id in &retarget.touched_steps {
                 let Some(number) = numbers.get(id.as_str()) else { continue };
                 let empty = if retarget.empty_steps.contains(id) { " (no parts: deleted on approval)" } else { "" };
-                let row = ui.selectable_label(self.selected.as_deref() == Some(id.as_str()), format!("{number}{empty}"));
+                let row = ui.selectable_label(self.selected.as_deref() == Some(id.as_str()), crate::theme::data(format!("{number}{empty}")));
                 self.hit(format!("instructions:retarget:step:{id}"), row.rect);
                 if row.clicked() {
                     self.selected = Some(id.clone());
@@ -467,7 +467,7 @@ impl InstructionsPanel {
         ui.weak("Drag a part onto a step (from here or from the BOM), or add it to the selected step.");
         for (occurrence, part) in unplanned {
             ui.horizontal(|ui| {
-                let row = ui.add(egui::Label::new(format!("{part}  ({occurrence})")).sense(egui::Sense::click_and_drag())).on_hover_cursor(egui::CursorIcon::Grab);
+                let row = ui.add(egui::Label::new(crate::theme::data(format!("{part}  ({occurrence})"))).sense(egui::Sense::click_and_drag())).on_hover_cursor(egui::CursorIcon::Grab);
                 row.dnd_set_drag_payload(PartsDrag { occurrences: vec![occurrence.clone()], part: part.clone() });
                 if row.dragged() {
                     drag_label(ui, part);
@@ -663,7 +663,7 @@ impl InstructionsPanel {
                 if add.subassembly {
                     text.push_str(" (sub-assembly)");
                 }
-                let label = ui.label(text);
+                let label = ui.label(crate::theme::data(text));
                 self.hit(format!("instructions:add:{index}"), label.rect);
                 let unplan = ui.add(ui_kit::Button::new("Unplan").size(ui_kit::Size::Sm)).on_hover_text("Out of every step: the part goes back to Not yet planned");
                 self.hit(format!("instructions:add:{index}:unplan"), unplan.rect);
@@ -727,7 +727,7 @@ impl InstructionsPanel {
                 if tool.unlinked {
                     text.push_str(" (not in the tools library)");
                 }
-                ui.label(text);
+                ui.label(crate::theme::data(text));
                 let remove = ui.add(ui_kit::Button::new("✕").size(ui_kit::Size::Sm)).on_hover_text("Remove this tool from the step");
                 self.hit(format!("instructions:tool:{index}:remove"), remove.rect);
                 if remove.clicked() {

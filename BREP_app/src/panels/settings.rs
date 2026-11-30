@@ -930,7 +930,7 @@ impl SettingsPanel {
                 }
                 button = response.rect;
             }
-            ui.add(egui::Label::new(egui::RichText::new(&status).weak()).truncate()).on_hover_text(&status);
+            ui.add(egui::Label::new(crate::theme::data(&status).weak()).truncate()).on_hover_text(&status);
         });
         self.hits.insert("field:spacemouseDevice".into(), row.row_rect);
         if button != egui::Rect::NOTHING {

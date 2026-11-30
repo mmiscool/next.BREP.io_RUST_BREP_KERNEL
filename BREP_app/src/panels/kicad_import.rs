@@ -1270,7 +1270,7 @@ impl KicadImport {
                     let symbol = &symbols[index];
                     let row = ui.selectable_label(
                         *selected == Some(index),
-                        format!("{}  ({})", symbol.library_id, crate::panels::count(symbol.pins.len(), "pin", "pins")),
+                        crate::theme::data(format!("{}  ({})", symbol.library_id, crate::panels::count(symbol.pins.len(), "pin", "pins"))),
                     );
                     hit(&format!("symbol:{}", symbol.library_id), &row);
                     if row.clicked() {
@@ -1291,7 +1291,7 @@ impl KicadImport {
                         break;
                     }
                     let label = &labels[index];
-                    let row = ui.selectable_label(*selected == Some(index), label);
+                    let row = ui.selectable_label(*selected == Some(index), crate::theme::data(label));
                     hit(&format!("footprint:{label}"), &row);
                     if row.clicked() {
                         *selected = Some(index);

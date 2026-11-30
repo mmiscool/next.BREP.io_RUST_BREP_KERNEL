@@ -555,10 +555,10 @@ impl StepPartsPanel {
                             // `__brepStepParts.results[i].id`.
                             self.hit(&format!("steplib:result:{index}"), &row);
                             if !part.category.is_empty() {
-                                ui.weak(&part.category);
+                                ui.label(crate::theme::data(&part.category).weak());
                             }
                             if !part.description.is_empty() {
-                                ui.small(truncate(&part.description, 90));
+                                ui.small(crate::theme::data(truncate(&part.description, 90)));
                             }
                             let add = ui.add(ui_kit::Button::new("Add to assembly"));
                             self.hit(&format!("steplib:add:{index}"), &add);

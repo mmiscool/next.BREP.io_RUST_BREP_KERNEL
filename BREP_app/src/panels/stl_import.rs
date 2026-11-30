@@ -447,7 +447,7 @@ impl StlImportPreview {
                     report.timings.total_seconds
                 ));
                 for message in &report.messages {
-                    ui.label(message);
+                    ui.label(crate::theme::data(message));
                 }
             });
         }

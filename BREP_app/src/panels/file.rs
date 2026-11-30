@@ -905,6 +905,10 @@ struct PendingInstructionsPdf {
 /// The reusable file dialog — transient UI buffers + the current document
 /// identity; the model itself lives in `EngineState`'s history.
 pub struct FileDialog {
+    /// Exports written through the Save-file chooser, collected only while a
+    /// remote stream serves this app (`None` otherwise): the stream offers
+    /// each to its page as a download ([`FileDialog::take_offered`]).
+    offered: Option<Vec<std::path::PathBuf>>,
     /// Demand-loaded open, scoped to the requesting tab. A newer open or
     /// navigation cancels it so a delayed response cannot steal focus.
     pending_open: Option<(String, u64)>,
@@ -1049,6 +1053,7 @@ impl FileDialog {
     /// baseline) lives on [`Document`], so there is nothing to seed here.
     pub fn new() -> Self {
         Self {
+            offered: None,
             pending_open: None,
             pending_insert: None,
             component_part: None,
@@ -2394,11 +2399,12 @@ impl FileDialog {
                 if !library.is_empty() {
                     ui.weak("In this document (parts library)");
                     for name in &library {
-                        let row = ui.add_sized(
+                        // A list row: the monospace data face, for this row only.
+                        let row = ui.scope(|ui| { crate::theme::data_rows(ui); ui.add_sized(
                             egui::vec2(ui.available_width(), 18.0),
                             crate::icon_text::icon_button(ui, &format!("\u{25A3} {name}"))
                                 .frame(false),
-                        );
+                        ) }).inner;
                         self.hit(&format!("insert:lib:{name}"), &row);
                         if row.clicked() {
                             chosen_library = Some(name.clone());
@@ -3603,6 +3609,17 @@ impl FileDialog {
     /// export. `true` once written, so the chooser closes — unless the export
     /// carried warnings, which keep it open to be read (what the format
     /// dialog did before the chooser existed).
+    /// Start collecting written exports for a remote stream's page.
+    pub(crate) fn offer_exports(&mut self) {
+        self.offered.get_or_insert_with(Vec::new);
+    }
+
+    /// The exports written since the last call (empty unless
+    /// [`Self::offer_exports`] was called).
+    pub(crate) fn take_offered(&mut self) -> Vec<std::path::PathBuf> {
+        self.offered.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
     pub(crate) fn save_file(&mut self, docs: &mut Documents, store: &dyn ModelStore) -> bool {
         let Some(local) = store.local_files() else {
             return false;
@@ -3619,6 +3636,9 @@ impl FileDialog {
             Ok(path) => {
                 self.folders.insert(Purpose::Exports, local.browser_location());
                 let path = std::path::Path::new(&path);
+                if let Some(offered) = &mut self.offered {
+                    offered.push(path.to_path_buf());
+                }
                 let folder = path.parent().map(|folder| folder.display().to_string()).unwrap_or_else(|| local.browser_location());
                 let file = path.file_name().map(|file| file.to_string_lossy().into_owned()).unwrap_or(name);
                 !self.say_written(docs, &pending, &file, Some(&folder))

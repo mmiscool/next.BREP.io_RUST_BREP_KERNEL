@@ -99,6 +99,9 @@ struct Inner {
     /// out by the pass after it (egui draws once more after input), so this
     /// pass's layout is not the current one for long.
     input_this_pass: bool,
+    /// Passes whose input included the automation's own (an agent driving
+    /// the pointer or keys): the remote stream's "agent is driving" badge.
+    agent_input_passes: u64,
 }
 
 impl Inner {
@@ -359,6 +362,12 @@ impl AutomationQueue {
         self.inner.lock().unwrap().waits_for_pass()
     }
 
+    /// How many passes so far carried the automation's own input events
+    /// (pointer, keys): it moves while an agent drives the UI.
+    pub fn agent_input_passes(&self) -> u64 {
+        self.inner.lock().unwrap().agent_input_passes
+    }
+
     /// The layout may have changed outside a command (a resize, finished
     /// background work): the next layout read gets a pass.
     pub fn mark_layout_dirty(&self) {
@@ -543,6 +552,7 @@ impl AutomationQueue {
             }
         }
         inner.input_this_pass = !events.is_empty();
+        inner.agent_input_passes += u64::from(inner.input_this_pass);
         raw.events.extend(events);
     }
 

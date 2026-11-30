@@ -333,6 +333,7 @@ impl InfoPanel {
             .spacing([12.0, 4.0])
             .striped(true)
             .show(ui, |ui| {
+                crate::theme::data_rows(ui);
                 for (label, value) in diagnostics.rows() {
                     ui.label(egui::RichText::new(label).strong());
                     ui.label(egui::RichText::new(value).monospace());

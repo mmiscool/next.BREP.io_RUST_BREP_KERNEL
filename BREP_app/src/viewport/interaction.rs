@@ -1602,7 +1602,7 @@ impl Viewport {
                                     .add(
                                         egui::Button::selectable(
                                             selected_rows[i],
-                                            label.as_str(),
+                                            crate::theme::data(label.as_str()),
                                         )
                                         .truncate(),
                                     )

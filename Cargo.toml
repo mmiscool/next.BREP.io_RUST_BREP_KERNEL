@@ -26,6 +26,7 @@ members = [
     "BREP_STL2STEP",
     "BREP_mcp_core",
     "BREP_plm",
+    "BREP_stream_client",
     "BREP_app",
     "BREP_mcp",
     "BREP_docs",

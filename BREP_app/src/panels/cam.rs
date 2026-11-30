@@ -1038,7 +1038,7 @@ impl CamPanel {
         let mut toggle_toolpath: Option<(String, bool)> = None;
         let row = |ui: &mut egui::Ui, hits: &mut HashMap<String, egui::Rect>, id: &str, text: String, selected: bool, clicked: &mut Option<String>, remove: &mut Option<String>| {
             ui.horizontal(|ui| {
-                let label = ui.selectable_label(selected, text);
+                let label = ui.selectable_label(selected, crate::theme::data(text));
                 hits.insert(format!("cam:row:{id}"), label.rect);
                 if label.clicked() {
                     *clicked = Some(id.to_string());
@@ -1065,7 +1065,7 @@ impl CamPanel {
                     let id = setup.id.as_str();
                     let ops: Vec<_> = doc.operations_of(id).collect();
                     let selected = self.selected.as_deref() == Some(id);
-                    let header = egui::CollapsingHeader::new(setup.name.as_str())
+                    let header = egui::CollapsingHeader::new(crate::theme::data(setup.name.as_str()))
                         .id_salt(("cam-setup", id))
                         .default_open(true)
                         .show(ui, |ui| {
@@ -1083,7 +1083,7 @@ impl CamPanel {
                                         cam_generate::OpStatus::Error(e) => format!("failed: {e}"),
                                         other => other.word().to_string(),
                                     };
-                                    let label = ui.selectable_label(self.selected.as_deref() == Some(op_id), text).on_hover_text(hover);
+                                    let label = ui.selectable_label(self.selected.as_deref() == Some(op_id), crate::theme::data(text)).on_hover_text(hover);
                                     self.hits.insert(format!("cam:row:{op_id}"), label.rect);
                                     if label.double_clicked() {
                                         open_operation = Some(op_id.to_string());
@@ -1240,7 +1240,7 @@ impl CamPanel {
                     let id = tool.id.as_str();
                     let text = format!("T{}  {} \u{00b7} {} \u{2300}{}", tool.number, tool.name, tool.kind.as_str(), tool.geometry.diameter);
                     ui.horizontal(|ui| {
-                        let label = ui.selectable_label(self.selected.as_deref() == Some(id), text);
+                        let label = ui.selectable_label(self.selected.as_deref() == Some(id), crate::theme::data(text));
                         self.hits.insert(format!("cam:row:{id}"), label.rect);
                         if label.double_clicked() {
                             open_tool = Some(id.to_string());
@@ -1310,7 +1310,7 @@ impl CamPanel {
                         machine.post.as_deref().map(|p| format!(" \u{00b7} {p}")).unwrap_or_default(),
                         if used > 0 { format!(" \u{00b7} {used} setup{}", if used == 1 { "" } else { "s" }) } else { String::new() }
                     );
-                    let label = ui.selectable_label(self.selected.as_deref() == Some(id), text);
+                    let label = ui.selectable_label(self.selected.as_deref() == Some(id), crate::theme::data(text));
                     self.hits.insert(format!("cam:row:{id}"), label.rect);
                     if label.double_clicked() {
                         open_machine = Some(id.to_string());

@@ -501,7 +501,7 @@ impl FileExplorer {
                 ui.weak("Places");
                 for place in places {
                     let caption = format!("{} {}", place_glyph(place.kind), place.label);
-                    let resp = ui.add(sidebar_row(ui, &caption));
+                    let resp = ui.scope(|ui| { crate::theme::data_rows(ui); ui.add(sidebar_row(ui, &caption)) }).inner;
                     out.hits
                         .push((format!("{}:place:{}", options.hit_prefix, place.label), resp.rect));
                     if resp.clicked() {
@@ -517,7 +517,7 @@ impl FileExplorer {
                         ui.horizontal(|ui| {
                             let label = pin.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(pin);
                             let caption = format!("{PIN_GLYPH} {label}");
-                            let resp = ui.add(sidebar_row(ui, &caption));
+                            let resp = ui.scope(|ui| { crate::theme::data_rows(ui); ui.add(sidebar_row(ui, &caption)) }).inner;
                             out.hits
                                 .push((format!("{}:pin:{label}", options.hit_prefix), resp.rect));
                             if resp.clicked() {
@@ -662,6 +662,7 @@ impl FileExplorer {
             egui::ScrollArea::vertical().id_salt(format!("{}-compact-list", options.hit_prefix)).show(ui, |ui| {
                 for entry in visible {
                     ui.horizontal(|ui| {
+                        crate::theme::data_rows(ui);
                         let icon = if entry.is_dir { "\u{1F5C0}" } else { options.row_icon };
                         let highlight = self.row_highlight(entry, options.current);
                         let deletable = options.allow_delete && !entry.is_dir;
@@ -755,7 +756,7 @@ impl FileExplorer {
                     ];
                     for (slug, text) in cells {
                         let (rect, _) = row.col(|ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(text).weak()).selectable(false));
+                            ui.add(egui::Label::new(crate::theme::data(text).weak()).selectable(false));
                         });
                         out.hits.push((format!("{prefix}:cell:{slug}:{}", entry.name), rect));
                     }
@@ -1106,7 +1107,7 @@ const PIN_GLYPH: &str = "\u{E011}";
 /// Root drew "/" beside its label "/" (lane U audit item 12).
 fn place_glyph(kind: PlaceKind) -> &'static str {
     match kind {
-        PlaceKind::Home => "\u{2302}",      // ⌂ — the font draws it
+        PlaceKind::Home => "\u{2302}",      // ⌂ — the OS fallback font draws it (native)
         PlaceKind::Documents => "\u{1F5CE}", // 🗎 catalogued
         PlaceKind::Downloads => "\u{2B07}",  // ⬇ catalogued
         PlaceKind::Models | PlaceKind::Root => PIN_GLYPH,
@@ -1115,6 +1116,7 @@ fn place_glyph(kind: PlaceKind) -> &'static str {
 
 /// A Places / Pinned row: the leading catalogued glyph as artwork, framed only
 /// on hover — what `selectable_label(false, …)` drew, with the icon.
+/// It is a list row: its callers add it under `theme::data_rows`.
 fn sidebar_row<'a>(ui: &egui::Ui, caption: &'a str) -> egui::Button<'a> {
     crate::icon_text::icon_button(ui, caption).frame_when_inactive(false)
 }

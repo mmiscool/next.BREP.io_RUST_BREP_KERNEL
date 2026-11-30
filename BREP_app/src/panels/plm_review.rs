@@ -729,7 +729,7 @@ impl ReviewPanel {
                 (_, "") => "waiting".to_string(),
                 (_, verdict) => verdict.to_string(),
             };
-            ui.label(format!("  {} ({}): {verdict}", reviewer.name, reviewer.kind));
+            ui.label(crate::theme::data(format!("  {} ({}): {verdict}", reviewer.name, reviewer.kind)));
         }
         for decision in &round.decisions {
             let mut line = format!("  {} {} on {}", decision.name, decision.verdict, date(decision.at));
@@ -739,7 +739,7 @@ impl ReviewPanel {
             if !decision.comment.is_empty() {
                 line.push_str(&format!(": {}", decision.comment));
             }
-            ui.label(line);
+            ui.label(crate::theme::data(line));
         }
         if round.can_decide {
             let comment = crate::ui_kit::text_input(&mut self.decision_comment).placeholder("Comment with your decision").show(ui).framed();
@@ -785,7 +785,7 @@ impl ReviewPanel {
         }
         ui.collapsing(format!("Earlier rounds ({})", history.len()), |ui| {
             for round in history {
-                ui.label(format!("{} — opened {}", describe_round(round), date(round.opened_at)));
+                ui.label(crate::theme::data(format!("{} — opened {}", describe_round(round), date(round.opened_at))));
             }
         });
     }
@@ -794,7 +794,7 @@ impl ReviewPanel {
         ui.separator();
         for comment in comments {
             let indent = if comment.parent.is_empty() { "" } else { "    " };
-            ui.label(format!("{indent}{} ({}): {}", comment.author, date(comment.at), comment.body));
+            ui.label(crate::theme::data(format!("{indent}{} ({}): {}", comment.author, date(comment.at), comment.body)));
         }
         if can_comment {
             ui.horizontal(|ui| {
@@ -1034,7 +1034,7 @@ impl InboxBadge {
                         ui.label("  nothing");
                     }
                     for item in items {
-                        let row = ui.selectable_label(false, item.describe());
+                        let row = ui.selectable_label(false, crate::theme::data(item.describe()));
                         self.hits.insert(format!("plm:inbox:row:{}:{}", crate::plm::identity::segment(&item.target), crate::plm::identity::segment(&item.revision_id)), row.rect);
                         if row.clicked() {
                             events.extend(item.event());

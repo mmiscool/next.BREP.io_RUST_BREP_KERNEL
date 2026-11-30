@@ -6,6 +6,10 @@ use super::*;
 mod consumed;
 pub(in crate::blend) use consumed::{abreast as consumed_abreast, clears_strip as consumed_clears_strip, pad_rho as consumed_pad_rho};
 
+// BREP_FILLET_RING_COLLAPSE: a mate face left as two coincident rings is consumed.
+#[path = "closed_ring_collapse.rs"]
+mod ring_collapse;
+
 /// General closed-edge rolling-ball fillet or chamfer by direct §6.9 topology
 /// surgery. The refusal class of a concave closed rim whose fill overruns the
 /// plane it stands on (lane L, 2026-10-16).
@@ -940,6 +944,9 @@ fn blend_closed_edge_impl(
         crease,
         None,
     )?;
+    // A rail that landed on the ring across its mate face leaves that face
+    // as two coincident rings: consumed whole.
+    let built = ring_collapse::collapse_coincident_rings(solid, built, [first_mate.face.id, second_mate.face.id])?;
     surgery_timing.stop();
     if let (Some((declared, reason, round, stations, ceiling)), Some(surface)) = (model_unmet, wall_surface) {
         crate::blend::record_wall_model_report(crate::blend::WallModelReport {

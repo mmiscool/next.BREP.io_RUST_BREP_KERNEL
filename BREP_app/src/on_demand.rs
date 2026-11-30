@@ -27,7 +27,38 @@ pub struct Pass {
 /// renderer (the window's next real frame never sees it); viewport and
 /// platform commands go back onto the context for eframe's next real frame,
 /// except the root viewport's captures, which the caller draws.
-pub fn run(app: &mut BrepApp, ctx: &egui::Context, render: Option<&egui_wgpu::RenderState>, mut raw: egui::RawInput) -> Pass {
+pub fn run(app: &mut BrepApp, ctx: &egui::Context, render: Option<&egui_wgpu::RenderState>, raw: egui::RawInput) -> Pass {
+    let owned = run_owned(app, ctx, render, raw);
+    for (id, command) in owned.viewport_commands {
+        ctx.send_viewport_cmd_to(id, command);
+    }
+    // What the user would have been given (a copy, an opened link) still
+    // happens, on eframe's next real frame.
+    if !owned.platform_output.commands.is_empty() {
+        ctx.output_mut(|o| o.commands.extend(owned.platform_output.commands));
+    }
+    // A surface that IS drawn shows the pass's effect on its next frame.
+    ctx.request_repaint();
+    owned.pass
+}
+
+/// What [`run_owned`] leaves a host that has no eframe behind it (the
+/// headless stream host, `crate::stream`): everything the pass output, none
+/// of it put back on the context.
+pub struct OwnedPass {
+    pub pass: Pass,
+    /// The pass's platform output whole: cursor, copied text, opened URLs,
+    /// the IME rectangle.
+    pub platform_output: egui::PlatformOutput,
+    /// Viewport commands other than the root's captures (in `pass.captures`).
+    pub viewport_commands: Vec<(egui::ViewportId, egui::ViewportCommand)>,
+    /// When the root viewport wants its next pass (`Duration::MAX`: only on input).
+    pub repaint_delay: std::time::Duration,
+}
+
+/// [`run`] for a host that owns every output: nothing is re-queued for a
+/// next eframe frame and no repaint is requested.
+pub fn run_owned(app: &mut BrepApp, ctx: &egui::Context, render: Option<&egui_wgpu::RenderState>, mut raw: egui::RawInput) -> OwnedPass {
     // This pass draws its `ui` (offscreen), whatever the window last said
     // (occluded, minimised, a hidden tab): automation input is applied here.
     let root = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
@@ -44,22 +75,20 @@ pub fn run(app: &mut BrepApp, ctx: &egui::Context, render: Option<&egui_wgpu::Re
         crate::offscreen::apply_texture_sets(render, &textures_delta);
     }
     let mut captures = Vec::new();
+    let mut viewport_commands = Vec::new();
+    let mut repaint_delay = std::time::Duration::MAX;
     for (id, viewport) in viewport_output.iter_mut() {
+        if *id == egui::ViewportId::ROOT {
+            repaint_delay = viewport.repaint_delay;
+        }
         for command in std::mem::take(&mut viewport.commands) {
             match command {
                 egui::ViewportCommand::Screenshot(user_data) if *id == egui::ViewportId::ROOT => captures.push(user_data),
-                other => ctx.send_viewport_cmd_to(*id, other),
+                other => viewport_commands.push((*id, other)),
             }
         }
     }
-    // What the user would have been given (a copy, an opened link) still
-    // happens, on eframe's next real frame.
-    if !platform_output.commands.is_empty() {
-        ctx.output_mut(|o| o.commands.extend(platform_output.commands));
-    }
-    // A surface that IS drawn shows the pass's effect on its next frame.
-    ctx.request_repaint();
-    Pass { captures, shapes, pixels_per_point, textures_delta }
+    OwnedPass { pass: Pass { captures, shapes, pixels_per_point, textures_delta }, platform_output, viewport_commands, repaint_delay }
 }
 
 /// The pixel size and clear colour a capture of this pass is drawn at.

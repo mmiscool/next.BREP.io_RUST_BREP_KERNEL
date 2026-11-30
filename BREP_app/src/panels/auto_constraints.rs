@@ -366,10 +366,10 @@ impl AutoConstraintsWindow {
                         .get("detail")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    crate::icon_text::IconText::new(format!(
+                    crate::icon_text::IconText::new(crate::theme::data(format!(
                         "{}  {components}  \u{00b7}  {detail}",
                         icon_of(type_id)
-                    ))
+                    )))
                     .truncate()
                     .show(ui);
                 }
@@ -467,11 +467,11 @@ impl AutoConstraintsWindow {
                                 .join(" \u{2194} ")
                         })
                         .unwrap_or_default();
-                    crate::icon_text::IconText::new(format!(
+                    crate::icon_text::IconText::new(crate::theme::data(format!(
                         "{}  {components}  \u{00b7}  {}",
                         row.get("type").and_then(Value::as_str).unwrap_or_default(),
                         row.get("why").and_then(Value::as_str).unwrap_or_default(),
-                    ))
+                    )))
                     .truncate()
                     .show(ui);
                 }

@@ -663,7 +663,7 @@ pub fn message_leaf(
         ui.vertical(|ui| {
             ui.set_max_width((ui.available_width() - RIGHT_PAD).max(40.0));
             ui.add(
-                egui::Label::new(egui::RichText::new(text).color(color))
+                egui::Label::new(crate::theme::data(text).color(color))
                     .wrap_mode(egui::TextWrapMode::Wrap),
             );
         });

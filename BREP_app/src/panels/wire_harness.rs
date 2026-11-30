@@ -114,7 +114,7 @@ impl WireHarnessPanel {
             );
         });
         for problem in &report.segment_problems {
-            ui.label(egui::RichText::new(problem).weak().color(hex(WARN_COLOR)));
+            ui.label(crate::theme::data(problem).weak().color(hex(WARN_COLOR)));
         }
         // A bundle that is not simply there says why, on its own line, with the
         // kernel's whole sentence on hover. `bundles-off` is a choice rather than
@@ -127,7 +127,7 @@ impl WireHarnessPanel {
             };
             let line = ui
                 .label(
-                    egui::RichText::new(format!("{}: no bundle solid — {word}", bundle.segment_id))
+                    crate::theme::data(format!("{}: no bundle solid — {word}", bundle.segment_id))
                         .weak()
                         .color(hex(colour)),
                 )

@@ -1152,7 +1152,7 @@ impl FamilyTableEditor {
                     if failed.is_empty() {
                         ui.weak("Every row was written.");
                     }
-                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let font = egui::TextStyle::Monospace.resolve(ui.style());
                     let rows = |ui: &mut egui::Ui| for (pn, line) in &failed {
                         // One paragraph per row, so the reason wraps under
                         // the part number instead of running off the pane.
@@ -1207,7 +1207,7 @@ impl FamilyTableEditor {
             };
             let mut w = text_w(ui, &title, &font) + 16.0;
             for r in 0..table.rows.len() {
-                let f = if col == 0 || col >= FIXED_COLUMNS { &mono } else { &font };
+                let f = &mono;
                 w = w.max(text_w(ui, &cell_text(table, Cell { row: r, col }), f) + 16.0);
             }
             widths.push(w.clamp(min, max));
@@ -1631,9 +1631,7 @@ impl FamilyTableEditor {
                 state.store(ui.ctx(), id);
             }
             let mut field = egui::TextEdit::singleline(&mut edit.text).id(id).margin(egui::vec2(4.0, 2.0));
-            if expression || cell.col == 0 {
-                field = field.font(egui::TextStyle::Monospace);
-            }
+            field = field.font(egui::TextStyle::Monospace);
             let response = ui.put(rect.shrink(1.0), field);
             self.hits.insert("family:editor".into(), response.rect);
             if edit.fresh {
@@ -1671,11 +1669,8 @@ impl FamilyTableEditor {
             painter.rect_stroke(rect.shrink(1.0), 0.0, visuals.selection.stroke, egui::StrokeKind::Inside);
         }
         let text = cell_text(table, cell);
-        let font = if expression || cell.col == 0 {
-            egui::TextStyle::Monospace.resolve(ui.style())
-        } else {
-            egui::TextStyle::Body.resolve(ui.style())
-        };
+        // Every cell of the grid is a table row's: the monospace face.
+        let font = egui::TextStyle::Monospace.resolve(ui.style());
         let inherited = expression && text.is_empty();
         let (shown, color) = if inherited {
             // A blank expression cell leaves the model's definition in force:
@@ -1716,7 +1711,7 @@ impl FamilyTableEditor {
             rect.left_center() + egui::vec2(6.0, 0.0),
             egui::Align2::LEFT_CENTER,
             line.outcome,
-            egui::TextStyle::Body.resolve(ui.style()),
+            egui::TextStyle::Monospace.resolve(ui.style()),
             outcome_color(ui, line.outcome),
         );
         if !line.reason.is_empty() {

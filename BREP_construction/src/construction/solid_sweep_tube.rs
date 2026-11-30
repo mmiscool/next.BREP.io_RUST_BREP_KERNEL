@@ -25,6 +25,10 @@ use crate::solid_sweep_trim::TwoTurnMotion;
 pub mod trim;
 #[path = "solid_sweep_tube_fold.rs"]
 pub mod fold;
+#[path = "solid_sweep_tube_chart.rs"]
+pub mod chart;
+#[path = "solid_sweep_tube_boolean.rs"]
+pub mod boolean;
 use crate::{interpolate_curve, BrepSolid, KernelRefusal, KernelStage, NurbsSurface, OrRefuse, Vec3, Vec4};
 
 /// The switch, default off.
@@ -38,6 +42,7 @@ fn decline(what: &'static str, message: String) -> KernelRefusal {
 }
 
 /// The ring and its motion.
+#[derive(Clone, Copy, Debug)]
 pub struct Tube {
     centre: Vec3,
     axis: Vec3,

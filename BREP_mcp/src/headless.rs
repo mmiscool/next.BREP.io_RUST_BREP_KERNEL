@@ -326,10 +326,12 @@ pub fn spawn(cfg: impl Into<HeadlessConfig>) -> Result<HostHandle, String> {
 /// than in the image compositor.
 type App = Harness<'static, Annotated>;
 
-/// The text face every headless session draws with — the face the scripts'
-/// pinned layouts were recorded in. A family name, resolved through fontconfig
-/// (the repo ships no font file); [`SCRIPT_FONT_FILE`] is how its file is
-/// recognised when fontconfig substitutes another.
+/// The OS font every headless session takes as its LAST fallback face (the
+/// app's own text is the bundled Inter and Hack, the same on every machine;
+/// see `brep_app::fonts`). It draws only characters no bundled face has, and
+/// naming one family keeps even those the same on every host. Resolved through
+/// fontconfig; [`SCRIPT_FONT_FILE`] is how its file is recognised when
+/// fontconfig substitutes another.
 const SCRIPT_FONT: &str = "DejaVu Sans Mono";
 const SCRIPT_FONT_FILE: &str = "DejaVuSansMono";
 
@@ -388,14 +390,14 @@ fn build(cfg: &HeadlessConfig) -> Result<(App, HostInfo), String> {
     };
     let harness = builder
         .build_eframe(move |cc| {
-            // One named face, never whatever the machine answers for
-            // `monospace`: the scripts' recorded chrome/camera values were
-            // recorded with it and must hold on every host.
+            // One named fallback face, never whatever the machine answers
+            // for `monospace`: a symbol only the OS font has must lay out the
+            // same on every host.
             let font = brep_app::fonts::install_matching(&cc.egui_ctx, SCRIPT_FONT);
             if !font.as_deref().is_some_and(|path| path.contains(SCRIPT_FONT_FILE)) {
                 eprintln!(
                     "brep-mcp: fontconfig has no {SCRIPT_FONT} (got {font:?}); \
-                     script layouts will not match their recorded values"
+                     symbols only the OS font draws may not match the recorded layouts"
                 );
             }
             let store = brep_app::store::native_store_at(store_dir.clone());

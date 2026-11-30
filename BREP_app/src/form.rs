@@ -507,7 +507,7 @@ pub fn field_input_with(
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
                                         let selected = *multiple && chips.selected.contains(name);
-                                        let mut text = egui::RichText::new(format!("• {name}"));
+                                        let mut text = crate::theme::data(format!("• {name}"));
                                         if selected {
                                             text = text
                                                 .background_color(ui.visuals().selection.bg_fill)
@@ -705,7 +705,7 @@ fn scalar_widget(
 
     // The kit's field is only the frame and the look: the buffer, the id and
     // the engine's expression commit below are this function's own.
-    let r = crate::ui_kit::input::text_input(&mut buf).id(buf_id).width(width).show(ui).framed();
+    let r = crate::ui_kit::input::text_input(&mut buf).id(buf_id).width(width).data(true).show(ui).framed();
 
     let mut committed = None;
     if r.gained_focus() {

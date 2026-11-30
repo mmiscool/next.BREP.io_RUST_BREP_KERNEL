@@ -1198,7 +1198,7 @@ impl QualifyPanel {
                         hits: &mut HashMap<String, egui::Rect>,
                         text: String,
                         color: egui::Color32| {
-            let label = ui.label(egui::RichText::new(text).weak().color(color));
+            let label = ui.label(crate::theme::data(text).weak().color(color));
             hits.insert(format!("qualify:problem:{problem}"), label.rect);
             problem += 1;
         };

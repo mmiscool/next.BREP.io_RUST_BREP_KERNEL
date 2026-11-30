@@ -422,7 +422,7 @@ fn form_body(
                 ui.label(egui::RichText::new("(none)").weak());
             }
             for (i, value) in values.iter().enumerate() {
-                let line = ui.label(format!("• {value}"));
+                let line = ui.label(crate::theme::data(format!("• {value}")));
                 if line.hovered() {
                     trailing_hover = Some(value.clone());
                 }

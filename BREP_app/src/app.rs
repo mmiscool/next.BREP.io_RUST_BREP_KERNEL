@@ -523,7 +523,8 @@ impl BrepApp {
     /// notice saying so, and the seed document in place — a bad argument must
     /// not cost the user a window.
     ///
-    /// Native only: called once, before the first frame.
+    /// Native only: called before the first frame for the command line, and
+    /// mid-session for a remote stream's upload ([`Self::open_uploaded_file`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_path_from_command_line(&mut self, path: &std::path::Path) {
         // Absolute, so the store resolves it as a real file rather than as a
@@ -570,6 +571,69 @@ impl BrepApp {
         log::warn!("brep-app: {message}");
         self.docs.engine_mut().push_notice(message.clone());
         self.file.status = message;
+    }
+
+    /// A file a remote stream's page uploaded (already on disk at `path`):
+    /// a document or a file BREP imports opens as a double-click would
+    /// ([`Self::open_path_from_command_line`]); any other file stays where it
+    /// landed and a notice says where, so it can be picked from a panel.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_uploaded_file(&mut self, path: &std::path::Path) {
+        let shown = path.display().to_string();
+        if command_line_lane(&shown) == CommandLineLane::Refuse {
+            let message = format!("uploaded {shown}");
+            self.docs.engine_mut().push_notice(message.clone());
+            self.file.status = message;
+        } else {
+            self.open_path_from_command_line(path);
+        }
+    }
+
+    /// A remote stream serves this app: exports written through the
+    /// Save-file chooser are collected for its page ([`Self::take_offered_downloads`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn offer_exports_to_stream(&mut self) {
+        self.file.offer_exports();
+    }
+
+    /// The exports written since the last call, for the stream to offer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn take_offered_downloads(&mut self) -> Vec<std::path::PathBuf> {
+        self.file.take_offered()
+    }
+
+    /// What moves when the stream's `doc` message may have changed: the
+    /// active tab, the tab count, its run/revision, its unsaved dot and its
+    /// name. Cheap
+    /// (integers only), so the stream reads it after every pass.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stream_doc_key(&self) -> (u64, usize, (u64, u64), bool, u64) {
+        use std::hash::{Hash, Hasher};
+        let active = self.docs.active();
+        // The name too (a Save As of a clean document moves nothing else),
+        // hashed: no allocation per pass.
+        let mut name = std::collections::hash_map::DefaultHasher::new();
+        active.name().hash(&mut name);
+        (active.id(), self.docs.len(), active.edit_key(), active.dirty_marker(), name.finish())
+    }
+
+    /// The stream's `doc` message: the active tab's title and unsaved dot,
+    /// and every open tab's title.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stream_doc(&self) -> serde_json::Value {
+        let active = self.docs.active();
+        serde_json::json!({
+            "title": active.title(),
+            "dirty": active.dirty_marker(),
+            "documents": self.docs.iter().map(|d| d.title()).collect::<Vec<_>>(),
+        })
+    }
+
+    /// The stream's `selection` message: the active document's selection,
+    /// as the automation's `scene.selection` reports it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stream_selection(&self) -> serde_json::Value {
+        self.docs.engine().selection_value()
     }
 
     /// The 3D viewport rect of the last frame, in egui points.

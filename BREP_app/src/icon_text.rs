@@ -144,6 +144,16 @@ pub fn selectable_icon_label(ui: &mut egui::Ui, selected: bool, label: &str) -> 
     )
 }
 
+/// [`selectable_icon_label`] for a tree, table or list ROW: the same widget
+/// with its text in the monospace data face ([`crate::theme::data_rows`]).
+pub fn selectable_icon_row(ui: &mut egui::Ui, selected: bool, label: &str) -> Response {
+    ui.scope(|ui| {
+        crate::theme::data_rows(ui);
+        selectable_icon_label(ui, selected, label)
+    })
+    .inner
+}
+
 /// ONE catalogued glyph drawn on its own, in `color` — for a status badge or
 /// any other place a bare glyph was previously a coloured `RichText`.
 /// `None` when the string is not a single catalogued character.

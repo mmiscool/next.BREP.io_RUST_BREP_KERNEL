@@ -104,7 +104,7 @@ const SELECT_ICON: f32 = 18.0;
 /// beside the ACTIVE workbench (U+2713). Both are catalogued artwork, like every
 /// other picture in this module: nothing here renders a character as text, so no
 /// font has to have it. They used to be `right_text("▾")` / `right_text("✓")`,
-/// which drew correctly only where the OS monospace happened to carry them —
+/// which drew correctly only where the OS monospace (then the app's one font) happened to carry them —
 /// on wasm, where `fonts::install` falls back to egui's four bundled faces,
 /// NEITHER codepoint is covered (`Ubuntu-Light`/`NotoEmoji`/`emoji-icon-font`
 /// have no U+25BE, and nothing bundled has U+2713 at all), so both rendered as

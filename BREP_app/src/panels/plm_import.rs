@@ -287,12 +287,12 @@ impl PlmImportPanel {
                 assemblies
             ));
             for (document, reason) in &plan.refused {
-                ui.colored_label(ui.visuals().warn_fg_color, format!("not imported: {document} — {reason}"));
+                ui.colored_label(ui.visuals().warn_fg_color, crate::theme::data(format!("not imported: {document} — {reason}")));
             }
             for (document, key) in &plan.external {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
-                    format!("{document} uses '{key}', which is not in this folder: its uses list will be refused"),
+                    crate::theme::data(format!("{document} uses '{key}', which is not in this folder: its uses list will be refused")),
                 );
             }
             if let Some(ledger) = &self.shown {
@@ -332,7 +332,7 @@ impl PlmImportPanel {
                 report.minted, report.uploaded, report.published
             ));
             for (document, sentence) in &report.refused {
-                ui.colored_label(ui.visuals().error_fg_color, format!("{document}: {sentence}"));
+                ui.colored_label(ui.visuals().error_fg_color, crate::theme::data(format!("{document}: {sentence}")));
             }
         }
         if let Some(problem) = &self.problem {
@@ -411,18 +411,18 @@ impl RepointPrompt {
     ) -> Option<RepointChoice> {
         ui.label("This assembly's parts list on the PLM no longer matches the document:");
         for repoint in &found.repoints {
-            ui.label(format!(
+            ui.label(crate::theme::data(format!(
                 "•  {} ({}) → {}",
                 names(&repoint.from.0),
                 repoint.occurrences.join(", "),
                 names(&repoint.to.0)
-            ));
+            )));
         }
         for placed in &found.unlisted {
-            ui.weak(format!("•  placed here but not on the list: {} ×{}", names(&placed.line.part), placed.line.quantity));
+            ui.label(crate::theme::data(format!("•  placed here but not on the list: {} ×{}", names(&placed.line.part), placed.line.quantity)).weak());
         }
         for listed in &found.unplaced {
-            ui.weak(format!("•  on the list but not placed: {} ×{}", names(&listed.part), listed.quantity));
+            ui.label(crate::theme::data(format!("•  on the list but not placed: {} ×{}", names(&listed.part), listed.quantity)).weak());
         }
         let mut choice = None;
         ui.horizontal(|ui| {

@@ -497,7 +497,7 @@ impl ScenePanel {
             TreeRow::branch(&[], true, open, "Planes & Datums"),
             |ui| {
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(format!("{}", datums.len())).weak());
+                ui.label(crate::theme::data(format!("{}", datums.len())).weak());
             },
         );
         self.hits.insert("box:__datums".into(), resp.box_rect);
@@ -627,7 +627,7 @@ impl ScenePanel {
                 vis_rect = cb.rect;
                 vis_clicked = cb.clicked();
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(format!("{}", entities.len())).weak());
+                ui.label(crate::theme::data(format!("{}", entities.len())).weak());
             },
         );
         self.hits.insert(format!("box:{key}"), resp.box_rect);

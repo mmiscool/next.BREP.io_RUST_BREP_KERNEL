@@ -302,9 +302,9 @@ pub enum Text {
     Data,
 }
 
-/// The font families the theme draws with. Until a UI font is chosen and bound
-/// (spec section 9, decision 1) all three are egui's own families, so a theme
-/// can always be drawn.
+/// The font families the theme draws with. The default is egui's own three, so
+/// a theme can always be drawn; [`install`] names the UI font's families (Inter,
+/// `crate::fonts`) for `text` and `strong` in a context that has them bound.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Families {
     pub text: egui::FontFamily,
@@ -582,6 +582,8 @@ struct Installed {
     density: Density,
     reduce_motion: bool,
     min_target: f32,
+    /// Whether the UI font (Inter) is bound in the context (`fonts::install`).
+    ui_font: bool,
 }
 
 /// The spacing and text sizes of a style before the theme was installed.
@@ -642,10 +644,13 @@ pub fn install(ctx: &egui::Context, settings: &brep_render::style::RenderSetting
         },
         reduce_motion: settings.reduce_motion,
         min_target: crate::viewport::touch::target_size(ctx, egui::Vec2::ZERO).y,
+        ui_font: matches!(crate::fonts::families(ctx).0, egui::FontFamily::Name(_)),
     };
+    let (text, strong) = crate::fonts::families(ctx);
+    let families = Families { text, strong, mono: egui::FontFamily::Monospace };
     let key = egui::Id::new("brep-theme-installed");
     let mode = if ctx.theme() == egui::Theme::Dark { Mode::Dark } else { Mode::Light };
-    let build = |mode| Theme::new(mode, want.density, want.accent).with_reduce_motion(want.reduce_motion).with_min_target(want.min_target);
+    let build = |mode| Theme::new(mode, want.density, want.accent).with_families(families.clone()).with_reduce_motion(want.reduce_motion).with_min_target(want.min_target);
     if ctx.data(|d| d.get_temp::<Installed>(key)) != Some(want) {
         for (egui_theme, mode) in [(egui::Theme::Dark, Mode::Dark), (egui::Theme::Light, Mode::Light)] {
             let theme = build(mode);
@@ -665,6 +670,7 @@ pub fn install(ctx: &egui::Context, settings: &brep_render::style::RenderSetting
                 if !want.reduce_motion {
                     style.animation_time = classic.animation_time;
                 }
+                number_text(style);
             });
         }
         ctx.data_mut(|d| {
@@ -678,6 +684,36 @@ pub fn install(ctx: &egui::Context, settings: &brep_render::style::RenderSetting
         set(ctx, Arc::new(build(mode)));
     } else if stored(ctx).is_none_or(|theme| theme.mode != mode) {
         set(ctx, Arc::new(build(mode)));
+    }
+}
+
+/// The text style of egui's own number fields (`DragValue`, a slider's value):
+/// the monospace family at the size of button text, so digits line up and a
+/// field is as wide as it was before the interface font was proportional.
+pub const NUMBER_TEXT: &str = "brep-number";
+
+fn number_text(style: &mut egui::Style) {
+    let size = style.text_styles.get(&egui::TextStyle::Button).map_or(13.0, |font| font.size);
+    let number = egui::TextStyle::Name(NUMBER_TEXT.into());
+    style.text_styles.insert(number.clone(), egui::FontId::new(size, egui::FontFamily::Monospace));
+    style.drag_value_text_style = number;
+}
+
+/// The text of one tree, table or list row that is still a plain egui widget,
+/// in the monospace family at the size the widget's style gives it (owner
+/// 2026-11-28: those widgets need same-width characters, whatever the UI
+/// font). `ui_kit` rows use [`Text::Data`] and need neither this nor
+/// [`data_rows`].
+pub fn data(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).family(egui::FontFamily::Monospace)
+}
+
+/// [`data`] for everything a scope draws: the plain egui text under `ui`
+/// (labels, selectable rows, grid cells) in the monospace family, at the sizes
+/// it had. For a table or list whose cells are many separate widgets.
+pub fn data_rows(ui: &mut egui::Ui) {
+    for font in ui.style_mut().text_styles.values_mut() {
+        font.family = egui::FontFamily::Monospace;
     }
 }
 

@@ -148,7 +148,7 @@ impl ModeBar {
                                 // truncated name still reads in full on hover.
                                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                     let line = ui.add(
-                                        egui::Label::new(format!("\u{2022} {name}")).truncate(),
+                                        egui::Label::new(crate::theme::data(format!("\u{2022} {name}"))).truncate(),
                                     );
                                     self.hits.insert(format!("refsel:line{i}"), line.rect);
                                     if line.hovered() {

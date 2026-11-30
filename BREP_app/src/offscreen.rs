@@ -145,6 +145,39 @@ impl Drawn {
         Ok(self.image())
     }
 
+    /// [`Drawn::wait`] as opaque straight RGBA bytes, `(width, height, rgba)`:
+    /// the remote stream's frame, with no `Color32` step in between.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_rgba(self, render: &egui_wgpu::RenderState) -> Result<(u32, u32, Vec<u8>), String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| drop(tx.send(result)));
+        render
+            .device
+            .poll(wgpu::PollType::Wait { submission_index: Some(self.submission.clone()), timeout: Some(std::time::Duration::from_secs(10)) })
+            .map_err(|e| format!("offscreen capture: device poll: {e}"))?;
+        rx.recv()
+            .map_err(|_| "offscreen capture: the read-back never mapped".to_string())?
+            .map_err(|e| format!("offscreen capture: map: {e}"))?;
+        let unpadded = self.width as usize * 4;
+        let data = self.buffer.slice(..).get_mapped_range();
+        let mut rgba = Vec::with_capacity(unpadded * self.height as usize);
+        for row in data.chunks_exact(self.padded) {
+            let row = &row[..unpadded];
+            if self.bgra {
+                for px in row.chunks_exact(4) {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+            } else {
+                for px in row.chunks_exact(4) {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+        }
+        drop(data);
+        self.buffer.unmap();
+        Ok((self.width, self.height, rgba))
+    }
+
     /// Deliver the picture to `done` once the GPU has it, without blocking:
     /// in the browser the mapping resolves on the page's event loop (a
     /// WebGL device also needs `device.poll`, which the caller keeps doing

@@ -2303,7 +2303,21 @@ impl Shell {
 /// The whole sweep of `tool` along `motion` (a single screw, turn or slide),
 /// its two end positions included.
 pub fn sweep_solid(tool: &SolidTool, motion: &SolidMotion) -> Result<BrepSolid, KernelRefusal> {
-    sweep_with(&Screw::from_motion(motion)?, tool)
+    let screw = Screw::from_motion(motion)?;
+    let refusal = match sweep_with(&screw, tool) {
+        Err(refusal) => refusal,
+        body => return body,
+    };
+    // A rescue where the general route refuses: a cone turned about a line
+    // crossing its axis inside it (`BREP_SWEEP_CONE_ACROSS`).
+    if let SolidTool::Revolved { axis_origin, axis_direction, meridian, .. } = tool {
+        if cone_across::cone_across_on() {
+            if let Ok(Some(body)) = cone_across::cone_across_axis(&screw, *axis_origin, *axis_direction, meridian) {
+                return Ok(body);
+            }
+        }
+    }
+    Err(refusal)
 }
 
 fn sweep_with(screw: &Screw, tool: &SolidTool) -> Result<BrepSolid, KernelRefusal> {
@@ -5062,6 +5076,18 @@ pub struct TwoTurns {
 /// spans each passing once, and the spans' sweeps are joined (consecutive
 /// spans meet along a grazing loop; distant ones overlap).
 pub fn sweep_solid_tumbled(tool: &SolidTool, motion: &TwoTurns) -> Result<BrepSolid, KernelRefusal> {
+    let solid = sweep_solid_tumbled_any_route(tool, motion)?;
+    // A ring's sweep is recorded with its motion, so a boolean of two can
+    // take the dedicated two-tube route (BREP_SWEEP_TUBE_BOOLEAN, default off).
+    if crate::solid_sweep_tube::boolean::tube_boolean_on() {
+        if let Some(tube) = ring_tube(tool, motion) {
+            crate::solid_sweep_tube::boolean::record(&solid, tube);
+        }
+    }
+    Ok(solid)
+}
+
+fn sweep_solid_tumbled_any_route(tool: &SolidTool, motion: &TwoTurns) -> Result<BrepSolid, KernelRefusal> {
     // A ring whose swept tube K bounds the solid outright, by the tube route
     // (BREP_SWEEP_TORUS_TUBE, default off); it declines anything else.
     if crate::solid_sweep_tube::torus_tube_on() {
@@ -7754,6 +7780,9 @@ mod ring_fold;
 
 #[path = "solid_sweep_ball_screw.rs"]
 mod ball_screw;
+
+#[path = "solid_sweep_cone_across.rs"]
+mod cone_across;
 
 
 

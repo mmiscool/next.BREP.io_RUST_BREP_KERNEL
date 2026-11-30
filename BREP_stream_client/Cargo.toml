@@ -1,0 +1,39 @@
+[package]
+name = "BREP_stream_client"
+version = "0.1.0"
+edition = "2021"
+license-file = "LICENSE.md"
+repository = "https://github.com/mmiscool/next.BREP.io_RUST_BREP_KERNEL"
+homepage = "https://next.brep.io"
+readme = "README.md"
+keywords = ["cad", "brep", "remote-desktop", "streaming", "embedding"]
+categories = ["gui", "network-programming"]
+rust-version = "1.92"
+description = "Embed the next.BREP.io CAD application in a Rust program: launch `brep-app --stream` headless (or connect to one), receive its whole window as RGBA frames and drive it with pointer, keyboard and touch input. No browser and no GUI toolkit required."
+# The `!` entries are a backstop: test code never ships. The publish snapshot
+# `cargo package` of this manifest from shipping test files.
+include = [
+    "src/**",
+    "examples/**",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE.md",
+    "!src/**/tests/**",
+    "!**/tests.rs",
+    "!**/*_tests.rs",
+    "!**/testdata/**",
+]
+
+# Standalone crate (not a workspace member), like every BREP crate.
+
+[lib]
+name = "brep_stream_client"
+
+[dependencies]
+# The WebSocket client (protocol v1 of `brep-app --stream`); the same tungstenite
+# the app's server runs through axum. Plain `ws://`: TLS is a reverse proxy's job.
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+# PNG and JPEG tile decoding.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

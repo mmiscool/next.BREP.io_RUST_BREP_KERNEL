@@ -233,6 +233,8 @@ mod ball_align;
 mod rejoin;
 mod window_retry;
 mod isotropic_chart;
+mod dedicated;
+pub use dedicated::{register_dedicated_boolean, DedicatedBoolean};
 
 pub use rim::*;
 use select::*;
@@ -323,6 +325,11 @@ pub fn boolean_operation(
     operation: BooleanOperation,
     options: &BooleanOptions,
 ) -> Result<BrepSolid, KernelRefusal> {
+    // A dedicated route that recognises both operands answers for them; where
+    // it refuses, the general boolean below still runs.
+    if let Some(Ok(solid)) = dedicated::dedicated(first, second, operation) {
+        return Ok(solid);
+    }
     if let Some(scaled) = WorkingScale::of(&[first, second], options)? {
         return scaled.run(
             || boolean_operation(first, second, operation, options),

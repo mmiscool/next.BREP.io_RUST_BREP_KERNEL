@@ -32,13 +32,15 @@ pub struct TextInput<'a> {
     lead: Lead,
     suffix: Option<&'a str>,
     right_aligned: bool,
+    /// Numbers and expressions: the monospace face, so digits line up.
+    data: bool,
     id: Option<egui::Id>,
     show: Show,
 }
 
 /// A text field. `text_input(&mut name).placeholder("Name").show(ui)`.
 pub fn text_input(text: &mut String) -> TextInput<'_> {
-    TextInput { text, placeholder: "", error: None, width: None, enabled: true, lead: Lead::None, suffix: None, right_aligned: false, id: None, show: Show::Live }
+    TextInput { text, placeholder: "", error: None, width: None, enabled: true, lead: Lead::None, suffix: None, right_aligned: false, data: false, id: None, show: Show::Live }
 }
 
 /// A search field: a leading magnifier, and a clear × when not empty.
@@ -82,6 +84,13 @@ impl<'a> TextInput<'a> {
     }
     pub fn show_state(mut self, show: Show) -> Self {
         self.show = show;
+        self
+    }
+    /// Draw the value in the monospace face at the body size: for numbers and
+    /// expressions (Inter's digits are not all one width; the owner's rule is
+    /// that values which must line up stay monospace).
+    pub fn data(mut self, data: bool) -> Self {
+        self.data = data;
         self
     }
 
@@ -138,7 +147,10 @@ impl<'a> TextInput<'a> {
             ui.painter().galley(egui::pos2(inner.right(), rect.center().y - g.size().y / 2.0), g, if self.enabled { c.text_secondary } else { c.text_disabled });
             inner.max.x -= space::XS;
         }
-        let font = theme.font(Text::Body);
+        let mut font = theme.font(Text::Body);
+        if self.data {
+            font.family = theme.families.mono.clone();
+        }
         let row = ui.fonts_mut(|f| f.row_height(&font));
         let text_rect = Rect::from_center_size(inner.center(), Vec2::new(inner.width(), row));
         let edit = egui::TextEdit::singleline(self.text)
@@ -419,7 +431,7 @@ impl<'a> NumberInput<'a> {
                 let stored = ui.data(|d| d.get_temp::<String>(buffer_id));
                 let mut text = stored.clone().unwrap_or_else(|| format_number_to(*self.value, self.decimals));
                 let error = ui.data(|d| d.get_temp::<String>(error_id));
-                let mut input = text_input(&mut text).id(id).right_aligned(true).enabled(self.enabled).error(error.as_deref());
+                let mut input = text_input(&mut text).id(id).right_aligned(true).data(true).enabled(self.enabled).error(error.as_deref());
                 if !self.unit.is_empty() {
                     input = input.suffix(self.unit);
                 }

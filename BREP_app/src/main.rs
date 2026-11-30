@@ -28,6 +28,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 const USAGE: &str = "usage: brep-app [FILE] [--mcp] [--mcp-port PORT] [--session-root DIR] [--plm-url URL] [--plm-token-file FILE]
+       brep-app --stream ADDR [--stream-token-file FILE] [--stream-origin ORIGIN]... [--stream-until-stdin-closes] [--mcp ...] [FILE]
        brep-app --kicad-library
        brep-app --install-file-associations | --uninstall-file-associations
        brep-app --plm-configure URL [--plm-token-file FILE] | --plm-forget | --plm-show | --plm-check
@@ -43,6 +44,17 @@ const USAGE: &str = "usage: brep-app [FILE] [--mcp] [--mcp-port PORT] [--session
   --mcp-state-dir DIR explicit MCP journal directory
   --mcp-ephemeral     disable MCP journal persistence for this launch
   --mcp-port PORT     the port to listen on (default 8765)
+  --stream ADDR       run headless (no window, no display) and stream the whole GUI to a
+                      web page at http://ADDR/stream/, taking its input (ADDR: PORT,
+                      HOST or HOST:PORT; default host 127.0.0.1, port 8770)
+  --stream-token-file FILE
+                      where the stream's session token is written (default: the config dir)
+  --stream-origin ORIGIN
+                      a page origin allowed to open the stream's WebSocket (repeatable;
+                      `*` for any); the server's own origin is always allowed
+  --stream-until-stdin-closes
+                      end the streamed session when standard input closes (the
+                      launching program closed it or exited)
   --session-root DIR  where MCP sessions keep screenshots and call logs (default: the OS temp dir)
   --kicad-library     open the KiCad importer instead of the CAD window: clone
                       KiCad's symbol, footprint and 3D-model libraries (git), or import
@@ -88,6 +100,11 @@ struct Launch {
     mcp_state_dir: Option<std::path::PathBuf>,
     mcp_ephemeral: bool,
     session_root: Option<std::path::PathBuf>,
+    /// `--stream ADDR`: run headless and stream the GUI.
+    stream: Option<String>,
+    stream_token_file: Option<std::path::PathBuf>,
+    stream_origins: Vec<String>,
+    stream_until_stdin_closes: bool,
     help: bool,
     /// `--version`: print the app's version and exit.
     version: bool,
@@ -131,6 +148,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Launch, String> 
             "--session-root" => {
                 launch.session_root = Some(args.next().ok_or("--session-root needs a directory")?.into());
             }
+            "--stream" => launch.stream = Some(args.next().ok_or("--stream needs an address (PORT, HOST or HOST:PORT)")?),
+            "--stream-token-file" => launch.stream_token_file = Some(args.next().ok_or("--stream-token-file needs a file")?.into()),
+            "--stream-origin" => launch.stream_origins.push(args.next().ok_or("--stream-origin needs an origin")?),
+            "--stream-until-stdin-closes" => launch.stream_until_stdin_closes = true,
             "--kicad-library" => launch.kicad_library = true,
             "--install-file-associations" => launch.associations = Some(true),
             "--uninstall-file-associations" => launch.associations = Some(false),
@@ -157,6 +178,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Launch, String> 
     }
     if usize::from(launch.mcp_instance.is_some()) + usize::from(launch.mcp_state_dir.is_some()) + usize::from(launch.mcp_ephemeral) > 1 {
         return Err("give only one of --mcp-instance, --mcp-state-dir, --mcp-ephemeral".into());
+    }
+    if (launch.stream_token_file.is_some() || !launch.stream_origins.is_empty() || launch.stream_until_stdin_closes) && launch.stream.is_none() {
+        return Err("--stream-token-file, --stream-origin and --stream-until-stdin-closes need --stream".into());
+    }
+    if launch.stream.is_some() && (launch.kicad_library || launch.associations.is_some()) {
+        return Err("--stream streams the CAD window; it does not combine with --kicad-library or the association flags".into());
     }
     if (launch.mcp_port.is_some() || launch.session_root.is_some()) && !launch.mcp {
         return Err("--mcp-port and --session-root need --mcp".into());
@@ -352,6 +379,41 @@ fn main() -> eframe::Result<()> {
         std::process::exit(1);
     }
 
+    // Bind the stream's port first, as --mcp does: a port in use is a launch
+    // error, not a session nobody can reach.
+    #[cfg(feature = "mcp")]
+    let stream = match &launch.stream {
+        Some(addr) => {
+            let cfg = brep_app::stream::StreamConfig { addr: addr.clone(), token_file: launch.stream_token_file.clone(), origins: launch.stream_origins.clone() };
+            match brep_app::stream::bind(&cfg) {
+                Ok((listener, token, token_path)) => {
+                    let addr = listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| addr.clone());
+                    if !listener.local_addr().is_ok_and(|a| a.ip().is_loopback()) {
+                        eprintln!("brep-app --stream: listening beyond loopback; put TLS in front (a reverse proxy)");
+                    }
+                    println!("brep-app --stream: serving the GUI at http://{addr}/stream/");
+                    println!("brep-app --stream: session token in {} (readable by you only)", token_path.display());
+                    // The owner asked for the token on the terminal too (2026-11-29). The
+                    // ready-to-open link carries it after `#`, which a browser never sends
+                    // to a server, so it stays out of request logs.
+                    println!("brep-app --stream: session token: {token}");
+                    println!("brep-app --stream: open http://{addr}/stream/#token={token}");
+                    Some(brep_app::stream::Serve { listener, token, token_file: token_path, origins: cfg.origins, until_stdin_closes: launch.stream_until_stdin_closes })
+                }
+                Err(e) => {
+                    eprintln!("brep-app --stream: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        None => None,
+    };
+    #[cfg(not(feature = "mcp"))]
+    if launch.stream.is_some() {
+        eprintln!("brep-app: this build has no stream server (built without the `mcp` feature)");
+        std::process::exit(1);
+    }
+
     let native_options = eframe::NativeOptions {
         // egui's frame render pass stays single-sample so the viewport blit
         // pipeline (also single-sample) matches; the engine does its own 4x MSAA
@@ -362,10 +424,7 @@ fn main() -> eframe::Result<()> {
     };
     // The desktop loop (not `eframe::run_native`): application commands
     // dispatch without waiting for a frame, which a hidden window never gets.
-    let result = brep_app::desktop_loop::run(
-        "brep-app",
-        native_options,
-        Box::new(move |cc, waker| {
+    let create: brep_app::desktop_loop::Create<'_> = Box::new(move |cc, waker| {
             brep_app::fonts::install(&cc.egui_ctx);
             let plm_store = |store| brep_app::automation::AppOptions { store: Some(store), ..Default::default() };
             #[allow(unused_mut)]
@@ -412,9 +471,15 @@ fn main() -> eframe::Result<()> {
                 brep_app::mcp::start(app.automation().clone(), adapter, launch)?;
             }
             Ok(app)
-        }),
-    )
-    .map_err(|e| eframe::Error::AppCreation(e.into()));
+        });
+    #[cfg(feature = "mcp")]
+    let result = match stream {
+        Some(serve) => brep_app::stream::run(serve, create),
+        None => brep_app::desktop_loop::run("brep-app", native_options, create),
+    };
+    #[cfg(not(feature = "mcp"))]
+    let result = brep_app::desktop_loop::run("brep-app", native_options, create);
+    let result = result.map_err(|e| eframe::Error::AppCreation(e.into()));
     // The UI's own state (settings, layout, the recovery blob) is written
     // behind the frame; land what is still queued before the process ends.
     // The close path already waited for it, so this is normally instant.

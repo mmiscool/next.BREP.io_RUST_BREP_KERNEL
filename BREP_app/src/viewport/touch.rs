@@ -186,6 +186,12 @@ pub(super) struct TouchNavigation {
     contacts: Vec<Contact>,
     captured: bool,
     last_frame: Option<(u64, bool)>,
+    /// Whether the window had focus last frame. Only LOSING focus ends a
+    /// gesture (its releases may go elsewhere): a window that never had it
+    /// still takes touches. winit starts unfocused and an X11 session with
+    /// no window manager never focuses it, so a level test dropped every
+    /// contact each frame there and a pinch never moved the camera.
+    had_focus: bool,
 }
 
 #[derive(Default)]
@@ -215,7 +221,7 @@ impl TouchNavigation {
             }
             if previous + 1 != frame {
                 // A hidden/docked viewport may have missed touch releases.
-                *self = Self::default();
+                *self = Self { had_focus: self.had_focus, ..Self::default() };
             }
         }
         let result = self.update(events, focused, any_touches, admit);
@@ -244,7 +250,10 @@ impl TouchNavigation {
             suppress_pointer: self.captured,
             ..Default::default()
         };
-        if !focused {
+        let lost_focus = !focused
+            && (self.had_focus || events.iter().any(|e| matches!(e, Event::WindowFocused(false))));
+        self.had_focus = focused;
+        if lost_focus {
             result.started = self.contacts.iter().any(|c| c.admitted);
             result.suppress_pointer |= result.started;
             *self = Self::default();
@@ -323,7 +332,7 @@ impl TouchNavigation {
         }
         // Also recover if the viewport was hidden when the release arrived.
         if !any_touches || self.contacts.is_empty() {
-            *self = Self::default();
+            *self = Self { had_focus: self.had_focus, ..Self::default() };
         }
         result
     }

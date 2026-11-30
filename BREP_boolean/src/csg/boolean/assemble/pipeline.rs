@@ -900,7 +900,8 @@ fn assemble_fragments_impl(
         );
     }
     let stage_started = Instant::now();
-    let polished = polish_triple_junction_vertices_in(&mut solid, tolerance, touched_vertices.as_ref())?;
+    // (exact sections: the route placed every vertex itself)
+    let polished = if super::exact_sections() { 0 } else { polish_triple_junction_vertices_in(&mut solid, tolerance, touched_vertices.as_ref())? };
     if profile {
         profile_line!(
             "assemble.junction_ms={:.2} polished={polished}",
@@ -1023,7 +1024,7 @@ fn assemble_fragments_impl(
                 *pass_started = Instant::now();
             }
         };
-        let settled = settle_vertices_onto_carriers_in(&mut solid, tolerance, &assembler.imprint_edges, touched_vertices.as_ref())?;
+        let settled = if super::exact_sections() { Vec::new() } else { settle_vertices_onto_carriers_in(&mut solid, tolerance, &assembler.imprint_edges, touched_vertices.as_ref())? };
         pass_ms("settle", &mut pass_started);
         let rebuilt = reconstruct_edges_from_carriers_in(&mut solid, tolerance, touched_faces)?;
         pass_ms("reconstruct", &mut pass_started);
@@ -1033,7 +1034,7 @@ fn assemble_fragments_impl(
         // of operand edges only, restored first if the stage goes back.
         let separated = super::inherited::separated_faces(&solid, solids, &origins, tolerance);
         let inherited = super::inherited::challenge_inherited_trims_scoped(&mut solid, tolerance, &assembler.edge_boundary_key, &assembler.imprint_edges,
-            std::env::var("BREP_INHERITED_TRIM_REFIT").as_deref() != Ok("0"), examined_faces.or(inherited_examined.as_ref()), Some(&separated))?;
+            std::env::var("BREP_INHERITED_TRIM_REFIT").as_deref() != Ok("0") && !super::exact_sections(), examined_faces.or(inherited_examined.as_ref()), Some(&separated))?;
         pass_ms("inherited", &mut pass_started);
         if !rebuilt.is_empty() || !settled.is_empty() || !trims.is_empty() || !inherited.is_empty() {
             // Under the changed ring the gate also reads every face these
@@ -1207,7 +1208,7 @@ fn assemble_fragments_impl(
         && (!sign_chords_analytic_only_enabled() || every_face_analytic(&solid));
     let chords_positive = chords_admitted
         && orientation_by_chords(&solid, &aims, scope.as_ref(), tolerance, profile || sign_chords == crate::env_read::Mode::Check);
-    if chords_positive && sign_chords == crate::env_read::Mode::On {
+    if (chords_positive && sign_chords == crate::env_read::Mode::On) || super::exact_sections() {
         if profile {
             profile_line!("assemble.mass_check_ms={:.2} by=chords", stage_started.elapsed().as_secs_f64() * 1_000.0);
         }

@@ -3889,18 +3889,6 @@ pub fn range_common_read_with_excess(
     common_station_read_with_excess(surface, &evaluate, old, new, &probes)
 }
 
-/// The legacy and candidate pcurves read against the edge at the SAME probes
-/// and against the SAME foot per probe: at each fraction, the edge point's
-/// foot is the NEAREST admitted one among the global projection and the
-/// projections seeded at the legacy and the candidate image's (u, v). A foot
-/// is admitted with a finite distance and point and a finite (u, v) inside the
-/// native domain. Both images are then measured against that one shared foot
-/// (TRACKING) and against the edge point (same-parameter DEVIATION). The
-/// shared foot is the nearest of these three, not a certified global nearest.
-/// Any non-finite image, point or distance, or a probe with no admitted foot,
-/// is an error (the caller keeps the legacy fit). Returns
-/// ((legacy tracking, legacy deviation), (candidate tracking, candidate
-/// deviation)), maxima over the probes.
 /// An UPPER BOUND on [`common_station_read`]'s tracking for `curve` read
 /// against ITSELF (legacy and candidate the same object), from the seeded feet
 /// alone: at every probe the same-parameter deviation plus the seeded foot's
@@ -3917,34 +3905,7 @@ pub fn self_tracking_upper_bound(
     curve: &NurbsCurve,
     probes: &[f64],
 ) -> Option<f64> {
-    if surface.analytic().is_some() || surface.affine_sphere().is_some() {
-        return None;
-    }
-    let (domain_u, domain_v) = surface_domains(surface).ok()?;
-    let finite = |p: Vec3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
-    let scale = |p: Vec3| p.x.abs().max(p.y.abs()).max(p.z.abs());
-    let mut bound = 0.0_f64;
-    for &fraction in probes {
-        let point = evaluate_edge(fraction).ok()?;
-        let uv = curve.evaluate(fraction).ok()?;
-        let image = surface.evaluate_extended(uv.x, uv.y).ok()?;
-        if !(finite(point) && finite(image)) {
-            return None;
-        }
-        let foot = memo_seeded_foot(surface, point, uv.x, uv.y)?;
-        if !foot_admitted(&foot, domain_u, domain_v) {
-            return None;
-        }
-        let deviation = image.sub(point).length();
-        let reach = deviation + foot.distance;
-        if !reach.is_finite() {
-            return None;
-        }
-        // Each distance is read to a few ulps of the coordinates.
-        let pad = 1e-12 * (1.0 + scale(point).max(scale(image)).max(scale(foot.point)));
-        bound = bound.max(reach + pad);
-    }
-    Some(bound)
+    self_tracking_seeded_reads(surface, evaluate_edge, curve, probes).0
 }
 
 /// [`common_station_read`]'s tracking for `curve` read against ITSELF with
@@ -3959,32 +3920,70 @@ pub fn self_tracking_seeded(
     curve: &NurbsCurve,
     probes: &[f64],
 ) -> Option<f64> {
-    if surface.analytic().is_some() || surface.affine_sphere().is_some() {
-        return None;
-    }
-    let (domain_u, domain_v) = surface_domains(surface).ok()?;
-    let finite = |p: Vec3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
-    let mut tracking = 0.0_f64;
-    for &fraction in probes {
-        let point = evaluate_edge(fraction).ok()?;
-        let uv = curve.evaluate(fraction).ok()?;
-        let image = surface.evaluate_extended(uv.x, uv.y).ok()?;
-        if !(finite(point) && finite(image)) {
-            return None;
-        }
-        let foot = memo_seeded_foot(surface, point, uv.x, uv.y)?;
-        if !foot_admitted(&foot, domain_u, domain_v) {
-            return None;
-        }
-        let distance = image.sub(foot.point).length();
-        if !distance.is_finite() {
-            return None;
-        }
-        tracking = tracking.max(distance);
-    }
-    Some(tracking)
+    self_tracking_seeded_reads(surface, evaluate_edge, curve, probes).1
 }
 
+/// ([`self_tracking_upper_bound`], [`self_tracking_seeded`]) from ONE pass
+/// over the probes: both read the same seeded foot per probe, so the pair
+/// costs one projection per probe instead of two, and each value is exactly
+/// what its own function returns.
+pub fn self_tracking_seeded_reads(
+    surface: &NurbsSurface,
+    evaluate_edge: &dyn Fn(f64) -> Result<Vec3, String>,
+    curve: &NurbsCurve,
+    probes: &[f64],
+) -> (Option<f64>, Option<f64>) {
+    if surface.analytic().is_some() || surface.affine_sphere().is_some() {
+        return (None, None);
+    }
+    let Ok((domain_u, domain_v)) = surface_domains(surface) else {
+        return (None, None);
+    };
+    let finite = |p: Vec3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    let scale = |p: Vec3| p.x.abs().max(p.y.abs()).max(p.z.abs());
+    let mut bound = Some(0.0_f64);
+    let mut tracking = Some(0.0_f64);
+    for &fraction in probes {
+        let Ok(point) = evaluate_edge(fraction) else { return (None, None) };
+        let Ok(uv) = curve.evaluate(fraction) else { return (None, None) };
+        let Ok(image) = surface.evaluate_extended(uv.x, uv.y) else { return (None, None) };
+        if !(finite(point) && finite(image)) {
+            return (None, None);
+        }
+        let Some(foot) = memo_seeded_foot(surface, point, uv.x, uv.y) else { return (None, None) };
+        if !foot_admitted(&foot, domain_u, domain_v) {
+            return (None, None);
+        }
+        if let Some(sofar) = bound {
+            let deviation = image.sub(point).length();
+            let reach = deviation + foot.distance;
+            // Each distance is read to a few ulps of the coordinates.
+            let pad = 1e-12 * (1.0 + scale(point).max(scale(image)).max(scale(foot.point)));
+            bound = reach.is_finite().then(|| sofar.max(reach + pad));
+        }
+        if let Some(sofar) = tracking {
+            let distance = image.sub(foot.point).length();
+            tracking = distance.is_finite().then(|| sofar.max(distance));
+        }
+        if bound.is_none() && tracking.is_none() {
+            return (None, None);
+        }
+    }
+    (bound, tracking)
+}
+
+/// The legacy and candidate pcurves read against the edge at the SAME probes
+/// and against the SAME foot per probe: at each fraction, the edge point's
+/// foot is the NEAREST admitted one among the global projection and the
+/// projections seeded at the legacy and the candidate image's (u, v). A foot
+/// is admitted with a finite distance and point and a finite (u, v) inside the
+/// native domain. Both images are then measured against that one shared foot
+/// (TRACKING) and against the edge point (same-parameter DEVIATION). The
+/// shared foot is the nearest of these three, not a certified global nearest.
+/// Any non-finite image, point or distance, or a probe with no admitted foot,
+/// is an error (the caller keeps the legacy fit). Returns
+/// ((legacy tracking, legacy deviation), (candidate tracking, candidate
+/// deviation)), maxima over the probes.
 pub fn common_station_read(
     surface: &NurbsSurface,
     evaluate_edge: &dyn Fn(f64) -> Result<Vec3, String>,

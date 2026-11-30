@@ -1212,7 +1212,7 @@ impl WorkspaceBrowser {
                     let preview = self.thumbnails.show(ui, url, |url| plm.thumbnail(url));
                     ui.add_sized(
                         [ui.available_width(), crate::plm::thumbnail_view::SIDE],
-                        egui::Button::selectable(selected, text).wrap_mode(egui::TextWrapMode::Truncate),
+                        egui::Button::selectable(selected, crate::theme::data(text)).wrap_mode(egui::TextWrapMode::Truncate),
                     ).union(preview)
                 }).inner;
                 self.hit(prefix, &format!("entry:{}", entry.name), &row);
@@ -1356,13 +1356,13 @@ impl WorkspaceBrowser {
             for v in versions.iter().rev() {
                 ui.horizontal(|ui| {
                     let restored = v.restored_from.map(|n| format!(", restored from v{n}")).unwrap_or_default();
-                    ui.label(format!(
+                    ui.label(crate::theme::data(format!(
                         "v{}{} · {} · {}{restored}",
                         v.version,
                         if v.current { " (current)" } else { "" },
                         human_size(v.size),
                         v.uploaded_by_name
-                    ));
+                    )));
                     let download = ui.small_button("Download");
                     self.hit(prefix, &format!("version:{}:download", v.version), &download);
                     if download.clicked() {

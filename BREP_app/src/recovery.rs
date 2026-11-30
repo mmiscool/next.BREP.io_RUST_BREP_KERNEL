@@ -365,7 +365,7 @@ impl RecoveryPanel {
                         } else {
                             format!("•  {}  ({age})", entry.title)
                         };
-                        ui.label(line);
+                        ui.label(crate::theme::data(line));
                     }
                 });
             ui.add_space(8.0);

@@ -706,7 +706,7 @@ impl RegionView {
                 ui.label(format!("{applied} region(s) are NURBS faces in the body Accept imports (Reconstructed BREP view)."));
             }
             for (id, outcome) in self.applied.iter().filter(|(_, outcome)| !outcome.applied) {
-                ui.colored_label(ui.visuals().warn_fg_color, format!("#{id}: {}", outcome.reason.as_deref().unwrap_or("refused")));
+                ui.colored_label(ui.visuals().warn_fg_color, crate::theme::data(format!("#{id}: {}", outcome.reason.as_deref().unwrap_or("refused"))));
             }
             if let Some(error) = &self.apply_error {
                 ui.colored_label(ui.visuals().error_fg_color, error);

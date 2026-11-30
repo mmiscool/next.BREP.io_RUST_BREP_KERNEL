@@ -687,7 +687,7 @@ fn entity_section(
     let open = !*collapsed;
     let resp = tree::node(ui, TreeRow::branch(&[], true, open, title), |ui| {
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(format!("{}", rows.len())).weak());
+        ui.label(crate::theme::data(format!("{}", rows.len())).weak());
     });
     hits.insert(format!("section:{title}"), resp.label.rect);
     if resp.toggled || resp.clicked() {

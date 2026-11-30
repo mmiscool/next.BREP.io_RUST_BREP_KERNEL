@@ -387,35 +387,67 @@ pub fn fillet_edges_conic_distances(
 /// thumbweight that takes off what the ball's round does). The section is the
 /// order-2 Gⁿ blend of E. Hartmann (2001), exactly, as a rational quintic.
 pub fn fillet_edge_g2(solid: &BrepSolid, edge_id: u64, offset: f64, center: f64, name: Option<&str>) -> Result<BrepSolid, KernelRefusal> {
-    let _operation = crate::blend::BlendOperation::enter();
     if !(offset > 0.0) || !offset.is_finite() || !center.is_finite() {
         return Err(KernelRefusal::input(KernelStage::Collect, "g2_size", "fillet_edge_g2: the offset must be positive and the centre radius finite"));
     }
+    g2_blend(solid, edge_id, offset, name, "fillet_edge_g2", |cross| super::tool::g2_cross_section(cross, offset, center))
+}
+
+/// A curvature-continuous (order 2) fillet of a straight edge between two
+/// planes whose section is the polynomial quartic Bézier curve through the
+/// contact on the first face, the point halfway from it to the edge, the
+/// edge's own point, the point halfway from the edge to the contact on the
+/// second face, and that contact. The contacts stand where a ball of `offset`
+/// would touch (`offset` is the tangent offset: on a right angle, `offset`
+/// from the edge). Its first three control points lie on the first face and
+/// its last three on the second, so it leaves each face tangent and with no
+/// curvature (G2). Its middle radius of curvature follows from the legs and
+/// the angle alone (on a right angle with legs d, d·√2/3), where
+/// [`fillet_edge_g2`]'s is chosen.
+pub fn fillet_edge_g2_quartic(solid: &BrepSolid, edge_id: u64, offset: f64, name: Option<&str>) -> Result<BrepSolid, KernelRefusal> {
+    if !(offset > 0.0) || !offset.is_finite() {
+        return Err(KernelRefusal::input(KernelStage::Collect, "g2_size", "fillet_edge_g2_quartic: the offset must be positive"));
+    }
+    g2_blend(solid, edge_id, offset, name, "fillet_edge_g2_quartic", |cross| super::tool::g2_quartic_cross_section(cross, offset))
+}
+
+/// The order-2 blend of one straight edge between planes, its section (two
+/// legs and the blend curve, as `section` gives it) built on a prism's side
+/// edge directly where it can be, else cut from the solid.
+fn g2_blend(
+    solid: &BrepSolid,
+    edge_id: u64,
+    offset: f64,
+    name: Option<&str>,
+    entry: &'static str,
+    section: impl FnOnce(&EdgeCross) -> Result<Vec<NurbsCurve>, KernelRefusal>,
+) -> Result<BrepSolid, KernelRefusal> {
+    let _operation = crate::blend::BlendOperation::enter();
     let cross = analyze_edge(solid, edge_id, offset).map_err(|refusal| {
         KernelRefusal::unsupported(
             KernelStage::Classify,
             "g2_edge",
-            format!("fillet_edge_g2: a curvature-continuous blend is built only on a straight edge between planes ({})", refusal.message),
+            format!("{entry}: a curvature-continuous blend is built only on a straight edge between planes ({})", refusal.message),
         )
     })?;
     if !matches!(cross.path, EdgePath::Straight { .. }) {
-        return Err(KernelRefusal::unsupported(KernelStage::Classify, "g2_edge", "fillet_edge_g2: a curvature-continuous blend is built only on a straight edge between planes"));
+        return Err(KernelRefusal::unsupported(KernelStage::Classify, "g2_edge", format!("{entry}: a curvature-continuous blend is built only on a straight edge between planes")));
     }
-    let profile = super::tool::g2_cross_section(&cross, offset, center)?;
+    let profile = section(&cross)?;
     // A prism's side edge, built on the solid directly (`BREP_FILLET_G2_DIRECT`,
     // default on; `=0` cuts it as before): the cutter's boolean does not take a
     // section in contact of order 2 with its faces.
     if g2_direct_on() {
         if let Some(result) = super::g2_prism::blend_prism_edge(solid, edge_id, &cross, &profile[1], name) {
             // Nothing else of the solid in the blend's way (the cutter's guard).
-            if check_blend_interference(solid, &result, &[edge_id], "fillet_edge_g2").is_ok() {
-                refuse_invalid_result(&result, "fillet_edge_g2")?;
+            if check_blend_interference(solid, &result, &[edge_id], entry).is_ok() {
+                refuse_invalid_result(&result, entry)?;
                 return Ok(result);
             }
         }
     }
     let result = apply_chamfer_offsets_profile(solid, &cross, &profile, name, edge_id)?;
-    refuse_invalid_result(&result, "fillet_edge_g2")?;
+    refuse_invalid_result(&result, entry)?;
     Ok(result)
 }
 
@@ -463,6 +495,26 @@ pub fn fillet_edges_g2(
     for (index, point) in edge_points.iter().enumerate() {
         let edge_id = resolve_edge_by_point(&result, *point)?;
         result = fillet_edge_g2(&result, edge_id, offset, center, per_edge_name(edge_names, name, index))?;
+    }
+    Ok(result)
+}
+
+/// [`fillet_edge_g2_quartic`] for the edges the points lie on, one after another.
+pub fn fillet_edges_g2_quartic(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    offset: f64,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
+    let _operation = crate::blend::BlendOperation::enter();
+    if edge_points.is_empty() {
+        return Err(KernelRefusal::input(KernelStage::Collect, "g2_selection", "fillet_edges_g2_quartic: no edges selected"));
+    }
+    let mut result = solid.clone();
+    for (index, point) in edge_points.iter().enumerate() {
+        let edge_id = resolve_edge_by_point(&result, *point)?;
+        result = fillet_edge_g2_quartic(&result, edge_id, offset, per_edge_name(edge_names, name, index))?;
     }
     Ok(result)
 }

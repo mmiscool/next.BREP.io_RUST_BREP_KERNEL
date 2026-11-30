@@ -296,6 +296,7 @@ pub fn show_where_used(ui: &mut eframe::egui::Ui, used: &WhereUsed) {
         current
     ));
     egui::Grid::new(("where-used", &used.part_id)).striped(true).show(ui, |ui| {
+        crate::theme::data_rows(ui);
         for heading in ["Assembly", "Rev", "State", "Uses", "Qty"] {
             ui.strong(heading);
         }

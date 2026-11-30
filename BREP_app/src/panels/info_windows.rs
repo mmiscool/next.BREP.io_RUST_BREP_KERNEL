@@ -202,6 +202,7 @@ impl PinnedInfoWindow {
             .num_columns(3)
             .striped(true)
             .show(ui, |ui| {
+                crate::theme::data_rows(ui);
                 for key in &keys {
                     // A `#RRGGBB` value gets a live colour PICKER beside its
                     // name — the form an imported STEP colour arrives in (kernel
@@ -509,6 +510,7 @@ fn info_tab(ui: &mut egui::Ui, state: &mut EngineState, name: &str) {
         .num_columns(2)
         .striped(true)
         .show(ui, |ui| {
+            crate::theme::data_rows(ui);
             grid_row(ui, "Name / ID", name.to_string());
             grid_row(ui, "Kind", kind.to_string());
             grid_row(ui, "Creating feature", creating_feature_str(&info));

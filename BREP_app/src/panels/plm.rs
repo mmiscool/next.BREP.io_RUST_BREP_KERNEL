@@ -772,7 +772,7 @@ impl PlmPanel {
         ui.label("Revisions");
         for revision in part.revision_views.iter().rev() {
             let shown = revision.id == self.revision_id;
-            let response = ui.selectable_label(shown, describe(revision));
+            let response = ui.selectable_label(shown, crate::theme::data(describe(revision)));
             hits.put(&format!("revision:{}", revision.label), response.rect);
             if response.clicked() && !shown {
                 events.push(PanelEvent::Open(revision.document_key.clone()));
@@ -852,7 +852,7 @@ impl PlmPanel {
                 Some(events) => {
                     for event in events {
                         let what = if event.entity.label.is_empty() { &event.entity.kind } else { &event.entity.label };
-                        ui.label(format!("{} {} {} ({})", event.actor.username, event.action, what, event.actor.via));
+                        ui.label(crate::theme::data(format!("{} {} {} ({})", event.actor.username, event.action, what, event.actor.via)));
                     }
                 }
             }

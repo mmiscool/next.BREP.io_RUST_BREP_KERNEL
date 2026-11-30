@@ -347,7 +347,7 @@ impl PlmAttachmentsPanel {
             }
             for attachment in sorted(files) {
                 ui.horizontal(|ui| {
-                    let row = ui.selectable_label(false, format!("{}  ·  {}  ·  {}", attachment.name, attachment.kind, human_size(attachment.size)));
+                    let row = ui.selectable_label(false, crate::theme::data(format!("{}  ·  {}  ·  {}", attachment.name, attachment.kind, human_size(attachment.size))));
                     let row = row.on_hover_text(format!(
                         "{}\nuploaded by {}{}",
                         attachment.media_type,

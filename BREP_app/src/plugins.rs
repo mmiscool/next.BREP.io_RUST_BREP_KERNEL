@@ -460,9 +460,9 @@ impl PluginsPanel {
             let installed = self.packages.borrow().clone();
             for package in &installed {
                 ui.group(|ui| {
-                    ui.label(format!("{}  {}", package.id, package.version));
-                    ui.small(format!("SHA-256 {}", package.digest));
-                    if let Some(source) = &package.source { ui.small(source); }
+                    ui.label(crate::theme::data(format!("{}  {}", package.id, package.version)));
+                    ui.small(crate::theme::data(format!("SHA-256 {}", package.digest)));
+                    if let Some(source) = &package.source { ui.small(crate::theme::data(source)); }
                     ui.horizontal_wrapped(|ui| {
                         let mut enabled = package.enabled;
                         if ui_kit::checkbox(ui, &mut enabled, "Enabled").changed() { self.change(engine, store, package, Some(enabled)); }
@@ -523,6 +523,7 @@ impl PluginsPanel {
                     match control["type"].as_str().unwrap_or("") {
                         "text" => { ui.label(control["text"].as_str().unwrap_or("")); }
                         "table" => { egui::Grid::new("table").striped(true).show(ui, |ui| {
+                            crate::theme::data_rows(ui);
                             for column in control["columns"].as_array().into_iter().flatten() { ui.strong(column.as_str().unwrap_or("")); } ui.end_row();
                             for row in control["rows"].as_array().into_iter().flatten() {
                                 for cell in row.as_array().into_iter().flatten() { ui.label(cell.as_str().unwrap_or("")); } ui.end_row();

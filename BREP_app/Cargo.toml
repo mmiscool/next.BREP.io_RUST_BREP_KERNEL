@@ -1,6 +1,6 @@
 [package]
 name = "BREP_app"
-version = "0.36.0"
+version = "0.36.1"
 edition = "2021"
 license-file = "LICENSE.md"
 repository = "https://github.com/mmiscool/next.BREP.io_RUST_BREP_KERNEL"
@@ -13,15 +13,18 @@ categories = ["graphics", "gui", "wasm"]
 # compiler rust-toolchain.toml pins, so it is also the only one it is built on.
 rust-version = "1.92"
 # assets/ ships because build.rs compiles assets/glyphs/*.svg into the
-# inline-icon catalog (src/icons.rs) — which is why build.rs ships too. This
-# repo ships NO font file: eframe's `default_fonts` compiles in four faces and
-# UI text uses the OS monospace font. See THIRD-PARTY-NOTICES.md for the
-# notice obligations those four carry.
+# inline-icon catalog (src/icons.rs) — which is why build.rs ships too.
+# assets/fonts/Inter ships because src/fonts.rs compiles the interface font in
+# with include_bytes! (Inter, SIL OFL 1.1; its licence text ships beside it).
+# eframe's `default_fonts` compiles in four more faces; data rows and code use
+# the OS monospace font. See THIRD-PARTY-NOTICES.md for the notice obligations.
 # The `!` entries are a backstop: test code never ships. The publish snapshot
 # `cargo package` of this manifest from shipping test files.
 include = [
     "src/**",
     "assets/glyphs/*.svg",
+    "assets/fonts/Inter/InterVariable.ttf",
+    "assets/fonts/Inter/OFL.txt",
     "/build.rs",
     "/Cargo.toml",
     "/LICENSE.md",
@@ -62,7 +65,7 @@ automation = ["dep:brep-mcp-core", "dep:schemars", "brep_instructions/schema", "
 # server — the tool set alone — registered as the page's tools, so a browser
 # agent gets what a desktop one does. On by default so the plain
 # `cargo build --release` the release lane runs ships the flag.
-mcp = ["automation", "dep:brep-mcp-core", "dep:tokio"]
+mcp = ["automation", "dep:brep-mcp-core", "dep:tokio", "dep:axum", "dep:futures-util", "dep:pollster"]
 default = ["mcp", "scripting", "spacemouse"]
 # Native SpaceMouse / Spaceball input (src/spacemouse.rs) through the `hidapi`
 # crate's pure-Rust backends: Linux hidraw (`linux-native-basic-udev`, no
@@ -258,7 +261,7 @@ tokio = { version = "1", default-features = false, features = ["sync"], optional
 # The MCP server core (feature `mcp`): the same server `brep-mcp` hosts
 # headlessly, embedded here over the app's own automation queue.
 brep-mcp-core = { package = "BREP_mcp_core", version = "0.13.0", path = "../BREP_mcp_core", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "net", "time"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "net", "time", "macros"], optional = true }
 # The desktop event loop (src/desktop_loop.rs) wraps eframe's winit handler so
 # application commands dispatch without waiting for a frame. The version eframe
 # 0.35 already resolves; no features of its own (eframe enables the backends).
@@ -294,6 +297,20 @@ ureq = "2"
 # (png); tar without its xattr default (plain files and folders only).
 flate2 = "1"
 tar = { version = "0.4.46", default-features = false }
+# The remote GUI stream (`brep-app --stream`, src/stream/): axum serves the
+# client page and the WebSocket (`ws` = tokio-tungstenite; MIT) on the tokio
+# the MCP server already runs; hyper and tower are already in the graph through
+# BREP_mcp_core. Rides the `mcp` feature, which is on by default.
+axum = { version = "0.7", default-features = false, features = ["ws", "http1", "tokio"], optional = true }
+# Blocks on the headless stream host's `RenderState::create` (already locked
+# through eframe; MIT/Apache).
+pollster = { version = "0.4", optional = true }
+# Splits the stream's WebSocket into a reader and a writer task (already locked
+# through axum and rmcp; MIT/Apache).
+futures-util = { version = "0.3", default-features = false, features = ["sink"], optional = true }
+# JPEG tiles for the stream's 3D viewport region while it moves: image's own
+# encoder (its decoder, zune-jpeg, is already locked). Native only.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [[bin]]
 name = "brep-app"

@@ -1212,7 +1212,7 @@ impl ReplaceDialog {
                 let heading = if group == "folder" && store.plm_session().is_some() { "PLM workspace" } else { heading };
                 ui.label(egui::RichText::new(heading).weak().small());
                 for i in rows {
-                    let response = ui.selectable_label(self.chosen == Some(i), &self.candidates[i].label);
+                    let response = ui.selectable_label(self.chosen == Some(i), crate::theme::data(&self.candidates[i].label));
                     self.hits.insert(format!("replace:candidate:{}", self.candidates[i].key()), response.rect);
                     self.hits.insert(format!("replace:row:{}", shown.len()), response.rect);
                     shown.push(i);
@@ -1326,15 +1326,15 @@ impl ReplaceDialog {
             let kept = report["kept"].as_array().map_or(0, Vec::len);
             ui.label(format!("{kept} mate(s) kept."));
             for moved in report["reattached"].as_array().into_iter().flatten() {
-                ui.label(format!(
+                ui.label(crate::theme::data(format!(
                     "{}: re-attached {} \u{2192} {} (the one face on the same carrier)",
                     moved["id"].as_str().unwrap_or(""),
                     moved["from"].as_str().unwrap_or(""),
                     moved["to"].as_str().unwrap_or("")
-                ));
+                )));
             }
             for note in report["notes"].as_array().into_iter().flatten() {
-                ui.weak(note.as_str().unwrap_or(""));
+                ui.label(crate::theme::data(note.as_str().unwrap_or("")).weak());
             }
         } else if !report.is_null() {
             let lineage = report["lineage"].as_object().and_then(|m| m.values().next()).and_then(|v| v.as_str()).unwrap_or("none");
@@ -1347,7 +1347,7 @@ impl ReplaceDialog {
             let kept = report["kept"].as_array().map_or(0, Vec::len);
             ui.label(format!("{kept} mate(s) kept."));
             for note in report["notes"].as_array().into_iter().flatten() {
-                ui.weak(note.as_str().unwrap_or(""));
+                ui.label(crate::theme::data(note.as_str().unwrap_or("")).weak());
             }
         }
         let rows = unresolved.as_array().cloned().unwrap_or_default();
@@ -1374,7 +1374,7 @@ impl ReplaceDialog {
             for mate in &rows {
                 let id = mate["id"].as_str().unwrap_or("").to_string();
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(format!("{id} ({})", mate["type"].as_str().unwrap_or(""))).strong());
+                    ui.label(crate::theme::data(format!("{id} ({})", mate["type"].as_str().unwrap_or(""))).strong());
                     let delete_button = ui.small_button("\u{2716} Delete mate").on_hover_text("Delete this mate");
                     self.hits.insert(format!("replace:delete:{id}"), delete_button.rect);
                     if delete_button.clicked() {
@@ -1393,7 +1393,7 @@ impl ReplaceDialog {
                         _ => "unrelated part: confirm",
                     };
                     ui.indent(format!("ref-{id}-{reference}"), |ui| {
-                        ui.label(format!("{reference}: {reason}"));
+                        ui.label(crate::theme::data(format!("{reference}: {reason}")));
                         let row_key = format!("{id}:{reference}");
                         if let Some(suggestion) = row["suggestion"]["ref"].as_str() {
                             let pre = row["suggestion"]["preTicked"].as_bool().unwrap_or(false);

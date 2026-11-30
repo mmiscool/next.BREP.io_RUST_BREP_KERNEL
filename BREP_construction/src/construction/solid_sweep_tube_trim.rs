@@ -344,6 +344,43 @@ impl Tube {
 }
 
 impl Tube {
+    /// The times at which the core circle passes at distance r from `q` (the
+    /// distance's local leasts over the range that reach r to `tolerance`),
+    /// distinct by a thousandth of the range: one at a point of K away from
+    /// its self-meetings, two on a double curve, a single double root at a
+    /// fold's cusp, and three at a triple point.
+    pub(crate) fn touching_times(&self, q: Vec3, tolerance: f64) -> Vec<f64> {
+        let (range, count) = (self.to - self.from, 2048usize);
+        let at = |k: usize| self.from + range * k as f64 / count as f64;
+        let values: Vec<f64> = (0..=count).map(|k| self.reach(q, at(k))).collect();
+        let ratio = 0.5 * (5f64.sqrt() - 1.0);
+        let mut times: Vec<f64> = Vec::new();
+        for k in 0..=count {
+            let left = k == 0 || values[k] <= values[k - 1];
+            let right = k == count || values[k] <= values[k + 1];
+            if !(left && right) {
+                continue;
+            }
+            let (mut a, mut b) = (at(k.saturating_sub(1)), at((k + 1).min(count)));
+            for _ in 0..100 {
+                if b - a <= 1e-15 * range {
+                    break;
+                }
+                let (c, d) = (b - ratio * (b - a), a + ratio * (b - a));
+                if self.reach(q, c) < self.reach(q, d) {
+                    b = d;
+                } else {
+                    a = c;
+                }
+            }
+            let t = 0.5 * (a + b);
+            if (self.reach(q, t) - self.minor).abs() <= tolerance && times.iter().all(|u| (u - t).abs() > 1e-3 * range) {
+                times.push(t);
+            }
+        }
+        times
+    }
+
     /// The domain point (σ, ψ) of K that the pose at `time` puts at `q` (q at
     /// distance r from that pose's core circle): on the sheet Σ + r·N or Σ − r·N
     /// inside the range, on the end torus's leading or the start torus's
@@ -1111,13 +1148,34 @@ pub fn trimmed_tube(
         // The mate on the curve's twin: from the twin's point nearest in space,
         // solved onto this point (always the other preimage's branch).
         let twin = &twins[k];
-        let on_twin = |point: Vec3| -> Option<(f64, f64)> {
-            let near = twin.iter().min_by(|a, b| a.point.sub(point).length().total_cmp(&b.point.sub(point).length()))?;
+        let on_twin = |point: Vec3, own: (f64, f64)| -> Option<(f64, f64)> {
+            // (the twin's ends can be the point's own preimage, shared at a cusp or seam: not a start)
+            let near = twin.iter().filter(|t| cell_gap((t.sigma, t.psi), own) > 0.05).min_by(|a, b| a.point.sub(point).length().total_cmp(&b.point.sub(point).length()))?;
             let m = follow(point, (near.sigma, near.psi))?;
             Some((m.0.rem_euclid(4.0), m.1.rem_euclid(TAU)))
         };
+        // `b` the arc's next point in: the end is a junction for this arc where
+        // b's mate stands apart from b (this arc is not the cusp's lens) and a
+        // pose other than the end's own reaches it (to 1e-3 of the ring: the
+        // end is a lattice reading, not the exact triple point) whose preimage
+        // continues b's mate.
+        let junction_mate = |a: TrimPoint, b: TrimPoint| -> Option<((f64, f64), f64)> {
+            let own_time = tube.own_time(a.sigma);
+            let range = tube.to - tube.from;
+            let nb = on_twin(b.point, (b.sigma, b.psi))?;
+            if cell_gap(nb, (b.sigma, b.psi)) <= 1.0 {
+                return None;
+            }
+            tube.touching_times(a.point, 1e-3 * size)
+                .into_iter()
+                .filter(|t| (t - own_time).abs() > 1e-3 * range)
+                .filter_map(|t| tube.mate_of(a.point, t).map(|m| (m, t)))
+                .filter(|(m, _)| cell_gap(*m, nb) <= 2.0 && cell_gap(*m, (a.sigma, a.psi)) > 1.0)
+                .min_by(|x, y| cell_gap(x.0, nb).total_cmp(&cell_gap(y.0, nb)))
+        };
         let mate_next = |point: Vec3, time: f64, own: (f64, f64), last: Option<((f64, f64), (f64, f64))>| -> Option<((f64, f64), f64)> {
-            if let Some(m) = on_twin(point) {
+            // (never the point itself: Newton can settle on the trivial preimage)
+            if let Some(m) = on_twin(point, own).filter(|m| cell_gap(*m, own) > 1e-4) {
                 return Some((m, tube.own_time(m.0)));
             }
             if let Some((lo, lm)) = last {
@@ -1142,7 +1200,11 @@ pub fn trimmed_tube(
                     Some(p) => (unwrap(a.sigma, p.0, 4.0), unwrap(a.psi, p.1, TAU)),
                     None => (a.sigma, a.psi),
                 };
-                let (mate, time) = if cusps[1] { (pa, a.mate_time) } else { mate_read(a.point, a.mate_time, a.sigma).ok_or("a mate is singular [5]")? };
+                // A cusp of the arc it closes is a junction for this one where a
+                // third sheet passes through it: the core circle reaches it at
+                // another time too, whose preimage is this arc's mate there.
+                let across = if cusps[1] && n >= 2 { junction_mate(a, l[n - 2]) } else { None };
+                let (mate, time) = if let Some(m) = across { m } else if cusps[1] { (pa, a.mate_time) } else { mate_read(a.point, a.mate_time, a.sigma).ok_or("a mate is singular [5]")? };
                 dense.own.push(pa);
                 dense.point.push(a.point);
                 dense.mate.push(mate);
@@ -1166,7 +1228,8 @@ pub fn trimmed_tube(
             dense.own.push(pa);
             dense.point.push(a.point);
             // an open arc's first point that is a cusp: its own mate
-            let (mate, time) = if open && i == 0 && cusps[0] { (pa, a.mate_time) } else { mate_next(a.point, a.mate_time, (a.sigma, a.psi), last).ok_or("a mate is singular [1]")? };
+            let across = if open && i == 0 && cusps[0] && n >= 2 { junction_mate(a, l[1]) } else { None };
+            let (mate, time) = if let Some(m) = across { m } else if open && i == 0 && cusps[0] { (pa, a.mate_time) } else { mate_next(a.point, a.mate_time, (a.sigma, a.psi), last).ok_or("a mate is singular [1]")? };
             last = Some(((a.sigma, a.psi), mate));
             dense.mate.push(mate);
             dense.split.push(on_sigma_side || on_psi_side || (open && i == 0));
@@ -1217,7 +1280,8 @@ pub fn trimmed_tube(
                     let (s, p, time, point) = contour(oa, ob, f, guess).map_err(|e| format!("{e} [mate-split]"))?;
                     // followed from the chord's first mate (it stays on that branch),
                     // read afresh only where that does not converge
-                    let followed = on_twin(point).or_else(|| follow(point, ma).filter(|m| cell_gap((m.0.rem_euclid(4.0), m.1.rem_euclid(TAU)), (s.rem_euclid(4.0), p.rem_euclid(TAU))) > 0.5));
+                    let here = (s.rem_euclid(4.0), p.rem_euclid(TAU));
+                    let followed = on_twin(point, here).filter(|m| cell_gap(*m, here) > 1e-4).or_else(|| follow(point, ma).filter(|m| cell_gap((m.0.rem_euclid(4.0), m.1.rem_euclid(TAU)), (s.rem_euclid(4.0), p.rem_euclid(TAU))) > 0.5));
                     let m = match followed {
                         Some(m) => m,
                         None => mate_read(point, time, s).ok_or("a mate is singular [3]")?.0,
@@ -1240,6 +1304,15 @@ pub fn trimmed_tube(
                     mate.0 = bound;
                 } else {
                     mate.1 = bound;
+                }
+                // Within a tenth of a cell of an open arc's cusp end, a mate
+                // crossing is the cusp's own sliver poking across a seam (the two
+                // preimages meet there): a piece that short has no patch.
+                let near_cusp = |q: usize| cell_gap((dense.own[q].0.rem_euclid(4.0), dense.own[q].1.rem_euclid(TAU)), (own.0.rem_euclid(4.0), own.1.rem_euclid(TAU))) <= 0.1;
+                let last = dense.own.len() - 1;
+                if open && ((cusps[0] && near_cusp(0)) || (cusps[1] && near_cusp(last))) {
+                    i += 1;
+                    continue;
                 }
                 dense.own.insert(i + 1, own);
                 dense.mate.insert(i + 1, mate);

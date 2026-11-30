@@ -266,9 +266,15 @@ fn old_tracking(face: &crate::FaceRecord, edge: &crate::topology::EdgeRecord, co
     let old = on_unit_domain(&coedge.pcurve)?;
     let key = crate::mass_properties::coedge_use_identity(&face.surface, &coedge.pcurve, edge, coedge.forward);
     if self_bound_enabled() && crate::reading_memo::lookup(crate::reading_memo::Reading::OldTracking, key).is_none() {
+        // The bound and the seeded tracking read the same seeded feet, so a
+        // fresh bound read also yields the seeded tracking (one projection
+        // per probe, not two); a memoised bound leaves it to be read below.
+        let mut seeded_read: Option<Option<f64>> = None;
         let bound = crate::reading_memo::memoized(crate::reading_memo::Reading::OldTrackingBound, key, || {
             let probes = use_probes(&[&old], edge, coedge.forward)?;
-            crate::pcurve::self_tracking_upper_bound(&face.surface, &edge_point_at(edge, coedge.forward), &old, &probes)
+            let (bound, seeded) = crate::pcurve::self_tracking_seeded_reads(&face.surface, &edge_point_at(edge, coedge.forward), &old, &probes);
+            seeded_read = Some(seeded);
+            bound
         });
         if let Some(bound) = bound.filter(|bound| *bound <= offer) {
             return Some((old, bound));
@@ -279,8 +285,10 @@ fn old_tracking(face: &crate::FaceRecord, edge: &crate::topology::EdgeRecord, co
         // differently only where the carrier holds a nearer sheet than the
         // trim's own foot. Never memoised.
         if seeded_tracking_enabled() {
-            let seeded = use_probes(&[&old], edge, coedge.forward).and_then(|probes| {
-                crate::pcurve::self_tracking_seeded(&face.surface, &edge_point_at(edge, coedge.forward), &old, &probes)
+            let seeded = seeded_read.unwrap_or_else(|| {
+                use_probes(&[&old], edge, coedge.forward).and_then(|probes| {
+                    crate::pcurve::self_tracking_seeded(&face.surface, &edge_point_at(edge, coedge.forward), &old, &probes)
+                })
             });
             if let Some(seeded) = seeded.filter(|seeded| *seeded <= offer) {
                 return Some((old, seeded));

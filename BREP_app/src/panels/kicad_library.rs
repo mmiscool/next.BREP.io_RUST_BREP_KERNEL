@@ -836,7 +836,7 @@ impl KicadLibraryWindow {
             Stage::Libraries => {
                 for name in self.matching() {
                     ui.horizontal(|ui| {
-                        if ui.selectable_label(false, &name).clicked() {
+                        if ui.selectable_label(false, crate::theme::data(&name)).clicked() {
                             open = Some(name.clone());
                         }
                         // One library is how a user samples a sweep before
@@ -860,7 +860,7 @@ impl KicadLibraryWindow {
                     }
                     let row = ui.selectable_label(
                         false,
-                        format!("{}  ({})", symbol.library_id, crate::panels::count(symbol.pins.len(), "pin", "pins")),
+                        crate::theme::data(format!("{}  ({})", symbol.library_id, crate::panels::count(symbol.pins.len(), "pin", "pins"))),
                     );
                     if row.clicked() {
                         read = Some(symbol.clone());
@@ -993,6 +993,7 @@ fn show_sweep(ui: &mut egui::Ui, run: &BulkRun) {
     }
     ui.add_space(4.0);
     egui::Grid::new("kicad-library-sweep").num_columns(2).show(ui, |ui| {
+        crate::theme::data_rows(ui);
         for (label, value) in [
             ("Library", format!("{} of {}", progress.libraries_done.min(progress.libraries_total), progress.libraries_total)),
             ("Now", if progress.symbol.is_empty() { progress.library.clone() } else { progress.symbol.clone() }),
@@ -1018,7 +1019,7 @@ fn show_sweep(ui: &mut egui::Ui, run: &BulkRun) {
         ui.add_space(4.0);
         ui.weak("What went wrong, most recent last \u{2014} a later import retries exactly these:");
         for note in &progress.notes {
-            ui.weak(note);
+            ui.label(crate::theme::data(note).weak());
         }
     }
     if progress.finished && !progress.cancelled && progress.error.is_none() {
@@ -1030,6 +1031,7 @@ fn show_sweep(ui: &mut egui::Ui, run: &BulkRun) {
 /// What the save will write, and every note the chain left.
 fn show_review(ui: &mut egui::Ui, part: &KicadPart, warnings: &[String]) {
     egui::Grid::new("kicad-library-review").num_columns(2).show(ui, |ui| {
+        crate::theme::data_rows(ui);
         ui.label("Symbol");
         ui.label(
             part.symbol

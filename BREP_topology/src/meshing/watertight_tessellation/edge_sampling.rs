@@ -82,6 +82,12 @@ pub fn deflection_to_chord(point: Vec3, a: Vec3, b: Vec3) -> f64 {
 /// (a 215-long ruled strip whose rails want ~7000 spans but are capped at 512
 /// drove `refine_interior` to 500k triangles chasing a tolerance the rails
 /// missed by ~180x).
+/// `BREP_TESS_KNOT_SEED_FLOOR` (default on; `=0` seeds every interior knot as
+/// before): a knot seed whose span to its neighbour is a hair long is dropped.
+fn knot_seed_floor_enabled() -> bool {
+    crate::switch!("BREP_TESS_KNOT_SEED_FLOOR", true)
+}
+
 pub fn edge_fractions(
     edge: &EdgeRecord,
     chord_tolerance: f64,
@@ -134,6 +140,40 @@ fn edge_fractions_with_guard(
         }
         fractions.sort_by(f64::total_cmp);
         fractions.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+        // A knot seed a hair from its neighbour is no station. A marched
+        // intersection curve can end in a knot span a few 1e-8 long (the
+        // threaded shank's point cut: 2.3e-8 before its vertex); seeded, that
+        // station makes a spike a few 1e-10 long at the corner of the next
+        // face's chart, the ear clip runs an ear's base along the boundary
+        // through it and fans the collinear remainder, and refinement then
+        // splits the fan's chords onto the boundary's own samples (2430 edges
+        // used twice each way). Only spans that are short in the parameter are
+        // measured, and both the chord and the midpoint must be under the
+        // floor, so a seed is dropped only where the curve under its span is
+        // that small. The seed nearer the edge's end goes; the ends stay.
+        if knot_seed_floor_enabled() && fractions.len() > 2 {
+            let floor_at = |a: Vec3, b: Vec3| (1e-6 * (1.0 + a.length().max(b.length()))).min(1e-3 * chord_tolerance);
+            let hair = |f0: f64, f1: f64| -> Result<bool, String> {
+                if f1 - f0 >= 1e-4 {
+                    return Ok(false);
+                }
+                let (a, b, middle) = (evaluate(f0)?, evaluate(f1)?, evaluate((f0 + f1) * 0.5)?);
+                Ok(b.sub(a).length().max(middle.sub(a).length()) < floor_at(a, b))
+            };
+            let last = fractions.len() - 1;
+            let mut kept = Vec::with_capacity(fractions.len());
+            kept.push(fractions[0]);
+            for &fraction in &fractions[1..last] {
+                if !hair(*kept.last().unwrap(), fraction)? {
+                    kept.push(fraction);
+                }
+            }
+            while kept.len() > 1 && hair(*kept.last().unwrap(), fractions[last])? {
+                kept.pop();
+            }
+            kept.push(fractions[last]);
+            fractions = kept;
+        }
         if fractions.len() > MAX_EDGE_SPANS {
             // Keep endpoints, thin the interior uniformly.
             let step = fractions.len() as f64 / MAX_EDGE_SPANS as f64;

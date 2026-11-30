@@ -55,6 +55,10 @@ pub mod logger;
 /// The embedded MCP server (`brep-app --mcp`); native builds with `mcp`.
 #[cfg(all(not(target_arch = "wasm32"), feature = "mcp"))]
 pub mod mcp;
+/// The remote GUI stream (`brep-app --stream`): the app headless, its frames
+/// and input over a WebSocket to a web page; native builds with `mcp`.
+#[cfg(all(not(target_arch = "wasm32"), feature = "mcp"))]
+pub mod stream;
 /// Selection modifiers: Cmd/Ctrl primary, macOS Ctrl+click = secondary, list ranges.
 pub mod select_mods;
 /// What the Delete key / Delete command removes for the current selection (every target).

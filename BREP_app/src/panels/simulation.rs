@@ -211,7 +211,7 @@ impl SimulationPanel {
         ui.horizontal_wrapped(|ui| {
             ui.label("Studies");
             for study in &block.studies {
-                let row = ui.selectable_label(active.as_deref() == Some(study.id.as_str()), &study.name);
+                let row = ui.selectable_label(active.as_deref() == Some(study.id.as_str()), crate::theme::data(&study.name));
                 self.hits.insert(format!("simulation:study:{}", study.id), row.rect);
                 if row.clicked() && active.as_deref() != Some(study.id.as_str()) {
                     change = Some(Change::Activate(study.id.clone()));
@@ -352,12 +352,12 @@ impl SimulationPanel {
         for clip in &study.clips {
             let key = format!("simulation:clip:{}", clip.id);
             ui.horizontal_wrapped(|ui| {
-                let row = ui.selectable_label(false, clip_label(clip)).on_hover_text("Open the clip's fields");
+                let row = ui.selectable_label(false, crate::theme::data(clip_label(clip))).on_hover_text("Open the clip's fields");
                 self.hits.insert(key.clone(), row.rect);
                 if row.clicked() {
                     *change = Some(Change::Open(Some(clip.id.clone())));
                 }
-                ui.weak(format!("{:.2}–{:.2} s", clip.from, clip.to));
+                ui.label(crate::theme::data(format!("{:.2}–{:.2} s", clip.from, clip.to)).weak());
                 let remove = ui.add(ui_kit::Button::new("Remove"));
                 self.hits.insert(format!("{key}:remove"), remove.rect);
                 if remove.clicked() {
@@ -619,12 +619,12 @@ impl SimulationPanel {
                 (Drive::Profile { start, end, .. }, None) => format!("{} (missing) {start} → {end}", motor.constraint),
             };
             ui.horizontal_wrapped(|ui| {
-                let row = ui.selectable_label(false, label).on_hover_text("Open the motor's fields");
+                let row = ui.selectable_label(false, crate::theme::data(label)).on_hover_text("Open the motor's fields");
                 self.hits.insert(key.clone(), row.rect);
                 if row.clicked() {
                     *change = Some(Change::Open(Some(motor.id.clone())));
                 }
-                ui.weak(format!("{:.2}–{:.2} s", motor.from, motor.to));
+                ui.label(crate::theme::data(format!("{:.2}–{:.2} s", motor.from, motor.to)).weak());
                 let remove = ui.add(ui_kit::Button::new("Remove"));
                 self.hits.insert(format!("{key}:remove"), remove.rect);
                 if remove.clicked() {

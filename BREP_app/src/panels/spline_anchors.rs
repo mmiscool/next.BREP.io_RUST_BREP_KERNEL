@@ -88,7 +88,7 @@ pub fn draw(
                 // --- row 1: select | reorder | insert | remove ---------------
                 ui.horizontal(|ui| {
                     let select_text = format!("{GLYPH_SELECT} P{i}");
-                    let label = selectable_icon_label(ui, selected == Some(i), &select_text)
+                    let label = crate::icon_text::selectable_icon_row(ui, selected == Some(i), &select_text)
                         .on_hover_text("Select this anchor: the move/rotate gizmo arms on it in the viewport (a free anchor); clicking its dot in the viewport does the same");
                     hit(format!("anchor:{i}:select"), label.rect);
                     if label.clicked() {

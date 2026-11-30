@@ -589,7 +589,7 @@ impl AssemblyConstraintsPanel {
                 tint: None,
             },
             |ui| {
-                ui.label(egui::RichText::new(format!("{}", rows.len())).weak());
+                ui.label(crate::theme::data(format!("{}", rows.len())).weak());
             },
         );
         if rows.is_empty() {
@@ -789,7 +789,7 @@ impl AssemblyConstraintsPanel {
                 // would be the one spot there that does not open the dialog.
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(status_label).color(status_color).small(),
+                        crate::theme::data(status_label).color(status_color).small(),
                     )
                     .selectable(false),
                 );

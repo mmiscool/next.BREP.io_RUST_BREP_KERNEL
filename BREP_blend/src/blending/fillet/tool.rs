@@ -375,6 +375,29 @@ pub(super) fn g2_cross_section(cross: &EdgeCross, offset: f64, center: f64) -> R
     Ok(vec![line(corner, first)?, section, line(second, corner)?])
 }
 
+/// The cross-section of the quartic order-2 fillet (`fillet_edge_g2_quartic`):
+/// the corner, the contacts where a ball of `offset` touches, and between them
+/// the polynomial quartic Bézier curve on the first contact, the point halfway
+/// from it to the corner, the corner, the point halfway from the corner to the
+/// second contact, and that contact.
+pub(super) fn g2_quartic_cross_section(cross: &EdgeCross, offset: f64) -> Result<Vec<NurbsCurve>, KernelRefusal> {
+    let corner = cross.start;
+    let theta = cross.into_first.dot(cross.into_second).clamp(-1.0, 1.0).acos();
+    if theta <= 1e-6 || theta >= std::f64::consts::PI - 1e-6 {
+        return Err(KernelRefusal::input(KernelStage::Classify, "g2_dihedral_degenerate", "fillet_edge_g2_quartic: the faces meet too nearly flat or too nearly folded"));
+    }
+    let d = offset / (theta * 0.5).tan();
+    let first = corner.add(cross.into_first.scale(d));
+    let second = corner.add(cross.into_second.scale(d));
+    let controls: Vec<crate::Vec4> = [first, corner.add(cross.into_first.scale(0.5 * d)), corner, corner.add(cross.into_second.scale(0.5 * d)), second]
+        .iter()
+        .map(|p| crate::Vec4 { x: p.x, y: p.y, z: p.z, w: 1.0 })
+        .collect();
+    let section = NurbsCurve::new(4, vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0], controls).or_refuse(KernelStage::Fragment, "g2_section")?;
+    let line = |from: Vec3, to: Vec3| make_line(from, to).or_refuse(KernelStage::Fragment, "g2_profile_line");
+    Ok(vec![line(corner, first)?, section, line(second, corner)?])
+}
+
 /// Given setback `d1` on face 1 and the angle α between the chamfer face and
 /// face 1, CONSTRUCT the face-2 setback `d2` in the cross-section plane
 /// (§6.11 distance-angle chamfer).  We do not assume a closed form: an

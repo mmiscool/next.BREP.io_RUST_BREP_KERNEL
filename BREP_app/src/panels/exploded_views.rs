@@ -123,7 +123,7 @@ impl ExplodedSection {
                         if toggle.clicked() {
                             action = Some(if shown { Action::Hide } else { Action::Show(view.id.clone()) });
                         }
-                        ui.label(format!("{} · {} step{}", view.name, view.steps.len(), if view.steps.len() == 1 { "" } else { "s" }));
+                        ui.label(crate::theme::data(format!("{} · {} step{}", view.name, view.steps.len(), if view.steps.len() == 1 { "" } else { "s" })));
                     });
                     if !shown {
                         continue;
@@ -167,7 +167,7 @@ impl ExplodedSection {
                             let [x, y, z] = step.translate;
                             let row = ui.selectable_label(
                                 selected.as_deref() == Some(step.id.as_str()),
-                                format!("{}. {}  ({x:.1}, {y:.1}, {z:.1})", n + 1, step.labels.join(", ")),
+                                crate::theme::data(format!("{}. {}  ({x:.1}, {y:.1}, {z:.1})", n + 1, step.labels.join(", "))),
                             );
                             hits.insert(format!("explode:step:{}", step.id), row.rect);
                             if row.hovered() {
@@ -205,7 +205,7 @@ impl ExplodedSection {
                         ui.horizontal(|ui| {
                             let row = ui.selectable_label(
                                 selected.as_deref() == Some(step.id.as_str()),
-                                format!("{}hidden: {}", if step.enabled { "" } else { "(off) " }, step.labels.join(", ")),
+                                crate::theme::data(format!("{}hidden: {}", if step.enabled { "" } else { "(off) " }, step.labels.join(", "))),
                             );
                             hits.insert(format!("explode:hidden:{}", step.id), row.rect);
                             if row.on_hover_text("Select this hide step; its form edits what it hides").clicked() {

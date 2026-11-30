@@ -923,7 +923,7 @@ impl PlmPartsPanel {
         let mut chosen: Option<String> = None;
         ui.columns(2, |columns| {
             let ui = &mut columns[0];
-            let all = ui.selectable_label(self.browser.query.category.is_empty(), "All parts");
+            let all = ui.selectable_label(self.browser.query.category.is_empty(), crate::theme::data("All parts"));
             self.hits.insert("plm_parts:category:".into(), all.rect);
             if all.clicked() {
                 chosen = Some(String::new());
@@ -935,7 +935,7 @@ impl PlmPartsPanel {
                     category.name,
                     category.parts_within
                 );
-                let row = ui.selectable_label(self.browser.query.category == category.id, text);
+                let row = ui.selectable_label(self.browser.query.category == category.id, crate::theme::data(text));
                 self.hits.insert(format!("plm_parts:category:{}", category.id), row.rect);
                 if row.clicked() {
                     chosen = Some(category.id.clone());
@@ -958,7 +958,7 @@ impl PlmPartsPanel {
                     let preview = self.browser.thumbnails.show(ui, &part.thumbnail_url, |url| catalog.thumbnail(url));
                     ui.add_sized(
                         [ui.available_width(), crate::plm::thumbnail_view::SIDE],
-                        egui::Button::selectable(self.browser.selected.as_deref() == Some(&part.id), text)
+                        egui::Button::selectable(self.browser.selected.as_deref() == Some(&part.id), crate::theme::data(text))
                             .wrap_mode(egui::TextWrapMode::Truncate),
                     ).union(preview)
                 }).inner;
@@ -980,7 +980,7 @@ impl PlmPartsPanel {
             ui.weak(format!("{} — a family's parameters may be these attributes:", schema.path));
             for attribute in &schema.attributes {
                 let unit = if attribute.unit.is_empty() { String::new() } else { format!(" [{}]", attribute.unit) };
-                ui.weak(format!("  {} ({}){unit}", attribute.key, attribute.name));
+                ui.label(crate::theme::data(format!("  {} ({}){unit}", attribute.key, attribute.name)).weak());
             }
         }
         if let Some(error) = &self.browser.error {

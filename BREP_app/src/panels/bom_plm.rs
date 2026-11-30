@@ -230,21 +230,21 @@ impl PlmBomView {
                     } else {
                         ui.label(egui::RichText::new(format!("{} difference(s) from this document:", differences.len())).color(crate::theme::Theme::of(ui).colors.warning));
                         for difference in &differences {
-                            ui.label(difference);
+                            ui.label(crate::theme::data(difference));
                         }
                     }
                 }
                 Err(refused) => {
                     ui.label(egui::RichText::new("This document places parts that are no PLM revisions:").color(crate::theme::Theme::of(ui).colors.warning));
                     for why in refused {
-                        ui.label(why);
+                        ui.label(crate::theme::data(why));
                     }
                 }
             }
         }
         let fields:Vec<crate::panels::bom_configuration::Field>=configuration.config.as_ref().map(|config|configuration.columns.iter().filter_map(|id|config.fields.iter().find(|f|f.id==*id).cloned()).collect()).unwrap_or_default();
         let mut edits=Vec::new();
-        let grid=egui::ScrollArea::horizontal().show(ui,|ui|egui::Grid::new("bom-plm-lines").striped(true).show(ui,|ui|{
+        let grid=egui::ScrollArea::horizontal().show(ui,|ui|egui::Grid::new("bom-plm-lines").striped(true).show(ui,|ui|{crate::theme::data_rows(ui);
             ui.strong("Pos");for field in &fields{ui.strong(&field.name);}ui.end_row();
             for line in &bom.lines {
                 ui.label(&line.position);

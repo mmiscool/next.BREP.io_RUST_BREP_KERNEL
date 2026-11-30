@@ -278,9 +278,25 @@ impl Bvh {
         if self.nodes.is_empty() {
             return;
         }
-        let mut stack = vec![0usize];
-        while let Some(index) = stack.pop() {
-            let node = &self.nodes[index];
+        // The pending nodes, on the stack frame: a query allocated a heap Vec
+        // per call, and the soundness scan queries once per triangle. The
+        // tree splits at the median, so its depth is about log2(n / 4) and the
+        // depth-first stack holds at most depth + 1 nodes; 64 covers any slice
+        // memory can hold, and a deeper tree (never built) spills to `spill`.
+        // Same visit order, same output.
+        let mut stack = [0u32; 64];
+        let mut depth = 1usize;
+        let mut spill: Vec<u32> = Vec::new();
+        loop {
+            let index = if let Some(index) = spill.pop() {
+                index
+            } else if depth > 0 {
+                depth -= 1;
+                stack[depth]
+            } else {
+                break;
+            };
+            let node = &self.nodes[index as usize];
             if !hit(node.bounds) {
                 continue;
             }
@@ -291,8 +307,14 @@ impl Bvh {
                     }
                 }
             } else {
-                stack.push(node.left as usize);
-                stack.push(node.right as usize);
+                for child in [node.left, node.right] {
+                    if spill.is_empty() && depth < stack.len() {
+                        stack[depth] = child;
+                        depth += 1;
+                    } else {
+                        spill.push(child);
+                    }
+                }
             }
         }
     }

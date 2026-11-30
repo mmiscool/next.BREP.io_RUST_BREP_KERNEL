@@ -882,7 +882,7 @@ impl HistoryPanel {
                         // feature.
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(format!("{} ms", ms.round() as i64)).weak(),
+                                crate::theme::data(format!("{} ms", ms.round() as i64)).weak(),
                             )
                             .selectable(false),
                         );

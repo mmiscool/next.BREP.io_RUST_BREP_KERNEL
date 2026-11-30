@@ -20,6 +20,32 @@ pub use finalize::{
 };
 pub use finalize::repair_open_assembly_via_heal_chain;
 pub use pipeline::{assemble_fragments, assemble_open_fragments};
+
+thread_local! {
+    static EXACT_SECTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Assemble, within `action`, fragments cut along sections a caller computed
+/// exactly and classified itself (a dedicated boolean's, such as the swept
+/// tori's `BREP_SWEEP_TUBE_BOOLEAN`): the section edges are not rebuilt from
+/// their carriers, inherited trims are not refit, and the result's sign is
+/// not read from its volume (its faces keep their operands' orientation).
+/// Outside it nothing changes.
+pub fn with_exact_sections<T>(action: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXACT_SECTIONS.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(EXACT_SECTIONS.with(|flag| flag.replace(true)));
+    action()
+}
+
+pub(crate) fn exact_sections() -> bool {
+    // (off by the switch, the default path reads only that cached flag)
+    super::dedicated::dedicated_booleans_on() && EXACT_SECTIONS.with(std::cell::Cell::get)
+}
 pub use refusal_welds::refresh_derived_genus;
 pub use inherited::clear_candidate_memo;
 pub(super) use pipeline::assemble_cellular_fragments;

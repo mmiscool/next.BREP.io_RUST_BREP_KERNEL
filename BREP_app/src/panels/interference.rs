@@ -223,7 +223,7 @@ impl InterferenceWindow {
                 // (emphasis over the union of their member solids).
                 let row = ui.selectable_label(
                     false,
-                    egui::RichText::new(pair_label(pair)).color(status_color("error")),
+                    crate::theme::data(pair_label(pair)).color(status_color("error")),
                 );
                 self.hits
                     .insert(format!("interference:pair:{}x{}", pair.a, pair.b), row.rect);
@@ -250,7 +250,7 @@ impl InterferenceWindow {
             for pair in &report.near_misses {
                 let row = ui.selectable_label(
                     false,
-                    egui::RichText::new(near_label(pair))
+                    crate::theme::data(near_label(pair))
                         .color(status_color("unsupported-selection")),
                 );
                 self.hits
@@ -266,14 +266,14 @@ impl InterferenceWindow {
             ui.add_space(4.0);
             ui.label("Not verified (boolean refused):");
             for line in &report.unverified {
-                ui.colored_label(status_color("unsupported-selection"), line);
+                ui.colored_label(status_color("unsupported-selection"), crate::theme::data(line));
             }
         }
         if !report.skipped.is_empty() {
             ui.add_space(4.0);
             ui.label("Not checked:");
             for line in &report.skipped {
-                ui.weak(line);
+                ui.label(crate::theme::data(line).weak());
             }
         }
     }

@@ -510,7 +510,7 @@ impl InstructionsPlayerPanel {
 
     fn customer(&mut self, ui: &mut egui::Ui, step: &Step) {
         for (index, add) in step.adds.iter().enumerate() {
-            let label = ui.label(egui::RichText::new(part_text(add)).size(18.0));
+            let label = ui.label(crate::theme::data(part_text(add)).size(18.0));
             self.hits.insert(format!("player:part:{index}"), label.rect);
         }
         self.callouts(ui, step);
