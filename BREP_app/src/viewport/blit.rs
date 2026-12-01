@@ -108,6 +108,7 @@ impl Viewport {
             blit_pipeline,
             offscreen: None,
             force_render: true,
+            capture_hides_viewcube: false,
             #[cfg(feature = "automation")]
             rendered_inputs: None,
             sheet: super::sheet::SheetViewport::default(),
@@ -205,6 +206,18 @@ impl Viewport {
         self.force_render = true;
     }
 
+    /// Leave the ViewCube out of the 3D render while `hide`. Only the cube's own pass is dropped from
+    /// the frame; the engine is not told, so nothing in the session changes:
+    /// the cube's rect, its hover and a click on it answer as before. A
+    /// change renders the next frame, so the texture never keeps the other
+    /// state's picture.
+    pub(crate) fn set_capture_hides_viewcube(&mut self, hide: bool) {
+        if self.capture_hides_viewcube != hide {
+            self.capture_hides_viewcube = hide;
+            self.force_render = true;
+        }
+    }
+
     /// The stale-frame check (automation builds): a frame that did not render
     /// although its render inputs differ from the last rendered frame's shows
     /// a stale view, because some producer changed what is drawn without
@@ -254,10 +267,15 @@ impl Viewport {
         // shared step — see `EngineState::fit_camera_and_overlay`. Folding the full
         // overlay in stops construction geometry (datum planes, world axes, gizmos)
         // and an editing sketch from clipping against the solids-only bounds.
-        let (camera, overlay) = {
+        let (camera, mut overlay) = {
             let _span = crate::perf::span(crate::perf::Phase::Fit);
             state.fit_camera_and_overlay()
         };
+        if self.capture_hides_viewcube {
+            if let Some(overlay) = overlay.as_mut() {
+                overlay.viewcube = None;
+            }
+        }
         let params = FrameParams {
             camera: &camera,
             width: phys_w,

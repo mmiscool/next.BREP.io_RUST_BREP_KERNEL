@@ -20,10 +20,10 @@ pub fn register_dedicated_boolean(route: DedicatedBoolean) {
 }
 
 /// The switch every dedicated route runs under (`BREP_SWEEP_TUBE_BOOLEAN`,
-/// default off). Off, a boolean reads only this cached flag here: the
+/// on unless =0). Off, a boolean reads only this cached flag here: the
 /// registry is not read and the exact-sections scope is not consulted.
 pub fn dedicated_booleans_on() -> bool {
-    crate::switch!("BREP_SWEEP_TUBE_BOOLEAN", false)
+    crate::switch!("BREP_SWEEP_TUBE_BOOLEAN", true)
 }
 
 /// The first registered route's answer for this pair, if any recognises it.

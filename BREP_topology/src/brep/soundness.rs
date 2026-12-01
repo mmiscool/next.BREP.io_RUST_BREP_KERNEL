@@ -2138,7 +2138,11 @@ fn weld_positions(positions: &[f64], weld: f64) -> Vec<u32> {
     let count = positions.len() / 3;
     let mut representative = vec![0u32; count];
     let cell = weld.max(f64::MIN_POSITIVE);
-    let mut buckets: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::default();
+    // Each cell's positions in the order they came, as a chain through
+    // `next` from the cell's first to its last (no list per cell).
+    const END: u32 = u32::MAX;
+    let mut buckets: HashMap<(i64, i64, i64), (u32, u32)> = HashMap::default();
+    let mut next = vec![END; count];
     for index in 0..count {
         let base = index * 3;
         let point = Vec3::new(positions[base], positions[base + 1], positions[base + 2]);
@@ -2151,27 +2155,38 @@ fn weld_positions(positions: &[f64], weld: f64) -> Vec<u32> {
         'search: for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
-                    let Some(list) = buckets.get(&(key.0 + dx, key.1 + dy, key.2 + dz)) else {
+                    let Some(&(first, _)) = buckets.get(&(key.0 + dx, key.1 + dy, key.2 + dz)) else {
                         continue;
                     };
-                    for candidate in list {
-                        let base = *candidate as usize * 3;
+                    let mut candidate = first;
+                    while candidate != END {
+                        let base = candidate as usize * 3;
                         let other = Vec3::new(
                             positions[base],
                             positions[base + 1],
                             positions[base + 2],
                         );
                         if other.sub(point).length() <= weld {
-                            found = Some(representative[*candidate as usize]);
+                            found = Some(representative[candidate as usize]);
                             break 'search;
                         }
+                        candidate = next[candidate as usize];
                     }
                 }
             }
         }
         let value = found.unwrap_or(index as u32);
         representative[index] = value;
-        buckets.entry(key).or_default().push(index as u32);
+        match buckets.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut cell) => {
+                let (_, last) = cell.get_mut();
+                next[*last as usize] = index as u32;
+                *last = index as u32;
+            }
+            std::collections::hash_map::Entry::Vacant(cell) => {
+                cell.insert((index as u32, index as u32));
+            }
+        }
     }
     representative
 }
@@ -2716,28 +2731,28 @@ fn plane_span(
     if distances.iter().all(|value| *value > 0.0) || distances.iter().all(|value| *value < 0.0) {
         return None;
     }
-    let mut points: Vec<Vec3> = Vec::with_capacity(3);
+    // A corner on the plane or a crossing of the edge leaving it, never both:
+    // at most one point per corner.
+    let mut found = [Vec3::default(); 3];
+    let mut count = 0usize;
     for index in 0..3 {
         let next = (index + 1) % 3;
         if distances[index] == 0.0 {
-            points.push(triangle[index]);
-        }
-        if (distances[index] < 0.0) != (distances[next] < 0.0)
-            && distances[index] != 0.0
-            && distances[next] != 0.0
-        {
+            found[count] = triangle[index];
+            count += 1;
+        } else if (distances[index] < 0.0) != (distances[next] < 0.0) && distances[next] != 0.0 {
             let fraction = distances[index] / (distances[index] - distances[next]);
-            points.push(
-                triangle[index].add(triangle[next].sub(triangle[index]).scale(fraction)),
-            );
+            found[count] = triangle[index].add(triangle[next].sub(triangle[index]).scale(fraction));
+            count += 1;
         }
     }
+    let points = &found[..count];
     if points.len() < 2 {
         return None;
     }
     let mut low = (f64::INFINITY, Vec3::default());
     let mut high = (f64::NEG_INFINITY, Vec3::default());
-    for point in points {
+    for &point in points {
         let value = point.dot(direction);
         if value < low.0 {
             low = (value, point);
@@ -5181,6 +5196,7 @@ pub mod network_acceptance_memo {
     }
 
 }
+
 
 
 

@@ -1347,8 +1347,21 @@ struct Presentation {
 }
 
 impl Presentation {
+    /// Take the loan. A step that fails puts back what the earlier steps
+    /// took, so a refused capture leaves the session as it found it.
     async fn apply(session: &Session, args: &Value) -> Result<Self, String> {
         let mut loan = Presentation { settings: None, selection: None };
+        match loan.take(session, args).await {
+            Ok(()) => Ok(loan),
+            Err(e) => {
+                loan.restore(session).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn take(&mut self, session: &Session, args: &Value) -> Result<(), String> {
+        let loan = self;
         if let Some(patch) = args.get("settings").and_then(Value::as_object) {
             if !patch.is_empty() {
                 let live = session.host.call_ok("settings_get", json!({})).await?.result.unwrap_or(Value::Null);
@@ -1366,7 +1379,7 @@ impl Presentation {
             session.host.call_ok("select_clear", json!({})).await?;
             loan.selection = Some(live["selection"].clone());
         }
-        Ok(loan)
+        Ok(())
     }
 
     async fn restore(&self, session: &Session) {
@@ -1540,18 +1553,19 @@ pub fn capture_tools(slot: SessionSlot) -> Vec<ToolSpec> {
         "screenshot",
         "capture",
         "Capture the composited frame (panels and 3D view). region: full (default), viewport, or {x,y,w,h} in egui points. The image is returned inline, downscaled to max_width (1024), and the full-resolution PNG is kept by the session (`path`: under its shots directory natively, a blob URL the page holds in the browser). cursor: draw the virtual pointer (cursor_scale makes it bigger). \
-         For a clean presentation render pass `settings` and/or `clear_selection`: they apply for THIS capture only and are put back afterwards, so a screenshot never leaves the session looking different than it found it — e.g. `settings: {showVertices: false, showEdges: false}` for a shaded render.",
+         For a clean presentation render pass `settings` and/or `clear_selection`: they apply for THIS capture only and are put back afterwards, so a screenshot never leaves the session looking different than it found it — e.g. `settings: {showVertices: false, showEdges: false}` for a shaded render. `viewcube: false` leaves the navigation ViewCube out of this capture without switching anything: the frame is drawn off screen without the cube, e.g. with a `settings: {background}` matte for a still at the live camera.",
         object_schema(json!({
             "region": { "oneOf": [{ "type": "string", "enum": ["full", "viewport"] }, { "type": "object", "properties": { "x": {"type":"number"}, "y": {"type":"number"}, "w": {"type":"number"}, "h": {"type":"number"} }, "required": ["x","y","w","h"] }], "default": "full" },
             "max_width": { "type": "integer", "default": 1024, "minimum": 1, "maximum": 16384, "description": "width of the INLINE image only; the kept PNG (`path`, `save_as`) is the full render" },
-            "scale": { "type": "number", "exclusiveMinimum": 0, "maximum": 8, "description": "render natively at this multiple of the window's pixel density (e.g. 3 for print or markup): same layout, camera, PMI and ViewCube positions, proportionally scaled linework, no window resize. At most one of scale, width and height; native desktop and headless hosts" },
+            "scale": { "type": "number", "exclusiveMinimum": 0, "maximum": 8, "description": "render natively at this multiple of the window's pixel density (e.g. 3 for print or markup): same layout, camera, PMI and ViewCube positions (the cube is drawn unless `viewcube` is false), proportionally scaled linework, no window resize. At most one of scale, width and height; native desktop and headless hosts" },
             "width": { "type": "integer", "minimum": 1, "maximum": 16384, "description": "exact PNG width in pixels; the scale over the region's 1x width follows from it, the height keeps the framing" },
             "height": { "type": "integer", "minimum": 1, "maximum": 16384, "description": "exact PNG height in pixels (the width follows)" },
             "cursor": { "type": "boolean", "default": true },
             "cursor_scale": { "type": "integer", "default": 1, "minimum": 1, "maximum": 32, "description": "size of the drawn pointer, as a multiple of the 12 px arrow — raised for a picture that will be downscaled far enough to lose it" },
             "save_as": { "type": "string", "description": "also copy the full-resolution PNG to this path" },
             "settings": { "type": "object", "description": "a settings patch (any `settings_get` key) applied for this capture only and reverted afterwards — showFaces / showEdges / showVertices / wireframe / background / flatShading are the presentation knobs" },
-            "clear_selection": { "type": "boolean", "default": false, "description": "drop the selection highlight for this capture, then put the selection back (position-keyed vertex selections do not survive the round trip)" }
+            "clear_selection": { "type": "boolean", "default": false, "description": "drop the selection highlight for this capture, then put the selection back (position-keyed vertex selections do not survive the round trip)" },
+            "viewcube": { "type": "boolean", "default": true, "description": "false leaves the navigation ViewCube out of this capture: the frame is one pass drawn off screen without the cube, so the model, PMI and background under its corner are captured instead, at any scale and with any `settings` patch, and the live view keeps its cube. No setting or session state is changed. Native desktop and headless hosts" }
         }), &[]),
         Annotations { read_only: false, destructive: true, idempotent: false, waits: false },
         move |args| {
@@ -1563,8 +1577,17 @@ pub fn capture_tools(slot: SessionSlot) -> Vec<ToolSpec> {
                 // caller asked for, capture, put it back. The restore runs on the
                 // error path too, so a failed capture cannot strand the session
                 // with vertices switched off.
+                // The ViewCube is not part of the loan: `viewcube: false`
+                // rides with the capture request and the host leaves the
+                // cube out of that one off-screen frame. Nothing in the
+                // session is switched, so there is nothing to put back.
+                let viewcube = match args.get("viewcube") {
+                    None | Some(Value::Null) => Value::Null,
+                    Some(Value::Bool(v)) => json!(v),
+                    Some(other) => return Err(format!("bad_args: viewcube must be true or false (got {other})")),
+                };
                 let presentation = Presentation::apply(&session, &args).await?;
-                let resolution = json!({ "scale": args.get("scale"), "width": args.get("width"), "height": args.get("height") });
+                let resolution = json!({ "scale": args.get("scale"), "width": args.get("width"), "height": args.get("height"), "viewcube": viewcube });
                 let shot = shot_with_pointer(
                     &session,
                     region.clone(),

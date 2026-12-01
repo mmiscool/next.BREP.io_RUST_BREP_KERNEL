@@ -207,7 +207,7 @@ fn run_pass(app: &mut BrepApp, installed: &Installed) {
         }
         // egui-winit's rule: points = physical pixels / (native scale x zoom).
         let pixels_per_point = root.native_pixels_per_point.unwrap_or(1.0) * ctx.zoom_factor();
-        if let Some((_, scale)) = scaled {
+        if let Some((_, scale, _)) = scaled {
             // The window's density stays what the next pass starts from (a
             // pass inherits the last one's input), and this pass draws at
             // `scale` times it.
@@ -235,10 +235,16 @@ fn run_pass(app: &mut BrepApp, installed: &Installed) {
     ON_DEMAND_PASSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let render = installed.render.as_ref();
     let queue = app.automation().clone();
-    queue.set_pass_scale(scaled.map(|(_, scale)| scale));
+    queue.set_pass_scale(scaled.map(|(_, scale, _)| scale));
+    // A capture without the ViewCube: this pass alone draws the 3D view
+    // without it. The pass is not presented, and the flag is down again
+    // before anything else can run, so the window never shows it.
+    let no_cube = scaled.is_some_and(|(_, _, no_cube)| no_cube);
+    app.set_capture_hides_viewcube(no_cube);
     let mut pass = crate::on_demand::run(app, ctx, render, raw);
+    app.set_capture_hides_viewcube(false);
     queue.set_pass_scale(None);
-    if let Some((token, _)) = scaled {
+    if let Some((token, _, _)) = scaled {
         // A window-density capture asked for in this pass waits for the next
         // one: this pass's pixels are not the window's.
         for user_data in std::mem::take(&mut pass.captures) {

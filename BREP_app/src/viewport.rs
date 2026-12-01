@@ -90,6 +90,10 @@ pub struct Viewport {
     /// pixels-per-point change makes at the same logical size) or the GPU
     /// scene was dropped (`forget_document`).
     force_render: bool,
+    /// The 3D view is rendered without the ViewCube's pass: up only for the
+    /// unpresented pass of a `viewcube: false` capture. Paint only; the
+    /// engine's cube (its rect, hover and clicks) is untouched.
+    capture_hides_viewcube: bool,
     /// The render inputs of the last rendered frame, for the stale-frame check.
     #[cfg(feature = "automation")]
     rendered_inputs: Option<[(&'static str, u64); 5]>,

@@ -230,12 +230,20 @@ pub fn spawn(cfg: impl Into<HeadlessConfig>) -> Result<HostHandle, String> {
                             // the density over the same surface in points (the
                             // same layout, camera and overlay positions), then
                             // the host's own density again.
-                            let image = if scale == 1.0 {
+                            // `viewcube: false` is the same kind of frame: one
+                            // drawn for the capture alone, without the cube's
+                            // pass, then the session's own frame again. The
+                            // flag is paint only and is lowered before the
+                            // result is looked at, so no failure keeps it up.
+                            let no_cube = args.viewcube == Some(false);
+                            let image = if scale == 1.0 && !no_cube {
                                 harness.render().map_err(|e| format!("headless render: {e}"))
                             } else {
                                 set_native_ppp(&mut harness, ppp * scale);
+                                harness.state_mut().app_mut().set_capture_hides_viewcube(no_cube);
                                 let drawn = step(&mut harness, &queue, ppp * scale)
                                     .and_then(|()| harness.render().map_err(|e| format!("headless render: {e}")));
+                                harness.state_mut().app_mut().set_capture_hides_viewcube(false);
                                 set_native_ppp(&mut harness, ppp);
                                 let restored = step(&mut harness, &queue, ppp);
                                 drawn.and_then(|image| restored.map(|()| image))

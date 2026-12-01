@@ -199,37 +199,58 @@ fn knot_runs(knots: &[f64]) -> (Vec<f64>, Vec<usize>) {
 pub(crate) use crate::edge_subcurve::edge_subcurve;
 
 
+/// The DATA section as it is written: one buffer, the entities `#id=body;`
+/// one per line in id order. (One `String` per entity cost an allocation
+/// for every point, direction and curve of the file.)
 #[derive(Default)]
 pub(crate) struct StepWriter {
-    lines: Vec<String>,
+    text: String,
+    count: usize,
 }
 
 impl StepWriter {
-    pub(crate) fn add(&mut self, body: impl Into<String>) -> usize {
-        let body = body.into();
+    pub(crate) fn add(&mut self, body: impl AsRef<str>) -> usize {
+        let body = body.as_ref();
         self.add_with(body.len(), |line| {
-            line.push_str(&body);
+            line.push_str(body);
             Ok(())
         })
         .expect("a body that is already built")
     }
 
-    /// Add the entity whose body `build` writes into the line (after
-    /// `#id=`, before `;`), so no body string is built on its own.
+    /// [`Self::add`] of a `format_args!` body, formatted straight into the buffer.
+    pub(crate) fn add_fmt(&mut self, body: std::fmt::Arguments<'_>) -> usize {
+        self.add_with(64, |line| {
+            use std::fmt::Write;
+            line.write_fmt(body).map_err(|error| error.to_string())
+        })
+        .expect("formatting into a string does not fail")
+    }
+
+    /// Add the entity whose body `build` writes into the buffer (after
+    /// `#id=`, before `;`), so no body string is built on its own. A body
+    /// that fails leaves the buffer as it was.
     pub(crate) fn add_with(&mut self, capacity: usize, build: impl FnOnce(&mut String) -> Result<(), String>) -> Result<usize, String> {
-        let id = self.lines.len() + 1;
-        let mut line = String::with_capacity(capacity + 12);
-        line.push('#');
-        push_decimal(&mut line, id);
-        line.push('=');
-        build(&mut line)?;
-        line.push(';');
-        self.lines.push(line);
+        let id = self.count + 1;
+        let mark = self.text.len();
+        self.text.reserve(capacity + 13);
+        if self.count > 0 {
+            self.text.push('\n');
+        }
+        self.text.push('#');
+        push_decimal(&mut self.text, id);
+        self.text.push('=');
+        if let Err(error) = build(&mut self.text) {
+            self.text.truncate(mark);
+            return Err(error);
+        }
+        self.text.push(';');
+        self.count = id;
         Ok(id)
     }
 
-    fn data(&self) -> String {
-        self.lines.join("\n")
+    fn data(&self) -> &str {
+        &self.text
     }
 }
 
@@ -282,7 +303,7 @@ pub(crate) fn write_placement(
     let origin = write_point(writer, origin)?;
     let axis = write_direction(writer, axis)?;
     let ref_direction = write_direction(writer, ref_direction)?;
-    Ok(writer.add(format!(
+    Ok(writer.add_fmt(format_args!(
         "AXIS2_PLACEMENT_3D('',#{origin},#{axis},#{ref_direction})"
     )))
 }
@@ -317,8 +338,8 @@ fn write_analytic_surface(
                 if points.iter().any(|p|p.sub(anchor).dot(axis).abs()>band) { return Ok(None); }
                 let profile = write_curve(writer,&extrusion.profile)?;
                 let direction = write_direction(writer,axis)?;
-                let vector = writer.add(format!("VECTOR('',#{direction},1.)"));
-                let entity = writer.add(format!("SURFACE_OF_LINEAR_EXTRUSION('',#{profile},#{vector})"));
+                let vector = writer.add_fmt(format_args!("VECTOR('',#{direction},1.)"));
+                let entity = writer.add_fmt(format_args!("SURFACE_OF_LINEAR_EXTRUSION('',#{profile},#{vector})"));
                 return Ok(Some((entity,!extrusion.profile_is_u,EmittedSurface::Extrusion {
                     profile:extrusion.profile.clone(), direction:axis,
                     profile_is_u:extrusion.profile_is_u, sweep_start:extrusion.sweep_domain[0], magnitude,
@@ -346,7 +367,7 @@ fn write_analytic_surface(
             // those exact vectors — an orthonormal frame regardless of how the
             // stored patch scaled or sheared its own u_dir/v_dir.
             Ok(Some((
-                writer.add(format!("PLANE('',#{placement})")),
+                writer.add_fmt(format_args!("PLANE('',#{placement})")),
                 false,
                 EmittedSurface::Plane {
                     origin: *origin,
@@ -372,7 +393,7 @@ fn write_analytic_surface(
                 }
                 let placement = write_placement(writer, frame.origin, frame.axis, frame.x_axis)?;
                 return Ok(Some((
-                    writer.add(format!(
+                    writer.add_fmt(format_args!(
                         "CYLINDRICAL_SURFACE('',#{placement},{})",
                         real(*rho0)?
                     )),
@@ -409,7 +430,7 @@ fn write_analytic_surface(
             };
             let placement = write_placement(writer, frame.origin, axis, frame.x_axis)?;
             Ok(Some((
-                writer.add(format!(
+                writer.add_fmt(format_args!(
                     "CONICAL_SURFACE('',#{placement},{},{})",
                     real(*rho0)?,
                     real(slope.abs().atan())?
@@ -436,7 +457,7 @@ fn write_analytic_surface(
             // south-to-north meridian construction, so the rebuild is exact.
             let placement = write_placement(writer, frame.origin, frame.axis, frame.x_axis)?;
             Ok(Some((
-                writer.add(format!(
+                writer.add_fmt(format_args!(
                     "SPHERICAL_SURFACE('',#{placement},{})",
                     real(*radius)?
                 )),
@@ -460,7 +481,7 @@ fn write_analytic_surface(
         } => {
             let placement = write_placement(writer, frame.origin, frame.axis, frame.x_axis)?;
             Ok(Some((
-                writer.add(format!(
+                writer.add_fmt(format_args!(
                     "TOROIDAL_SURFACE('',#{placement},{},{})",
                     real(*major_radius)?,
                     real(*minor_radius)?
@@ -487,7 +508,7 @@ fn write_analytic_surface(
             };
             let placement = write_placement(writer, center, frame.axis, frame.x_axis)?;
             Ok(Some((
-                writer.add(format!(
+                writer.add_fmt(format_args!(
                     "SPHERICAL_SURFACE('',#{placement},{})",
                     real(radius)?
                 )),
@@ -743,12 +764,12 @@ fn write_analytic_curve(
         };
         let point = write_point(writer, start)?;
         let step_direction = write_direction(writer, direction)?;
-        let vector = writer.add(format!(
+        let vector = writer.add_fmt(format_args!(
             "VECTOR('',#{step_direction},{})",
             real(end.sub(start).length())?
         ));
         return Ok(Some((
-            writer.add(format!("LINE('',#{point},#{vector})")),
+            writer.add_fmt(format_args!("LINE('',#{point},#{vector})")),
             // The VECTOR carries the full chord length, so the STEP parameter
             // of this line is the fraction along the chord: C(s) = start +
             // s·(end − start) over [0, 1].
@@ -761,7 +782,7 @@ fn write_analytic_curve(
         // CCW rebuild reproduces the same directed curve with sense .T.
         let placement = write_placement(writer, arc.center, arc.axis, arc.x_axis)?;
         return Ok(Some((
-            writer.add(format!("CIRCLE('',#{placement},{})", real(arc.radius)?)),
+            writer.add_fmt(format_args!("CIRCLE('',#{placement},{})", real(arc.radius)?)),
             EmittedCurve::Circle {
                 center: arc.center,
                 x_axis: arc.x_axis,
@@ -794,66 +815,91 @@ fn write_bspline_curve(
     points: &[usize],
 ) -> Result<usize, String> {
     let (knot_values, multiplicities) = knot_runs(&curve.knots);
-    let multiplicities = format!(
-        "({})",
-        multiplicities
-            .iter()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    let knots = format!(
-        "({})",
-        knot_values
-            .iter()
-            .map(|value| real(*value))
-            .collect::<Result<Vec<_>, _>>()?
-            .join(",")
-    );
     let rational = curve
         .control_points
         .iter()
         .any(|control| (control.w - 1.0).abs() > 1e-12);
-    if !rational {
-        return Ok(writer.add(format!(
-            "B_SPLINE_CURVE_WITH_KNOTS('',{},{},.UNSPECIFIED.,.F.,.F.,{multiplicities},{knots},.UNSPECIFIED.)",
-            curve.degree,
-            id_list(points),
-        )));
-    }
-    let weights = format!(
-        "({})",
-        curve
-            .control_points
-            .iter()
-            .map(|control| real(control.w))
-            .collect::<Result<Vec<_>, _>>()?
-            .join(",")
-    );
-    Ok(writer.add(format!(
-        "(BOUNDED_CURVE()B_SPLINE_CURVE({},{},.UNSPECIFIED.,.F.,.F.)\
-         B_SPLINE_CURVE_WITH_KNOTS({multiplicities},{knots},.UNSPECIFIED.)\
-         CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE({weights})\
-         REPRESENTATION_ITEM(''))",
-        curve.degree,
-        id_list(points),
-    )))
+    let capacity = 160 + 8 * points.len() + 24 * knot_values.len() + if rational { 24 * points.len() } else { 0 };
+    writer.add_with(capacity, |line| {
+        let id_list_into = |line: &mut String| {
+            line.push('(');
+            for (index, &id) in points.iter().enumerate() {
+                if index > 0 {
+                    line.push(',');
+                }
+                line.push('#');
+                push_decimal(line, id);
+            }
+            line.push(')');
+        };
+        let multiplicities_into = |line: &mut String| {
+            line.push('(');
+            for (index, &count) in multiplicities.iter().enumerate() {
+                if index > 0 {
+                    line.push(',');
+                }
+                push_decimal(line, count);
+            }
+            line.push(')');
+        };
+        let reals_into = |line: &mut String, values: &mut dyn Iterator<Item = f64>| -> Result<(), String> {
+            line.push('(');
+            for (index, value) in values.enumerate() {
+                if index > 0 {
+                    line.push(',');
+                }
+                real_into(line, value)?;
+            }
+            line.push(')');
+            Ok(())
+        };
+        if !rational {
+            line.push_str("B_SPLINE_CURVE_WITH_KNOTS('',");
+            push_decimal(line, curve.degree);
+            line.push(',');
+            id_list_into(line);
+            line.push_str(",.UNSPECIFIED.,.F.,.F.,");
+            multiplicities_into(line);
+            line.push(',');
+            reals_into(line, &mut knot_values.iter().copied())?;
+            line.push_str(",.UNSPECIFIED.)");
+            return Ok(());
+        }
+        line.push_str("(BOUNDED_CURVE()B_SPLINE_CURVE(");
+        push_decimal(line, curve.degree);
+        line.push(',');
+        id_list_into(line);
+        line.push_str(",.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS(");
+        multiplicities_into(line);
+        line.push(',');
+        reals_into(line, &mut knot_values.iter().copied())?;
+        line.push_str(",.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(");
+        reals_into(line, &mut curve.control_points.iter().map(|control| control.w))?;
+        line.push_str(")REPRESENTATION_ITEM(''))");
+        Ok(())
+    })
 }
 
 fn write_point_2d(writer: &mut StepWriter, point: [f64; 2]) -> Result<usize, String> {
-    Ok(writer.add(format!(
-        "CARTESIAN_POINT('',({},{}))",
-        real(point[0])?,
-        real(point[1])?
-    )))
+    writer.add_with(56, |line| {
+        line.push_str("CARTESIAN_POINT('',(");
+        real_into(line, point[0])?;
+        line.push(',');
+        real_into(line, point[1])?;
+        line.push_str("))");
+        Ok(())
+    })
 }
 
 fn write_direction_2d(writer: &mut StepWriter, direction: [f64; 2]) -> Result<usize, String> {
-    Ok(writer.add(format!(
-        "DIRECTION('',({},{}))",
-        real(direction[0])?,
-        real(direction[1])?
-    )))
+    writer.add_with(48, |line| {
+        line.push_str("DIRECTION('',(");
+        real_into(line, direction[0])?;
+        line.push(',');
+        real_into(line, direction[1])?;
+        line.push_str("))");
+        Ok(())
+    })
 }
 
 /// Write the 2D geometry of one pcurve.
@@ -875,11 +921,11 @@ fn write_pcurve_geometry(writer: &mut StepWriter, curve: &Pcurve2d) -> Result<us
             let point_id = write_point_2d(writer, *point)?;
             let direction =
                 write_direction_2d(writer, [vector[0] / magnitude, vector[1] / magnitude])?;
-            let vector_id = writer.add(format!(
+            let vector_id = writer.add_fmt(format_args!(
                 "VECTOR('',#{direction},{})",
                 real(magnitude)?
             ));
-            Ok(writer.add(format!("LINE('',#{point_id},#{vector_id})")))
+            Ok(writer.add_fmt(format_args!("LINE('',#{point_id},#{vector_id})")))
         }
         Pcurve2d::Circle {
             center,
@@ -888,10 +934,10 @@ fn write_pcurve_geometry(writer: &mut StepWriter, curve: &Pcurve2d) -> Result<us
         } => {
             let center_id = write_point_2d(writer, *center)?;
             let direction = write_direction_2d(writer, *ref_direction)?;
-            let placement = writer.add(format!(
+            let placement = writer.add_fmt(format_args!(
                 "AXIS2_PLACEMENT_2D('',#{center_id},#{direction})"
             ));
-            Ok(writer.add(format!("CIRCLE('',#{placement},{})", real(*radius)?)))
+            Ok(writer.add_fmt(format_args!("CIRCLE('',#{placement},{})", real(*radius)?)))
         }
         Pcurve2d::Spline(spline) => {
             let points = spline
@@ -916,10 +962,10 @@ fn write_pcurve_entity(
     curve: &Pcurve2d,
 ) -> Result<usize, String> {
     let geometry = write_pcurve_geometry(writer, curve)?;
-    let representation = writer.add(format!(
+    let representation = writer.add_fmt(format_args!(
         "DEFINITIONAL_REPRESENTATION('',(#{geometry}),#{context_2d})"
     ));
-    Ok(writer.add(format!("PCURVE('',#{surface_id},#{representation})")))
+    Ok(writer.add_fmt(format_args!("PCURVE('',#{surface_id},#{representation})")))
 }
 
 fn write_surface(writer: &mut StepWriter, surface: &NurbsSurface) -> Result<usize, String> {
@@ -966,7 +1012,7 @@ fn write_surface(writer: &mut StepWriter, surface: &NurbsSurface) -> Result<usiz
         .flatten()
         .any(|control| (control.w - 1.0).abs() > 1e-12);
     if !rational {
-        return Ok(writer.add(format!(
+        return Ok(writer.add_fmt(format_args!(
             "B_SPLINE_SURFACE_WITH_KNOTS('',{},{},{grid},.UNSPECIFIED.,.F.,.F.,.F.,\
              {u_mults},{v_mults},{u_knots},{v_knots},.UNSPECIFIED.)",
             surface.degree_u, surface.degree_v,
@@ -986,7 +1032,7 @@ fn write_surface(writer: &mut StepWriter, surface: &NurbsSurface) -> Result<usiz
             .collect::<Result<Vec<_>, _>>()?
             .join(",")
     );
-    Ok(writer.add(format!(
+    Ok(writer.add_fmt(format_args!(
         "(BOUNDED_SURFACE()B_SPLINE_SURFACE({},{},{grid},.UNSPECIFIED.,.F.,.F.,.F.)\
          B_SPLINE_SURFACE_WITH_KNOTS({u_mults},{v_mults},{u_knots},{v_knots},.UNSPECIFIED.)\
          GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE({weights})\
@@ -1013,11 +1059,11 @@ fn write_length_unit(writer: &mut StepWriter, unit: &str) -> Result<usize, Strin
         } else {
             (0.3048, "FOOT")
         };
-        let measure = writer.add(format!(
+        let measure = writer.add_fmt(format_args!(
             "LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),#{metre})",
             real(factor)?
         ));
-        return Ok(writer.add(format!(
+        return Ok(writer.add_fmt(format_args!(
             "(CONVERSION_BASED_UNIT('{name}',#{measure})LENGTH_UNIT()NAMED_UNIT(*))"
         )));
     }
@@ -1310,20 +1356,20 @@ pub(crate) fn write_file_contexts(
     unit: &str,
 ) -> Result<StepFileContexts, String> {
     let application = writer.add("APPLICATION_CONTEXT('managed model based 3d engineering')");
-    writer.add(format!(
+    writer.add_fmt(format_args!(
         "APPLICATION_PROTOCOL_DEFINITION('international standard','ap242_managed_model_based_3d_engineering',2014,#{application})"
     ));
-    let product_context = writer.add(format!("PRODUCT_CONTEXT('',#{application},'mechanical')"));
-    let definition_context = writer.add(format!(
+    let product_context = writer.add_fmt(format_args!("PRODUCT_CONTEXT('',#{application},'mechanical')"));
+    let definition_context = writer.add_fmt(format_args!(
         "PRODUCT_DEFINITION_CONTEXT('part definition',#{application},'design')"
     ));
     let length_unit = write_length_unit(writer, unit)?;
     let angle_unit = writer.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))");
     let solid_angle_unit = writer.add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())");
-    let uncertainty = writer.add(format!(
+    let uncertainty = writer.add_fmt(format_args!(
         "UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-6),#{length_unit},'distance_accuracy_value','')"
     ));
-    let geometry_context = writer.add(format!(
+    let geometry_context = writer.add_fmt(format_args!(
         "(GEOMETRIC_REPRESENTATION_CONTEXT(3)\
          GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{uncertainty}))\
          GLOBAL_UNIT_ASSIGNED_CONTEXT((#{length_unit},#{angle_unit},#{solid_angle_unit}))\
@@ -1341,7 +1387,7 @@ pub(crate) fn write_file_contexts(
     let origin = write_point(writer, Vec3::default())?;
     let direction_z = writer.add("DIRECTION('',(0.,0.,1.))");
     let direction_x = writer.add("DIRECTION('',(1.,0.,0.))");
-    let axis = writer.add(format!(
+    let axis = writer.add_fmt(format_args!(
         "AXIS2_PLACEMENT_3D('',#{origin},#{direction_z},#{direction_x})"
     ));
     Ok(StepFileContexts {
@@ -1379,18 +1425,18 @@ pub(crate) fn write_product(
     let safe_id = step_string(if id.is_empty() { name } else { id });
     let product_context = contexts.product_context;
     let definition_context = contexts.definition_context;
-    let product = writer.add(format!(
+    let product = writer.add_fmt(format_args!(
         "PRODUCT('{safe_id}','{safe_name}','',(#{product_context}))"
     ));
-    writer.add(format!(
+    writer.add_fmt(format_args!(
         "PRODUCT_RELATED_PRODUCT_CATEGORY('{}','',(#{product}))",
         step_string(category)
     ));
-    let formation = writer.add(format!("PRODUCT_DEFINITION_FORMATION('','',#{product})"));
-    let definition = writer.add(format!(
+    let formation = writer.add_fmt(format_args!("PRODUCT_DEFINITION_FORMATION('','',#{product})"));
+    let definition = writer.add_fmt(format_args!(
         "PRODUCT_DEFINITION('design','',#{formation},#{definition_context})"
     ));
-    let product_shape = writer.add(format!("PRODUCT_DEFINITION_SHAPE('','',#{definition})"));
+    let product_shape = writer.add_fmt(format_args!("PRODUCT_DEFINITION_SHAPE('','',#{definition})"));
     ProductIds {
         definition,
         product_shape,
@@ -1590,7 +1636,7 @@ pub(crate) fn write_product_geometry(
                     // treat them as, and the pcurves above are verified AGAINST
                     // them. Promoting an approximation to master would be the
                     // one claim this writer must not make.
-                    writer.add(format!(
+                    writer.add_fmt(format_args!(
                         "{keyword}('',#{curve},{},.CURVE_3D.)",
                         id_list(&ids)
                     ))
@@ -1598,7 +1644,7 @@ pub(crate) fn write_product_geometry(
                 let start = vertex_step_id(writer, &mut vertex_ids, solid, edge.start_vertex_id)?;
                 let end = vertex_step_id(writer, &mut vertex_ids, solid, edge.end_vertex_id)?;
                 let step_id =
-                    writer.add(format!("EDGE_CURVE('',#{start},#{end},#{geometry},.T.)"));
+                    writer.add_fmt(format_args!("EDGE_CURVE('',#{start},#{end},#{geometry},.T.)"));
                 edge_ids.insert(edge.id, step_id);
                 if let Some(edge_name) = edge.name.as_deref() {
                     written.edges.push((edge_name.to_string(), step_id));
@@ -1621,7 +1667,7 @@ pub(crate) fn write_product_geometry(
                             .ok_or_else(|| format!("export_step: unwritten edge {}", edge.id))?;
                         let orientation = if coedge.forward { ".T." } else { ".F." };
                         oriented_edges.push(
-                            writer.add(format!("ORIENTED_EDGE('',*,*,#{edge_id},{orientation})")),
+                            writer.add_fmt(format_args!("ORIENTED_EDGE('',*,*,#{edge_id},{orientation})")),
                         );
                     }
                     let kind = if loop_index == 0 {
@@ -1652,14 +1698,14 @@ pub(crate) fn write_product_geometry(
                             solid,
                             collapsed.start_vertex_id,
                         )?;
-                        let vertex_loop = writer.add(format!("VERTEX_LOOP('',#{vertex})"));
+                        let vertex_loop = writer.add_fmt(format_args!("VERTEX_LOOP('',#{vertex})"));
                         report.vertex_loops += 1;
-                        bound_ids.push(writer.add(format!("{kind}('',#{vertex_loop},.T.)")));
+                        bound_ids.push(writer.add_fmt(format_args!("{kind}('',#{vertex_loop},.T.)")));
                         continue;
                     }
                     let edge_loop =
-                        writer.add(format!("EDGE_LOOP('',{})", id_list(&oriented_edges)));
-                    bound_ids.push(writer.add(format!("{kind}('',#{edge_loop},.T.)")));
+                        writer.add_fmt(format_args!("EDGE_LOOP('',{})", id_list(&oriented_edges)));
+                    bound_ids.push(writer.add_fmt(format_args!("{kind}('',#{edge_loop},.T.)")));
                 }
                 let (surface, flipped, _) = surfaces[&surface_key(face)];
                 // `flipped` analytic entities are written with the reverse of
@@ -1670,7 +1716,7 @@ pub(crate) fn write_product_geometry(
                 } else {
                     ".F."
                 };
-                let face_step_id = writer.add(format!(
+                let face_step_id = writer.add_fmt(format_args!(
                     "ADVANCED_FACE('',{},#{surface},{sense})",
                     id_list(&bound_ids)
                 ));
@@ -1679,7 +1725,7 @@ pub(crate) fn write_product_geometry(
                 }
                 face_ids.push(face_step_id);
             }
-            let closed_shell = writer.add(format!("CLOSED_SHELL('',{})", id_list(&face_ids)));
+            let closed_shell = writer.add_fmt(format_args!("CLOSED_SHELL('',{})", id_list(&face_ids)));
             // A void is a shell of negative volume; its size is read only
             // where a void must choose among outward shells (below).
             let inward = solid.shells.len() > 1 && shell_is_inward(solid, shell)?;
@@ -1710,12 +1756,12 @@ pub(crate) fn write_product_geometry(
             for &shell in &outer {
                 let closed_shell = emitted_shells[shell].0;
                 let body_id = if owned[shell].is_empty() {
-                    writer.add(format!("MANIFOLD_SOLID_BREP('{}',#{closed_shell})", step_string(solid_name)))
+                    writer.add_fmt(format_args!("MANIFOLD_SOLID_BREP('{}',#{closed_shell})", step_string(solid_name)))
                 } else {
                     let voids = owned[shell].iter()
-                        .map(|&void| writer.add(format!("ORIENTED_CLOSED_SHELL('',*,#{},.T.)", emitted_shells[void].0)))
+                        .map(|&void| writer.add_fmt(format_args!("ORIENTED_CLOSED_SHELL('',*,#{},.T.)", emitted_shells[void].0)))
                         .collect::<Vec<_>>();
-                    writer.add(format!(
+                    writer.add_fmt(format_args!(
                         "BREP_WITH_VOIDS('{}',#{closed_shell},{})", step_string(solid_name), id_list(&voids)
                     ))
                 };
@@ -1723,7 +1769,7 @@ pub(crate) fn write_product_geometry(
             }
         } else {
             for (closed_shell, _, _) in emitted_shells {
-                let body_id = writer.add(format!(
+                let body_id = writer.add_fmt(format_args!(
                     "MANIFOLD_SOLID_BREP('{}',#{closed_shell})", step_string(solid_name)
                 ));
                 written.solids.push((solid_name.to_string(), body_id));
@@ -1749,22 +1795,20 @@ pub(crate) fn finish_step_file(
 ) -> Result<(), String> {
     let safe_name = step_string(name);
     let safe_timestamp = step_string(timestamp);
-    let output = [
-        "ISO-10303-21;".to_string(),
-        "HEADER;".to_string(),
-        "FILE_DESCRIPTION((''),'2;1');".to_string(),
-        format!(
-            "FILE_NAME('{safe_name}.step','{safe_timestamp}',(''),(''),'brep-kernel-rs','brep-kernel-rs','');"
-        ),
-        "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'));".to_string(),
-        "ENDSEC;".to_string(),
-        "DATA;".to_string(),
-        writer.data(),
-        "ENDSEC;".to_string(),
-        "END-ISO-10303-21;".to_string(),
-        String::new(),
-    ]
-    .join("\n");
+    // the lines below joined by a newline, the last one empty
+    let data = writer.data();
+    let mut output = String::with_capacity(data.len() + safe_name.len() + safe_timestamp.len() + 320);
+    output.push_str("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n");
+    {
+        use std::fmt::Write;
+        let _ = write!(
+            output,
+            "FILE_NAME('{safe_name}.step','{safe_timestamp}',(''),(''),'brep-kernel-rs','brep-kernel-rs','');\n"
+        );
+    }
+    output.push_str("FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'));\nENDSEC;\nDATA;\n");
+    output.push_str(data);
+    output.push_str("\nENDSEC;\nEND-ISO-10303-21;\n");
     let manifold_issues = audit_step_manifold(&output);
     if !manifold_issues.is_empty() {
         return Err(format!(
@@ -1812,13 +1856,13 @@ pub fn export_step_report_named(
     let mut items = vec![contexts.axis];
     items.extend(geometry.solids.iter().map(|(_, id)| *id));
     let geometry_context = contexts.geometry_context;
-    let representation = writer.add(format!(
+    let representation = writer.add_fmt(format_args!(
         "ADVANCED_BREP_SHAPE_REPRESENTATION('',{},#{geometry_context})",
         id_list(&items)
     ));
     let product = write_product(&mut writer, &contexts, name, "", "part");
     let product_shape = product.product_shape;
-    writer.add(format!(
+    writer.add_fmt(format_args!(
         "SHAPE_DEFINITION_REPRESENTATION(#{product_shape},#{representation})"
     ));
     // Geometry colour, before the PMI block so a file's presentation styles read
@@ -1867,7 +1911,7 @@ fn vertex_step_id(
         return Ok(*step_id);
     }
     let point = write_point(writer, vertex_for(solid, id)?.point)?;
-    let step_id = writer.add(format!("VERTEX_POINT('',#{point})"));
+    let step_id = writer.add_fmt(format_args!("VERTEX_POINT('',#{point})"));
     vertex_ids.insert(id, step_id);
     Ok(step_id)
 }

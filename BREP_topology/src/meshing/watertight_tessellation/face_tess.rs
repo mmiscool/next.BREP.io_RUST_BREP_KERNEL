@@ -823,7 +823,7 @@ fn tessellate_face_general(
     let mut scale = [1e-12f64, 1e-12f64];
     for i in 0..=3 {
         for j in 0..=3 {
-            let derivatives = face.surface.derivatives(
+            let derivatives = face.surface.derivatives_small(
                 u0 + (u1 - u0) * i as f64 / 3.0,
                 v0 + (v1 - v0) * j as f64 / 3.0,
                 1,

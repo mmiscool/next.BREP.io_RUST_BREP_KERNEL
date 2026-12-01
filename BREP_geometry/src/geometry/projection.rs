@@ -286,22 +286,23 @@ fn linear_seed_scan(samples: &[(f64, Vec3)], point: Vec3, start: f64) -> SeedSca
 /// corners, and less a relative 1e-9, and passed over only when that is farther than both.
 fn blocked_seed_scan(set: &SeedSet, point: Vec3, start: f64) -> SeedScan {
     let gap = |low: f64, high: f64, x: f64| if x < low { low - x } else if x > high { x - high } else { 0.0 };
-    let mut order: Vec<(f64, usize)> = set
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(b, block)| {
-            let (dx, dy, dz) = (gap(block.low.x, block.high.x, point.x), gap(block.low.y, block.high.y, point.y), gap(block.low.z, block.high.z, point.z));
-            let cushion = 64.0 * f64::EPSILON * (point.length() + block.low.length() + block.high.length());
-            let reach = ((dx * dx + dy * dy + dz * dz).sqrt() * (1.0 - 1e-9) - cushion).max(0.0);
-            (reach * reach, b)
-        })
-        .collect();
+    // The order's storage is kept between scans (one per projection seed).
+    thread_local! {
+        static ORDER: std::cell::Cell<Vec<(f64, usize)>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut order = ORDER.with(|kept| kept.take());
+    order.clear();
+    order.extend(set.blocks.iter().enumerate().map(|(b, block)| {
+        let (dx, dy, dz) = (gap(block.low.x, block.high.x, point.x), gap(block.low.y, block.high.y, point.y), gap(block.low.z, block.high.z, point.z));
+        let cushion = 64.0 * f64::EPSILON * (point.length() + block.low.length() + block.high.length());
+        let reach = ((dx * dx + dy * dy + dz * dz).sqrt() * (1.0 - 1e-9) - cushion).max(0.0);
+        (reach * reach, b)
+    }));
     order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let samples = &set.samples;
     let (mut best, mut best_index) = (f64::INFINITY, usize::MAX);
     let (mut witness, mut witness_index) = (f64::INFINITY, usize::MAX);
-    for (bound, b) in order {
+    for &(bound, b) in &order {
         if bound > best.max(witness) {
             break;
         }
@@ -333,6 +334,7 @@ fn blocked_seed_scan(set: &SeedSet, point: Vec3, start: f64) -> SeedScan {
         scan.witness_low = samples[witness_index - 1].0;
         scan.witness_high = samples[witness_index].0;
     }
+    ORDER.with(|kept| kept.set(order));
     scan
 }
 const CURVE_SEED_BUDGET: usize = 262_144;
@@ -1052,6 +1054,7 @@ fn projection_seed_grid(surface: &NurbsSurface) -> Result<&SampleGrid, String> {
     if let Some(grid) = surface.projection_grid.get() {
         return Ok(grid);
     }
+    tables_within_limit(surface)?;
     let [u0, u1] = surface.domain_u()?;
     let [v0, v1] = surface.domain_v()?;
     let (closed_u, closed_v) = surface.closed_directions()?;
@@ -1071,7 +1074,7 @@ fn projection_seed_grid(surface: &NurbsSurface) -> Result<&SampleGrid, String> {
     } else {
         3usize.max(surface.degree_v + 1)
     };
-    let mut grid = Vec::new();
+    let mut grid = Vec::with_capacity((breaks_u.len() - 1) * (breaks_v.len() - 1) * (samples_u + 1) * (samples_v + 1));
     for u_pair in breaks_u.windows(2) {
         for v_pair in breaks_v.windows(2) {
             for i in 0..=samples_u {
@@ -1096,6 +1099,7 @@ fn projection_dense_grid(surface: &NurbsSurface) -> Result<&SampleGrid, String> 
     if let Some(grid) = surface.projection_dense_grid.get() {
         return Ok(grid);
     }
+    tables_within_limit(surface)?;
     let [u0, u1] = surface.domain_u()?;
     let [v0, v1] = surface.domain_v()?;
     let mut breaks_u = vec![u0];
@@ -2572,6 +2576,7 @@ fn projection_cells(surface: &NurbsSurface) -> Result<Option<&ProjectionCells>, 
     if let Some(cells) = surface.projection_cells.get() {
         return Ok(cells.as_ref());
     }
+    tables_within_limit(surface)?;
     let cells = build_projection_cells_at(surface, coarse_lattice_enabled())?;
     Ok(surface.projection_cells.get_or_init(|| cells).as_ref())
 }
@@ -2625,6 +2630,70 @@ fn default_cells_for_check(surface: &NurbsSurface) -> Result<std::rc::Rc<Option<
         map.insert(key, cells.clone());
     });
     Ok(cells)
+}
+
+/// About how many bytes the projector's tables of this surface take while
+/// they are built, read from the builders' own counts and without building
+/// anything: the seed grid ([`projection_seed_grid`]), the dense grid
+/// ([`projection_dense_grid`]) and the global stage's cells
+/// ([`build_projection_cells_at`]: the net refined to one Bézier piece per
+/// cell, held twice while it is transposed and once more as points, then the
+/// lattice, the boxes and the tree). 0 for a surface whose closedness cannot
+/// be read (the builders refuse it before they allocate), and for a finely
+/// divided surface the projector answers in closed form.
+///
+/// A caller about to project onto operands it did not build reads this to
+/// refuse by name what it could only run out of memory on: a lofted wall of
+/// 488 × 490 quintic spans reads 6.6 GB here, and a boolean of two bodies
+/// carrying three such walls stopped on a failed 1.3 GB allocation at 14.7 GB.
+pub fn projection_tables_bytes(surface: &NurbsSurface) -> u64 {
+    let bytes = general_tables_bytes(surface);
+    // A carrier with a closed-form projection ([`project_point_to_surface`])
+    // builds none of the tables. Asked only of a surface whose tables would
+    // matter, so an ordinary surface is not recognised here before its time.
+    let closed_form = || surface.analytic().is_some() || surface.affine_sphere().is_some() || surface.linear_extrusion().is_some();
+    if bytes >= 1 << 20 && closed_form() { 0 } else { bytes }
+}
+
+/// The most the general projector's tables of ONE surface may take
+/// ([`general_tables_bytes`]): above it every table builder refuses, and a
+/// projection onto the surface is an error its caller reads as no foot. A
+/// browser build cannot address what a native one can.
+pub const PROJECTION_TABLES_LIMIT: u64 = if cfg!(target_arch = "wasm32") { 512 << 20 } else { 2 << 30 };
+
+/// Refuse to build a table of a surface over [`PROJECTION_TABLES_LIMIT`],
+/// before anything is allocated. Read where a table is built (once per
+/// surface that has one), never on a projection that finds its tables.
+fn tables_within_limit(surface: &NurbsSurface) -> Result<(), String> {
+    let bytes = general_tables_bytes(surface);
+    if bytes <= PROJECTION_TABLES_LIMIT {
+        return Ok(());
+    }
+    Err(format!(
+        "surface too finely divided to project onto: its projection tables take about {} MB (limit {} MB)",
+        bytes >> 20,
+        PROJECTION_TABLES_LIMIT >> 20
+    ))
+}
+
+/// [`projection_tables_bytes`] of the general projector, whatever closed form
+/// the carrier has.
+fn general_tables_bytes(surface: &NurbsSurface) -> u64 {
+    let Ok((closed_u, closed_v)) = surface.closed_directions() else { return 0 };
+    let coarse = coarse_lattice_enabled();
+    let spans = |knots: &[f64], degree: usize| interior_knots(knots, degree).len() as u64 + 1;
+    let (spans_u, spans_v) = (spans(&surface.knots_u, surface.degree_u), spans(&surface.knots_v, surface.degree_v));
+    let seed = |closed: bool, degree: usize| if closed { 8usize.max(degree * 4) } else { 3usize.max(degree + 1) } as u64 + 1;
+    let sample = std::mem::size_of::<(f64, f64, Vec3)>() as u64;
+    let seed_grid = (spans_u * spans_v).saturating_mul(seed(closed_u, surface.degree_u) * seed(closed_v, surface.degree_v)).saturating_mul(sample);
+    let dense_grid = (32u64.max(spans_u * 8) + 1).saturating_mul(16u64.max(spans_v * 8) + 1).saturating_mul(sample);
+    let cells_u = spans_u * lattice_samples(surface.degree_u, closed_u, coarse) as u64;
+    let cells_v = spans_v * lattice_samples(surface.degree_v, closed_v, coarse) as u64;
+    let refined = (cells_u * surface.degree_u as u64 + 1).saturating_mul(cells_v * surface.degree_v as u64 + 1);
+    let net = refined.saturating_mul(2 * std::mem::size_of::<Vec4>() as u64 + std::mem::size_of::<Vec3>() as u64);
+    let per_cell = 3 * std::mem::size_of::<CellBox>() as u64 + 2 * std::mem::size_of::<CellTreeNode>() as u64 + std::mem::size_of::<(Vec3, f64)>() as u64 + std::mem::size_of::<Vec3>() as u64;
+    let cells = (cells_u * cells_v).saturating_mul(per_cell);
+    seed_grid.saturating_add(dense_grid).saturating_add(net).saturating_add(cells)
 }
 
 fn build_projection_cells(surface: &NurbsSurface) -> Result<Option<ProjectionCells>, String> {

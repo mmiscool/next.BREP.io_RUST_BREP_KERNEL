@@ -3296,7 +3296,7 @@ fn reason_counter(reason: &'static str) -> &'static str {
 /// fraction of the smaller domain span so a pole cannot widen it into the whole
 /// face — the same derivation `SolidClassifier` uses for its own trim probes.
 pub fn face_sample_uv_band(face: &FaceRecord, u: f64, v: f64, spatial: f64) -> f64 {
-    let Ok(derivatives) = face.surface.derivatives(u, v, 1) else {
+    let Ok(derivatives) = face.surface.derivatives_small(u, v, 1) else {
         return spatial;
     };
     let band = crate::tolerance::surface_uv_tolerance(

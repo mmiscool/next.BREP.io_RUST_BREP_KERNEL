@@ -469,9 +469,9 @@ fn wedge(face: &FaceRecord, cut: &NurbsCurve, other: &NurbsCurve, search: f64) -
     }
     let mut found: Option<(f64, f64, bool)> = None;
     for (end, inward) in [(lo, 1.0), (hi, -1.0)] {
-        let Ok(cut_sample) = cut.derivatives(end, 1) else { continue };
+        let Ok(cut_sample) = cut.derivatives_small(end, 1) else { continue };
         for (other_end, other_inward) in [(other_lo, 1.0), (other_hi, -1.0)] {
-            let Ok(other_sample) = other.derivatives(other_end, 1) else { continue };
+            let Ok(other_sample) = other.derivatives_small(other_end, 1) else { continue };
             if cut_sample[0].sub(other_sample[0]).length() > search {
                 continue;
             }
@@ -507,7 +507,7 @@ fn wedge(face: &FaceRecord, cut: &NurbsCurve, other: &NurbsCurve, search: f64) -
             };
             let Some((space, _)) = parting(0.1) else { continue };
             let Ok(probe) = cut.evaluate(if inward > 0.0 { lo + 0.1 * (hi - lo) } else { hi - 0.1 * (hi - lo) }) else { continue };
-            let Ok(derivatives) = face.surface.derivatives(probe.x, probe.y, 1) else { continue };
+            let Ok(derivatives) = face.surface.derivatives_small(probe.x, probe.y, 1) else { continue };
             let stiff = derivatives[1][0].length().max(derivatives[0][1].length());
             let identity = crate::tolerance::parametric_tolerance(1e-7, stiff);
             // A lens leaves the other's far end too: the cut's other end lies

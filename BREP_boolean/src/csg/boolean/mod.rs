@@ -137,6 +137,7 @@ thread_local! {
     static WITHOUT_PERTURBATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+
 /// Runs `action` with this thread's booleans refusing a degenerate exact
 /// arrangement where they would retry it on rigidly perturbed operands (the
 /// perturbation ladder, the last resort after the exact recoveries, which
@@ -234,6 +235,7 @@ mod rejoin;
 mod window_retry;
 mod isotropic_chart;
 mod dedicated;
+pub mod closed_form;
 pub use dedicated::{register_dedicated_boolean, DedicatedBoolean};
 
 pub use rim::*;
@@ -296,18 +298,21 @@ impl WorkingScale {
         scaled: impl FnOnce() -> Result<T, KernelRefusal>,
     ) -> Result<T, KernelRefusal> {
         if self.factor >= 1.0 { return scaled(); }
+        match self.at_model_scale(original) {
+            Ok(value) => Ok(value),
+            Err(original) => scaled().or(Err(original)),
+        }
+    }
+
+    /// `original`, a large operation at the model's own scale: the booleans
+    /// it runs inside itself are not offered the large working scale.
+    fn at_model_scale<T>(&self, original: impl FnOnce() -> T) -> T {
         struct Restore(bool);
         impl Drop for Restore {
             fn drop(&mut self) { ORIGINAL_WORKING_SCALE.with(|state| state.set(self.0)); }
         }
-        let answer = {
-            let _restore = Restore(ORIGINAL_WORKING_SCALE.with(|state| state.replace(true)));
-            original()
-        };
-        match answer {
-            Ok(value) => Ok(value),
-            Err(original) => scaled().or(Err(original)),
-        }
+        let _restore = Restore(ORIGINAL_WORKING_SCALE.with(|state| state.replace(true)));
+        original()
     }
 
     fn back(&self, solid: &BrepSolid) -> Result<BrepSolid, KernelRefusal> {
@@ -331,12 +336,36 @@ pub fn boolean_operation(
         return Ok(solid);
     }
     if let Some(scaled) = WorkingScale::of(&[first, second], options)? {
-        return scaled.run(
-            || boolean_operation(first, second, operation, options),
-            || boolean_operation(&scaled.solids[0], &scaled.solids[1], operation, &scaled.options)
-                .map_err(|error| scaled.refusal(error))
-                .and_then(|solid| scaled.back(&solid)),
-        );
+        let at_working_scale = || boolean_operation(&scaled.solids[0], &scaled.solids[1], operation, &scaled.options)
+            .map_err(|error| scaled.refusal(error))
+            .and_then(|solid| scaled.back(&solid));
+        // `BREP_LARGE_SCALE_BEFORE_LADDER` (default off): on a large model the
+        // exact lane is asked at both scales before any operand is nudged.
+        // The model-scale attempt runs first without its perturbation ladder;
+        // an answer it gives is the one it gave before, bit for bit (the
+        // ladder is reached only on a refusal). Where it refuses, the
+        // working-scale attempt runs, also without the ladder. Only where
+        // both refuse does the order below stand: model scale with its
+        // ladder, then working scale with its ladder. So the one answer that
+        // changes is a nudged model-scale body where the exact lane builds
+        // at working scale. Measured on brep-bench
+        // `scale/villarceau-half-torus-ten-thousand-times-larger` (one core,
+        // 2026-11-30): the model-scale attempt refused, its ladder spent 9 s
+        // on eight rungs that every mirror refused, and the working-scale
+        // attempt then built the body exactly. A caller already under
+        // [`without_perturbation`] keeps the order it had.
+        if scaled.factor < 1.0
+            && switch!("BREP_LARGE_SCALE_BEFORE_LADDER", false)
+            && !WITHOUT_PERTURBATION.with(|cell| cell.get())
+        {
+            let exact = without_perturbation(|| {
+                scaled.at_model_scale(|| boolean_operation(first, second, operation, options)).or_else(|_| at_working_scale())
+            });
+            if let Ok(solid) = exact {
+                return Ok(solid);
+            }
+        }
+        return scaled.run(|| boolean_operation(first, second, operation, options), at_working_scale);
     }
     // Inside the isotropic-chart attempt (`isotropic_chart.rs`) the window
     // retry is not run: that attempt is itself a retry, cheap or refused.
@@ -3115,7 +3144,7 @@ fn boolean_operation_with_diagnostics_core(
     }
     let mut tangent_nodes = Vec::new();
     let (mut outcome, soundness_candidates) =
-        boolean_pipeline(first, second, operation, options, &mut tangent_nodes)
+        closed_form::run(first, second, operation, options, &mut tangent_nodes, boolean_pipeline)
             .map_err(|error| attribute_to_tangent_node(error, &tangent_nodes))?;
     // The assembly's single exit. A boolean can hand back a body whose walls
     // pass through each other while `validate()` is silent and the volume
@@ -3267,6 +3296,49 @@ pub fn boolean_policy(
     Ok(policy)
 }
 
+/// Refuse operands that carry a surface the projector refuses to build tables
+/// for ([`crate::PROJECTION_TABLES_LIMIT`] by [`crate::projection_tables_bytes`]:
+/// 2 GB, 512 MB in a browser build). The trim refit, the imprint and the
+/// assembly all project onto the operands' surfaces; the projector refuses
+/// such a surface by itself, as an error each caller reads its own way, and
+/// this refusal names the cause before any of them runs. brep-bench's crossed
+/// tumbling tori, read without the sweep's record (so the two-tube route does
+/// not answer): the lofted member's three walls of about 488 x 490 quintic
+/// spans read 6.6 GB each, and the boolean ran 143 s to 14.7 GB and stopped
+/// the process on a failed allocation. `BREP_DEBUG_PROJECTION_TABLES=1` prints
+/// the largest reading of every boolean with a surface over a sixteenth of the
+/// limit.
+fn refuse_oversized_projection_tables(first: &BrepSolid, second: &BrepSolid) -> Result<(), KernelRefusal> {
+    let limit = crate::PROJECTION_TABLES_LIMIT;
+    let mut largest: Option<(u64, &crate::NurbsSurface)> = None;
+    let mut over = 0usize;
+    for face in [first, second].into_iter().flat_map(|solid| solid.shells.iter()).flat_map(|shell| shell.faces.iter()) {
+        let bytes = crate::projection_tables_bytes(&face.surface);
+        over += usize::from(bytes > limit);
+        if bytes >= limit / 16 && largest.is_none_or(|(most, _)| bytes > most) {
+            largest = Some((bytes, &face.surface));
+        }
+    }
+    let Some((most, surface)) = largest else { return Ok(()) };
+    let spans = |knots: &[f64]| knots.windows(2).filter(|pair| pair[1] > pair[0]).count();
+    let (spans_u, spans_v) = (spans(&surface.knots_u), spans(&surface.knots_v));
+    if std::env::var_os("BREP_DEBUG_PROJECTION_TABLES").is_some() {
+        eprintln!("boolean: largest projection tables {} MB (limit {} MB), a surface of {spans_u} x {spans_v} spans; {over} faces over the limit", most >> 20, limit >> 20);
+    }
+    if over == 0 {
+        return Ok(());
+    }
+    Err(KernelRefusal::unsupported(
+        KernelStage::Collect,
+        "operand_surface_projection_tables",
+        format!(
+            "{over} operand faces lie on surfaces too finely divided to boolean: the largest, of {spans_u} x {spans_v} knot spans, takes about {} MB of projection tables (limit {} MB)",
+            most >> 20,
+            limit >> 20
+        ),
+    ))
+}
+
 /// The operands as the imprint reads them: healed, with their band seams
 /// normalized.
 fn prepared_operands(
@@ -3282,6 +3354,7 @@ fn prepared_operands(
     // the edge.  Healing is per-operand, validate-gated, and — because a clean
     // operand has no vertices within `heal_tol` and none off its planes — a
     // no-op that leaves the boolean output byte-identical on clean inputs.
+    refuse_oversized_projection_tables(first, second)?;
     let stage_started = Instant::now();
     let mut first_owned = first.clone();
     let mut second_owned = second.clone();

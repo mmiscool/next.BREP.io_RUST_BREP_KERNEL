@@ -469,7 +469,34 @@ impl Tube {
 /// crossing solved on its lattice edge by bisection on exact K), or why not:
 /// a cell with two crossings on each diagonal pair (a saddle) declines.
 pub fn trim_loops(tube: &Tube, lattice: &Lattice, window: f64, tolerance: f64) -> Result<Vec<Vec<TrimPoint>>, String> {
+    trim_loops_charted(tube, lattice, window, tolerance, &[], &[]).map(|(loops, _)| loops)
+}
+
+/// A stretch of a trim loop that runs through a chart, from the loop's point k
+/// to k + 1: chart `chart`'s inside run `run`, with it (`forward`) or against it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Jump {
+    pub chart: usize,
+    pub run: usize,
+    pub forward: bool,
+}
+
+/// [`trim_loops`] with charts (`charts[k]`, its rim `rims[k]`): the stations
+/// and cells inside a chart's boxes are neither read nor marched, each rim
+/// crossing is the crossing on its box-side lattice edge, and the loop goes on
+/// through the chart to the crossing joined to it (a jump, listed per loop
+/// point: `jumps[loop][k]` for the stretch from point k to k + 1).
+#[allow(clippy::type_complexity)]
+pub fn trim_loops_charted(
+    tube: &Tube,
+    lattice: &Lattice,
+    window: f64,
+    tolerance: f64,
+    charts: &[super::chart::TubeChart],
+    rims: &[super::chart::Rim],
+) -> Result<(Vec<Vec<TrimPoint>>, Vec<Vec<Option<Jump>>>), String> {
     let (rows, columns) = (lattice.sigmas.len(), lattice.psis.len());
+    let held = |sigma: f64, psi: f64| charts.iter().any(|c| c.holds(sigma, psi));
     let sigma_at = |i: usize| -> f64 { if i == rows { 4.0 } else { lattice.sigmas[i] } };
     let psi_at = |j: usize| -> f64 { if j == columns { std::f64::consts::TAU } else { lattice.psis[j] } };
     let mut values = vec![vec![f64::NAN; columns]; rows];
@@ -477,6 +504,10 @@ pub fn trim_loops(tube: &Tube, lattice: &Lattice, window: f64, tolerance: f64) -
     // only where that stays unsettled (near a true tangency).
     for i in 0..rows {
         for j in 0..columns {
+            // inside a chart's box: neither read nor marched (K is singular there)
+            if held(lattice.sigmas[i], lattice.psis[j]) {
+                continue;
+            }
             let q = tube.k_at(lattice.sigmas[i], lattice.psis[j]).ok_or("K is singular at a lattice station")?;
             let own = tube.own_time(lattice.sigmas[i]);
             // Inside the own window the certified own-time read (covered by a
@@ -518,12 +549,23 @@ pub fn trim_loops(tube: &Tube, lattice: &Lattice, window: f64, tolerance: f64) -
         // followed locally along the edge (it moves continuously).
         let covered_end = if sign0 { 0.0 } else { 1.0 };
         let (cs, cp) = at(covered_end);
-        let (_, guess, _) = tube.trim_value(cs, cp, window, tolerance).ok_or("K is singular on a lattice edge")?;
         let range = tube.to - tube.from;
+        // (with charts, the charts' far read, which does not land on own: the
+        // own basin's fall test can near a root or valley)
+        let guess = if charts.is_empty() {
+            tube.trim_value(cs, cp, window, tolerance).ok_or("K is singular on a lattice edge")?.1
+        } else {
+            let q = tube.k_at(cs.rem_euclid(4.0), cp.rem_euclid(std::f64::consts::TAU)).ok_or("K is singular on a lattice edge")?;
+            super::chart::chart_far(tube, q, tube.own_time(cs.rem_euclid(4.0)), window, None, range).1
+        };
         let near = |s: f64, p: f64| -> Option<(f64, f64, Vec3)> {
             let (s, p) = (s.rem_euclid(4.0), p.rem_euclid(std::f64::consts::TAU));
             let q = tube.k_at(s, p)?;
-            let (depth, time) = tube.far_depth_near(q, tube.own_time(s), window, guess, 0.01 * range);
+            let (depth, time) = if charts.is_empty() {
+                tube.far_depth_near(q, tube.own_time(s), window, guess, 0.01 * range)
+            } else {
+                super::chart::chart_far(tube, q, tube.own_time(s), window, Some(guess), range)
+            };
             Some((depth - tube.minor, time, q))
         };
         let (mut lo, mut hi) = (0.0f64, 1.0f64);
@@ -549,6 +591,9 @@ pub fn trim_loops(tube: &Tube, lattice: &Lattice, window: f64, tolerance: f64) -
     let mut links: std::collections::HashMap<Key, Vec<Key>> = std::collections::HashMap::new();
     for i in 0..rows {
         for j in 0..columns {
+            if held(0.5 * (sigma_at(i) + sigma_at(i + 1)), 0.5 * (psi_at(j) + psi_at(j + 1))) {
+                continue;
+            }
             let corners = [covered(i, j), covered(i + 1, j), covered(i + 1, j + 1), covered(i, j + 1)];
             // edges: 0 = (i,j)->(i+1,j) along σ at ψ j; 1 = (i+1,j)->(i+1,j+1) along ψ; 2 = (i,j+1)->(i+1,j+1) along σ at ψ j+1; 3 = (i,j)->(i,j+1) along ψ
             let keys: [Key; 4] = [(i, j, 0), ((i + 1) % rows, j, 1), (i, (j + 1) % columns, 0), (i, j, 1)];
@@ -564,8 +609,50 @@ pub fn trim_loops(tube: &Tube, lattice: &Lattice, window: f64, tolerance: f64) -
             }
         }
     }
+    // Each rim crossing on the box-side lattice edge that ends a run outside
+    // (the edge's one link): the rim's own crossing stands for it, and a link
+    // through the chart joins it to the crossing joined to it.
+    let mut jumps: std::collections::HashMap<(Key, Key), Jump> = std::collections::HashMap::new();
+    let mut rim_at: std::collections::HashMap<Key, TrimPoint> = std::collections::HashMap::new();
+    for (c, rim) in rims.iter().enumerate() {
+        // a closed curve paired inside the chart (every piece's twin there)
+        // is the chart faces' alone: nothing of it reaches the lattice
+        for k in 0..rim.closed.len() {
+            let pieces = rim.pieces.get(rim.runs.len() + k).ok_or("a chart's closed curve has no pieces")?;
+            if pieces.is_empty() || pieces.iter().any(|q| rim.edges.get(q.edge).is_none_or(|e| e.outside.is_some())) {
+                return Err("a chart holds a closed trim curve whose mate side is outside it (not yet taken)".into());
+            }
+        }
+        let mut keys_of: Vec<Key> = Vec::with_capacity(rim.crossings.len());
+        for crossing in &rim.crossings {
+            let mut best: Option<(f64, Key)> = None;
+            let dangling: Vec<Key> = links.iter().filter(|(_, v)| v.len() == 1).map(|(k, _)| *k).collect();
+            for key in dangling {
+                let found = solve(key.0, key.1, key.2)?;
+                let d = found.point.sub(crossing.at.point).length();
+                if best.is_none_or(|b| d < b.0) {
+                    best = Some((d, key));
+                }
+            }
+            let (d, key) = best.ok_or("a rim crossing has no trim run outside its box")?;
+            if !(d <= 0.05 * (tube.major + tube.minor)) {
+                return Err(format!("a rim crossing lies {d:.2e} from the nearest trim run outside its box"));
+            }
+            rim_at.insert(key, crossing.at);
+            keys_of.push(key);
+        }
+        for (r, run) in rim.runs.iter().enumerate() {
+            let [a, b] = run.ends;
+            let (ka, kb) = (keys_of[a], keys_of[b]);
+            links.entry(ka).or_default().push(kb);
+            links.entry(kb).or_default().push(ka);
+            jumps.insert((ka, kb), Jump { chart: c, run: r, forward: true });
+            jumps.insert((kb, ka), Jump { chart: c, run: r, forward: false });
+        }
+    }
     // Walk the links into loops.
     let mut seen: std::collections::HashSet<Key> = std::collections::HashSet::new();
+    let mut loop_jumps: Vec<Vec<Option<Jump>>> = Vec::new();
     let mut loops = Vec::new();
     let mut keys: Vec<Key> = links.keys().copied().collect();
     keys.sort();
@@ -587,12 +674,16 @@ pub fn trim_loops(tube: &Tube, lattice: &Lattice, window: f64, tolerance: f64) -
             current = next;
         }
         let mut points = Vec::with_capacity(chain.len());
-        for (i, j, along) in chain {
-            points.push(solve(i, j, along)?);
+        for &(i, j, along) in &chain {
+            points.push(match rim_at.get(&(i, j, along)) {
+                Some(at) => *at,
+                None => solve(i, j, along)?,
+            });
         }
+        loop_jumps.push((0..chain.len()).map(|k| jumps.get(&(chain[k], chain[(k + 1) % chain.len()])).copied()).collect());
         loops.push(points);
     }
-    Ok(loops)
+    Ok((loops, loop_jumps))
 }
 
 /// Whether `point` lies within one and a half lattice cells of the domain path
@@ -623,6 +714,8 @@ struct Node {
 enum Mark {
     Corner(usize, usize),
     Split(usize, usize),
+    /// A chart's cusp vertex (chart, `Rim::vertices` index).
+    Chart(usize, usize),
 }
 
 /// A trim curve piece as one patch sees it: its points in the patch's (σ, ψ)
@@ -651,7 +744,12 @@ pub fn trimmed_tube(
     loops: &[Vec<TrimPoint>],
     window: f64,
     fit: f64,
+    cuts: (&[f64], &[f64]),
+    charts: &[super::chart::TubeChart],
+    rims: &[super::chart::Rim],
+    loop_jumps: &[Vec<Option<Jump>>],
 ) -> Result<crate::BrepSolid, String> {
+    let in_chart = |sigma: f64, psi: f64| charts.iter().any(|c| c.holds(sigma, psi));
     use std::f64::consts::{FRAC_PI_2, TAU};
     let tolerance = 1e-12 * tube.minor;
     // A trim edge is an intersection curve: held to the kernel's own fit for
@@ -665,26 +763,67 @@ pub fn trimmed_tube(
             rows.push((chart, c as f64 / count as f64, (c + 1) as f64 / count as f64));
         }
     }
+    // The lattice's chunks (cell sizes come from them), then the patch rows cut
+    // further at any extra σ lines (a chart's box sides become patch sides).
+    let chunk_bounds: Vec<f64> = rows.iter().map(|(chart, s0, _)| *chart as f64 + s0).chain(std::iter::once(4.0)).collect();
+    let chunk_of = |sigma: f64| -> usize {
+        let s = sigma.rem_euclid(4.0);
+        (chunk_bounds.partition_point(|b| *b <= s).max(1) - 1).min(chunk_bounds.len() - 2)
+    };
+    let mut cut_rows: Vec<(usize, f64, f64)> = Vec::with_capacity(rows.len());
+    for &(chart, s0, s1) in &rows {
+        let mut inner: Vec<f64> = cuts.0.iter().map(|c| c.rem_euclid(4.0) - chart as f64).filter(|c| *c > s0 + 1e-12 && *c < s1 - 1e-12).collect();
+        inner.sort_by(f64::total_cmp);
+        inner.dedup_by(|x, y| (*x - *y).abs() <= 1e-12);
+        let mut from = s0;
+        for c in inner {
+            cut_rows.push((chart, from, c));
+            from = c;
+        }
+        cut_rows.push((chart, from, s1));
+    }
+    let rows = cut_rows;
     let sigma_bounds: Vec<f64> = rows.iter().map(|(chart, s0, _)| *chart as f64 + s0).chain(std::iter::once(4.0)).collect();
     let row_of = |sigma: f64| -> usize {
         let s = sigma.rem_euclid(4.0);
         (sigma_bounds.partition_point(|b| *b <= s).max(1) - 1).min(rows.len() - 1)
     };
-    let column_of = |psi: f64| -> usize { ((psi.rem_euclid(TAU) / FRAC_PI_2).floor() as usize).min(3) };
+    // The patch columns: the four quarters of ψ, cut further at any extra ψ lines.
+    let mut psi_bounds: Vec<f64> = (0..4).map(|q| q as f64 * FRAC_PI_2).chain(cuts.1.iter().map(|c| c.rem_euclid(TAU))).collect();
+    psi_bounds.sort_by(f64::total_cmp);
+    psi_bounds.dedup_by(|x, y| (*x - *y).abs() <= 1e-12);
+    let columns = psi_bounds.len();
+    let psi_end = |b: usize| if b + 1 < columns { psi_bounds[b + 1] } else { TAU };
+    let column_of = |psi: f64| -> usize { (psi_bounds.partition_point(|b| *b <= psi.rem_euclid(TAU)).max(1) - 1).min(columns - 1) };
     let unwrap = |value: f64, near: f64, period: f64| value + ((near - value) / period).round() * period;
     let cell_sigma = |sigma: f64| {
-        let a = row_of(sigma);
-        (sigma_bounds[a + 1] - sigma_bounds[a]) / per_chunk as f64
+        let a = chunk_of(sigma);
+        (chunk_bounds[a + 1] - chunk_bounds[a]) / per_chunk as f64
     };
     let cell_psi = TAU / (4 * per_quarter) as f64;
-    let g_at = |sigma: f64, psi: f64| -> Option<(f64, f64, Vec3)> { tube.trim_value(sigma.rem_euclid(4.0), psi.rem_euclid(TAU), window, tolerance) };
+    let g_at = |sigma: f64, psi: f64| -> Option<(f64, f64, Vec3)> {
+        if charts.is_empty() {
+            return tube.trim_value(sigma.rem_euclid(4.0), psi.rem_euclid(TAU), window, tolerance);
+        }
+        let (sigma, psi) = (sigma.rem_euclid(4.0), psi.rem_euclid(TAU));
+        let q = tube.k_at(sigma, psi)?;
+        let (depth, time) = super::chart::chart_far(tube, q, tube.own_time(sigma), window, None, tube.to - tube.from);
+        Some((depth - tube.minor, time, q))
+    };
     // A point of the contour near the chord from a to b at fraction f: g = 0
     // sought across the chord within a cell either side.
     let range = tube.to - tube.from;
+    // (with charts, the charts' far read: its own basin is cut at the first
+    // local least of a uniform scan, so near a root it neither ends on a
+    // rounding dip nor swallows the competitor)
     let g_near = |sigma: f64, psi: f64, guess: f64| -> Option<(f64, f64, Vec3)> {
         let (sigma, psi) = (sigma.rem_euclid(4.0), psi.rem_euclid(TAU));
         let q = tube.k_at(sigma, psi)?;
-        let (depth, time) = tube.far_depth_near(q, tube.own_time(sigma), window, guess, 0.01 * range);
+        let (depth, time) = if charts.is_empty() {
+            tube.far_depth_near(q, tube.own_time(sigma), window, guess, 0.01 * range)
+        } else {
+            super::chart::chart_far(tube, q, tube.own_time(sigma), window, Some(guess), range)
+        };
         Some((depth - tube.minor, time, q))
     };
     let contour_within = |a: (f64, f64), b: (f64, f64), f: f64, guess: f64, cells: f64| -> Result<(f64, f64, f64, Vec3), String> {
@@ -755,6 +894,10 @@ pub fn trimmed_tube(
         if let Some(m) = tube.mate_of(point, time) {
             return Some((m, time));
         }
+        // a mate inside a chart's box (near a root the frame test fails): the chart's
+        if let Some(m) = charts.iter().find_map(|c| c.mate_of(tube, point, time)) {
+            return Some((m, time));
+        }
         let _ = tolerance;
         let (depth, exact) = tube.far_depth_sampled(point, tube.own_time(sigma.rem_euclid(4.0)), window, 1024);
         let found = tube.mate_of(point, exact).map(|m| (m, exact));
@@ -814,10 +957,75 @@ pub fn trimmed_tube(
     // Each kept curve's twin: the points of the arcs dropped as its other side
     // (the same curve in space on the other preimage), where mates are found.
     let mut twins: Vec<Vec<TrimPoint>> = Vec::new();
-    for l in loops.iter() {
+    // Each rim crossing's far preimage: where a loop on the far sheet meets the
+    // crossing's point (its mate side enters the chart there), that loop is cut,
+    // and its stretch whose mate lies inside the chart is the chart run's mate
+    // side, built from the run.
+    let rim_far: Vec<TrimPoint> = rims
+        .iter()
+        .flat_map(|rim| rim.crossings.iter())
+        .filter_map(|c| {
+            let (m, _) = mate_read(c.at.point, c.at.mate_time, c.at.sigma)?;
+            Some(TrimPoint { sigma: m.0.rem_euclid(4.0), psi: m.1.rem_euclid(TAU), mate_time: tube.own_time(c.at.sigma), point: c.at.point })
+        })
+        .collect();
+    for (li, l) in loops.iter().enumerate() {
         let n = l.len();
         if n < 2 {
             return Err("a trim loop of fewer than two points".into());
+        }
+        let trace76 = std::env::var("BREP_TUBE_TRACE_LOOPS").is_ok();
+        if trace76 && li == 0 {
+            for (c, chart) in charts.iter().enumerate() {
+                let (cs, cp) = chart.cuts();
+                eprintln!("T76 chart {c}: sigma cuts {cs:?} psi cuts {cp:?}");
+                for x in &rims[c].crossings {
+                    let far = mate_read(x.at.point, x.at.mate_time, x.at.sigma).map(|(m, _)| m);
+                    eprintln!("T76   crossing ({:.6}, {:.6}) far {far:?}", x.at.sigma, x.at.psi);
+                }
+            }
+        }
+        if trace76 {
+            eprintln!("T76 loop {li}: {n} points, from ({:.6}, {:.6})", l[0].sigma, l[0].psi);
+            for p in l.iter().filter(|p| p.sigma > 0.45 && p.sigma < 0.65 && p.psi > 5.9 && p.psi < 6.3) { eprintln!("T76   pt ({:.6}, {:.6}) t {:.5}", p.sigma, p.psi, p.mate_time); }
+        }
+        let no_jumps = vec![None; n];
+        let jump_after: &[Option<Jump>] = loop_jumps.get(li).map(|v| v.as_slice()).unwrap_or(&no_jumps);
+        // A domain point against the chord a → b, in cells: (the parameter of
+        // its foot along the chord, its distance from the chord's line).
+        let along_chord = |a: TrimPoint, b: TrimPoint, q: (f64, f64)| -> (f64, f64) {
+            let (ds, dp) = (cell_sigma(a.sigma), cell_psi);
+            let v = ((unwrap(b.sigma, a.sigma, 4.0) - a.sigma) / ds, (unwrap(b.psi, a.psi, TAU) - a.psi) / dp);
+            let w = ((unwrap(q.0, a.sigma, 4.0) - a.sigma) / ds, (unwrap(q.1, a.psi, TAU) - a.psi) / dp);
+            let vv = v.0 * v.0 + v.1 * v.1;
+            if !(vv > 0.0) {
+                return (0.0, w.0.hypot(w.1));
+            }
+            let t = (w.0 * v.0 + w.1 * v.1) / vv;
+            (t, (w.0 - t * v.0).hypot(w.1 - t * v.1))
+        };
+        // the far crossings this loop passes through: (after station i, the point)
+        let mut forced: Vec<Option<TrimPoint>> = vec![None; n];
+        // (read in the domain: a loop through a crossing's own point can pass
+        // its far preimage too, the pinch's run going out and coming back on
+        // one loop; a jump's chord crosses the chart and passes nothing)
+        for far in &rim_far {
+            // the chord the point lies along (its foot within the chord, the
+            // nearest such within half a cell)
+            let mut best: Option<(f64, usize)> = None;
+            for i in 0..n {
+                if jump_after[i].is_some() {
+                    continue;
+                }
+                let (t, d) = along_chord(l[i], l[(i + 1) % n], (far.sigma, far.psi));
+                if (0.0..=1.0).contains(&t) && d <= 0.5 && best.is_none_or(|x| d < x.0) {
+                    best = Some((d, i));
+                }
+            }
+            if let Some((_, i)) = best {
+                if trace76 { eprintln!("T76   far ({:.6}, {:.6}) forced after {i}", far.sigma, far.psi); }
+                forced[i] = Some(*far);
+            }
         }
         let mates: Vec<Option<(f64, f64)>> = l.iter().map(|p| mate_read(p.point, p.mate_time, p.sigma).map(|(m, _)| m)).collect();
         let gaps: Vec<f64> = (0..n).map(|i| mates[i].map(|m| cell_gap((l[i].sigma, l[i].psi), m)).unwrap_or(f64::INFINITY)).collect();
@@ -958,7 +1166,9 @@ pub fn trimmed_tube(
                 _ => Ok(Some((left, right))),
             }
         };
-        let junctions: Vec<Option<(TrimPoint, TrimPoint)>> = (0..n).map(|i| if jump(i) { junction(i) } else { Ok(None) }).collect::<Result<_, _>>()?;
+        // (a junction whose contour will not resolve stays unsplit: the arcs on
+        // either side are then one, and the mates decide downstream)
+        let junctions: Vec<Option<(TrimPoint, TrimPoint)>> = (0..n).map(|i| if jump(i) { junction(i).unwrap_or(None) } else { None }).collect();
         // A station only near its mate is a cusp if the walk reaches the
         // fixed point (the gap closes); else the contour merely passes close
         // to its mate path there.
@@ -969,6 +1179,9 @@ pub fn trimmed_tube(
                 }
                 let w = walk(i)?;
                 let closed = mate_read(w.point, w.mate_time, w.sigma).is_some_and(|(m, _)| cell_gap(m, (w.sigma, w.psi)) <= 0.05);
+                if trace76 {
+                    eprintln!("T76   walk from {i} ({:.6}, {:.6}) reached ({:.6}, {:.6}) mate {:?} closed {closed}", l[i].sigma, l[i].psi, w.sigma, w.psi, mate_read(w.point, w.mate_time, w.sigma).map(|x| x.0));
+                }
                 Ok(closed.then_some(w))
             })
             .collect::<Result<_, _>>()?;
@@ -1002,46 +1215,124 @@ pub fn trimmed_tube(
                 .collect();
             for i in 0..n {
                 let j = (i + 1) % n;
+                if trace76 && n < 60 {
+                    eprintln!("T76   fold scan {i}: along {:?} {:?} gaps {:.3} mate {:?} walked {} cand {}", along[i], along[j], gaps[i], mates[i], walked[i].is_some(), cusp[i]);
+                }
                 let (Some(x), Some(y)) = (along[i], along[j]) else { continue };
                 // ahead then behind (or the reverse), both within a few stations;
-                // a station read as its own mate (near a cusp the far read can
-                // land on the own pose) says nothing
-                if !(x.abs() <= 3.0 && y.abs() <= 3.0 && x * y < 0.0) || walked[i].is_some() || walked[j].is_some() {
+                // a station whose mate's nearest station is itself (at the fold,
+                // within a station of its tip) is a step of the change too: the
+                // bisection on the offset's sign below decides
+                if !(x.abs() <= 3.0 && y.abs() <= 3.0 && x * y <= 0.0 && x != y) || walked[i].is_some() || walked[j].is_some() {
+                    continue;
+                }
+                // (a fold with a walked fixed point within three stations has its
+                // cusp: the 70..100 lens, whose station beside the fold reads itself)
+                if (1..=3).any(|d| walked[(i + n - d % n) % n].is_some() || walked[(j + d) % n].is_some()) {
+                    continue;
+                }
+                // (the station that reads itself has, past it, a mate on the other side)
+                if x == 0.0 && !along[(i + n - 1) % n].is_some_and(|p| p * y < 0.0) || y == 0.0 && !along[(j + 1) % n].is_some_and(|q| q * x < 0.0) {
                     continue;
                 }
                 let (a, b) = (l[i], l[j]);
                 let pa = (a.sigma, a.psi);
                 let pb = (unwrap(b.sigma, pa.0, 4.0), unwrap(b.psi, pa.1, TAU));
                 let (cs, cp) = ((pb.0 - pa.0) / cell_sigma(pa.0), (pb.1 - pa.1) / cell_psi);
-                let offset = |f: f64, guess: f64| -> Option<(f64, f64, TrimPoint)> {
+                let offset = |f: f64, guess: f64| -> Option<(f64, f64, TrimPoint, (f64, f64))> {
                     let (s, p, time, point) = contour(pa, pb, f, guess).ok()?;
                     let (m, _) = mate_read(point, time, s)?;
                     let m = (unwrap(m.0, s, 4.0), unwrap(m.1, p, TAU));
                     let ahead = ((m.0 - s) / cell_sigma(s)) * cs + ((m.1 - p) / cell_psi) * cp;
-                    Some((ahead, cell_gap(m, (s, p)), TrimPoint { sigma: s.rem_euclid(4.0), psi: p.rem_euclid(TAU), mate_time: time, point }))
+                    Some((ahead, cell_gap(m, (s, p)), TrimPoint { sigma: s.rem_euclid(4.0), psi: p.rem_euclid(TAU), mate_time: time, point }, m))
                 };
-                let (Some((h0, ..)), Some((h1, ..))) = (offset(0.0, a.mate_time), offset(1.0, b.mate_time)) else { continue };
+                let (o0, o1) = (offset(0.0, a.mate_time), offset(1.0, b.mate_time));
+                if trace76 {
+                    eprintln!("T76   fold try {i}: h0 {:?} h1 {:?}", o0.as_ref().map(|o| (o.0, o.1)), o1.as_ref().map(|o| (o.0, o.1)));
+                }
+                let (Some((h0, ..)), Some((h1, ..))) = (o0, o1) else { continue };
                 if (h0 < 0.0) == (h1 < 0.0) {
                     continue;
                 }
                 let (mut lo, mut hi, mut guess) = (0.0f64, 1.0f64, a.mate_time);
                 let mut last = None;
+                // the last reading on each side of the sign change: (gap, point, mate)
+                let mut sides: [Option<(f64, TrimPoint, (f64, f64))>; 2] = [None, None];
                 for _ in 0..50 {
                     let mid = 0.5 * (lo + hi);
-                    let Some((h, gap, point)) = offset(mid, guess) else { break };
+                    let Some((h, gap, point, m)) = offset(mid, guess) else { break };
                     guess = point.mate_time;
                     last = Some((gap, point));
                     if (h < 0.0) == (h0 < 0.0) {
                         lo = mid;
+                        sides[0] = Some((gap, point, m));
                     } else {
                         hi = mid;
+                        sides[1] = Some((gap, point, m));
                     }
                 }
+                // Within a fraction of a cell of the fixed point the mate read
+                // can fall onto the point itself, and the sign then changes at
+                // the edge of that reach, not at the fixed point: the last
+                // reading with a true mate (under a cell off, the other side's
+                // fallen onto itself) and its mate lie either side of the fixed point, which is the contour's point
+                // midway between them.
+                let apart = sides.iter().flatten().filter(|x| x.0 > 0.05).max_by(|x, y| x.0.total_cmp(&y.0)).copied();
+                let fallen = sides.iter().flatten().any(|x| x.0 <= 0.05);
+                // (and only where the loop is its own mate reversed on both sides of
+                // the chord too: the station before reads its mate ahead of it and
+                // the one after behind it, or the reverse; a station that reads
+                // itself there is a fixed point already, with this chord beside it)
+                let (before, after) = (along[(i + n - 1) % n], along[(j + 1) % n]);
+                let fallen = fallen && matches!((before, after), (Some(p), Some(q)) if p * q < 0.0 && (p > 0.0) == (x > y));
+                if let Some((gap, point, m)) = apart {
+                    if gap <= 1.0 && fallen {
+                        let own = (unwrap(point.sigma, pa.0, 4.0), unwrap(point.psi, pa.1, TAU));
+                        let m = (unwrap(m.0, own.0, 4.0), unwrap(m.1, own.1, TAU));
+                        if let Ok((s, p, time, at)) = contour(own, m, 0.5, point.mate_time) {
+                            last = Some((0.0, TrimPoint { sigma: s.rem_euclid(4.0), psi: p.rem_euclid(TAU), mate_time: time, point: at }));
+                        }
+                    }
+                }
+                if trace76 {
+                    eprintln!("T76   fold bisect {i}: lo {lo} hi {hi} last {:?}", last.as_ref().map(|(g, p)| (*g, p.sigma, p.psi)));
+                }
                 if let Some((gap, point)) = last {
-                    if gap <= 0.05 && !on_seam(point.sigma) {
+                    // (a fixed point a walk already reached from another station is that one)
+                    let reached = walked.iter().flatten().any(|w| cell_gap((w.sigma, w.psi), (point.sigma, point.psi)) <= 1.0);
+                    if gap <= 0.05 && !on_seam(point.sigma) && !reached {
                         walked[i] = Some(point);
                     }
                 }
+            }
+        }
+        // A cusp the walk leaves within 1e-5 of a chart seam (a lens whose tip
+        // is on the seam: the walk stops a step short of it) is read on the
+        // seam itself: g = 0 along ψ at the seam's σ.
+        for w in walked.iter_mut() {
+            let Some(p) = *w else { continue };
+            let seam = p.sigma.round();
+            if (p.sigma - seam).abs() > 1e-5 || p.sigma == seam {
+                continue;
+            }
+            let read = |psi: f64| g_near(seam, psi, p.mate_time);
+            let reach = 0.02 * cell_psi;
+            let (Some(f0), Some(f1)) = (read(p.psi - reach).map(|x| x.0), read(p.psi + reach).map(|x| x.0)) else { continue };
+            if (f0 < 0.0) == (f1 < 0.0) {
+                continue;
+            }
+            let (mut lo, mut hi) = (p.psi - reach, p.psi + reach);
+            for _ in 0..60 {
+                let mid = 0.5 * (lo + hi);
+                match read(mid) {
+                    Some(x) if (x.0 < 0.0) == (f0 < 0.0) => lo = mid,
+                    Some(_) => hi = mid,
+                    None => break,
+                }
+            }
+            let psi = 0.5 * (lo + hi);
+            if let Some((_, time, point)) = read(psi) {
+                *w = Some(TrimPoint { sigma: seam.rem_euclid(4.0), psi: psi.rem_euclid(TAU), mate_time: time, point });
             }
         }
         // Two candidates whose walks reach one fixed point: one cusp.
@@ -1056,9 +1347,16 @@ pub fn trimmed_tube(
             }
         }
         let cusp: Vec<bool> = walked.iter().map(|w| w.is_some()).collect();
-        let events = (0..n).any(|i| cusp[i] || junctions[i].is_some());
+        let events = (0..n).any(|i| cusp[i] || junctions[i].is_some() || jump_after[i].is_some() || forced[i].is_some());
+        if trace76 {
+            for i in 0..n { if cusp[i] || junctions[i].is_some() || jump_after[i].is_some() || forced[i].is_some() { eprintln!("T76   event at {i} ({:.6}, {:.6}): cusp {} junction {} jump {} forced {}", l[i].sigma, l[i].psi, cusp[i], junctions[i].is_some(), jump_after[i].is_some(), forced[i].is_some()); } }
+        }
         if !events {
             let middle = (l[n / 2].sigma, l[n / 2].psi);
+            if trace76 {
+                let mm: Vec<String> = (0..n).step_by((n / 8).max(1)).map(|i| match mates[i] { Some(m) => format!("({:.4}, {:.4}){}", m.0, m.1, if in_chart(m.0.rem_euclid(4.0), m.1.rem_euclid(TAU)) { "C" } else { "" }), None => "-".into() }).collect();
+                eprintln!("T76   no events: own ({:.6}, {:.6})..({:.6}, {:.6}) mates {mm:?} twin_of {:?}", l[0].sigma, l[0].psi, l[n / 2].sigma, l[n / 2].psi, kept_mates.iter().position(|path| path_near(path, middle, &cell_gap)));
+            }
             if let Some(k) = kept_mates.iter().position(|path| path_near(path, middle, &cell_gap)) {
                 twins[k].extend(l.iter().copied());
                 continue;
@@ -1073,14 +1371,43 @@ pub fn trimmed_tube(
         // last point of an arc, 3 its first point of the next.
         let mut sequence: Vec<(TrimPoint, u8)> = Vec::with_capacity(n + 8);
         for i in 0..n {
-            if cusp[i] {
+            // a jump through a chart ends an arc at its crossing and starts the
+            // next at the joined one (the stretch between is the chart's run)
+            let into = jump_after[(i + n - 1) % n].is_some();
+            let out = jump_after[i].is_some();
+            if into && out {
+                // between two jumps: an arc of no length (dropped below)
+                sequence.push((l[i], 3));
+                sequence.push((l[i], 2));
+            } else if out {
+                sequence.push((l[i], 2));
+            } else if into {
+                sequence.push((l[i], 3));
+            } else if cusp[i] {
                 sequence.push((walked[i].expect("walked"), 1));
             } else {
                 sequence.push((l[i], 0));
             }
+            // (the stretch after a jump's start is the chart's: nothing cut into it)
+            if out {
+                continue;
+            }
+            // a junction and a far crossing on one chord: in their order along it
+            let far_first = match (junctions[i], forced[i]) {
+                (Some((left, _)), Some(far)) => along_chord(l[i], l[(i + 1) % n], (far.sigma, far.psi)).0 < along_chord(l[i], l[(i + 1) % n], (left.sigma, left.psi)).0,
+                _ => false,
+            };
+            if let (true, Some(far)) = (far_first, forced[i]) {
+                sequence.push((far, 2));
+                sequence.push((far, 3));
+            }
             if let Some((left, right)) = junctions[i] {
                 sequence.push((left, 2));
                 sequence.push((right, 3));
+            }
+            if let (false, Some(far)) = (far_first, forced[i]) {
+                sequence.push((far, 2));
+                sequence.push((far, 3));
             }
         }
         // Start at the first cut that begins an arc.
@@ -1109,15 +1436,38 @@ pub fn trimmed_tube(
             };
             // the next arc starts where this one ended (a cusp) or just after (a junction)
             k = if end_cut == 1 { j } else { j + 1 };
-            if arc.len() < 2 {
+            if arc.len() < 2 || arc.iter().all(|p| p.point.sub(arc[0].point).length() <= 1e-12 * size) {
                 continue;
             }
             let arc_mates: Vec<(f64, f64)> = arc.iter().filter_map(|p| mate_read(p.point, p.mate_time, p.sigma).map(|(m, _)| m)).collect();
+            if trace76 {
+                let (a0, a1) = (arc[0], arc[arc.len() - 1]);
+                let mm = arc_mates.get(arc_mates.len() / 2).copied().unwrap_or((f64::NAN, f64::NAN));
+                eprintln!("T76   arc {} pts ({:.6}, {:.6}) -> ({:.6}, {:.6}) cuts {start_cut}/{end_cut}, middle mate ({:.6}, {:.6}) in_chart {}", arc.len(), a0.sigma, a0.psi, a1.sigma, a1.psi, mm.0, mm.1, in_chart(mm.0.rem_euclid(4.0), mm.1.rem_euclid(TAU)));
+                for (p, m) in arc.iter().zip(arc_mates.iter()) { eprintln!("T76     ({:.6}, {:.6}) mate ({:.6}, {:.6})", p.sigma, p.psi, m.0, m.1); }
+            }
+            // a stretch whose mate lies inside a chart is that chart's run, on its mate side
+            // (a stretch of two points: midway between their mates, where those lie within four cells)
+            let mate_middle = match arc_mates.len() {
+                0 | 1 => None,
+                2 => {
+                    let (x, y) = (arc_mates[0], arc_mates[1]);
+                    let y = (unwrap(y.0, x.0, 4.0), unwrap(y.1, x.1, TAU));
+                    (cell_gap((x.0.rem_euclid(4.0), x.1.rem_euclid(TAU)), (y.0.rem_euclid(4.0), y.1.rem_euclid(TAU))) <= 4.0).then_some((0.5 * (x.0 + y.0), 0.5 * (x.1 + y.1)))
+                }
+                n => Some(arc_mates[n / 2]),
+            };
+            if mate_middle.is_some_and(|m| in_chart(m.0.rem_euclid(4.0), m.1.rem_euclid(TAU))) {
+                if trace76 { eprintln!("T76   -> chart run's mate side (dropped)"); }
+                continue;
+            }
             let middle = (arc[arc.len() / 2].sigma, arc[arc.len() / 2].psi);
             if let Some(k) = kept_mates.iter().position(|path| path_near(path, middle, &cell_gap)) {
+                if trace76 { eprintln!("T76   -> twin of curve {k}"); }
                 twins[k].extend(arc.iter().copied());
                 continue;
             }
+            if trace76 { eprintln!("T76   -> kept as curve {}", curves.len()); }
             kept_mates.push(arc_mates);
             twins.push(Vec::new());
             curves.push((arc, true, [start_cut == 1, end_cut == 1]));
@@ -1136,8 +1486,12 @@ pub fn trimmed_tube(
         time: Vec<f64>,
     }
     let mut dense_loops: Vec<(usize, Dense, bool)> = Vec::new();
+    let trace_stages = std::env::var("BREP_TUBE_TRACE_STAGES").is_ok();
     for (k, (l, open, cusps)) in curves.iter().enumerate() {
         let (open, cusps) = (*open, *cusps);
+        if trace_stages {
+            eprintln!("TS dense curve {k}: {} points, open {open}", l.len());
+        }
         let mut dense = Dense { own: Vec::new(), mate: Vec::new(), point: Vec::new(), split: Vec::new(), time: Vec::new() };
         let n = l.len();
         let mut previous: Option<(f64, f64)> = None;
@@ -1173,7 +1527,7 @@ pub fn trimmed_tube(
                 .filter(|(m, _)| cell_gap(*m, nb) <= 2.0 && cell_gap(*m, (a.sigma, a.psi)) > 1.0)
                 .min_by(|x, y| cell_gap(x.0, nb).total_cmp(&cell_gap(y.0, nb)))
         };
-        let mate_next = |point: Vec3, time: f64, own: (f64, f64), last: Option<((f64, f64), (f64, f64))>| -> Option<((f64, f64), f64)> {
+        let mate_next_read = |point: Vec3, time: f64, own: (f64, f64), last: Option<((f64, f64), (f64, f64))>| -> Option<((f64, f64), f64)> {
             // (never the point itself: Newton can settle on the trivial preimage)
             if let Some(m) = on_twin(point, own).filter(|m| cell_gap(*m, own) > 1e-4) {
                 return Some((m, tube.own_time(m.0)));
@@ -1190,6 +1544,24 @@ pub fn trimmed_tube(
                 }
             }
             mate_read(point, time, own.0)
+        };
+        // A mate that jumps from the last one by far more than the point moved
+        // is another preimage read by mistake: followed from the last mate
+        // instead where that converges close by.
+        let mate_next = |point: Vec3, time: f64, own: (f64, f64), last: Option<((f64, f64), (f64, f64))>| -> Option<((f64, f64), f64)> {
+            let read = mate_next_read(point, time, own, last)?;
+            if let Some((lo, lm)) = last {
+                let step = cell_gap(lo, own);
+                if cell_gap(read.0, lm) > 3.0 + 3.0 * step {
+                    if let Some(m) = follow(point, lm) {
+                        let m = (m.0.rem_euclid(4.0), m.1.rem_euclid(TAU));
+                        if cell_gap(m, lm) <= 3.0 + 3.0 * step && cell_gap(m, own) > 1e-4 {
+                            return Some((m, tube.own_time(m.0)));
+                        }
+                    }
+                }
+            }
+            Some(read)
         };
         for i in 0..n {
             if open && i + 1 == n {
@@ -1224,7 +1596,7 @@ pub fn trimmed_tube(
             let pb = (unwrap(b.sigma, pa.0, 4.0), unwrap(b.psi, pa.1, TAU));
             // the lattice crossing itself: split where it sits on a patch side
             let on_sigma_side = sigma_bounds.iter().any(|s| wrap(*s, a.sigma, 4.0) <= 1e-12);
-            let on_psi_side = (0..4).any(|q| wrap(q as f64 * FRAC_PI_2, a.psi, TAU) <= 1e-12);
+            let on_psi_side = psi_bounds.iter().any(|q| wrap(*q, a.psi, TAU) <= 1e-12);
             dense.own.push(pa);
             dense.point.push(a.point);
             // an open arc's first point that is a cusp: its own mate
@@ -1234,7 +1606,10 @@ pub fn trimmed_tube(
             dense.mate.push(mate);
             dense.split.push(on_sigma_side || on_psi_side || (open && i == 0));
             dense.time.push(time);
-            for f in [0.25, 0.5, 0.75] {
+            // (a chord of no length, a crossing found on a lattice node by both its
+            // edges at an open arc's end, has nothing between)
+            let fractions: &[f64] = if domain_gap(pa, pb) <= 1e-12 { &[] } else { &[0.25, 0.5, 0.75] };
+            for &f in fractions {
                 let (s, p, time, point) = contour(pa, pb, f, time).map_err(|e| format!("{e} [densify]"))?;
                 dense.own.push((unwrap(s, pa.0, 4.0), unwrap(p, pa.1, TAU)));
                 dense.point.push(point);
@@ -1245,6 +1620,27 @@ pub fn trimmed_tube(
                 dense.time.push(time);
             }
             previous = Some(pa);
+        }
+        // A mate that leaves both its neighbours' (which agree) is a read of
+        // another preimage or of the point itself: solved again from a
+        // neighbour's mate.
+        {
+            let len = dense.mate.len();
+            let wrapped = |x: (f64, f64)| (x.0.rem_euclid(4.0), x.1.rem_euclid(TAU));
+            for q in 1..len.saturating_sub(1) {
+                let (a, m, b) = (wrapped(dense.mate[q - 1]), wrapped(dense.mate[q]), wrapped(dense.mate[q + 1]));
+                let step = cell_gap(wrapped(dense.own[q - 1]), wrapped(dense.own[q + 1]));
+                let tol = 3.0 + 3.0 * step;
+                if cell_gap(a, b) <= tol && cell_gap(m, a) > tol && cell_gap(m, b) > tol && !dense.split[q] {
+                    if let Some(fixed) = follow(dense.point[q], a) {
+                        let fixed = wrapped(fixed);
+                        if cell_gap(fixed, a) <= tol {
+                            dense.mate[q] = fixed;
+                            dense.time[q] = tube.own_time(fixed.0);
+                        }
+                    }
+                }
+            }
         }
         // Unwrap the mates along the loop, then split where a mate crosses a patch side.
         for i in 1..dense.mate.len() {
@@ -1270,8 +1666,9 @@ pub fn trimmed_tube(
             let crossing = |x: f64, y: f64, bounds: &[f64], period: f64| -> Option<f64> {
                 bounds.iter().flat_map(|b| (-2..=2).map(move |w| b + w as f64 * period)).find(|b| (x - b) * (y - b) < 0.0 && (x - b).abs() > 1e-12 && (y - b).abs() > 1e-12)
             };
-            let psi_bounds: Vec<f64> = (0..4).map(|q| q as f64 * FRAC_PI_2).collect();
             let found = crossing(ma.0, mb.0, &sigma_bounds, 4.0).map(|b| (0, b)).or_else(|| crossing(ma.1, mb.1, &psi_bounds, TAU).map(|b| (1, b)));
+            // (a chord whose mates are not continuous has no crossing to split at)
+            let found = found.filter(|_| cell_gap((ma.0.rem_euclid(4.0), ma.1.rem_euclid(TAU)), (mb.0.rem_euclid(4.0), mb.1.rem_euclid(TAU))) <= 3.0 + 3.0 * cell_gap(dense.own[i], dense.own[j]));
             if let Some((axis, bound)) = found {
                 let (oa, ob) = (dense.own[i], dense.own[j]);
                 let ob = (unwrap(ob.0, oa.0, 4.0), unwrap(ob.1, oa.1, TAU));
@@ -1281,7 +1678,12 @@ pub fn trimmed_tube(
                     // followed from the chord's first mate (it stays on that branch),
                     // read afresh only where that does not converge
                     let here = (s.rem_euclid(4.0), p.rem_euclid(TAU));
-                    let followed = on_twin(point, here).filter(|m| cell_gap(*m, here) > 1e-4).or_else(|| follow(point, ma).filter(|m| cell_gap((m.0.rem_euclid(4.0), m.1.rem_euclid(TAU)), (s.rem_euclid(4.0), p.rem_euclid(TAU))) > 0.5));
+                    // followed from the chord's first mate (the branch the chord's
+                    // mates are on), else the trim set's other preimage near it,
+                    // else read afresh; never a mate far off that branch
+                    let near_ma = |m: &(f64, f64)| cell_gap((m.0.rem_euclid(4.0), m.1.rem_euclid(TAU)), (ma.0.rem_euclid(4.0), ma.1.rem_euclid(TAU))) <= 3.0 + cell_gap(oa, ob);
+                    let apart = |m: &(f64, f64)| cell_gap((m.0.rem_euclid(4.0), m.1.rem_euclid(TAU)), here) > 1e-4;
+                    let followed = follow(point, ma).filter(|m| apart(m) && near_ma(m)).or_else(|| on_twin(point, here).filter(|m| apart(m) && near_ma(m)));
                     let m = match followed {
                         Some(m) => m,
                         None => mate_read(point, time, s).ok_or("a mate is singular [3]")?.0,
@@ -1328,6 +1730,65 @@ pub fn trimmed_tube(
         }
         dense_loops.push((k, dense, open));
     }
+    // Each chart run used by a loop as a curve of its own, built on its mate
+    // side only (its own side is the chart's): its points and mates from the
+    // chart, split where the mate crosses a patch side (the split's point on
+    // exact K at the side).
+    let regular_loops = dense_loops.len();
+    if trace_stages {
+        eprintln!("TS chart runs");
+    }
+    let mut chart_runs: Vec<(usize, usize)> = Vec::new();
+    for (c, rim) in rims.iter().enumerate() {
+        for (r, edge) in rim.edges.iter().enumerate() {
+            // an internal edge (both sides the chart's) is the chart faces' alone
+            let Some(outside) = edge.outside.as_ref() else { continue };
+            let n = edge.points.len();
+            if n < 2 || outside.len() != n {
+                return Err("a chart edge has too few points".into());
+            }
+            let side_of = |pm: (f64, f64), m: (f64, f64)| -> Option<(u8, f64)> {
+                let across = |x: f64, y: f64, bounds: &[f64], period: f64| -> Option<f64> {
+                    bounds.iter().flat_map(|b| (-2..=2).map(move |w| b + w as f64 * period)).find(|b| (x - b) * (y - b) < 0.0 && (x - b).abs() > 1e-12 && (y - b).abs() > 1e-12)
+                };
+                across(pm.0, m.0, &sigma_bounds, 4.0).map(|b| (0, b)).or_else(|| across(pm.1, m.1, &psi_bounds, TAU).map(|b| (1, b)))
+            };
+            let mut dense = Dense { own: Vec::new(), mate: Vec::new(), point: Vec::new(), split: Vec::new(), time: Vec::new() };
+            for k in 0..n {
+                let m = (outside[k].sigma, outside[k].psi);
+                let m = match dense.mate.last() {
+                    Some(pm) => (unwrap(m.0, pm.0, 4.0), unwrap(m.1, pm.1, TAU)),
+                    None => m,
+                };
+                // own: the chart's; the mate stands in (never built)
+                if let Some(&pm) = dense.mate.last() {
+                    if let Some((axis, bound)) = side_of(pm, m) {
+                        let (ca, cb) = if axis == 0 { (pm.0, m.0) } else { (pm.1, m.1) };
+                        let f = (bound - ca) / (cb - ca);
+                        let mut at = (pm.0 + (m.0 - pm.0) * f, pm.1 + (m.1 - pm.1) * f);
+                        if axis == 0 {
+                            at.0 = bound;
+                        } else {
+                            at.1 = bound;
+                        }
+                        let point = tube.k_at(at.0.rem_euclid(4.0), at.1.rem_euclid(TAU)).ok_or("K is singular on a chart edge's mate side")?;
+                        dense.own.push(at);
+                        dense.mate.push(at);
+                        dense.point.push(point);
+                        dense.split.push(true);
+                        dense.time.push(outside[k].mate_time);
+                    }
+                }
+                dense.own.push(m);
+                dense.mate.push(m);
+                dense.point.push(edge.points[k]);
+                dense.split.push(k == 0 || k + 1 == n);
+                dense.time.push(outside[k].mate_time);
+            }
+            dense_loops.push((usize::MAX, dense, true));
+            chart_runs.push((c, r));
+        }
+    }
     let _ = (fit, lattice);
     // Pieces between split points; each lies in one own patch and one mate patch.
     struct Raw {
@@ -1338,6 +1799,10 @@ pub fn trimmed_tube(
         points: Vec<Vec3>,
         times: Vec<f64>,
         marks: [Mark; 2],
+        /// A chart run's piece: built on its mate side only.
+        chart: bool,
+        /// The dense curve it is a piece of.
+        source: usize,
     }
     let mut raws: Vec<Raw> = Vec::new();
     #[allow(unused_mut)]
@@ -1379,6 +1844,8 @@ pub fn trimmed_tube(
                 points,
                 times,
                 marks: [Mark::Split(index, start), Mark::Split(index, end)],
+                chart: index >= regular_loops,
+                source: index,
             });
             start = end;
             if start == first || (*open && start + 1 >= n) {
@@ -1405,11 +1872,29 @@ pub fn trimmed_tube(
     }
     // Each piece refined until its curve passes within `fit` of the exact
     // contour: a gap that misses gets its exact midpoint (with its mate).
-    for raw in raws.iter_mut() {
+    if trace_stages {
+        eprintln!("TS refine {} raws", raws.len());
+    }
+    for (raw_index, raw) in raws.iter_mut().enumerate() {
+        if trace_stages {
+            eprintln!("TS   raw {raw_index}: {} points, source {}, own ({:.6}, {:.6})", raw.points.len(), raw.source, raw.own[0].0, raw.own[0].1);
+        }
+        // a chart run's points are the chart's exact ones
+        if raw.chart {
+            continue;
+        }
         // good[k]: gap k already within the fit (its stations unchanged since).
         let mut good = vec![false; raw.points.len() - 1];
         let mut settled = false;
         for _round in 0..32 {
+            if raw.points.len() > 4096 {
+                return Err(format!("a trim edge does not settle within the fit {edge_fit:.1e} (over 4096 stations)"));
+            }
+            if trace_stages && _round < 6 {
+                for k in 0..raw.own.len() {
+                    eprintln!("TS     round {_round} k {k} own ({:.6}, {:.6}) mate ({:.6}, {:.6}) t {:.5} good {}", raw.own[k].0, raw.own[k].1, raw.mate[k].0, raw.mate[k].1, raw.times[k], k < good.len() && good[k]);
+                }
+            }
             let mut params = vec![0.0];
             for pair in raw.points.windows(2) {
                 params.push(params.last().unwrap() + pair[1].sub(pair[0]).length().max(1e-300));
@@ -1417,11 +1902,27 @@ pub fn trimmed_tube(
             let total = *params.last().unwrap();
             let params: Vec<f64> = params.iter().map(|t| t / total).collect();
             let curve = crate::interpolate_curve(&raw.points, 3.min(raw.points.len() - 1), &params)?;
+            // The piece's two domain paths at the curve's own parameters (its
+            // coedges' pcurves are fitted so): between stations each must lie on
+            // the curve's point at the same parameter too.
+            let path = |line: &[(f64, f64)]| crate::interpolate_curve(&line.iter().map(|(x, y)| Vec3::new(*x, *y, 0.0)).collect::<Vec<_>>(), 3.min(line.len() - 1), &params);
+            let (own_path, mate_path) = (path(&raw.own)?, path(&raw.mate)?);
+            let last = raw.own.len() - 1;
+            let folds = [0, last].iter().any(|&k| cell_gap((raw.own[k].0.rem_euclid(4.0), raw.own[k].1.rem_euclid(TAU)), (raw.mate[k].0.rem_euclid(4.0), raw.mate[k].1.rem_euclid(TAU))) <= 1e-6);
+            let apart = |path: &crate::NurbsCurve, t: f64| -> f64 {
+                match (path.evaluate(t), curve.evaluate(t)) {
+                    (Ok(q), Ok(c)) => tube.k_at(q.x.rem_euclid(4.0), q.y.rem_euclid(TAU)).map(|p| p.sub(c).length()).unwrap_or(0.0),
+                    _ => 0.0,
+                }
+            };
             let mut inserts: Vec<(usize, (f64, f64), (f64, f64), f64, Vec3)> = Vec::new();
             for (k, fraction) in (0..raw.points.len() - 1).filter(|k| !good[*k]).flat_map(|k| [0.25, 0.5, 0.75].map(|f| (k, f))) {
                 // a quarter point past a lens tip's reach (the contour turns
                 // within the gap): the middle is read instead
-                let (s_mid, p_mid, time, target) = match contour(raw.own[k], raw.own[k + 1], fraction, raw.times[k]) {
+                // the competitor's time is the mate's own time (exact, where a
+                // stored read time can be a self-read's)
+                let guess = tube.own_time(raw.mate[k].0.rem_euclid(4.0));
+                let (s_mid, p_mid, time, target) = match contour(raw.own[k], raw.own[k + 1], fraction, guess) {
                     Ok(found) => found,
                     Err(_) if fraction != 0.5 => continue,
                     Err(e) => return Err(format!("{e} [refine]")),
@@ -1448,10 +1949,23 @@ pub fn trimmed_tube(
                     }
                 }
                 let miss_here = distance(0.5 * (a + b)).min(best.0);
+                // (a piece that ends at a fold's fixed point is read on its own side
+                // only: next to the fixed point a mate read falls onto the point
+                // itself, so its mate path does not close up under more stations)
+                let miss_here = if fraction == 0.5 {
+                    let own_miss = 2.0 * apart(&own_path, 0.5 * (lo + hi));
+                    let mate_miss = if folds { 0.0 } else { 2.0 * apart(&mate_path, 0.5 * (lo + hi)) };
+                    miss_here.max(own_miss).max(mate_miss)
+                } else {
+                    miss_here
+                };
                 // A miss at the gap's quarter or middle point: the gap gets its
                 // exact middle (once), which halves it.
                 if miss_here > edge_fit && fraction == 0.5 || miss_here > edge_fit && !inserts.iter().any(|i| i.0 == k + 1) {
-                    let (s_mid, p_mid, time, target) = if fraction == 0.5 { (s_mid, p_mid, time, target) } else { contour(raw.own[k], raw.own[k + 1], 0.5, raw.times[k])? };
+                    if trace_stages && _round < 6 {
+                        eprintln!("TS     miss {miss_here:.3e} at gap {k} fraction {fraction} mid ({s_mid:.6}, {p_mid:.6})");
+                    }
+                    let (s_mid, p_mid, time, target) = if fraction == 0.5 { (s_mid, p_mid, time, target) } else { contour(raw.own[k], raw.own[k + 1], 0.5, guess)? };
                     let own = (unwrap(s_mid, raw.own[k].0, 4.0), unwrap(p_mid, raw.own[k].1, TAU));
                     let (m, _) = mate_read(target, time, s_mid).ok_or("a mate is singular [4]")?;
                     let mate = (unwrap(m.0, raw.mate[k].0, 4.0), unwrap(m.1, raw.mate[k].1, TAU));
@@ -1493,8 +2007,7 @@ pub fn trimmed_tube(
             return Err(format!("a trim edge does not settle within the fit {edge_fit:.1e} in 32 rounds"));
         }
     }
-    let columns = 4usize;
-    let patch_box = |a: usize, b: usize| -> ([f64; 2], [f64; 2]) { ([sigma_bounds[a], sigma_bounds[a + 1]], [b as f64 * FRAC_PI_2, (b + 1) as f64 * FRAC_PI_2]) };
+    let patch_box = |a: usize, b: usize| -> ([f64; 2], [f64; 2]) { ([sigma_bounds[a], sigma_bounds[a + 1]], [psi_bounds[b], psi_end(b)]) };
     // A domain polyline moved into patch (a, b)'s own ranges.
     let localise = |line: &[(f64, f64)], a: usize, b: usize| -> Vec<(f64, f64)> {
         let (su, pv) = patch_box(a, b);
@@ -1522,8 +2035,13 @@ pub fn trimmed_tube(
         // coedges of one edge of an oriented shell, so they run opposite ways:
         // the own side is read for its kept side, the mate side follows (a
         // reading there can land past a thin lens near a cusp).
-        let own_forward = kept_left(&localise(&raw.own, raw.own_patch.0, raw.own_patch.1))?;
+        // (a chart run's piece: its own side is the chart face's, so its kept
+        // side is read on its mate side, and only that side is built here)
+        let own_forward = if raw.chart { !kept_left(&localise(&raw.mate, raw.mate_patch.0, raw.mate_patch.1))? } else { kept_left(&localise(&raw.own, raw.own_patch.0, raw.own_patch.1))? };
         for (side, (patch, line)) in [(raw.own_patch, &raw.own), (raw.mate_patch, &raw.mate)].into_iter().enumerate() {
+            if raw.chart && side == 0 {
+                continue;
+            }
             let mut domain = localise(line, patch.0, patch.1);
             let mut marks = raw.marks;
             let forward = if side == 0 { own_forward } else { !own_forward };
@@ -1552,8 +2070,9 @@ pub fn trimmed_tube(
     };
     let mark_point = |mark: Mark| -> Result<Vec3, String> {
         match mark {
-            Mark::Corner(a, b) => tube.k_at(sigma_bounds[a % rows.len()], (b % columns) as f64 * FRAC_PI_2).ok_or_else(|| "K is singular at a corner".to_string()),
+            Mark::Corner(a, b) => tube.k_at(sigma_bounds[a % rows.len()], psi_bounds[b % columns]).ok_or_else(|| "K is singular at a corner".to_string()),
             Mark::Split(l, i) => Ok(dense_loops[l].1.point[i]),
+            Mark::Chart(c, k) => Ok(rims[c].vertices[k]),
         }
     };
     let curve_through = |points: &[Vec3]| -> Result<crate::NurbsCurve, String> {
@@ -1565,6 +2084,107 @@ pub fn trimmed_tube(
         let params: Vec<f64> = params.iter().map(|t| t / total).collect();
         crate::interpolate_curve(points, 3.min(points.len() - 1), &params)
     };
+    // The parameters a polyline's curve takes its points at: its 3D chord
+    // lengths, as `curve_through` does. An edge and the pcurves whose stations
+    // are its points' own domain points are fitted at these same parameters, so
+    // they agree station for station.
+    let chord_parameters = |points: &[Vec3]| -> Vec<f64> {
+        let mut params = vec![0.0];
+        for pair in points.windows(2) {
+            params.push(params.last().unwrap() + pair[1].sub(pair[0]).length().max(1e-300));
+        }
+        let total = *params.last().unwrap();
+        params.iter().map(|t| t / total).collect()
+    };
+    // (a coedge that runs against its edge takes the stations the other way round)
+    let station_pcurve = |uv: &[Vec3], edge_points: &[Vec3], forward: bool| -> Result<crate::NurbsCurve, String> {
+        let mut params = chord_parameters(edge_points);
+        if !forward {
+            params = params.iter().rev().map(|t| 1.0 - t).collect();
+        }
+        crate::interpolate_curve(uv, 3.min(uv.len() - 1), &params)
+    };
+    // A coedge's pcurve at its edge's own parameters: the polyline's curve gives
+    // the path on the face, and each station is the path's point whose 3D point
+    // is the edge curve's at an even parameter (the foot along the edge's
+    // tangent, by secant from the even guess), so a parameter of the edge and
+    // the same fraction of the pcurve are one point. The path itself stands
+    // where the stations read no closer to the edge than it does.
+    let same_parameter = |surface: &crate::NurbsSurface, curve: &crate::NurbsCurve, t0: f64, t1: f64, forward: bool, uv: &[Vec3]| -> Result<crate::NurbsCurve, String> {
+        let path = curve_through(uv)?;
+        let [q0, q1] = path.domain()?;
+        let lift = |c: &crate::NurbsCurve, q: f64| -> Option<Vec3> {
+            let p = c.evaluate(q).ok()?;
+            surface.evaluate_extended(p.x, p.y).ok()
+        };
+        let edge_at = |fraction: f64| if forward { t0 + (t1 - t0) * fraction } else { t1 - (t1 - t0) * fraction };
+        let off = |c: &crate::NurbsCurve| -> f64 {
+            let Ok([c0, c1]) = c.domain() else { return f64::INFINITY };
+            (0..67)
+                .map(|k| {
+                    let f = (k as f64 + 0.5) / 67.0;
+                    match (lift(c, c0 + (c1 - c0) * f), curve.evaluate(edge_at(f))) {
+                        (Some(a), Ok(b)) => a.sub(b).length(),
+                        _ => f64::INFINITY,
+                    }
+                })
+                .fold(0.0, f64::max)
+        };
+        // (stations doubled until the two agree to 5e-7 between them, 1600 at most)
+        let mut best: Option<(f64, crate::NurbsCurve)> = None;
+        let mut count = (2 * (uv.len() - 1)).clamp(8, 400);
+        loop {
+        let mut stations = Vec::with_capacity(count + 1);
+        let mut last = q0;
+        for j in 0..=count {
+            let fraction = j as f64 / count as f64;
+            if j == 0 || j == count {
+                stations.push(path.evaluate(if j == 0 { q0 } else { q1 })?);
+                continue;
+            }
+            let t = edge_at(fraction);
+            let target = curve.evaluate(t)?;
+            let h = 1e-4 * (t1 - t0);
+            let tangent = curve.evaluate((t + h).min(t0.max(t1)))?.sub(curve.evaluate((t - h).max(t0.min(t1)))?);
+            let tangent = if forward { tangent } else { tangent.scale(-1.0) };
+            let ahead = |q: f64| lift(&path, q).map(|p| p.sub(target).dot(tangent));
+            let guess = (q0 + (q1 - q0) * fraction).max(last);
+            let step = (q1 - q0) / count as f64;
+            let (mut a, mut b) = (guess, (guess + 0.25 * step).min(q1));
+            if b <= a {
+                a = (b - 0.25 * step).max(q0);
+            }
+            let (mut fa, mut fb) = (ahead(a).ok_or("a pcurve station is off its face")?, ahead(b).ok_or("a pcurve station is off its face")?);
+            for _ in 0..24 {
+                if !(fb - fa).is_finite() || (fb - fa).abs() <= 1e-300 || (b - a).abs() <= 1e-14 * (q1 - q0) {
+                    break;
+                }
+                let next = (b - fb * (b - a) / (fb - fa)).clamp(last, q1);
+                a = b;
+                fa = fb;
+                b = next;
+                fb = ahead(b).ok_or("a pcurve station is off its face")?;
+            }
+            last = b.clamp(last, q1);
+            stations.push(path.evaluate(last)?);
+        }
+        let params: Vec<f64> = (0..=count).map(|j| j as f64 / count as f64).collect();
+        if let Ok(matched) = crate::interpolate_curve(&stations, 3, &params) {
+            let miss = off(&matched);
+            if best.as_ref().is_none_or(|b| miss < b.0) {
+                best = Some((miss, matched));
+            }
+        }
+        if best.as_ref().is_some_and(|b| b.0 <= 5e-7) || count >= 1600 {
+            break;
+        }
+        count *= 2;
+        }
+        match best {
+            Some((miss, matched)) if miss <= off(&path) => Ok(matched),
+            _ => Ok(path),
+        }
+    };
     let mut edges: Vec<EdgeRecord> = Vec::new();
     let mut piece_edges: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
     let mut side_edges: std::collections::HashMap<(u8, usize, usize, Mark, Mark), (u64, Mark)> = std::collections::HashMap::new();
@@ -1575,7 +2195,20 @@ pub fn trimmed_tube(
     for a in 0..rows.len() {
         for b in 0..columns {
             let (su, pv) = patch_box(a, b);
+            if trace_stages {
+                eprintln!("TS patch ({a}, {b})");
+            }
+            // inside a chart's box: the chart's faces stand there
+            if in_chart(0.5 * (su[0] + su[1]), 0.5 * (pv[0] + pv[1])) {
+                continue;
+            }
             let pieces = held.remove(&(a, b)).unwrap_or_default();
+            if std::env::var("BREP_TUBE_TRACE_PATCH").ok().is_some_and(|v| v == format!("{a},{b}")) {
+                eprintln!("TP patch ({a}, {b}): sigma {:?} psi {:?}", su, pv);
+                for (k, p) in pieces.iter().enumerate() {
+                    eprintln!("TP   piece {k}: {:?} -> {:?} from ({:.6}, {:.6}) to ({:.6}, {:.6}) n {} edge {:?} forward {}", p.marks[0], p.marks[1], p.domain[0].0, p.domain[0].1, p.domain.last().unwrap().0, p.domain.last().unwrap().1, p.domain.len(), p.edge, p.forward);
+                }
+            }
             let whole = pieces.is_empty();
             if pieces.is_empty() {
                 let (g, _, _) = g_at(0.5 * (su[0] + su[1]), 0.5 * (pv[0] + pv[1])).ok_or("K is singular")?;
@@ -1686,6 +2319,17 @@ pub fn trimmed_tube(
                     segments.push((m0, m1, Run::Side(t0, t1)));
                 }
             }
+            let trace_patch = std::env::var("BREP_TUBE_TRACE_PATCH").ok().is_some_and(|v| v == format!("{a},{b}"));
+            if trace_patch {
+                for (t, m) in &stops {
+                    eprintln!("TP   stop {t:.6} {m:?}");
+                }
+                for (m0, m1, run) in &segments {
+                    if let Run::Side(t0, t1) = run {
+                        eprintln!("TP   side {t0:.6}..{t1:.6} {m0:?} -> {m1:?}");
+                    }
+                }
+            }
             // Chain into loops.
             let mut used = vec![false; segments.len()];
             for start in 0..segments.len() {
@@ -1716,7 +2360,12 @@ pub fn trimmed_tube(
                         Some(next) => next,
                         // the loop's start is the only way on: closed (its ends one mark)
                         None if tail == first => break,
-                        None => return Err(format!("a face loop of patch ({a}, {b}) does not close")),
+                        None => {
+                            if trace_patch {
+                                eprintln!("TP   stuck at {tail:?} ({:.6}, {:.6}), loop from {first:?} ({:.6}, {:.6}), chain {}", tail_at.0, tail_at.1, first_at.0, first_at.1, chain.len());
+                            }
+                            return Err(format!("a face loop of patch ({a}, {b}) does not close"));
+                        }
                     };
                     tail_at = ends_of(next).1;
                     used[next] = true;
@@ -1744,13 +2393,21 @@ pub fn trimmed_tube(
                                     let eid = id();
                                     let (s0, s1) = (vertex(raw.marks[0], mark_point(raw.marks[0])?, &mut id), vertex(raw.marks[1], mark_point(raw.marks[1])?, &mut id));
                                     edges.push(EdgeRecord { id: eid, curve, t0, t1, start_vertex_id: s0, end_vertex_id: s1, degenerate: false, name: None });
+                                    if trace_stages {
+                                        eprintln!("TS edge {eid} raw {e} source {} chart {} n {} own ({:.6}, {:.6}) -> ({:.6}, {:.6}) mate ({:.6}, {:.6}) -> ({:.6}, {:.6})", raw.source, raw.chart, raw.points.len(), raw.own[0].0, raw.own[0].1, raw.own[raw.own.len() - 1].0, raw.own[raw.own.len() - 1].1, raw.mate[0].0, raw.mate[0].1, raw.mate[raw.mate.len() - 1].0, raw.mate[raw.mate.len() - 1].1);
+                                    }
                                     piece_edges.insert(e, eid);
                                     eid
                                 }
                             };
                             let chart = rows[a].0 as f64;
                             let uv: Vec<Vec3> = piece.domain.iter().map(|(x, y)| Vec3::new(x - chart, *y, 0.0)).collect();
-                            let pcurve = curve_through(&uv)?;
+                            let record = edges.iter().find(|r| r.id == edge_id).ok_or("a trim piece has no edge")?;
+                            let pcurve = if uv.len() == raws[e].points.len() && uv.len() >= 2 {
+                                station_pcurve(&uv, &raws[e].points, piece.forward)?
+                            } else {
+                                same_parameter(&surface, &record.curve, record.t0, record.t1, piece.forward, &uv)?
+                            };
                             coedges.push(CoedgeRecord { id: id(), edge_id, forward: piece.forward, pcurve });
                         }
                         Run::Side(t0, t1) => {
@@ -1809,7 +2466,284 @@ pub fn trimmed_tube(
                     orient_by = Some((faces.len(), [rows[a].1, rows[a].2], pv));
                 }
                 faces.push(FaceRecord { id: id(), surface, same_sense: true, loops: vec![LoopRecord { id: id(), coedges }], name: None });
+                if trace_stages {
+                    let f = faces.last().unwrap();
+                    eprintln!("TS face {} patch ({a}, {b}) coedges {:?}", f.id, f.loops[0].coedges.iter().map(|c| (c.id, c.edge_id, c.forward)).collect::<Vec<_>>());
+                }
                 face_charts.push(chart);
+            }
+        }
+    }
+    // The charts' faces: each side is a run's edges (its pieces in order along
+    // it, made here if no patch face made them) or a kept piece of a box side
+    // (the patch-side edge the outside patch made there), with the chart's
+    // pcurves cut to each edge.
+    {
+        use super::chart::ChartEnd;
+        let weld = 1e-7 * (tube.major + tube.minor);
+        let mark_at = |point: Vec3| -> Option<Mark> { raws.iter().flat_map(|r| r.marks).find(|m| mark_point(*m).is_ok_and(|q| q.sub(point).length() <= weld)) };
+        let near_index = |bounds: &[f64], v: f64, period: f64| bounds.iter().position(|b| { let d = (b - v).rem_euclid(period); d.min(period - d) <= 1e-9 });
+        // a polyline's cumulative 3D length, and the parameter of the point nearest p
+        let along = |points: &[Vec3], p: Vec3| -> f64 {
+            let mut best = (f64::INFINITY, 0.0);
+            let mut total = 0.0;
+            for w in points.windows(2) {
+                let d = w[1].sub(w[0]);
+                let l2 = d.dot(d);
+                let f = if l2 > 0.0 { (p.sub(w[0]).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
+                let dist = w[0].add(d.scale(f)).sub(p).length();
+                if dist < best.0 {
+                    best = (dist, total + f * l2.sqrt());
+                }
+                total += l2.sqrt();
+            }
+            best.1
+        };
+        let pcurve_between = |side: &super::chart::ChartSide, from: f64, to: f64| -> Vec<Vec3> {
+            // the pcurve's points between two lengths along the side's points
+            let mut lengths = vec![0.0];
+            for w in side.points.windows(2) {
+                lengths.push(lengths.last().unwrap() + w[1].sub(w[0]).length());
+            }
+            let at = |s: f64| -> (f64, f64) {
+                let k = lengths.partition_point(|x| *x <= s).clamp(1, lengths.len() - 1);
+                let (l0, l1) = (lengths[k - 1], lengths[k]);
+                let f = if l1 > l0 { ((s - l0) / (l1 - l0)).clamp(0.0, 1.0) } else { 0.0 };
+                let (a, b) = (side.pcurve[k - 1], side.pcurve[k]);
+                (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f)
+            };
+            let (lo, hi) = (from.min(to), from.max(to));
+            let mut out = vec![at(lo)];
+            for (k, l) in lengths.iter().enumerate() {
+                if *l > lo && *l < hi {
+                    out.push(side.pcurve[k]);
+                }
+            }
+            out.push(at(hi));
+            if from > to {
+                out.reverse();
+            }
+            out.into_iter().map(|(u, v)| Vec3::new(u, v, 0.0)).collect()
+        };
+        let mut internal_edges: std::collections::HashMap<(usize, usize), u64> = std::collections::HashMap::new();
+        for (c, chart) in charts.iter().enumerate() {
+            let rim = &rims[c];
+            if trace_stages {
+                eprintln!("TS chart {c} faces");
+            }
+            for cf in chart.faces(tube, rim, window, fit)? {
+                // the outer loop, then each hole (an inner loop, kept side on the left)
+                let mut loops = Vec::new();
+                for sides in std::iter::once(&cf.sides).chain(cf.holes.iter()) {
+                    let mut coedges = Vec::new();
+                    for side in sides {
+                        let side_length = side.points.windows(2).map(|w| w[1].sub(w[0]).length()).sum::<f64>();
+                        match side.edge {
+                            Some((r, with)) if rim.edges[r].outside.is_some() => {
+                                let li = regular_loops + chart_runs.iter().position(|x| *x == (c, r)).ok_or("a chart face uses an edge not built")?;
+                                let mut run_raws: Vec<usize> = (0..raws.len()).filter(|&e| raws[e].source == li).collect();
+                                if !with {
+                                    run_raws.reverse();
+                                }
+                                for e in run_raws {
+                                    let edge_id = match piece_edges.get(&e) {
+                                        Some(found) => *found,
+                                        None => {
+                                            let raw = &raws[e];
+                                            let curve = curve_through(&raw.points)?;
+                                            let [t0, t1] = curve.domain()?;
+                                            let eid = id();
+                                            let (s0, s1) = (vertex(raw.marks[0], mark_point(raw.marks[0])?, &mut id), vertex(raw.marks[1], mark_point(raw.marks[1])?, &mut id));
+                                            edges.push(EdgeRecord { id: eid, curve, t0, t1, start_vertex_id: s0, end_vertex_id: s1, degenerate: false, name: None });
+                                            piece_edges.insert(e, eid);
+                                            eid
+                                        }
+                                    };
+                                    let raw = &raws[e];
+                                    let (p0, p1) = if with { (raw.points[0], *raw.points.last().unwrap()) } else { (*raw.points.last().unwrap(), raw.points[0]) };
+                                    let (s0, s1) = (along(&side.points, p0), along(&side.points, p1));
+                                    let _ = side_length;
+                                    let record = edges.iter().find(|r| r.id == edge_id).ok_or("a chart run has no edge")?;
+                                    let pcurve = same_parameter(&cf.surface, &record.curve, record.t0, record.t1, with, &pcurve_between(side, s0, s1))?;
+                                    coedges.push(CoedgeRecord { id: id(), edge_id, forward: with, pcurve });
+                                }
+                            }
+                            Some((r, with)) => {
+                                // an internal edge: made once from the chart's points
+                                let edge_id = match internal_edges.get(&(c, r)) {
+                                    Some(found) => *found,
+                                    None => {
+                                        let edge = &rim.edges[r];
+                                        let curve = curve_through(&edge.points)?;
+                                        let [t0, t1] = curve.domain()?;
+                                        let mark_of = |e: ChartEnd| -> Result<Mark, String> {
+                                            match e {
+                                                ChartEnd::Vertex(k) => Ok(Mark::Chart(c, k)),
+                                                ChartEnd::Crossing(i) => mark_at(rim.crossings[i].at.point).ok_or_else(|| "a rim crossing has no vertex".to_string()),
+                                                _ => Err("an internal chart edge ends on a box side".into()),
+                                            }
+                                        };
+                                        let (m0, m1) = (mark_of(edge.ends[0])?, mark_of(edge.ends[1])?);
+                                        let eid = id();
+                                        let (s0, s1) = (vertex(m0, mark_point(m0)?, &mut id), vertex(m1, mark_point(m1)?, &mut id));
+                                        edges.push(EdgeRecord { id: eid, curve, t0, t1, start_vertex_id: s0, end_vertex_id: s1, degenerate: false, name: None });
+                                        internal_edges.insert((c, r), eid);
+                                        eid
+                                    }
+                                };
+                                let record = edges.iter().find(|r| r.id == edge_id).ok_or("an internal chart edge has no record")?;
+                                let uv: Vec<Vec3> = side.pcurve.iter().map(|(u, v)| Vec3::new(*u, *v, 0.0)).collect();
+                                // the side's stations are the edge's own points (the other way round against it)
+                                let edge_points = &rim.edges[r].points;
+                                let n = edge_points.len();
+                                let same = n == side.points.len() && n == uv.len() && n >= 2 && (0..n).all(|k| side.points[k].sub(edge_points[if with { k } else { n - 1 - k }]).length() <= 1e-12);
+                                let pcurve = if same {
+                                    let mut ordered = edge_points.clone();
+                                    if !with {
+                                        ordered.reverse();
+                                    }
+                                    crate::interpolate_curve(&uv, 3.min(n - 1), &chord_parameters(&ordered))?
+                                } else {
+                                    same_parameter(&cf.surface, &record.curve, record.t0, record.t1, with, &uv)?
+                                };
+                                coedges.push(CoedgeRecord { id: id(), edge_id, forward: with, pcurve });
+                            }
+                            None => {
+                                let end_of = |e: ChartEnd| -> Result<(Mark, (f64, f64)), String> {
+                                    match e {
+                                        ChartEnd::Crossing(i) => {
+                                            let at = rim.crossings[i].at;
+                                            Ok((mark_at(at.point).ok_or("a rim crossing has no vertex")?, (at.sigma.rem_euclid(4.0), at.psi.rem_euclid(TAU))))
+                                        }
+                                        ChartEnd::Corner { plus, corner } => {
+                                            let d = chart.corner(plus, corner);
+                                            let d = (d.0.rem_euclid(4.0), d.1.rem_euclid(TAU));
+                                            let a = near_index(&sigma_bounds, d.0, 4.0).ok_or("a box corner off the patch grid")?;
+                                            let b = near_index(&psi_bounds, d.1, TAU).ok_or("a box corner off the patch grid")?;
+                                            Ok((Mark::Corner(a % rows.len(), b % columns), d))
+                                        }
+                                        ChartEnd::Vertex(k) => Ok((Mark::Chart(c, k), (0.0, 0.0))),
+                                        ChartEnd::Closed(_) => Err("a closed chart side (not yet taken)".into()),
+                                    }
+                                };
+                                let ((m0, d0), (m1, d1)) = (end_of(side.ends[0])?, end_of(side.ends[1])?);
+                                // The side runs along one patch grid line and can pass
+                                // several patches: it is cut at each grid line it crosses,
+                                // and each part is the coedge of that patch's own side edge.
+                                let e1 = (unwrap(d1.0, d0.0, 4.0), unwrap(d1.1, d0.1, TAU));
+                                let along_psi = (d0.0 - e1.0).abs() <= 1e-9;
+                                let (from, to, bounds, period): (f64, f64, &[f64], f64) = if along_psi { (d0.1, e1.1, &psi_bounds[..], TAU) } else { (d0.0, e1.0, &sigma_bounds[..rows.len()], 4.0) };
+                                let fixed = if along_psi {
+                                    near_index(&sigma_bounds, d0.0, 4.0).ok_or("a box side off the patch grid")? % rows.len()
+                                } else {
+                                    near_index(&psi_bounds, d0.1, TAU).ok_or("a box side off the patch grid")? % columns
+                                };
+                                let mut stops: Vec<(f64, Mark)> = vec![(0.0, m0)];
+                                if (to - from).abs() > 1e-12 {
+                                    let mut inner: Vec<(f64, Mark)> = Vec::new();
+                                    for (k, bound) in bounds.iter().enumerate() {
+                                        for turn in -1..=1 {
+                                            let f = (bound + turn as f64 * period - from) / (to - from);
+                                            if f > 1e-9 && f < 1.0 - 1e-9 {
+                                                inner.push((f, if along_psi { Mark::Corner(fixed, k) } else { Mark::Corner(k, fixed) }));
+                                            }
+                                        }
+                                    }
+                                    inner.sort_by(|x, y| x.0.total_cmp(&y.0));
+                                    stops.extend(inner);
+                                }
+                                stops.push((1.0, m1));
+                                let uv: Vec<Vec3> = side.pcurve.iter().map(|(u, v)| Vec3::new(*u, *v, 0.0)).collect();
+                                let full = curve_through(&uv)?;
+                                let [q0, q1] = full.domain()?;
+                                // the side's parameter whose point on the chart face is nearest a 3D point, within [a, b]
+                                let nearest = |target: Vec3, a: f64, b: f64| -> f64 {
+                                    let distance = |q: f64| full.evaluate(q).ok().and_then(|p| cf.surface.evaluate_extended(p.x, p.y).ok()).map(|p| p.sub(target).length()).unwrap_or(f64::INFINITY);
+                                    let mut best = (f64::INFINITY, a);
+                                    for j in 0..=64 {
+                                        let q = a + (b - a) * j as f64 / 64.0;
+                                        let d = distance(q);
+                                        if d < best.0 {
+                                            best = (d, q);
+                                        }
+                                    }
+                                    let step = (b - a).abs() / 64.0;
+                                    let (lo_q, hi_q) = (a.min(b), a.max(b));
+                                    let (mut x0, mut x1) = ((best.1 - step).max(lo_q), (best.1 + step).min(hi_q));
+                                    let ratio = 0.5 * (5f64.sqrt() - 1.0);
+                                    for _ in 0..60 {
+                                        let (x, y) = (x1 - ratio * (x1 - x0), x0 + ratio * (x1 - x0));
+                                        if distance(x) < distance(y) {
+                                            x1 = y;
+                                        } else {
+                                            x0 = x;
+                                        }
+                                    }
+                                    0.5 * (x0 + x1)
+                                };
+                                let mut cuts_q = vec![q0];
+                                for (_, mark) in &stops[1..stops.len() - 1] {
+                                    let last = *cuts_q.last().unwrap();
+                                    cuts_q.push(nearest(mark_point(*mark)?, last, q1));
+                                }
+                                cuts_q.push(q1);
+                                for (w, q) in stops.windows(2).zip(cuts_q.windows(2)) {
+                                    let ((f0, k0), (f1, k1)) = (w[0], w[1]);
+                                    let f = 0.5 * (f0 + f1);
+                                    let mid = (d0.0 + (e1.0 - d0.0) * f, d0.1 + (e1.1 - d0.1) * f);
+                                    let key_line: (u8, usize, usize) = if along_psi { (0, fixed, column_of(mid.1)) } else { (1, row_of(mid.0), fixed) };
+                                    let (lo, hi) = if k0 <= k1 { (k0, k1) } else { (k1, k0) };
+                                    let (edge_id, edge_start) = *side_edges.get(&(key_line.0, key_line.1, key_line.2, lo, hi)).ok_or_else(|| {
+                                        let on_line: Vec<_> = side_edges.keys().filter(|k| k.0 == key_line.0 && k.1 == key_line.1 && k.2 == key_line.2).map(|k| (k.3, k.4)).collect();
+                                        format!("a chart face's box side has no patch edge (chart {c}, line {key_line:?}, ends {:?} at {d0:?} -> {d1:?}, marks {lo:?}..{hi:?}; the line's edges {on_line:?})", side.ends)
+                                    })?;
+                                    // The patch edge runs at the patch's own speed (an
+                                    // isoparametric line of K), the chart's side at the
+                                    // chart's: the pcurve takes its stations at even
+                                    // parameters of the edge, so the two agree parameter
+                                    // for parameter.
+                                    let forward = edge_start == k0;
+                                    let record = edges.iter().find(|e| e.id == edge_id).ok_or("a chart face's box side has no patch edge")?;
+                                    // (stations doubled until the two agree to 5e-7 between them, 768 at most)
+                                    let edge_at = |fraction: f64| if forward { record.t0 + (record.t1 - record.t0) * fraction } else { record.t1 - (record.t1 - record.t0) * fraction };
+                                    let mut count = 24;
+                                    let pcurve = loop {
+                                        let mut stations = Vec::with_capacity(count + 1);
+                                        let mut at = q[0];
+                                        for j in 0..=count {
+                                            let t = edge_at(j as f64 / count as f64);
+                                            at = if j == 0 { q[0] } else if j == count { q[1] } else { nearest(record.curve.evaluate(t)?, at, q[1]) };
+                                            stations.push(full.evaluate(at)?);
+                                        }
+                                        let params: Vec<f64> = (0..=count).map(|j| j as f64 / count as f64).collect();
+                                        let fitted = crate::interpolate_curve(&stations, 3, &params)?;
+                                        let miss = (0..67)
+                                            .map(|k| {
+                                                let f = (k as f64 + 0.5) / 67.0;
+                                                match (fitted.evaluate(f).ok().and_then(|p| cf.surface.evaluate_extended(p.x, p.y).ok()), record.curve.evaluate(edge_at(f))) {
+                                                    (Some(a), Ok(b)) => a.sub(b).length(),
+                                                    _ => f64::INFINITY,
+                                                }
+                                            })
+                                            .fold(0.0, f64::max);
+                                        if miss <= 5e-7 || count >= 768 {
+                                            break fitted;
+                                        }
+                                        count *= 2;
+                                    };
+                                    coedges.push(CoedgeRecord { id: id(), edge_id, forward, pcurve });
+                                }
+                            }
+                        }
+                    }
+                    loops.push(LoopRecord { id: id(), coedges });
+                }
+                faces.push(FaceRecord { id: id(), surface: cf.surface.clone(), same_sense: true, loops, name: None });
+                if trace_stages {
+                    let f = faces.last().unwrap();
+                    eprintln!("TS face {} chart face loops {:?}", f.id, f.loops.iter().map(|l| l.coedges.iter().map(|c| (c.id, c.edge_id, c.forward)).collect::<Vec<_>>()).collect::<Vec<_>>());
+                }
+                face_charts.push(usize::MAX);
             }
         }
     }

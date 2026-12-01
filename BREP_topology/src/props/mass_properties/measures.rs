@@ -57,7 +57,7 @@ pub fn curve_arc_length(curve: &NurbsCurve, t0: f64, t1: f64) -> Result<f64, Str
                 let (nodes, weights) = panel.nodes();
                 for index in 0..nodes.len() {
                     let t = middle + half * nodes[index];
-                    let speed = curve.derivatives(t, 1)?[1].length();
+                    let speed = curve.derivatives_small(t, 1)?[1].length();
                     length += weights[index] * half * speed;
                 }
             }

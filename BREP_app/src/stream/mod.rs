@@ -462,13 +462,17 @@ impl Host {
     fn pass(&mut self, app: &mut BrepApp, ctx: &egui::Context, render: &egui_wgpu::RenderState, hub: &server::Hub) -> Result<bool, String> {
         let queue = app.automation().clone();
         let scaled = queue.take_scaled_capture();
-        let raw = self.raw_input(ctx, render, scaled.map(|(_, s)| s));
+        let raw = self.raw_input(ctx, render, scaled.map(|(_, s, _)| s));
         self.last_pass = Some(Instant::now());
         self.next_pass = None;
-        queue.set_pass_scale(scaled.map(|(_, s)| s));
+        queue.set_pass_scale(scaled.map(|(_, s, _)| s));
+        // A capture without the ViewCube: this pass alone, which no viewer
+        // is sent (see `desktop_loop::run_pass`).
+        app.set_capture_hides_viewcube(scaled.is_some_and(|(_, _, no_cube)| no_cube));
         let started = Instant::now();
         let owned = crate::on_demand::run_owned(app, ctx, Some(render), raw);
         let ran = started.elapsed();
+        app.set_capture_hides_viewcube(false);
         queue.set_pass_scale(None);
         let crate::on_demand::OwnedPass { mut pass, platform_output, viewport_commands, repaint_delay } = owned;
         if repaint_delay != Duration::MAX {
@@ -477,7 +481,7 @@ impl Host {
         }
         let (size_px, clear) = crate::on_demand::capture_target(app, ctx, pass.pixels_per_point);
         let shapes = std::mem::take(&mut pass.shapes);
-        if let Some((token, _)) = scaled {
+        if let Some((token, _, _)) = scaled {
             // Window-density captures asked for in a scaled pass wait for the next.
             for user_data in std::mem::take(&mut pass.captures) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(user_data));

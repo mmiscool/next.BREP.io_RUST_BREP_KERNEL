@@ -37,14 +37,21 @@ pub struct ScreenshotArgs {
     pub width: Option<u32>,
     /// The PNG's exact pixel height (the width follows it).
     pub height: Option<u32>,
+    /// `false` leaves the navigation ViewCube out of THIS capture: its frame
+    /// is one pass drawn off screen without the cube's own pass, so the
+    /// model, PMI and background under its corner are captured instead and
+    /// the live view, its cube and every setting stay as they are. Native
+    /// desktop and headless hosts.
+    pub viewcube: Option<bool>,
 }
 
 /// The app `screenshot` command's arguments for a host capture request:
-/// the region plus the resolution's `scale` / `width` / `height`.
+/// the region plus the resolution's `scale` / `width` / `height` and its
+/// `viewcube` flag.
 pub fn screenshot_args(region: Value, resolution: Value) -> Value {
     let mut args = json!({ "region": region });
     if let Value::Object(fields) = resolution {
-        for key in ["scale", "width", "height"] {
+        for key in ["scale", "width", "height", "viewcube"] {
             if let Some(v) = fields.get(key).filter(|v| !v.is_null()) {
                 args[key] = v.clone();
             }
@@ -164,10 +171,18 @@ fn screenshot(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let max_side = Some(ctx.egui.input(|i| i.max_texture_side) as u32);
     let scale = capture_scale(&a, ppp, ctx.app.view_rect(), size.x.round() as u32, size.y.round() as u32, max_side)?;
     let token = queue.next_token();
-    if scale == 1.0 {
+    // A capture without the ViewCube is never the window's own frame: it is a
+    // pass of its own, drawn off screen and not presented, so the live view
+    // keeps its cube through it.
+    let no_cube = a.viewcube == Some(false);
+    if scale == 1.0 && !no_cube {
         ctx.egui.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(token)));
-    } else if !queue.request_scaled_capture(token, scale) {
-        return Err("unsupported: this host cannot render a scaled capture (scale, width and height are native desktop and headless only); capture at scale 1".into());
+    } else if !queue.request_scaled_capture(token, scale, no_cube) {
+        return Err(if no_cube {
+            "unsupported: this host cannot draw a capture without the ViewCube (viewcube: false is native desktop and headless only)".into()
+        } else {
+            "unsupported: this host cannot render a scaled capture (scale, width and height are native desktop and headless only); capture at scale 1".into()
+        });
     }
     let document = Some(ctx.app.docs.view().handle().to_string());
     Ok(Outcome::AwaitScreenshot { token, region: a.region, document, ppp, scale })
@@ -200,7 +215,7 @@ fn illustration_presentation(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, 
 
 pub static COMMANDS: &[CommandSpec] = &[
     app_command!("capture", "illustration_presentation", "Internal presentation loan for illustration_capture_many: preserves camera, full selection, display settings, saved-view state and display transforms without editing history or creating documents.", IllustrationArgs, illustration_presentation, Mutate, MUTATE_NOWAIT, schema_of::<Empty>),
-    app_command!("capture", "screenshot", "Capture the composited frame (egui chrome and the 3D view) as PNG: region `full` (default), `viewport`, or `{x,y,w,h}` in egui points. `scale` (or an exact `width` / `height` in pixels) renders it natively at that multiple of the window's density, with the same layout, camera, PMI and ViewCube positions, without resizing the window. The PNG rides beside the JSON reply.", ScreenshotArgs, screenshot, Mutate, READ, schema_of::<ScreenshotInfo>),
+    app_command!("capture", "screenshot", "Capture the composited frame (egui chrome and the 3D view) as PNG: region `full` (default), `viewport`, or `{x,y,w,h}` in egui points. `scale` (or an exact `width` / `height` in pixels) renders it natively at that multiple of the window's density, with the same layout, camera, PMI and ViewCube positions, without resizing the window. `viewcube: false` leaves the ViewCube alone out of this capture (an off-screen pass; the live view and settings do not change). The PNG rides beside the JSON reply.", ScreenshotArgs, screenshot, Mutate, READ, schema_of::<ScreenshotInfo>),
 ];
 
 #[allow(dead_code)]

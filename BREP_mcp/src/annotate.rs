@@ -302,6 +302,10 @@ impl Annotated {
     pub fn app(&self) -> &brep_app::app::BrepApp {
         &self.app
     }
+
+    pub fn app_mut(&mut self) -> &mut brep_app::app::BrepApp {
+        &mut self.app
+    }
 }
 
 impl eframe::App for Annotated {

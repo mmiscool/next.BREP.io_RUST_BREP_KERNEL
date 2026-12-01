@@ -877,14 +877,18 @@ fn arrange_segments_impl(
 
     let mut pieces = Vec::new();
     let mut piece_chain: Vec<u64> = Vec::new();
+    // one storage for every segment's parameters, cleared per segment
+    let mut parameters: Vec<f64> = Vec::new();
+    let mut deduplicated: Vec<f64> = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
-        let mut parameters = vec![0.0];
+        parameters.clear();
+        parameters.push(0.0);
         cuts[index].sort_by(f64::total_cmp);
         parameters.extend(cuts[index].iter().copied());
         parameters.push(1.0);
         let parameter_tolerance = tolerance_parameter(segment, tolerance);
-        let mut deduplicated: Vec<f64> = Vec::new();
-        for parameter in parameters {
+        deduplicated.clear();
+        for &parameter in &parameters {
             if deduplicated
                 .last()
                 .is_none_or(|previous| parameter - *previous > parameter_tolerance)

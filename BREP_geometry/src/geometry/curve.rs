@@ -532,6 +532,19 @@ impl KnotVector {
         basis_functions_raw(&self.knots, self.degree, span, parameter, EPS)
     }
 
+    /// [`Self::basis_functions`] read in place: the same values, handed to
+    /// `read` without a heap copy when the degree fits the stack rows.
+    pub fn with_basis_functions<T>(&self, span: usize, parameter: f64, read: impl FnOnce(&[f64]) -> T) -> T {
+        if self.degree <= MAX_STACK_DEGREE {
+            let _reader_part = crate::reader_profile::Part::open(crate::reader_profile::BASIS);
+            let mut basis = [0.0f64; MAX_STACK_ORDER];
+            basis_functions_into(&self.knots, self.degree, span, parameter, &mut basis);
+            drop(_reader_part);
+            return read(&basis[..=self.degree]);
+        }
+        read(&self.basis_functions(span, parameter))
+    }
+
     pub fn basis_derivatives(
         &self,
         span: usize,

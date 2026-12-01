@@ -641,6 +641,14 @@ impl BrepApp {
         self.viewport.last_rect()
     }
 
+    /// Draw the 3D view without the ViewCube while `hide`: a capture host
+    /// raises it for the one unpresented pass of a `viewcube: false` capture
+    /// and lowers it straight after. See
+    /// `Viewport::set_capture_hides_viewcube`.
+    pub fn set_capture_hides_viewcube(&mut self, hide: bool) {
+        self.viewport.set_capture_hides_viewcube(hide);
+    }
+
     /// The session's store, read-only (the automation layer's `frame_info`
     /// counts its writes still on their way).
     pub(crate) fn model_store(&self) -> &dyn ModelStore {

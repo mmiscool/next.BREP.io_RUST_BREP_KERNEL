@@ -29,11 +29,27 @@ pub mod fold;
 pub mod chart;
 #[path = "solid_sweep_tube_boolean.rs"]
 pub mod boolean;
+#[path = "solid_sweep_tube_unzip.rs"]
+mod unzip;
 use crate::{interpolate_curve, BrepSolid, KernelRefusal, KernelStage, NurbsSurface, OrRefuse, Vec3, Vec4};
 
 /// The switch, default off.
 pub fn torus_tube_on() -> bool {
     crate::switch!("BREP_SWEEP_TORUS_TUBE", false)
+}
+
+/// `BREP_SWEEP_TORUS_TUBE_RESCUE` (on unless =0): a ring's tumbled sweep that
+/// every other route refuses is tried by the tube route before the refusal
+/// is returned.
+pub fn torus_tube_rescue_on() -> bool {
+    crate::switch!("BREP_SWEEP_TORUS_TUBE_RESCUE", true)
+}
+
+/// `BREP_SWEEP_TORUS_TUBE_GRAZING` (on unless =0): a ring the lofted walls
+/// refuse because its grazing curves turn too fast goes to the tube route
+/// before the ring's trim route.
+pub fn torus_tube_grazing_on() -> bool {
+    crate::switch!("BREP_SWEEP_TORUS_TUBE_GRAZING", true)
 }
 
 
@@ -317,7 +333,10 @@ pub fn sweep_torus_tube(tube: &Tube) -> Result<BrepSolid, KernelRefusal> {
             let mut ring = Vec::with_capacity(quarters);
             for q in 0..quarters {
                 let (p0, p1) = (q as f64 * std::f64::consts::FRAC_PI_2, (q + 1) as f64 * std::f64::consts::FRAC_PI_2);
-                let (surface, n, us, vs, grid) = fit_patch(tube, chart, [s0, s1], [p0, p1], fit)?;
+                // a patch that does not fit (K singular in it: a chart's root) goes the trimmed route
+                let Ok((surface, n, us, vs, grid)) = fit_patch(tube, chart, [s0, s1], [p0, p1], fit) else {
+                    return trimmed_route(tube, chunks, fit, range);
+                };
                 // The sheets stay well short of a fold at every station
                 // (r·κ under 0.9: a fold makes K run inside the solid).
                 if chart == 0 || chart == 2 {
@@ -381,11 +400,29 @@ fn trimmed_route(tube: &Tube, chunks: [usize; 4], fit: f64, range: f64) -> Resul
     // A fold needs no guard here: its folded part is covered by the motion's
     // nearby poses (the own-time read finds them), so the trim removes it.
     let window = 0.02 * range;
-    let loops = trim::trim_loops(tube, &lattice, window, 1e-12 * tube.minor).map_err(|why| decline("tube_trim", why))?;
+    // Where (σ, ψ) fails as a chart of K (across's roots and near-misses), the
+    // charts that stand in: their boxes cut the patch grid, and the trim runs
+    // through them.
+    let charts = tube.charts(&lattice).map_err(|why| decline("tube_chart", why))?;
+    let rims = charts.iter().map(|c| c.rim(tube, window)).collect::<Result<Vec<_>, _>>().map_err(|why| decline("tube_chart", why))?;
+    let (mut sigma_cuts, mut psi_cuts) = (Vec::new(), Vec::new());
+    for chart in &charts {
+        let (s, p) = chart.cuts();
+        sigma_cuts.extend(s);
+        psi_cuts.extend(p);
+    }
+    let (loops, jumps) = trim::trim_loops_charted(tube, &lattice, window, 1e-12 * tube.minor, &charts, &rims).map_err(|why| decline("tube_trim", why))?;
     if loops.is_empty() {
         return Err(decline("tube_trim", "K is covered at a station but no trim loop crosses the lattice".into()));
     }
-    let solid = trim::trimmed_tube(tube, chunks, &lattice, 8, 16, &loops, window, fit).map_err(|why| decline("tube_trim", why))?;
+    let mut solid = trim::trimmed_tube(tube, chunks, &lattice, 8, 16, &loops, window, fit, (&sigma_cuts, &psi_cuts), &charts, &rims, &jumps).map_err(|why| decline("tube_trim", why))?;
+    // A face whose loop runs a fold's crease out and back is cut at the fold's
+    // fixed point, so no face uses an edge twice (a reader that inverts edge
+    // points onto the surface cannot tell the two runs apart); a body that
+    // would keep such a face is declined.
+    if crate::switch!("BREP_SWEEP_TUBE_UNZIP", true) {
+        unzip::unzip_creases(&mut solid).map_err(|why| decline("tube_crease", why))?;
+    }
     let issues = solid.validate();
     if !issues.is_empty() {
         return Err(decline("tube_validate", format!("the trimmed tube does not validate: {:?}", issues.first())));
@@ -396,7 +433,8 @@ fn trimmed_route(tube: &Tube, chunks: [usize; 4], fit: f64, range: f64) -> Resul
 /// One patch of K (chart `chart`, local s in `su`, ψ in `pv`): biquintic
 /// through exact points on an n × n grid, n doubled from 8 until the error at
 /// the cells' middles is within `fit` (stepping 8, 12, 16, 24, 32, 48, 64, 96,
-/// 128: a quarter where the normal of Σ turns fast in ψ needs past 64),
+/// 128, ... 512 in one direction, 256 × 256 points at most: a quarter where the
+/// normal of Σ turns fast in ψ needs past 64),
 /// with its stations and points.
 #[allow(clippy::type_complexity)]
 pub(crate) fn fit_patch(tube: &Tube, chart: usize, su: [f64; 2], pv: [f64; 2], fit: f64) -> Result<(NurbsSurface, usize, Vec<f64>, Vec<f64>, Vec<Vec<Vec3>>), KernelRefusal> {
@@ -436,9 +474,12 @@ pub(crate) fn fit_patch(tube: &Tube, chart: usize, su: [f64; 2], pv: [f64; 2], f
         if along_u.max(along_v).max(centre) <= fit {
             return Ok((surface, nu.max(nv), us, vs, grid));
         }
-        let (grow_u, grow_v) = (nu < 128, nv < 128);
+        // one direction may run to 512 (a valley along a patch side turns N
+        // fast across it: 64 × 512 there), the grid to 256 × 256 points
+        let budget = 256 * 256;
+        let (grow_u, grow_v) = (nu < 512 && step(nu) * nv <= budget, nv < 512 && nu * step(nv) <= budget);
         if !grow_u && !grow_v {
-            return Err(decline("tube_fit", format!("a patch of K does not fit within {fit:.1e} (worst {:.3e})", along_u.max(along_v).max(centre))));
+            return Err(decline("tube_fit", format!("a patch of K does not fit within {fit:.1e} (worst {:.3e}; chart {chart}, s {su:?}, ψ {pv:?})", along_u.max(along_v).max(centre))));
         }
         // the direction that misses most (the centre counts for both)
         if (along_u >= along_v && grow_u) || !grow_v {

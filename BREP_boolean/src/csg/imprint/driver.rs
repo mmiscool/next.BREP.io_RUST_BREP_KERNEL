@@ -5259,7 +5259,7 @@ fn distinct_exact_conics(a: &NurbsCurve, b: &NurbsCurve) -> Result<bool, KernelR
             // the foot to round-off before its distance is read.
             let mut u = foot.u;
             for _ in 0..8 {
-                let Ok(d) = other.derivatives(u, 2) else { break };
+                let Ok(d) = other.derivatives_small(u, 2) else { break };
                 let gap = d[0].sub(point);
                 let slope = d[1].dot(d[1]) + gap.dot(d[2]);
                 if !(slope.abs() > 0.0) {

@@ -268,7 +268,7 @@ pub use projection::{
 };
 #[doc(hidden)]
 pub use projection::{
-    project_point_to_surface_basin_census, project_point_to_surface_general_lanes, BasinCensus,
+    project_point_to_surface_basin_census, project_point_to_surface_general_lanes, projection_tables_bytes, BasinCensus, PROJECTION_TABLES_LIMIT,
     GlobalStats,
 };
 #[path = "intersect/curve_surface_intersection.rs"]

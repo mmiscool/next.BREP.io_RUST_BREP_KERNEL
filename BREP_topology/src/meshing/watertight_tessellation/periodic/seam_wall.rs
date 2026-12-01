@@ -61,7 +61,7 @@ pub fn unwrap_seam_crossing_trim(
         for j in 0..=4 {
             let u = u0 + (u1 - u0) * i as f64 / 4.0;
             let v = v0 + (v1 - v0) * j as f64 / 4.0;
-            let derivatives = face.surface.derivatives(u, v, 2)?;
+            let derivatives = face.surface.derivatives_small(u, v, 2)?;
             let second = if p_is_u {
                 derivatives[0][2]
             } else {

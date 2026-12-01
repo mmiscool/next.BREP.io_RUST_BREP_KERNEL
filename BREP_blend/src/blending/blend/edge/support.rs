@@ -4454,7 +4454,7 @@ pub fn trim_parameter_at_point(
 ) -> Result<f64, KernelRefusal> {
     let [lo, hi] = pcurve.domain().or_refuse(KernelStage::Refine, "domain")?;
     let at = |q: f64| -> Result<(Vec3, Vec3), KernelRefusal> {
-        let d = pcurve.derivatives(q, 1).or_refuse(KernelStage::Refine, "derivatives")?;
+        let d = pcurve.derivatives_small(q, 1).or_refuse(KernelStage::Refine, "derivatives")?;
         let (point, su, sv) = surface.deriv1_extended(d[0].x, d[0].y)
             .or_refuse(KernelStage::Refine, "deriv1_extended")?;
         Ok((point, su.scale(d[1].x).add(sv.scale(d[1].y))))

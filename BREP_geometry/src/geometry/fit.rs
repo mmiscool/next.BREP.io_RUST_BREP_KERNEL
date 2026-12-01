@@ -583,15 +583,16 @@ pub fn interpolate_curve_with_axis_reuse(
     let mut dense: Option<Vec<Vec<f64>>> = None;
     for (row, &parameter) in parameters.iter().enumerate() {
         let span = knot_vector.find_span(parameter);
-        let basis = knot_vector.basis_functions(span, parameter);
-        for (offset, value) in basis.into_iter().enumerate() {
-            let column = span - degree + offset;
-            if !band.set(row, column, value) {
-                dense.get_or_insert_with(|| band.to_dense())[row][column] = value;
-            } else if let Some(dense) = dense.as_mut() {
-                dense[row][column] = value;
+        knot_vector.with_basis_functions(span, parameter, |basis| {
+            for (offset, &value) in basis.iter().enumerate() {
+                let column = span - degree + offset;
+                if !band.set(row, column, value) {
+                    dense.get_or_insert_with(|| band.to_dense())[row][column] = value;
+                } else if let Some(dense) = dense.as_mut() {
+                    dense[row][column] = value;
+                }
             }
-        }
+        });
     }
     let solve_axis = |axis: fn(Vec3) -> f64| {
         let rhs = points.iter().copied().map(axis).collect::<Vec<_>>();

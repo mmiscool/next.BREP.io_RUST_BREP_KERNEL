@@ -272,7 +272,8 @@ pub enum HostRequest {
     /// this into the app's `screenshot` command).
     /// `resolution` is `{scale?, width?, height?}` (at most one), or null for
     /// the window's own pixels: the host renders the capture natively at that
-    /// multiple of its density, same layout in points.
+    /// multiple of its density, same layout in points. It also carries
+    /// `viewcube?`: false draws that frame without the ViewCube.
     Screenshot { region: Value, resolution: Value, reply: oneshot::Sender<Result<(Value, Vec<u8>), String>> },
     /// Set (or clear) the DOCS ANNOTATION the host paints over the app's own
     /// frame: a caption band and a ring around named widgets, for the

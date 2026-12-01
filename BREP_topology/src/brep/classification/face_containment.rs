@@ -986,8 +986,12 @@ thread_local! {
 /// builds, 2026-11-02). Keying and storing the slot instead
 /// serves the same prepared face, whose every lane reads the same pattern.
 fn coedge_slots(face: &FaceRecord) -> Vec<usize> {
-    let ids: Vec<u64> = face.loops.iter().flat_map(|record| record.coedges.iter().map(|coedge| coedge.edge_id)).collect();
-    ids.iter().enumerate().map(|(at, id)| ids[..at].iter().position(|earlier| earlier == id).unwrap_or(at)).collect()
+    let ids = || face.loops.iter().flat_map(|record| record.coedges.iter().map(|coedge| coedge.edge_id));
+    let mut slots = Vec::with_capacity(face.loops.iter().map(|record| record.coedges.len()).sum());
+    for (at, id) in ids().enumerate() {
+        slots.push(ids().take(at).position(|earlier| earlier == id).unwrap_or(at));
+    }
+    slots
 }
 
 fn walk_face_signature<F: FnMut(f64) -> bool>(face: &FaceRecord, switches: f64, visit: &mut F) -> bool {

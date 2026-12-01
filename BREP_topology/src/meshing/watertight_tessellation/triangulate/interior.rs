@@ -119,9 +119,9 @@ pub(in crate::watertight_tessellation) fn seed_interior_grid(
             let u = u0 + (u1 - u0) * i as f64 / 4.0;
             let v = v0 + (v1 - v0) * j as f64 / 4.0;
             let derivatives = if periodic {
-                face.surface.derivatives_extended(u, v, 2)?
+                face.surface.derivatives_extended_small(u, v, 2)?
             } else {
-                face.surface.derivatives(u, v, 2)?
+                face.surface.derivatives_small(u, v, 2)?
             };
             suu = suu.max(derivatives[2][0].length());
             svv = svv.max(derivatives[0][2].length());

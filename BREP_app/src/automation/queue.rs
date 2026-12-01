@@ -72,8 +72,9 @@ struct Inner {
     pending: VecDeque<Pending>,
     awaiting: Vec<Awaiting>,
     /// Scaled captures waiting for their host to draw a pass at `scale` ×
-    /// the window's density: `(token, scale)` ([`AutomationQueue::take_scaled_capture`]).
-    scaled: Vec<(u64, f32)>,
+    /// the window's density, or without the ViewCube: `(token, scale, no_cube)`
+    /// ([`AutomationQueue::take_scaled_capture`]).
+    scaled: Vec<(u64, f32, bool)>,
     /// The host draws scaled captures ([`AutomationQueue::set_scaled_capture`]).
     scaled_supported: bool,
     /// The render scale of the pass now running (1 outside a scaled pass).
@@ -731,20 +732,24 @@ impl AutomationQueue {
         self.inner.lock().unwrap().scaled_supported = supported;
     }
 
-    /// Ask the host for a capture drawn at `scale` × the window's density;
-    /// false when the host cannot draw one.
-    pub fn request_scaled_capture(&self, token: u64, scale: f32) -> bool {
+    /// Ask the host for a capture drawn in a pass of its own, never
+    /// presented: at `scale` × the window's density (1: the window's), and
+    /// with `no_cube` without the ViewCube. False when the host cannot draw one.
+    pub fn request_scaled_capture(&self, token: u64, scale: f32, no_cube: bool) -> bool {
         let mut inner = self.inner.lock().unwrap();
         if inner.scaled_supported {
-            inner.scaled.push((token, scale));
+            inner.scaled.push((token, scale, no_cube));
         }
         inner.scaled_supported
     }
 
-    /// The next scaled capture the host owes: `(token, scale)`. The host
-    /// draws one pass at that scale ([`Self::set_pass_scale`]) and delivers
-    /// its picture as an `Event::Screenshot` carrying `token`.
-    pub fn take_scaled_capture(&self) -> Option<(u64, f32)> {
+    /// The next scaled capture the host owes: `(token, scale, no_cube)`. The
+    /// host draws one pass at that scale ([`Self::set_pass_scale`]), without
+    /// the ViewCube when `no_cube`
+    /// ([`crate::app::BrepApp::set_capture_hides_viewcube`], for that pass
+    /// alone), and delivers its picture as an `Event::Screenshot` carrying
+    /// `token`.
+    pub fn take_scaled_capture(&self) -> Option<(u64, f32, bool)> {
         let mut inner = self.inner.lock().unwrap();
         (!inner.scaled.is_empty()).then(|| inner.scaled.remove(0))
     }

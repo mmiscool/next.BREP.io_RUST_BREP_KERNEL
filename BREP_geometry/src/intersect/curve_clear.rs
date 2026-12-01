@@ -237,23 +237,28 @@ pub fn curve_clear_within(curve: &NurbsCurve, surface: &NurbsSurface, tolerance:
 /// The control polygon of `polygon` (a Bézier curve over [0, 1]) restricted
 /// to `[low, high]`, by two de Casteljau splits.
 fn bezier_piece(polygon: &[Vec4], low: f64, high: f64) -> Vec<Vec4> {
-    let split = |points: &[Vec4], t: f64| -> (Vec<Vec4>, Vec<Vec4>) {
-        let mut work = points.to_vec();
-        let n = work.len();
-        let mut left = Vec::with_capacity(n);
-        let mut right = vec![work[n - 1]; n];
-        left.push(work[0]);
+    // Both splits run in place on the one copy, each blend the same
+    // `a·(1 − t) + b·t` of the same two points as the triangle scheme's.
+    let mut piece = polygon.to_vec();
+    let n = piece.len();
+    if high < 1.0 {
+        // the left part: entry k ends as the first point of level k
+        for level in 1..n {
+            for k in (level..n).rev() {
+                piece[k] = piece[k - 1].scale(1.0 - high).add(piece[k].scale(high));
+            }
+        }
+    }
+    if low > 0.0 && high > 0.0 {
+        // the right part: entry n − 1 − level keeps the last point of its level
+        let t = low / high;
         for level in 1..n {
             for k in 0..n - level {
-                work[k] = work[k].scale(1.0 - t).add(work[k + 1].scale(t));
+                piece[k] = piece[k].scale(1.0 - t).add(piece[k + 1].scale(t));
             }
-            left.push(work[0]);
-            right[n - 1 - level] = work[n - 1 - level];
         }
-        (left, right)
-    };
-    let head = if high < 1.0 { split(polygon, high).0 } else { polygon.to_vec() };
-    if low > 0.0 && high > 0.0 { split(&head, low / high).1 } else { head }
+    }
+    piece
 }
 
 /// The hull box of the piece `[u0, u1] × [v0, v1]` (fractions of the span,

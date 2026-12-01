@@ -1,4 +1,4 @@
-//! `BREP_SWEEP_TUBE_BOOLEAN` (default off): the boolean of two swept rings
+//! `BREP_SWEEP_TUBE_BOOLEAN` (on unless =0): the boolean of two swept rings
 //! (two `Tube`s), cut by each other's exact membership rather than by
 //! surface/surface intersection.
 //!
@@ -25,9 +25,9 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
-/// The switch, default off.
+/// The switch, on unless =0.
 pub fn tube_boolean_on() -> bool {
-    crate::switch!("BREP_SWEEP_TUBE_BOOLEAN", false)
+    crate::switch!("BREP_SWEEP_TUBE_BOOLEAN", true)
 }
 
 
@@ -37,7 +37,7 @@ fn refuse(what: &'static str, message: String) -> KernelRefusal {
 
 /// The bodies the tumbled sweep built from rings, by digest (bounded: the
 /// oldest records go first past `KEEP`).
-static RECORDS: Mutex<Vec<(u64, Tube)>> = Mutex::new(Vec::new());
+static RECORDS: Mutex<Vec<(u64, Tube, bool)>> = Mutex::new(Vec::new());
 const KEEP: usize = 64;
 
 /// A digest of the body's topology and vertex positions (bit-exact): a clone
@@ -64,21 +64,22 @@ fn digest(solid: &BrepSolid) -> u64 {
     hasher.finish()
 }
 
-/// Record that `solid` is the sweep of `tube`, and register the route.
-pub fn record(solid: &BrepSolid, tube: Tube) {
+/// Record that `solid` is the sweep of `tube` (and whether the tube route
+/// built it), and register the route.
+pub fn record(solid: &BrepSolid, tube: Tube, by_tube: bool) {
     crate::register_dedicated_boolean(route);
     let key = digest(solid);
     if let Ok(mut records) = RECORDS.lock() {
-        records.retain(|(known, _)| *known != key);
-        records.push((key, tube));
+        records.retain(|(known, _, _)| *known != key);
+        records.push((key, tube, by_tube));
         let excess = records.len().saturating_sub(KEEP);
         records.drain(..excess);
     }
 }
 
-fn recorded(solid: &BrepSolid) -> Option<Tube> {
+fn recorded(solid: &BrepSolid) -> Option<(Tube, bool)> {
     let key = digest(solid);
-    RECORDS.lock().ok()?.iter().rev().find(|(known, _)| *known == key).map(|(_, tube)| *tube)
+    RECORDS.lock().ok()?.iter().rev().find(|(known, _, _)| *known == key).map(|(_, tube, by_tube)| (*tube, *by_tube))
 }
 
 /// The dedicated route: `None` unless both operands are recorded tubes.
@@ -86,7 +87,7 @@ fn route(first: &BrepSolid, second: &BrepSolid, operation: BooleanOperation) -> 
     if !tube_boolean_on() {
         return None;
     }
-    let (a, b) = (recorded(first)?, recorded(second)?);
+    let ((a, first_by_tube), (b, second_by_tube)) = (recorded(first)?, recorded(second)?);
     // Two pieces of one motion (a sweep's halves joined) share whole stretches
     // of poses: the general boolean joins them.
     if same_motion(&a, &b) {
@@ -98,7 +99,17 @@ fn route(first: &BrepSolid, second: &BrepSolid, operation: BooleanOperation) -> 
     if REFUSED.with(|refused| refused.borrow().contains(&key)) {
         return None;
     }
-    let answer = tube_boolean(&a, first, &b, second, operation);
+    // An operand another route built is built again by the tube route: the
+    // lofted walls' body of a ring has few faces on large surfaces (each
+    // fragment carries its whole surface) and a pinch face no reader of the
+    // result measures; the tube's faces are small patches. Where the tube
+    // route declines the ring, the operand stands as it came.
+    let again = |tube: &Tube, by_tube: bool| if by_tube { None } else { super::sweep_torus_tube(tube).ok() };
+    let (first_again, second_again) = (again(&a, first_by_tube), again(&b, second_by_tube));
+    if std::env::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok() {
+        eprintln!("tube boolean: operands by the tube route as they came: [{first_by_tube}, {second_by_tube}]; built again: [{}, {}]", first_again.is_some(), second_again.is_some());
+    }
+    let answer = tube_boolean(&a, first_again.as_ref().unwrap_or(first), &b, second_again.as_ref().unwrap_or(second), operation);
     if let Err(refusal) = &answer {
         if std::env::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok() {
             eprintln!("tube boolean: refused: {}", refusal.message);
@@ -120,9 +131,67 @@ fn same_motion(a: &Tube, b: &Tube) -> bool {
     ring(a) == ring(b) && motion(a) == motion(b)
 }
 
+/// `solid` without its slits: an edge both of whose uses are the same face's,
+/// one after the other in a loop and on one curve of its chart (a spur into
+/// the face, or a loop of the two alone; not a seam). The tube route leaves them where a fold closes on itself; the same
+/// surface lies on both sides, so the body is the same without them, and the
+/// face cutter splits a face only along chains that reach its real boundary.
+fn without_slits(solid: &BrepSolid) -> BrepSolid {
+    let mut solid = solid.clone();
+    let mut removed = false;
+    // (a fold crease too short to matter is stripped like a slit: its lens is
+    // narrower than the weld floor, and the assembler would split it in two)
+    let (low, high) = solid.vertices.iter().fold((Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY), Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY)), |(low, high), v| {
+        (Vec3::new(low.x.min(v.point.x), low.y.min(v.point.y), low.z.min(v.point.z)), Vec3::new(high.x.max(v.point.x), high.y.max(v.point.y), high.z.max(v.point.z)))
+    });
+    let short = 1e-4 * high.sub(low).length();
+    let tiny: std::collections::HashSet<u64> = solid
+        .edges
+        .iter()
+        .filter(|edge| {
+            let at = |t: f64| edge.curve.evaluate(t).ok();
+            at(edge.t0).zip(at(0.5 * (edge.t0 + edge.t1))).zip(at(edge.t1)).is_some_and(|((a, m), z)| m.sub(a).length() + z.sub(m).length() < short)
+        })
+        .map(|edge| edge.id)
+        .collect();
+    for face in solid.shells.iter_mut().flat_map(|shell| &mut shell.faces) {
+        for loop_record in &mut face.loops {
+            loop {
+                let coedges = &mut loop_record.coedges;
+                let n = coedges.len();
+                // (a seam's two uses lie a period apart in the chart; a slit's lie on one curve)
+                let same_place = |x: &crate::CoedgeRecord, y: &crate::CoedgeRecord| {
+                    let middle = |c: &crate::CoedgeRecord| c.pcurve.domain().ok().and_then(|[t0, t1]| c.pcurve.evaluate(0.5 * (t0 + t1)).ok());
+                    middle(x).zip(middle(y)).is_some_and(|(p, q)| (p.x - q.x).abs() + (p.y - q.y).abs() < 1e-6)
+                };
+                let Some(k) = (0..n).find(|&k| {
+                    let next = (k + 1) % n;
+                    n >= 2 && coedges[k].edge_id == coedges[next].edge_id && coedges[k].forward != coedges[next].forward && (tiny.contains(&coedges[k].edge_id) || same_place(&coedges[k], &coedges[next]))
+                }) else {
+                    break;
+                };
+                let next = (k + 1) % n;
+                coedges.remove(k.max(next));
+                coedges.remove(k.min(next));
+                removed = true;
+            }
+        }
+        face.loops.retain(|loop_record| !loop_record.coedges.is_empty());
+    }
+    if removed {
+        let used: std::collections::HashSet<u64> = solid.shells.iter().flat_map(|shell| &shell.faces).flat_map(|face| &face.loops).flat_map(|l| &l.coedges).map(|c| c.edge_id).collect();
+        solid.edges.retain(|edge| used.contains(&edge.id));
+        let ends: std::collections::HashSet<u64> = solid.edges.iter().flat_map(|edge| [edge.start_vertex_id, edge.end_vertex_id]).collect();
+        solid.vertices.retain(|vertex| ends.contains(&vertex.id));
+    }
+    solid
+}
+
 /// The boolean of `first` (the sweep of `a`) and `second` (the sweep of `b`).
 pub fn tube_boolean(a: &Tube, first: &BrepSolid, b: &Tube, second: &BrepSolid, operation: BooleanOperation) -> Result<BrepSolid, KernelRefusal> {
     let debug = std::env::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok();
+    let tips: Vec<Vec3> = fold_tips(first).into_iter().chain(fold_tips(second)).collect();
+    let (first, second) = (&without_slits(first), &without_slits(second));
     let started = web_time::Instant::now();
     let lap = |what: &str| {
         if debug {
@@ -133,9 +202,71 @@ pub fn tube_boolean(a: &Tube, first: &BrepSolid, b: &Tube, second: &BrepSolid, o
     lap("crossing traced");
     let imprint = sections(a, first, b, second, &crossing).map_err(|why| refuse("tube_boolean_sections", why))?;
     lap("sections made");
-    let solid = assemble_by_membership(a, first, b, second, &imprint, operation);
+    let mut solid = assemble_by_membership(a, first, b, second, &imprint, operation);
     lap("assembled");
+    if let Ok(solid) = &mut solid {
+        let turned = start_loops_at(solid, &tips);
+        if debug {
+            eprintln!("tube boolean: {} fold tips in the operands, {turned} loops of the result turned to start at one", tips.len());
+        }
+    }
     solid
+}
+
+/// Where a coedge starts: its vertex and its place on the face's surface.
+fn coedge_start(solid: &BrepSolid, coedge: &crate::CoedgeRecord) -> Option<(Vec3, [f64; 2])> {
+    let edge = solid.edges.iter().find(|edge| edge.id == coedge.edge_id)?;
+    let vertex = if coedge.forward { edge.start_vertex_id } else { edge.end_vertex_id };
+    let point = solid.vertices.iter().find(|v| v.id == vertex)?.point;
+    let [q0, q1] = coedge.pcurve.domain().ok()?;
+    let uv = coedge.pcurve.evaluate(if coedge.forward { q0 } else { q1 }).ok()?;
+    Some((point, [uv.x, uv.y]))
+}
+
+/// The fold tips of a tube-route member: the vertices its loops start at
+/// where the face's two rates run together (the tube route starts each loop
+/// through a fold's tip there, so a reader that follows a loop on its surface
+/// from edge to edge never sets out along the fold's edge from the tip, where
+/// the fold's sheets lie within a hair of each other).
+fn fold_tips(solid: &BrepSolid) -> Vec<Vec3> {
+    let mut tips: Vec<Vec3> = Vec::new();
+    for face in solid.shells.iter().flat_map(|shell| &shell.faces) {
+        for lp in &face.loops {
+            let Some((point, uv)) = lp.coedges.first().and_then(|c| coedge_start(solid, c)) else { continue };
+            let Ok((_, su, sv)) = face.surface.deriv1_extended(uv[0], uv[1]) else { continue };
+            let (cross, sizes) = (su.cross(sv).length_squared(), su.length_squared() * sv.length_squared());
+            if cross < 1e-4 * sizes && !tips.iter().any(|t| t.sub(point).length() < 1e-9) {
+                tips.push(point);
+            }
+        }
+    }
+    tips
+}
+
+/// Each loop of the result through one of the operands' fold tips starts
+/// there, as the members' own loops do: a fragment's loop starts wherever the
+/// cut left it, and a difference walks the subtracted member's loops the
+/// other way round.
+fn start_loops_at(solid: &mut BrepSolid, tips: &[Vec3]) -> usize {
+    if tips.is_empty() {
+        return 0;
+    }
+    let mut turns: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (si, shell) in solid.shells.iter().enumerate() {
+        for (fi, face) in shell.faces.iter().enumerate() {
+            for (li, lp) in face.loops.iter().enumerate() {
+                let found = lp.coedges.iter().position(|c| coedge_start(solid, c).is_some_and(|(point, _)| tips.iter().any(|t| t.sub(point).length() < 1e-9)));
+                if let Some(k) = found.filter(|&k| k > 0) {
+                    turns.push((si, fi, li, k));
+                }
+            }
+        }
+    }
+    let turned = turns.len();
+    for (si, fi, li, k) in turns {
+        solid.shells[si].faces[fi].loops[li].coedges.rotate_left(k);
+    }
+    turned
 }
 
 /// One tube's membership: the least distance from a point to its core circle
@@ -908,6 +1039,27 @@ pub fn assemble_by_membership(
     }
     if std::env::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok() {
         eprintln!("tube boolean: {kept} fragments kept ({ambiguous} ambiguous)");
+        // every edge of the kept fragments is used by exactly two of them
+        let mut uses: HashMap<String, Vec<(u8, u64, Vec3)>> = HashMap::new();
+        for fragment in &selected {
+            for coedge in fragment.loops.iter().flat_map(|l| &l.coedges) {
+                let at = coedge.pcurve.domain().ok().and_then(|[t0, t1]| coedge.pcurve.evaluate(0.5 * (t0 + t1)).ok()).and_then(|uv| fragment.surface.evaluate(uv.x, uv.y).ok()).unwrap_or(fragment.test_point);
+                uses.entry(format!("{:?}", coedge.source)).or_default().push((fragment.operand, fragment.source_face_id, at));
+            }
+        }
+        for fragment in &selected {
+            let coedges: Vec<&crate::fragment::FragmentCoedge> = fragment.loops.iter().flat_map(|l| &l.coedges).collect();
+            if coedges.len() <= 2 {
+                let sources: Vec<String> = coedges.iter().map(|c| format!("{:?}", c.source).chars().take(60).collect()).collect();
+                eprintln!("tube boolean: a kept fragment of operand {} face {} has {} loops, coedges {sources:?}, test point ({:.6}, {:.6}, {:.6})", fragment.operand, fragment.source_face_id, fragment.loops.len(), fragment.test_point.x, fragment.test_point.y, fragment.test_point.z);
+            }
+        }
+        let mut odd: Vec<(&String, &Vec<(u8, u64, Vec3)>)> = uses.iter().filter(|(_, users)| users.len() != 2).collect();
+        odd.sort_by(|x, y| x.0.cmp(y.0));
+        for (source, users) in odd {
+            let users: Vec<String> = users.iter().map(|(operand, face, at)| format!("operand {operand} face {face} at ({:.6}, {:.6}, {:.6})", at.x, at.y, at.z)).collect();
+            eprintln!("tube boolean: {source} is used {} times: {users:?}", users.len());
+        }
     }
     let solids: crate::boolean::HashMap<u8, &BrepSolid> = [(0u8, &split_first), (1u8, &split_second)].into_iter().collect();
     let solid = crate::boolean::assemble::with_exact_sections(|| crate::boolean::assemble_fragments(selected, &solids, imprint, tolerance))?;
@@ -1268,6 +1420,10 @@ fn passage(
     level: usize,
     emit: &mut dyn FnMut(SectionVertex, Vec3),
 ) -> Result<(), String> {
+    // (a half of a bridged corner that stays on one face passes no edge)
+    if from.1 == to.1 {
+        return Ok(());
+    }
     let (Some(face_a), Some(face_b)) = (face_of(solid, from.1), face_of(solid, to.1)) else { return Err("a walked face is missing".into()) };
     let edges_of = |face: &crate::FaceRecord| -> Vec<u64> { face.loops.iter().flat_map(|l| l.coedges.iter().map(|c| c.edge_id)).collect() };
     let (ea, eb) = (edges_of(face_a), edges_of(face_b));
@@ -1374,10 +1530,15 @@ fn passage(
     let guess = from.0.add(to.0).scale(0.5);
     let normal = to.0.sub(from.0);
     let normal = normal.scale(1.0 / normal.length().max(1e-300));
+    // (within its own stretch, as the walk's middles are)
+    let reach = 0.5 * to.0.sub(from.0).length();
+    let held = |x: CrossPoint| (x.point.sub(guess).length() <= reach).then_some(x.point);
     let middle = match polish_locked(members, guess, guess, normal, times) {
-        Locked::Held(x) | Locked::Covered(x) => x.point,
-        Locked::Failed => return Err("a crossing point between two faces does not polish".into()),
-    };
+        Locked::Held(x) | Locked::Covered(x) => held(x),
+        Locked::Failed => None,
+    }
+    .or_else(|| polish(members, guess, guess, normal).and_then(held))
+    .ok_or("a crossing point between two faces does not polish")?;
     let (id, _) = face_holding(solid, grids, middle, 1e-5 * size).or_else(|| face_holding(solid, grids, middle, 2e-3 * size)).ok_or("a crossing point between two faces lies on no face")?;
     passage(members, other, solid, grids, operand, from, (middle, id), times, size, level + 1, emit)?;
     passage(members, other, solid, grids, operand, (middle, id), to, times, size, level + 1, emit)
@@ -1525,7 +1686,9 @@ pub fn sections(a: &Tube, first: &BrepSolid, b: &Tube, second: &BrepSolid, cross
     for (arc_index, arc) in crossing.arcs.iter().enumerate() {
         let mut marks = std::mem::take(&mut cuts[arc_index]);
         marks.sort_by(|x, y| x.0.total_cmp(&y.0));
-        marks.dedup_by(|x, y| x.1 == y.1 && (x.0 - y.0).abs() < 1e-9);
+        // (one vertex met by both operands' edges is placed by each walk,
+        // a hair apart along the arc: one mark)
+        marks.dedup_by(|x, y| x.1 == y.1 && (x.0 - y.0).abs() < 0.5);
         let points: Vec<Vec3> = arc.points.iter().map(|p| p.point).collect();
         if marks.is_empty() {
             return Err(format!("a traced arc of {} points meets no operand edge and no node", points.len()));
@@ -1572,6 +1735,17 @@ pub fn sections(a: &Tube, first: &BrepSolid, b: &Tube, second: &BrepSolid, cross
             pieces.push(Piece { points: clean, times, ends: [from.1, to.1], faces: [faces[arc_index][0][middle], faces[arc_index][1][middle]] });
         }
     }
+    if debug {
+        for (k, v) in vertices.iter().enumerate() {
+            let on: Vec<String> = v.on_edges.iter().map(|&(operand, id, s)| {
+                let edge = solids[operand as usize].edges.iter().find(|e| e.id == id);
+                let span = edge.map_or((f64::NAN, f64::NAN), |e| (e.t0, e.t1));
+                let faces: Vec<u64> = solids[operand as usize].shells.iter().flat_map(|sh| &sh.faces).filter(|f| f.loops.iter().any(|l| l.coedges.iter().any(|c| c.edge_id == id))).map(|f| f.id).collect();
+                format!("operand {operand} edge {id} at {s:.9} of [{:.6}, {:.6}] faces {faces:?}", span.0, span.1)
+            }).collect();
+            eprintln!("sections: vertex {k} at ({:.6}, {:.6}, {:.6}) on {on:?}", v.point.x, v.point.y, v.point.z);
+        }
+    }
     // The record.
     let mut record = crate::ImprintResultRecord::default();
     let vertex_ids: Vec<u64> = (0..vertices.len()).map(|k| 1 + k as u64).collect();
@@ -1595,7 +1769,17 @@ pub fn sections(a: &Tube, first: &BrepSolid, b: &Tube, second: &BrepSolid, cross
         for operand in 0..2u8 {
             let solid = solids[operand as usize];
             let holding_started = web_time::Instant::now();
-            let face_id = piece.faces[operand as usize];
+            // (The walk names the face of the piece's middle segment. A piece
+            // shorter than a segment, cut off at a corner between two passages,
+            // may lie on a third face: where the middle is not in the named
+            // face's trim, the face holding it is found anew.)
+            let named = piece.faces[operand as usize];
+            let in_named = face_of(solid, named).zip(grids[operand as usize].iter().find(|g| g.id == named)).and_then(|(face, grid)| foot_on(face, grid, middle).map(|(distance, uv)| distance <= 1e-5 * size && in_face(face, uv)));
+            let face_id = if in_named == Some(true) {
+                named
+            } else {
+                face_holding(solid, &grids[operand as usize], middle, 1e-5 * size).or_else(|| face_holding(solid, &grids[operand as usize], middle, 2e-3 * size)).map_or(named, |found| found.0)
+            };
             let face = face_of(solid, face_id).ok_or("a section piece's face is missing")?;
             let grid = grids[operand as usize].iter().find(|g| g.id == face_id).ok_or("a section piece's face has no grid")?;
             let middle_uv = foot_on(face, grid, middle).ok_or_else(|| format!(
@@ -1603,6 +1787,13 @@ pub fn sections(a: &Tube, first: &BrepSolid, b: &Tube, second: &BrepSolid, cross
             ))?.1;
             holding_seconds += holding_started.elapsed().as_secs_f64();
             holders.push((operand, face, middle_uv));
+        }
+        if debug {
+            let (a, z) = (piece.points[0], piece.points[piece.points.len() - 1]);
+            eprintln!(
+                "sections: piece {id} on faces [{}, {}] (walk named {:?}), vertices {:?}, {} points from ({:.6}, {:.6}, {:.6}) to ({:.6}, {:.6}, {:.6})",
+                holders[0].1.id, holders[1].1.id, piece.faces, piece.ends, piece.points.len(), a.x, a.y, a.z, z.x, z.y, z.z
+            );
         }
         // Fit the curve and both pcurves through the piece's points; where a
         // fit strays between two points, the exact crossing's point between
@@ -1618,7 +1809,7 @@ pub fn sections(a: &Tube, first: &BrepSolid, b: &Tube, second: &BrepSolid, cross
                 params.push(params.last().unwrap() + w[1].sub(w[0]).length());
             }
             let degree = 3.min(points.len() - 1);
-            let curve = crate::interpolate_curve(&points, degree, &params).map_err(|why| format!("a section piece does not fit: {why}"))?;
+            let curve = crate::interpolate_curve(&points, degree, &params).map_err(|why| format!("a section piece does not fit: {why} ({} points from ({:.6}, {:.6}, {:.6}) to ({:.6}, {:.6}, {:.6}), vertices {:?}, round {round})", points.len(), points[0].x, points[0].y, points[0].z, points[points.len() - 1].x, points[points.len() - 1].y, points[points.len() - 1].z, piece.ends))?;
             let projecting_started = web_time::Instant::now();
             let n = points.len();
             let mut fits = Vec::with_capacity(2);

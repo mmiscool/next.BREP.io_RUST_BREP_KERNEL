@@ -2128,6 +2128,110 @@ impl TubeChart {
         }
     }
 
+    /// The fixed point of the fold a curve zips shut at a cusp near point
+    /// `near`: where the curve's two branches (each the other's mates) meet, a
+    /// point of the sheet's fold line (r·κ = 1), which the curve touches there.
+    /// The curve's own points stop short of it on either side (the far read
+    /// has no second pose at the fixed point, and the mates read next to it
+    /// collapse onto their own points), so a cut at one of them leaves a
+    /// hairpin in space on one piece (8e-5 on the crossed reverse band, on
+    /// either piece by the last bits of libm). Read as the middle of the
+    /// closest point and mate that are distinct (off the fixed point along the
+    /// curve by the pair's asymmetry, second order in their gap, and in space
+    /// by its square), brought onto the fold line across the curve (secant on
+    /// r·κ − 1, first order there). Returns the curve point nearest it, its
+    /// chart point and its trim point (its own mate); `None` where no pair
+    /// about `near` is distinct or the middle is not next to a fold.
+    fn fold_point(&self, tube: &Tube, curve: &InsideRun, fixed: Option<bool>, closed: bool, near: usize) -> Option<(usize, (f64, f64), TrimPoint)> {
+        let n = curve.chart.len();
+        let range = tube.to - tube.from;
+        let index = |j: i64| -> Option<usize> {
+            if closed {
+                Some(j.rem_euclid(n as i64 - 1) as usize)
+            } else {
+                (0..n as i64).contains(&j).then_some(j as usize)
+            }
+        };
+        // a curve point's sheet and domain point
+        let own = |k: usize| -> Option<(bool, (f64, f64))> {
+            let c = curve.chart[k];
+            match self {
+                TubeChart::Band(band) => fixed.map(|plus| (plus, band.to_domain(plus, c.0, c.1))),
+                TubeChart::Pinch(pinch) => pinch.to_domain(tube, c.0, c.1).map(|d| (c.0 > 0.0, d)),
+            }
+        };
+        // domain steps in radians of the motion and of ψ
+        let step = |a: (f64, f64), b: (f64, f64)| ((b.0 - a.0) * range, (b.1 - a.1) - ((b.1 - a.1) / TAU).round() * TAU);
+        let length = |d: (f64, f64)| d.0.hypot(d.1);
+        let mut best: Option<(f64, usize)> = None;
+        for j in -8i64..=8 {
+            let Some(k) = index(near as i64 + j) else { continue };
+            let Some((plus, o)) = own(k) else { continue };
+            let mate = curve.mates[k];
+            if (mate.sigma < 1.0) != plus || self.local(tube, mate.sigma, mate.psi).is_none() {
+                continue;
+            }
+            let gap = length(step(o, (mate.sigma, mate.psi)));
+            // the curve's spacing here: a mate nearer than a tenth of it has collapsed onto its point
+            let spacing = [-1i64, 1].iter().filter_map(|&d| index(near as i64 + j + d).and_then(own).map(|(_, q)| length(step(o, q)))).fold(f64::INFINITY, f64::min);
+            if !(gap >= 0.1 * spacing) || !spacing.is_finite() {
+                continue;
+            }
+            if best.map_or(true, |b| gap < b.0) {
+                best = Some((gap, k));
+            }
+        }
+        let (gap, k) = best?;
+        let (plus, o) = own(k)?;
+        let mate = curve.mates[k];
+        let to_mate = step(o, (mate.sigma, mate.psi));
+        let middle = (o.0 + 0.5 * to_mate.0 / range, o.1 + 0.5 * to_mate.1);
+        let sheet = if plus { 1.0 } else { -1.0 };
+        let time = |sigma: f64| if plus { tube.from + range * sigma } else { tube.to - range * (sigma - 2.0) };
+        // across the curve (the pair's chord runs along it)
+        let across = (-to_mate.1 / gap, to_mate.0 / gap);
+        let at = |x: f64| (middle.0 + x * across.0 / range, middle.1 + x * across.1);
+        let fold = |x: f64| {
+            let d = at(x);
+            tube.fold_ratio_signed(time(d.0), d.1, sheet) - 1.0
+        };
+        let f0 = fold(0.0);
+        if !(f0.abs() < 0.01) {
+            return None;
+        }
+        let (mut x0, mut y0, mut x1) = (0.0, f0, 0.02 * gap);
+        let mut x = 0.0;
+        for _ in 0..12 {
+            let y1 = fold(x1);
+            if !y1.is_finite() || y1 == y0 {
+                break;
+            }
+            let next = x1 - y1 * (x1 - x0) / (y1 - y0);
+            if !(next.abs() <= gap) {
+                break;
+            }
+            x = next;
+            if (next - x1).abs() <= 1e-9 * gap {
+                break;
+            }
+            (x0, y0, x1) = (x1, y1, next);
+        }
+        let (sigma, psi) = at(x);
+        let psi = psi.rem_euclid(TAU);
+        let (_, chart) = self.local(tube, sigma, psi)?;
+        let point = tube.k_at(sigma, psi)?;
+        let mut nearest: Option<(f64, usize)> = None;
+        for j in -8i64..=8 {
+            let Some(k) = index(near as i64 + j) else { continue };
+            let Some((_, o)) = own(k) else { continue };
+            let d = length(step(o, (sigma, psi)));
+            if nearest.map_or(true, |b| d < b.0) {
+                nearest = Some((d, k));
+            }
+        }
+        Some((nearest?.1, chart, TrimPoint { sigma, psi, mate_time: tube.own_time(sigma), point }))
+    }
+
     /// Cut each curve where its mates enter or leave the chart (at the
     /// crossing whose point it passes: the mate there is that crossing) and at
     /// a cusp (where its mate, a point of its own curve inside the chart,
@@ -2219,6 +2323,8 @@ impl TubeChart {
                 _ => false,
             });
             let Some(at) = at else { return Err("a closed chart curve with its mate in the chart has no cusp".into()) };
+            // the curve point nearest the fold's fixed point
+            let at = self.fold_point(tube, &curves[ci].0, curves[ci].1, true, at).map_or(at, |f| f.0 % (n - 1));
             if at == 0 {
                 continue;
             }
@@ -2235,6 +2341,7 @@ impl TubeChart {
             twin_of = twins_of(&curves, &tube_holds)?;
         }
         let mut snaps: Vec<(usize, usize, usize)> = Vec::new();
+        let mut folds: Vec<(usize, usize, (f64, f64), TrimPoint)> = Vec::new();
         // Cuts: a flip of inside/outside, at the crossing nearest in 3D; a cusp where the twin index passes the point's own.
         for (ci, (c, _, closed)) in curves.iter().enumerate() {
             let n = c.chart.len();
@@ -2268,11 +2375,40 @@ impl TubeChart {
             cut_at[ci].sort_by_key(|x| x.0);
             cut_at[ci].dedup_by_key(|x| x.0);
             cut_at[ci] = merge_cusp_cuts(&cut_at[ci], &twin_of[ci], ci, *closed);
-            for &(at, end) in &cut_at[ci] {
-                if let ChartEnd::Vertex(v) = end {
-                    rim.vertices[v] = c.points[at];
+            // A cusp's vertex is the fold's fixed point, in place of the curve
+            // point nearest it (a closed curve's first point stays its first).
+            for i in 0..cut_at[ci].len() {
+                let (at, end) = cut_at[ci][i];
+                let ChartEnd::Vertex(v) = end else { continue };
+                rim.vertices[v] = c.points[at];
+                let Some((nearest, chart, fold)) = self.fold_point(tube, c, curves[ci].1, *closed, at) else { continue };
+                let first = *closed && at == 0;
+                let lo = if i == 0 { 0 } else { cut_at[ci][i - 1].0 };
+                let hi = cut_at[ci].get(i + 1).map_or(n - 1, |x| x.0);
+                let at = if first {
+                    0
+                } else if lo < nearest && nearest < hi {
+                    nearest
+                } else {
+                    continue;
+                };
+                cut_at[ci][i].0 = at;
+                rim.vertices[v] = fold.point;
+                folds.push((ci, at, chart, fold));
+                if first {
+                    folds.push((ci, n - 1, chart, fold));
                 }
             }
+        }
+        for &(ci, at, chart, fold) in &folds {
+            let curve = &mut curves[ci].0;
+            curve.chart[at] = chart;
+            curve.points[at] = fold.point;
+            curve.mates[at] = fold;
+            let target = if ci < rim.runs.len() { &mut rim.runs[ci] } else { &mut rim.closed[ci - rim.runs.len()].1 };
+            target.chart[at] = chart;
+            target.points[at] = fold.point;
+            target.mates[at] = fold;
         }
         // A cut at a crossing is that crossing's point exactly: on this curve it
         // is the crossing's other preimage, whose own mate is the crossing.

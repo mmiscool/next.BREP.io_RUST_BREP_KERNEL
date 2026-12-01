@@ -74,6 +74,9 @@ const PCURVE_SAMPLES: usize = 576;
 /// The prefix of every refusal of this operation.
 pub const SOLID_SWEEP_WHOLE_REFUSAL: &str = "sweepSolid";
 
+/// The lofted walls' refusal of a ring whose grazing curves turn too fast.
+const GRAZING_TURNS_TOO_FAST: &str = "the ring's grazing curves turn too fast";
+
 fn refuse(what: &'static str, message: String) -> KernelRefusal {
     KernelRefusal::unsupported(KernelStage::Classify, what, format!("{SOLID_SWEEP_WHOLE_REFUSAL}: {message}"))
 }
@@ -1887,7 +1890,7 @@ fn split_torus_wound(
         }
         let base = near + (b.atan2(a) - near + PI).rem_euclid(TAU) - PI;
         if i > 0 && (base - near).abs() > 0.5 {
-            return Err(refuse("ring_grazing", "the ring's grazing curves turn too fast".into()));
+            return Err(refuse("ring_grazing", GRAZING_TURNS_TOO_FAST.into()));
         }
         near = base;
         let spread = (-c / r).acos();
@@ -2076,7 +2079,7 @@ fn split_torus(
                 return Err(refuse("ring_grazing", "the ring's grazing curves do not run all the way round it".into()));
             };
             if previous.is_some_and(|p| (p.0 - pair.0).abs() > 0.5 || (p.1 - pair.1).abs() > 0.5) {
-                return Err(refuse("ring_grazing", "the ring's grazing curves turn too fast".into()));
+                return Err(refuse("ring_grazing", GRAZING_TURNS_TOO_FAST.into()));
             }
             previous = Some(pair);
             list.push((psi, pair.0, pair.1));
@@ -2782,7 +2785,7 @@ fn sewn_lens(whole: &BrepSolid, c0: Vec3, c1: Vec3, w: Vec3, big: f64, tube: f64
                 // rounding.
                 let (mut u, mut v) = (q.u, q.v);
                 for _ in 0..4 {
-                    let d = surface.derivatives(u, v, 1).ok()?;
+                    let d = surface.derivatives_small(u, v, 1).ok()?;
                     let (f, su, sv) = (d[0][0].sub(*point), d[1][0], d[0][1]);
                     let (a, b, c) = (su.dot(su), su.dot(sv), sv.dot(sv));
                     let (g0, g1) = (su.dot(f), sv.dot(f));
@@ -5076,27 +5079,53 @@ pub struct TwoTurns {
 /// spans each passing once, and the spans' sweeps are joined (consecutive
 /// spans meet along a grazing loop; distant ones overlap).
 pub fn sweep_solid_tumbled(tool: &SolidTool, motion: &TwoTurns) -> Result<BrepSolid, KernelRefusal> {
-    let solid = sweep_solid_tumbled_any_route(tool, motion)?;
-    // A ring's sweep is recorded with its motion, so a boolean of two can
-    // take the dedicated two-tube route (BREP_SWEEP_TUBE_BOOLEAN, default off).
+    let (solid, by_tube) = sweep_solid_tumbled_any_route(tool, motion)?;
+    // A ring's sweep is recorded with its motion (and whether the tube route
+    // built it), so a boolean of two can take the dedicated two-tube route
+    // (BREP_SWEEP_TUBE_BOOLEAN, on unless =0).
     if crate::solid_sweep_tube::boolean::tube_boolean_on() {
         if let Some(tube) = ring_tube(tool, motion) {
-            crate::solid_sweep_tube::boolean::record(&solid, tube);
+            crate::solid_sweep_tube::boolean::record(&solid, tube, by_tube);
         }
     }
     Ok(solid)
 }
 
-fn sweep_solid_tumbled_any_route(tool: &SolidTool, motion: &TwoTurns) -> Result<BrepSolid, KernelRefusal> {
+/// The sweep, and whether the tube route built it.
+fn sweep_solid_tumbled_any_route(tool: &SolidTool, motion: &TwoTurns) -> Result<(BrepSolid, bool), KernelRefusal> {
     // A ring whose swept tube K bounds the solid outright, by the tube route
     // (BREP_SWEEP_TORUS_TUBE, default off); it declines anything else.
     if crate::solid_sweep_tube::torus_tube_on() {
         if let Some(tube) = ring_tube(tool, motion) {
             if let Ok(solid) = crate::solid_sweep_tube::sweep_torus_tube(&tube) {
-                return Ok(solid);
+                return Ok((solid, true));
             }
         }
     }
+    let mut tube_declined = false;
+    let built = sweep_solid_tumbled_routes(tool, motion, &mut tube_declined);
+    // A ring every route above refuses, by the tube route as a rescue
+    // (BREP_SWEEP_TORUS_TUBE_RESCUE, on unless =0): it runs only after a
+    // refusal and answers only with a body that validates, else that refusal
+    // stands. brep-bench swept/tumbling-torus-crossed-reverse (-100..100): the
+    // routes refuse in 0.4 s ("the ring's grazing curves turn too fast"), the
+    // tube builds it in 14 s (one core).
+    let Err(refusal) = built else { return built };
+    if crate::solid_sweep_tube::torus_tube_rescue_on() && !crate::solid_sweep_tube::torus_tube_on() && !tube_declined {
+        if let Some(tube) = ring_tube(tool, motion) {
+            if let Ok(solid) = crate::solid_sweep_tube::sweep_torus_tube(&tube) {
+                return Ok((solid, true));
+            }
+        }
+    }
+    Err(refusal)
+}
+
+/// The tumbled sweep by the lofted walls, then (a ring they refuse) by the
+/// ring's trim route.
+/// (The body, and whether the tube route built it; `tube_declined` is set
+/// where the tube route was tried here and declined.)
+fn sweep_solid_tumbled_routes(tool: &SolidTool, motion: &TwoTurns, tube_declined: &mut bool) -> Result<(BrepSolid, bool), KernelRefusal> {
     let lofted = sweep_solid_tumbled_lofted(tool, motion);
     // A ring (a whole circle off its axis) the lofted walls refuse, by the
     // trim engine (BREP_SWEEP_RING_TRIM); the lofted refusal stands where it
@@ -5106,7 +5135,7 @@ fn sweep_solid_tumbled_any_route(tool: &SolidTool, motion: &TwoTurns) -> Result<
             if cusp_first_on() {
                 start_loops_at_cusps(&mut solid);
             }
-            solid
+            (solid, false)
         });
     };
     // A wall whose double curve reaches a corner: the trim route meets that
@@ -5123,7 +5152,23 @@ fn sweep_solid_tumbled_any_route(tool: &SolidTool, motion: &TwoTurns) -> Result<
     let (Ok(axis), Ok(d0), Ok(d1)) = (axis_direction.normalized(), motion.axes[0].1.normalized(), motion.axes[1].1.normalized()) else { return Err(refusal) };
     let two = crate::solid_sweep_trim::TwoTurnMotion { points: [motion.axes[0].0, motion.axes[1].0], directions: [d0, d1], rates: motion.rates };
     let ring_centre = axis_origin.add(axis.scale(centre[1]));
-    crate::solid_sweep_trim::sweep_ring_tumbled(ring_centre, axis, centre[0], *radius, &two, motion.from, motion.to).or(Err(refusal))
+    // A ring whose grazing curves turn too fast for the lofted walls, by the
+    // tube route first (BREP_SWEEP_TORUS_TUBE_GRAZING, on unless =0): the
+    // tube is made for such a ring, and the trim route, where it builds one at
+    // all, takes several times as long (brep-bench swept/tumbling-torus-
+    // crossed-forward: 30 s by the trim route, 5 s by the tube, one core). The
+    // lofted walls refuse so where the grazing curve's base angle steps over
+    // 0.5 rad between samples: 1.25 for that case and 2.90 for crossed-reverse,
+    // 0.41 at most for the rest of the tumbling family, which never comes here.
+    if crate::solid_sweep_tube::torus_tube_grazing_on() && refusal.to_string().contains(GRAZING_TURNS_TOO_FAST) {
+        if let Some(tube) = ring_tube(tool, motion) {
+            match crate::solid_sweep_tube::sweep_torus_tube(&tube) {
+                Ok(solid) => return Ok((solid, true)),
+                Err(_) => *tube_declined = true,
+            }
+        }
+    }
+    crate::solid_sweep_trim::sweep_ring_tumbled(ring_centre, axis, centre[0], *radius, &two, motion.from, motion.to).map(|solid| (solid, false)).or(Err(refusal))
 }
 
 /// `BREP_SWEEP_CUSP_FIRST` (on unless =0): each loop of a tumbled sweep starts

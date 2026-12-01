@@ -148,8 +148,8 @@ fn refine_point(
     tolerance: f64,
 ) -> Result<Option<IntersectionPoint>, String> {
     for _ in 0..40 {
-        let da = first.surface.derivatives(ua, va, 1)?;
-        let db = second.surface.derivatives(ub, vb, 1)?;
+        let da = first.surface.derivatives_small(ua, va, 1)?;
+        let db = second.surface.derivatives_small(ub, vb, 1)?;
         let residual = da[0][0].sub(db[0][0]);
         if residual.length() <= tolerance * 0.01 + EPSILON {
             return Ok(Some(IntersectionPoint {

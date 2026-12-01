@@ -126,7 +126,7 @@ fn prism_growth_impl(source: &BrepSolid, distance: f64) -> Result<Option<OffsetS
     // The in-plane outward normal, by the profile's turn: strictly convex,
     // one sign of turn all round.
     let frame = |s: f64| -> Result<(Vec3, Vec3, f64), String> {
-        let d = profile.derivatives(s, 2)?;
+        let d = profile.derivatives_small(s, 2)?;
         let speed = d[1].length();
         if !(speed > 1e-300) {
             return Err("the profile is stationary".into());

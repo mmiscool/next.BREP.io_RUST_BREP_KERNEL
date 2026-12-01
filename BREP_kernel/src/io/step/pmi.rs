@@ -143,7 +143,7 @@ struct Emitter<'a, 'b> {
 
 impl Emitter<'_, '_> {
     fn add(&mut self, body: impl Into<String>) -> usize {
-        self.writer.add(body)
+        self.writer.add(body.into())
     }
 
     /// Resolve a PMI reference name to the geometry entity it names, counting

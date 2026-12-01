@@ -67,7 +67,7 @@ fn face_uv_tolerance(face: &FaceRecord, u: f64, v: f64, spatial: f64) -> f64 {
 
 /// [`face_uv_tolerance`] for a bare carrier.
 pub fn surface_uv_band(surface: &crate::NurbsSurface, u: f64, v: f64, spatial: f64) -> f64 {
-    let Ok(derivatives) = surface.derivatives(u, v, 1) else {
+    let Ok(derivatives) = surface.derivatives_small(u, v, 1) else {
         return spatial;
     };
     let band = crate::tolerance::surface_uv_tolerance(
