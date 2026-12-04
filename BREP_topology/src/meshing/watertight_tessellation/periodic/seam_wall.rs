@@ -293,7 +293,7 @@ pub fn seam_straddle_wall_polygons(
         return Ok(None);
     };
     let outer = &chains[outer_index];
-    let dbg = std::env::var("BREP_DEBUG_STRADDLE").is_ok();
+    let dbg = brep_geometry::env_read::var("BREP_DEBUG_STRADDLE").is_ok();
     if outer.len() < 4 || !polygon_is_simple(outer) {
         if dbg {
             eprintln!("[straddle] bail: outer len={} simple={}", outer.len(), polygon_is_simple(outer));
@@ -537,7 +537,7 @@ pub fn close_periodic_recut_wall(
     if !(period > 0.0) || !(q_extent > 0.0) {
         return Ok(None);
     }
-    let dbg = std::env::var("BREP_DEBUG_RECUT").is_ok();
+    let dbg = brep_geometry::env_read::var("BREP_DEBUG_RECUT").is_ok();
     let p_of = |vertex: &FaceVertex| if p_is_u { vertex.uv[0] } else { vertex.uv[1] };
     let q_of = |vertex: &FaceVertex| if p_is_u { vertex.uv[1] } else { vertex.uv[0] };
     let mk = |p: f64, q: f64| -> [f64; 2] { if p_is_u { [p, q] } else { [q, p] } };

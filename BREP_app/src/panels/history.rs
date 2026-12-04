@@ -743,7 +743,8 @@ impl HistoryPanel {
         // What stays is the AFTERMATH of a cancel: the feature the run was
         // stuck on, until the next rebuild — a note about this tree, not about
         // work in flight.
-        let cancelled = state.cancelled_run().map(str::to_string);
+        // A worker that could not start is not a cancel (`stale_page`).
+        let cancelled = crate::stale_page::not_built_note(state.runner_stopped(), state.cancelled_run());
 
         // --- ROOT: `[-] Features` (always open) -------------------------------
         tree::node(
@@ -762,13 +763,8 @@ impl HistoryPanel {
                 tint: None,
             },
             |ui| {
-                if let Some(cancelled) = &cancelled {
-                    let note = if cancelled.is_empty() {
-                        "run cancelled — the next edit rebuilds".to_string()
-                    } else {
-                        format!("run cancelled at {cancelled} — edit or delete it to rebuild")
-                    };
-                    ui.colored_label(status(ui).error, note);
+                if let Some(note) = &cancelled {
+                    ui.colored_label(status(ui).error, note.as_str());
                 }
             },
         );

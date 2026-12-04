@@ -689,7 +689,126 @@ impl RegularityScan {
 /// `displacements` are signed moves ALONG the parametrization normal `Su × Sv`
 /// — the one convention this module has, so each caller converts its own signed
 /// distance once at the call site instead of re-deriving a sign here.
+///
+/// `BREP_REGULARITY_SCAN_MEMO` (default on, `0` off, `check`): the shell lane
+/// asks this of one face two or three times over (its collapse probe, the band
+/// carve, the one-piece carve), each a full sweep. The scan reads nothing but
+/// its arguments, so a repeat of the same arguments, bit
+/// for bit, is answered with a copy of the first answer. `check` takes the
+/// fresh scan as well, returns it, and prints whether the kept copy equals it.
 pub fn scan_offset_regularity(
+    surface: &NurbsSurface,
+    region: &TrimRegion,
+    displacements: &[f64],
+    collapse_factor: f64,
+    budget: ScanBudget,
+) -> Result<RegularityScan, KernelRefusal> {
+    let mode = scan_memo_mode();
+    if mode == crate::env_read::Mode::Off {
+        return scan_offset_regularity_fresh(surface, region, displacements, collapse_factor, budget);
+    }
+    let key = scan_memo_key(surface, region, displacements, collapse_factor, budget);
+    let kept = SCAN_MEMO.with(|memo| memo.borrow().get(&key).cloned());
+    if let Some(kept) = kept {
+        SCAN_MEMO_HITS.with(|hits| hits.set(hits.get() + 1));
+        if mode == crate::env_read::Mode::On {
+            return Ok(kept);
+        }
+        let fresh = scan_offset_regularity_fresh(surface, region, displacements, collapse_factor, budget)?;
+        eprintln!(
+            "offset.regularity_scan_memo_check samples={} {}",
+            fresh.sampled,
+            if format!("{kept:?}") == format!("{fresh:?}") { "AGREES" } else { "DISAGREES" }
+        );
+        return Ok(fresh);
+    }
+    let scan = scan_offset_regularity_fresh(surface, region, displacements, collapse_factor, budget)?;
+    // What keeping this answer holds on to, in 8-byte words: its key, and the
+    // cells the scan left for the certainty step (ten words each).
+    let weight = key.len() + 10 * scan.unresolved_cells.len() + 32;
+    if weight <= SCAN_MEMO_WORDS / 4 {
+        SCAN_MEMO.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            let held = SCAN_MEMO_HELD.with(|held| held.get());
+            if held + weight > SCAN_MEMO_WORDS {
+                *memo = std::collections::HashMap::new();
+                SCAN_MEMO_HELD.with(|held| held.set(0));
+            }
+            if memo.insert(key, scan.clone()).is_none() {
+                SCAN_MEMO_HELD.with(|held| held.set(held.get() + weight));
+            }
+        });
+    }
+    Ok(scan)
+}
+
+/// What one thread's memo may hold, in 8-byte words (2 MB), before it is
+/// dropped and starts over. The repeats it exists for come within one shell or
+/// offset of one body, a few faces apart; an answer heavier than a quarter of
+/// this is not kept at all.
+const SCAN_MEMO_WORDS: usize = 1 << 18;
+
+thread_local! {
+    static SCAN_MEMO: std::cell::RefCell<std::collections::HashMap<Vec<u64>, RegularityScan>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static SCAN_MEMO_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SCAN_MEMO_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn scan_memo_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_REGULARITY_SCAN_MEMO", true)
+}
+
+
+/// Everything a scan reads, bit for bit: the carrier's degrees, knots and
+/// control net, the region's box and polylines, the displacements, the level
+/// and the budget. Lengths go in beside the values, so no two different
+/// argument sets spell the same key.
+fn scan_memo_key(
+    surface: &NurbsSurface,
+    region: &TrimRegion,
+    displacements: &[f64],
+    collapse_factor: f64,
+    budget: ScanBudget,
+) -> Vec<u64> {
+    let controls = surface.control_points.iter().map(Vec::len).sum::<usize>();
+    let rim = region.loops.iter().map(Vec::len).sum::<usize>();
+    let mut key = Vec::with_capacity(
+        24 + surface.knots_u.len() + surface.knots_v.len() + surface.control_points.len() + 4 * controls
+            + region.loops.len() + 2 * rim + displacements.len(),
+    );
+    key.extend([surface.degree_u as u64, surface.degree_v as u64, surface.knots_u.len() as u64]);
+    key.extend(surface.knots_u.iter().map(|knot| knot.to_bits()));
+    key.push(surface.knots_v.len() as u64);
+    key.extend(surface.knots_v.iter().map(|knot| knot.to_bits()));
+    key.push(surface.control_points.len() as u64);
+    for row in &surface.control_points {
+        key.push(row.len() as u64);
+        for control in row {
+            key.extend([control.x.to_bits(), control.y.to_bits(), control.z.to_bits(), control.w.to_bits()]);
+        }
+    }
+    key.extend(region.bounds.iter().map(|bound| bound.to_bits()));
+    key.push(region.loops.len() as u64);
+    for polyline in &region.loops {
+        key.push(polyline.len() as u64);
+        for point in polyline {
+            key.extend([point[0].to_bits(), point[1].to_bits()]);
+        }
+    }
+    key.push(displacements.len() as u64);
+    key.extend(displacements.iter().map(|displacement| displacement.to_bits()));
+    key.extend([
+        collapse_factor.to_bits(),
+        budget.per_span as u64,
+        budget.steps_per_distance.to_bits(),
+        budget.max_nodes as u64,
+        budget.refine as u64,
+    ]);
+    key
+}
+
+fn scan_offset_regularity_fresh(
     surface: &NurbsSurface,
     region: &TrimRegion,
     displacements: &[f64],

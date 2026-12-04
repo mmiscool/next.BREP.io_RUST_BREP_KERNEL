@@ -76,7 +76,7 @@ impl<'a> SolidBuilder<'a> {
             let (uv, on_trim) = supplied.snap(point, cursor)?;
             cursor = Some(uv);
             worst_vs_curve = worst_vs_curve.max(on_trim.sub(point).length());
-            if std::env::var("BREP_DEBUG_SUPPLIED_STATIONS").is_ok_and(|v| v == format!("{curve_ref}")) {
+            if brep_geometry::env_read::var("BREP_DEBUG_SUPPLIED_STATIONS").is_ok_and(|v| v == format!("{curve_ref}")) {
                 let (raw_u, raw_v) = supplied.surface.invert(point);
                 eprintln!(
                     "  station {index:3} edge=({:.6},{:.6},{:.6}) invert=({:?},{:.6}) snap=({:.6},{:.6}) trim=({:.6},{:.6},{:.6}) gap={:.6e}",
@@ -402,7 +402,7 @@ impl<'a> SolidBuilder<'a> {
 
     /// Emit the per-body supplied-pcurve tally when asked for it.
     pub(super) fn report_supplied_pcurves(&self) {
-        if std::env::var("BREP_DEBUG_SUPPLIED_PCURVE").is_err() {
+        if brep_geometry::env_read::var("BREP_DEBUG_SUPPLIED_PCURVE").is_err() {
             return;
         }
         let report = &self.supplied_report;
@@ -476,5 +476,5 @@ fn supplied_tracing() -> bool {
 /// "the trim disagrees with the 3D curve by more than the file claims" seat zero
 /// round-trip coedges with no fitted constant at all — a change to `io/step`.
 fn supplied_pcurves_enabled() -> bool {
-    std::env::var("BREP_SUPPLIED_PCURVES").is_ok_and(|value| value != "0")
+    brep_geometry::env_read::var("BREP_SUPPLIED_PCURVES").is_ok_and(|value| value != "0")
 }

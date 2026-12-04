@@ -7,7 +7,7 @@
 //!   * `fold = 0.0` → the flat pattern (all bends opened) — the "unfold".
 //!
 //! Geometry comes only from existing kernel ops: [`extrude_profile_brep`] for
-//! plates, [`revolve_profile_brep_named`] for bends, [`transform_brep`] for
+//! plates, [`revolve_profile_brep_named_seamed`] for bends, [`transform_brep`] for
 //! placement, and [`boolean_operation`] union to merge. No triangle mesh.
 //!
 //! ## Bend construction (why the union is watertight)
@@ -32,7 +32,7 @@
 
 use super::tree::{Bend, Edge, Flat, HoleBend, HoleBendKind, SheetTree};
 use crate::{
-    boolean_operation, extrude_profile_brep, make_arc, make_line, revolve_profile_brep_named,
+    boolean_operation, extrude_profile_brep, make_arc, make_line, revolve_profile_brep_named_seamed,
     transform_brep, AffineTransform, BooleanOperation, BooleanOptions, BrepSolid, Vec3,
 };
 

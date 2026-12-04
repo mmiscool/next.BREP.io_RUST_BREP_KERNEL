@@ -27,7 +27,7 @@
 use super::prism_erosion::{append_disjoint, eroded_loops, Piece, P2};
 use super::revolved_parallel::half_section_polygon;
 use super::*;
-use crate::{make_arc, make_line, revolve_profile_brep};
+use crate::{make_arc, make_line, revolve_profile_brep_seamed};
 
 /// `BREP_OFFSET_REVOLVED_EROSION` (default on; `=0` restores): [`revolved_erosion`].
 pub(super) fn revolved_erosion_on() -> bool {
@@ -112,7 +112,7 @@ fn revolved_erosion_impl(source: &BrepSolid, depth: f64, only_new_topology: bool
             };
             curves.push(curve);
         }
-        let part = revolve_profile_brep(&curves, section.origin, section.axis, std::f64::consts::TAU)?;
+        let part = revolve_profile_brep_seamed(&curves, section.origin, section.axis, std::f64::consts::TAU)?;
         match &mut body {
             None => body = Some(part),
             Some(solid) => append_disjoint(solid, part),

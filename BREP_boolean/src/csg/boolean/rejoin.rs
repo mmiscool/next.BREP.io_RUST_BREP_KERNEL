@@ -48,7 +48,7 @@ pub(super) fn rejoin_unless_referenced(merged: BrepSolid, options: &BooleanOptio
         .filter(|(_, id)| absorbed.contains(id))
         .map(|(name, _)| name.as_str())
         .collect();
-    let debug = std::env::var("BREP_DEBUG_MERGE").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_MERGE").is_ok();
     for reference in later {
         let reference = reference.trim();
         let Some(read) = before.resolve(reference) else {

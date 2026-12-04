@@ -740,7 +740,7 @@ pub(super) fn heal_closed_transition(
     };
     let surface_a = neighbour_surface(neighbour_ids[0], &solid)?;
     let surface_b = neighbour_surface(neighbour_ids[1], &solid)?;
-    if std::env::var("BREP_DEBUG_HEAL").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_HEAL").is_ok() {
         eprintln!(
             "HEAL neighbours {:?} analytic a={:?} b={:?}",
             neighbour_ids,

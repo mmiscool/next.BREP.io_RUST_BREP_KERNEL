@@ -36,9 +36,60 @@ pub const MAX_BODY_BYTES: usize = 1 << 20;
 /// The loopback HTTP credential: a bearer token kept in a file only its
 /// owner can read. The file outlives the server, so an agent configured once
 /// keeps working; delete it to mint a new one.
+///
+/// Named tokens (`brep-mcp token issue <name>`) sit beside it, one owner-only
+/// file each in [`Credential::named_dir`]. They are read on every request,
+/// so a token issued is accepted at once and a token revoked (its file
+/// deleted) is refused at once. The default token is held for the server's
+/// life: deleting `mcp-token` takes effect at the next start. A token's name
+/// is the scope of the `run` retry keys sent with it (`token:<name>`, the
+/// default token's `token:default`).
 #[derive(Clone)]
 pub struct Credential {
     token: Arc<str>,
+    named: Option<std::path::PathBuf>,
+}
+
+/// The key scope of an admitted HTTP request (`token:<name>`, plus
+/// `/session:<id>` for a legacy session), carried in the request's
+/// extensions to the tool call (`server::call_tool`).
+#[derive(Clone, Debug)]
+pub struct KeyScope(pub String);
+
+/// A token name: 1 to 64 of `a-z 0-9 _ -`, starting with a letter or digit
+/// (it is a file name), and not `default`.
+pub fn token_name_problem(name: &str) -> Option<String> {
+    let ok = !name.is_empty() && name.len() <= 64
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        && name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric());
+    if !ok { return Some(format!("`{name}` is not a token name: use 1 to 64 of a-z, 0-9, _ and -, starting with a letter or digit")); }
+    (name == "default").then(|| "`default` is the token in the mcp-token file; give another name".into())
+}
+
+/// A fresh token: 256 random bits, base64url.
+fn mint() -> String {
+    let mut bytes = crate::cad::wire::random_128().to_vec();
+    bytes.extend(crate::cad::wire::random_128());
+    crate::cad::wire::b64url(&bytes)
+}
+
+/// Write `token` to a new owner-only file at `path`; an existing file is
+/// never replaced.
+fn write_new(path: &std::path::Path, token: &str) -> Result<(), std::io::Error> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    use std::io::Write as _;
+    options.open(path).and_then(|mut f| f.write_all(format!("{token}\n").as_bytes()))
+}
+
+/// Constant-time equality of two byte strings of the same length.
+fn same(given: &[u8], want: &[u8]) -> bool {
+    given.len() == want.len() && given.iter().zip(want).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
 impl std::fmt::Debug for Credential {
@@ -68,10 +119,75 @@ impl Credential {
         std::env::var_os("BREP_MCP_TOKEN_FILE").map(std::path::PathBuf::from).unwrap_or_else(|| config_dir().join("mcp-token"))
     }
 
+    /// Where named tokens live: `mcp-tokens/` beside the default token file
+    /// (beside `BREP_MCP_TOKEN_FILE` when that names it).
+    pub fn named_dir() -> std::path::PathBuf {
+        Self::named_dir_of(&Self::path())
+    }
+
+    fn named_dir_of(path: &std::path::Path) -> std::path::PathBuf {
+        path.parent().map(std::path::Path::to_path_buf).unwrap_or_default().join("mcp-tokens")
+    }
+
     /// The token at [`Self::path`], minted (256 random bits, owner-only file)
-    /// when there is none. A file others may read is narrowed to its owner.
+    /// when there is none, with the named tokens beside it. A file others may
+    /// read is narrowed to its owner.
     pub fn load_or_create() -> Result<Credential, String> {
         Self::load_or_create_at(&Self::path())
+    }
+
+    /// Mint the named token `name` in `dir` (created owner-only) and return
+    /// it: the one time it is shown. A name already issued is refused; an
+    /// existing token is never printed.
+    pub fn issue_named(dir: &std::path::Path, name: &str) -> Result<String, String> {
+        if let Some(problem) = token_name_problem(name) { return Err(problem); }
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = dir.join(name);
+        let token = mint();
+        match write_new(&path, &token) {
+            Ok(()) => Ok(token),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!("a token named `{name}` exists ({}); revoke it first to issue a new one", path.display())),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    /// The named tokens' names in `dir`, sorted (never the tokens).
+    pub fn list_named(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| token_name_problem(n).is_none())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Revoke the named token `name`: its file is deleted, and the next
+    /// request that sends it is refused.
+    pub fn revoke_named(dir: &std::path::Path, name: &str) -> Result<(), String> {
+        if let Some(problem) = token_name_problem(name) { return Err(problem); }
+        let path = dir.join(name);
+        std::fs::remove_file(&path).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { format!("no token named `{name}`") } else { format!("{}: {e}", path.display()) })
+    }
+
+    /// The name of the token `given` matches: `default`, or a named token's.
+    /// Every token is compared, in constant time each.
+    fn name_of(&self, given: &str) -> Option<String> {
+        let mut found = same(given.as_bytes(), self.token.as_bytes()).then(|| "default".to_string());
+        if let Some(dir) = &self.named {
+            for name in Self::list_named(dir) {
+                let Ok(text) = std::fs::read_to_string(dir.join(&name)) else { continue };
+                let token = text.trim();
+                if token.len() >= 32 && same(given.as_bytes(), token.as_bytes()) && found.is_none() { found = Some(name); }
+            }
+        }
+        found
     }
 
     /// [`Self::load_or_create`] for the token file at `path`.
@@ -90,25 +206,15 @@ impl Credential {
                         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| format!("{}: {e}", path.display()))?;
                     }
                 }
-                Ok(Credential { token: token.into() })
+                Ok(Credential { token: token.into(), named: Some(Self::named_dir_of(path)) })
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let mut bytes = crate::cad::wire::random_128().to_vec();
-                bytes.extend(crate::cad::wire::random_128());
-                let token = crate::cad::wire::b64url(&bytes);
+                let token = mint();
                 if let Some(dir) = path.parent() {
                     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
                 }
-                let mut options = std::fs::OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                use std::io::Write as _;
-                options.open(&path).and_then(|mut f| f.write_all(format!("{token}\n").as_bytes())).map_err(|e| format!("{}: {e}", path.display()))?;
-                Ok(Credential { token: token.into() })
+                write_new(path, &token).map_err(|e| format!("{}: {e}", path.display()))?;
+                Ok(Credential { token: token.into(), named: Some(Self::named_dir_of(path)) })
             }
             Err(e) => Err(format!("{}: {e}", path.display())),
         }
@@ -116,16 +222,33 @@ impl Credential {
 
     /// A credential with this token (a test's own).
     pub fn from_token(token: &str) -> Credential {
-        Credential { token: token.into() }
+        Credential { token: token.into(), named: None }
+    }
+
+    /// This credential, with named tokens read from `dir` (a test's own).
+    pub fn with_named_dir(mut self, dir: &std::path::Path) -> Credential {
+        self.named = Some(dir.to_path_buf());
+        self
     }
 
     pub fn token(&self) -> &str {
         &self.token
     }
 
-    /// Why a request is refused, or `None` when it may proceed: the bearer
-    /// token must match (compared in constant time), and an `Origin`, when a
-    /// browser sends one, must be a loopback origin (§11).
+    /// Why a request is refused, or the key scope it is admitted under: the
+    /// bearer token must match the default token or a named one (compared in
+    /// constant time), and an `Origin`, when a browser sends one, must be a
+    /// loopback origin (§11). A legacy client's `Mcp-Session-Id` narrows the
+    /// scope to its session.
+    fn admit(&self, headers: &hyper::HeaderMap) -> Result<KeyScope, (hyper::StatusCode, &'static str)> {
+        if let Some(refused) = self.refusal(headers) { return Err(refused); }
+        let given = headers.get(hyper::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
+        let name = self.name_of(given).ok_or((hyper::StatusCode::UNAUTHORIZED, UNAUTHORIZED))?;
+        let session = headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).filter(|s| !s.is_empty() && s.len() <= 256);
+        Ok(KeyScope(match session { Some(id) => format!("token:{name}/session:{id}"), None => format!("token:{name}") }))
+    }
+
+    /// The origin check of [`Self::admit`].
     fn refusal(&self, headers: &hyper::HeaderMap) -> Option<(hyper::StatusCode, &'static str)> {
         if let Some(origin) = headers.get(hyper::header::ORIGIN) {
             let origin = origin.to_str().unwrap_or("");
@@ -143,12 +266,11 @@ impl Credential {
                 return Some((hyper::StatusCode::FORBIDDEN, "origin not allowed: the BREP MCP server answers loopback origins only"));
             }
         }
-        let given = headers.get(hyper::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
-        let want = self.token.as_bytes();
-        let same = given.len() == want.len() && given.bytes().zip(want).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
-        (!same).then_some((hyper::StatusCode::UNAUTHORIZED, "missing or wrong bearer token: send `Authorization: Bearer <token>`, the token in the server's mcp-token file"))
+        None
     }
 }
+
+const UNAUTHORIZED: &str = "missing or wrong bearer token: send `Authorization: Bearer <token>`, the token in the server's mcp-token file or one `brep-mcp token issue` printed";
 
 pub async fn serve_http(server: BrepServer, listener: TcpListener, credential: Credential) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let state = server.state.clone();
@@ -173,8 +295,14 @@ pub async fn serve_http(server: BrepServer, listener: TcpListener, credential: C
         let svc = TowerToHyperService::new(service.clone());
         let credential = credential.clone();
         let guarded = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-            let refused = credential.refusal(req.headers());
-            let admitted = refused.is_none().then(|| hyper::service::Service::call(&svc, req));
+            let (refused, admitted) = match credential.admit(req.headers()) {
+                Ok(scope) => {
+                    let mut req = req;
+                    req.extensions_mut().insert(scope);
+                    (None, Some(hyper::service::Service::call(&svc, req)))
+                }
+                Err(refused) => (Some(refused), None),
+            };
             async move {
                 match (refused, admitted) {
                     (_, Some(reply)) => reply.await,

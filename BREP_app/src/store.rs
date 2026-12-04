@@ -52,6 +52,12 @@ pub const RECENT_DOCUMENTS_KEY: &str = "@recent_documents";
 /// [`KeySpace::of`] to `Documents` — listed by Open, written as a model file,
 /// routed to the PLM server.
 pub const RECENT_THUMBNAILS_KEY: &str = "@recent_thumbnails";
+/// The File menu's last known name of each recent PLM document
+/// (`panels::file::refresh_recent_labels`): ONE JSON map, identity → {number,
+/// revision, name}, pruned to [`RECENT_DOCUMENTS_KEY`]'s names. Local, like
+/// the thumbnails: what this machine last read from the PLM's index, so the
+/// list still names its entries while the server is out of reach.
+pub const RECENT_LABELS_KEY: &str = "@recent_labels";
 
 /// The reserved names that are a user's PREFERENCES (plm-cad-integration-todo
 /// D1): state that follows the user, not the machine. A file backend keeps them
@@ -88,6 +94,7 @@ pub const LOCAL_KEYS: &[&str] = &[
     PLUGINS_KEY,
     JAVASCRIPT_DRAFT_KEY,
     RECENT_THUMBNAILS_KEY,
+    RECENT_LABELS_KEY,
     crate::panels::cam_library::CAM_TOOL_LIBRARY_KEY,
 ];
 
@@ -1920,6 +1927,7 @@ mod native_model {
                 crate::panels::cam_library::CAM_TOOL_LIBRARY_KEY => "cam_tools.json",
                 super::RECENT_DOCUMENTS_KEY => "recent_documents.json",
                 super::RECENT_THUMBNAILS_KEY => "recent_thumbnails.json",
+                super::RECENT_LABELS_KEY => "recent_labels.json",
                 PLM_IMPORT_KEY => "plm_import.json",
                 super::PLUGINS_KEY => "plugins.json",
                 super::JAVASCRIPT_DRAFT_KEY => "javascript_draft.js",
@@ -1947,6 +1955,9 @@ mod native_model {
         }
 
         fn home_dir() -> PathBuf {
+            if let Some(root) = crate::files_root::root() {
+                return root.to_path_buf();
+            }
             std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .or_else(|| std::env::current_dir().ok())
@@ -2083,12 +2094,19 @@ mod native_model {
             if let Some(path) = Self::reserved_path(&self.app_dir, name) {
                 return write_behind::read(&path);
             }
-            std::fs::read_to_string(self.resolve(name)).ok()
+            let path = self.resolve(name);
+            if !crate::files_root::allowed(&path) {
+                return None;
+            }
+            std::fs::read_to_string(path).ok()
         }
 
         // A stat, not a read: an assembly's Save asks this of every part it places.
         fn residency(&self, name: &str) -> Residency {
             let path = self.resolve(name);
+            if !crate::files_root::allowed(&path) {
+                return Residency::Absent;
+            }
             let present = write_behind::pending_put(&path).unwrap_or_else(|| path.is_file());
             if present { Residency::Resident } else { Residency::Absent }
         }
@@ -2102,6 +2120,16 @@ mod native_model {
                 return Ok(());
             }
             let path = self.resolve(name);
+            if !crate::files_root::allowed(&path) {
+                return Err(format!("{} is outside this session's files", path.display()));
+            }
+            // A write-protected file stays as it is: the atomic write replaces
+            // the file by a rename, which the protection does not stop, so the
+            // store asks first (owner 2026-12-02: save what can be saved and
+            // say what could not).
+            if std::fs::metadata(&path).is_ok_and(|meta| meta.permissions().readonly()) {
+                return Err(format!("{} is read-only (write-protected on disk)", path.display()));
+            }
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("create models dir: {e}"))?;
             }
@@ -2212,7 +2240,7 @@ mod native_model {
 
         fn browser_enter(&self, identity: &str) -> Result<(), String> {
             let path = PathBuf::from(identity);
-            if !path.is_dir() {
+            if !path.is_dir() || !crate::files_root::allowed(&path) {
                 return Err(format!("not a directory: {}", path.display()));
             }
             *self.browser_dir.borrow_mut() = path;
@@ -2221,7 +2249,8 @@ mod native_model {
 
         fn browser_up(&self) -> Result<(), String> {
             let parent = self.browser_dir.borrow().parent().map(Path::to_path_buf);
-            if let Some(parent) = parent {
+            // Confined: the root is as high as the browser climbs.
+            if let Some(parent) = parent.filter(|parent| crate::files_root::allowed(parent)) {
                 *self.browser_dir.borrow_mut() = parent;
             }
             Ok(())
@@ -2233,6 +2262,10 @@ mod native_model {
         }
 
         fn browser_root(&self) -> Result<(), String> {
+            if let Some(root) = crate::files_root::root() {
+                *self.browser_dir.borrow_mut() = root.to_path_buf();
+                return Ok(());
+            }
             let current = self.browser_dir.borrow().clone();
             let root = current
                 .ancestors()
@@ -2249,7 +2282,7 @@ mod native_model {
             // `C:\models\sub`, and a file written there must carry the same
             // identity, or one file reads as two.
             let path: PathBuf = PathBuf::from(location).components().collect();
-            if path.is_dir() {
+            if path.is_dir() && crate::files_root::allowed(&path) {
                 *self.browser_dir.borrow_mut() = path;
                 Ok(())
             } else {
@@ -2287,6 +2320,8 @@ mod native_model {
                 location: "/".into(),
                 kind: PlaceKind::Root,
             });
+            // Confined (`--files-root`): only the places inside the root.
+            places.retain(|place| crate::files_root::allowed(Path::new(&place.location)));
             places
         }
 
@@ -2365,6 +2400,9 @@ mod native_model {
             } else {
                 self.browser_dir.borrow().join(path)
             };
+            if !crate::files_root::allowed(&path) {
+                return None;
+            }
             std::fs::read(path).ok()
         }
 
@@ -3143,6 +3181,7 @@ pub(crate) mod mirror_store {
                 crate::panels::cam_library::CAM_TOOL_LIBRARY_KEY => "brep-app:cam_tools".into(),
                 super::RECENT_DOCUMENTS_KEY => "brep-app:recent_documents".into(),
                 super::RECENT_THUMBNAILS_KEY => "brep-app:recent_thumbnails".into(),
+                super::RECENT_LABELS_KEY => "brep-app:recent_labels".into(),
                 PLM_IMPORT_KEY => "brep-app:plm_import".into(),
                 super::PLUGINS_KEY => "brep-app:plugins".into(),
                 super::JAVASCRIPT_DRAFT_KEY => "brep-app:javascript_draft".into(),

@@ -745,8 +745,8 @@ pub(in crate::boolean) fn settle_vertices_onto_carriers_in(
     let bar = policy.model.min(tolerance.max(1e-12));
     let carrier_band = policy.pcurve_consistency;
     let debug =
-        std::env::var("BREP_DEBUG_BOOL").is_ok() || std::env::var("BREP_DEBUG_JOINTS").is_ok();
-    if std::env::var("BREP_SETTLE_VERTICES").as_deref() == Ok("0") {
+        brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() || brep_geometry::env_read::var("BREP_DEBUG_JOINTS").is_ok();
+    if brep_geometry::env_read::var("BREP_SETTLE_VERTICES").as_deref() == Ok("0") {
         // Diagnostic A/B hatch, not a policy (the record's before column).
         return Ok(Vec::new());
     }
@@ -883,7 +883,7 @@ pub(in crate::boolean) fn settle_vertices_onto_carriers_in(
     let mut candidates = Vec::new();
     // `BREP_SECTION_TRIM_REFRESH=0`: diagnostic A/B hatch, not a policy (the
     // record's before column, the same binary).
-    let refresh = std::env::var("BREP_SECTION_TRIM_REFRESH").as_deref() != Ok("0");
+    let refresh = brep_geometry::env_read::var("BREP_SECTION_TRIM_REFRESH").as_deref() != Ok("0");
     for edge_id in resnapped_constructed.iter().filter(|_| refresh) {
         refresh_section_trims(solid, *edge_id, bar, debug, &mut candidates, &mut counts)?;
     }

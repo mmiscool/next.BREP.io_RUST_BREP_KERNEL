@@ -19,16 +19,25 @@ use serde_json::{json, Value};
 pub const FRONT_DOOR: &[&str] = &["sdk", "run"];
 
 /// What the `sdk` tool says of itself.
-pub const SDK_DOC: &str = "Describe what a `run` program can call. Read-only: it runs nothing and starts nothing. `{}` lists the namespaces and guides with the SDK version; `{topic: \"scene\"}` lists a namespace's actions; `{topic: \"scene.mass_properties\"}` gives that action's TypeScript signature and the types it uses; `{topic: \"guide.design-part\"}` returns a guide's text; `{query: \"fillet edge\"}` searches actions by name and description (`limit`, then `cursor` for the next page).";
+pub const SDK_DOC: &str = "Describe what a `run` program can call. Read-only: it runs nothing and starts nothing. `{}` lists the namespaces and guides with the SDK version; `{topic: \"scene\"}` lists a namespace's actions; `{topic: \"scene.mass_properties\"}` gives that action's TypeScript signature and the types it uses; `{topic: \"guide.design-part\"}` returns a guide's text; `{query: \"fillet edge\"}` searches actions (names, summaries, argument names and enum values, descriptions) and guides, ranked, each match with the field it matched and a snippet (`limit`, then `cursor` for the next page).";
 
 /// What the `run` tool says of itself (the native server's; the page adds its own limits).
-pub const RUN_DOC: &str = "Run a JavaScript program on the CAD app: a script body with top-level `await` and `return`, e.g. `const r = await sdk.scene.mass_properties({}); return { volume: r.volume };`. `sdk` is a global: every app function is `await sdk.<namespace>.<action>(args)`, one object argument; find them with the `sdk` tool, and read `sdk({topic: \"guide.design-part\"})` once before modelling. The returned value (JSON) is the result; an image a program returns from `sdk.capture.screenshot` is attached to the reply. `{code, key?, wait_ms?}` starts a program and awaits its result (an explicit wait_ms answers its status if it is still running); the same key with the same code answers the same execution, so a lost reply is recovered. `{executionId, wait_ms?}` fetches that execution's result again (wait_ms defaults to 0). `{executionId, halt: true}` stops it; CAD operations it had already started run on. Put multi-line text in template literals. Starts a headless session if none is live.";
+/// The shortest `run` key: one rule a person can predict. A key names one
+/// program, so it must be a fresh random value; within one credential the
+/// 10-minute lifetime (`RETRY_KEY_LIFETIME`) bounds what two programs
+/// choosing the same long key can do to each other.
+pub const MIN_KEY_CHARS: u64 = 16;
+
+/// The refusal of a key under [`MIN_KEY_CHARS`], before anything runs.
+pub const SHORT_KEY: &str = "key must be at least 16 characters: use a fresh random value such as a UUID for each program, or leave key out (it is only for re-sending a program whose reply was lost)";
+
+pub const RUN_DOC: &str = "Run a JavaScript program on the CAD app: a script body with top-level `await` and `return`, e.g. `const r = await sdk.scene.mass_properties({}); return { volume: r.volume };`. `sdk` is a global: every app function is `await sdk.<namespace>.<action>(args)`, one object argument; find them with the `sdk` tool, and read `sdk({topic: \"guide.design-part\"})` once before modelling. The returned value (JSON) is the result; an image a program returns from `sdk.capture.screenshot` is attached to the reply. `{code, wait_ms?}` starts a program and awaits its result (an explicit wait_ms answers its status if it is still running). Leave `key` out: it is only for re-sending a program whose reply was lost, and is then a fresh random value of at least 16 characters (a UUID) for each program. The same key with the same code answers that earlier execution instead of running again, until 10 minutes after it finishes; keys are your credential's own. `{executionId, wait_ms?}` fetches that execution's result again (wait_ms defaults to 0). `{executionId, halt: true}` stops it; CAD operations it had already started run on. `{code, check: true}` checks a program without running it (parse, and every literal sdk.<namespace>.<action> name, found by a lexical scan, so advisory) and lists every problem at once: use it before a long program that writes. Put multi-line text in template literals. Starts a headless session if none is live.";
 
 /// `sdk`'s arguments.
 pub fn sdk_input_schema() -> Value {
     json!({ "type": "object", "properties": {
         "topic": { "type": "string", "minLength": 1, "maxLength": 256, "description": "a namespace (`scene`), an action (`scene.mass_properties`) or a guide (`guide.design-part`)" },
-        "query": { "type": "string", "minLength": 1, "maxLength": 256, "description": "words to search action names, summaries and descriptions for" },
+        "query": { "type": "string", "minLength": 1, "maxLength": 256, "description": "words to search actions (names, summaries, arguments, descriptions) and guides for" },
         "limit": { "type": "integer", "minimum": 1, "maximum": MAX_MATCHES, "default": DEFAULT_MATCHES, "description": "matches per page (with query)" },
         "cursor": { "type": "string", "maxLength": 64, "description": "nextCursor of the previous page of the same query" }
     }, "additionalProperties": false })
@@ -51,7 +60,14 @@ pub fn sdk_output_schema() -> Value {
         "guide": { "type": "string" },
         "text": { "type": "string" },
         "query": { "type": "string" },
-        "matches": named("summary"),
+        "matches": { "type": "array", "items": { "type": "object", "properties": {
+            "name": { "type": "string", "description": "an action path (`scene.entities`) or a guide (`guide.design-part`): pass it as `topic`" },
+            "summary": { "type": "string" },
+            "kind": { "enum": ["action", "guide"] },
+            "field": { "enum": ["name", "summary", "arguments", "description"], "description": "where the query matched best" },
+            "snippet": { "type": "string", "description": "the text around the match, when it matched the description or arguments" },
+            "returns": { "type": "string", "description": "an action's reply, its top-level shape (`{listing: {step, features}, ...}`): read these keys from the awaited result" }
+        }, "required": ["name", "summary", "kind", "field"], "additionalProperties": false } },
         "nextCursor": { "type": ["string", "null"] }
     }, "required": ["version"], "additionalProperties": false })
 }
@@ -60,10 +76,11 @@ pub fn sdk_output_schema() -> Value {
 pub fn run_input_schema() -> Value {
     json!({ "type": "object", "properties": {
         "code": { "type": "string", "minLength": 1, "maxLength": MAX_CODE_BYTES, "description": "the program: a script body with top-level await and return, at most 256 KiB" },
-        "key": { "type": "string", "minLength": 1, "maxLength": 128, "description": "with code: a retry key of your choosing. The same key with the same code answers the SAME execution (submitted once); the same key with other code is refused" },
+        "key": { "type": "string", "minLength": MIN_KEY_CHARS, "maxLength": 128, "description": "with code, optional and usually left out: only for re-sending a program whose reply was lost. A fresh random value of at least 16 characters, such as a UUID, for each program; a shorter key is refused. Keys are your credential's own (your token; this page; this stdio server). The same key with the same code answers that execution instead of running again, until 10 minutes after it finishes, when the key is free; the same key with other code is refused" },
         "wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "description": "wait budget in ms. With code: awaits completion when omitted; an explicit budget answers the status if the program is still running. With executionId: defaults to 0" },
         "executionId": { "type": "string", "minLength": 1, "description": "instead of code: the execution to fetch the result of, or to halt" },
-        "halt": { "type": "boolean", "description": "with executionId: stop the program now. Accepted CAD operations are not cancelled" }
+        "halt": { "type": "boolean", "description": "with executionId: stop the program now. Accepted CAD operations are not cancelled" },
+        "check": { "type": "boolean", "description": "with code: check the program without running it (does it parse; does every literal sdk.<namespace>.<action> exist) and answer every problem at once. Nothing starts and nothing changes" }
     }, "additionalProperties": false })
 }
 
@@ -79,11 +96,15 @@ pub enum RunForm {
     Result,
     /// `{executionId, halt: true}`
     Halt,
+    /// `{code, check: true}`: check the program, run nothing.
+    Check,
 }
 
 /// The form of a `run` call whose arguments [`validate_front_door`] accepted.
 pub fn run_form(args: &Value) -> RunForm {
-    if args.get("code").is_some() {
+    if args.get("code").is_some() && args.get("check") == Some(&Value::Bool(true)) {
+        RunForm::Check
+    } else if args.get("code").is_some() {
         RunForm::Start
     } else if args.get("halt") == Some(&Value::Bool(true)) {
         RunForm::Halt
@@ -98,7 +119,7 @@ pub fn validate_front_door(name: &str, args: &Value) -> Result<(), String> {
     let obj = args.as_object().ok_or("arguments must be an object")?;
     if args.to_string().len() > 1 << 20 { return Err("arguments exceed 1 MiB".into()); }
     let fields: &[&str] = match name {
-        "run" => &["code", "key", "wait_ms", "executionId", "halt"],
+        "run" => &["code", "key", "wait_ms", "executionId", "halt", "check"],
         "sdk" => &["topic", "query", "limit", "cursor"],
         _ => return Err(format!("unknown front-door tool `{name}`; the tools are sdk and run")),
     };
@@ -126,8 +147,15 @@ pub fn validate_front_door(name: &str, args: &Value) -> Result<(), String> {
     if obj.get("code").and_then(Value::as_str).is_some_and(|s| s.len() > MAX_CODE_BYTES) { return Err("code exceeds 256 KiB".into()); }
     let execution = text("executionId", 256)?;
     let key = text("key", 128)?;
+    if obj.get("key").and_then(Value::as_str).is_some_and(|k| k.chars().count() < MIN_KEY_CHARS as usize) {
+        return Err(SHORT_KEY.into());
+    }
     if obj.get("wait_ms").is_some_and(|v| !v.as_u64().is_some_and(|n| n <= MAX_WAIT_MS)) { return Err(format!("wait_ms must be an integer from 0 to {MAX_WAIT_MS}")); }
     if obj.get("halt").is_some_and(|v| !v.is_boolean()) { return Err("halt must be a boolean".into()); }
+    if obj.get("check").is_some_and(|v| !v.is_boolean()) { return Err("check must be a boolean".into()); }
+    if obj.get("check") == Some(&Value::Bool(true)) && (!code || key || obj.contains_key("wait_ms")) {
+        return Err("check: true checks a program without running it: give only {code, check: true}".into());
+    }
     let halt = obj.get("halt") == Some(&Value::Bool(true));
     match (code, execution) {
         (true, true) => Err("give code (start a program) or executionId (its result, or halt), not both".into()),
@@ -339,6 +367,12 @@ impl<'a> Surface<'a> {
         self.entries.iter().map(Entry::path).collect()
     }
 
+    /// Each action's summary (at most 120 characters), by path: what a code
+    /// worker ranks a guessed name against ([`crate::cad`]'s start message).
+    pub fn about(&self) -> Value {
+        Value::Object(self.entries.iter().map(|e| (e.path(), Value::String(e.summary().chars().take(120).collect()))).collect())
+    }
+
     /// The action at `path` (`scene.entities`; a leading `sdk.` is allowed).
     pub fn get(&self, path: &str) -> Option<&Entry<'a>> {
         let path = path.strip_prefix("sdk.").unwrap_or(path);
@@ -423,26 +457,44 @@ impl<'a> Surface<'a> {
         Ok(json!({ "version": self.version(), "namespace": name, "actions": actions }))
     }
 
-    /// `sdk({query})`: lexical and case-insensitive over path, summary and
-    /// description; each word scores its best place (path, then summary,
-    /// then description), ties by path. The cursor binds the query and the
-    /// version, so pages of two catalogues never mix.
+    /// `sdk({query})`: ranked by BM25 over each action's name (its path and
+    /// registry name), summary, argument names and enum values, and
+    /// description, and over each guide's name, description and text
+    /// ([`crate::sdk_search`]). A match says which kind it is, which field
+    /// matched best and, when that is the description or arguments, a
+    /// snippet of the text around the match. The cursor binds the query and
+    /// the version, so pages of two catalogues never mix.
     pub fn search(&self, query: &str, limit: Option<u64>, cursor: Option<&str>) -> Result<Value, String> {
+        use crate::sdk_search::{rank, snippet, Doc, Field};
+        use std::borrow::Cow;
         if !(1..=256).contains(&query.chars().count()) { return Err("query must be 1 to 256 characters".into()); }
         let limit = limit.unwrap_or(DEFAULT_MATCHES as u64);
         if !(1..=MAX_MATCHES as u64).contains(&limit) { return Err(format!("limit must be 1 to {MAX_MATCHES}")); }
         let q = query.to_lowercase();
-        let terms: Vec<&str> = q.split_whitespace().collect();
-        let mut hits: Vec<(u32, String, String)> = self.entries.iter().filter_map(|e| {
-            let (path, summary) = (e.path(), e.summary());
-            let (p, s, doc) = (path.to_lowercase(), summary.to_lowercase(), e.doc().to_lowercase());
-            let mut score = 0;
-            for t in &terms {
-                score += if p.contains(t) { 100 } else if s.contains(t) { 10 } else if doc.contains(t) { 1 } else { 0 };
-            }
-            (score > 0).then_some((score, path, summary))
+        let mut docs: Vec<Doc> = self.entries.iter().map(|e| {
+            let mut fields = vec![(Field::Path, Cow::Owned(e.path())), (Field::Summary, Cow::Owned(e.summary())),
+                (Field::Arguments, Cow::Owned(argument_words(e.input_schema()))), (Field::Description, Cow::Borrowed(e.doc()))];
+            if let Target::Tool(t) = e.target { fields.push((Field::Path, Cow::Borrowed(t.name.as_str()))); }
+            Doc { fields }
         }).collect();
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        docs.extend(self.guides.iter().map(|g| Doc { fields: vec![(Field::Path, Cow::Owned(format!("guide.{}", g.name))),
+            (Field::Summary, Cow::Borrowed(g.description)), (Field::Description, Cow::Borrowed(g.text))] }));
+        let hits: Vec<Value> = rank(&docs, query).into_iter().map(|h| {
+            let (name, summary, kind) = match self.entries.get(h.doc) {
+                Some(e) => (e.path(), e.summary(), "action"),
+                None => { let g = &self.guides[h.doc - self.entries.len()]; (format!("guide.{}", g.name), g.description.to_string(), "guide") }
+            };
+            let mut hit = json!({ "name": name, "summary": summary, "kind": kind, "field": h.field.name() });
+            if let Some(e) = self.entries.get(h.doc) {
+                let shape = reply_shape(e.output_schema(), e.output_schema(), 0);
+                if !shape.is_empty() { hit["returns"] = json!(shape); }
+            }
+            if matches!(h.field, Field::Description | Field::Arguments) {
+                let text = docs[h.doc].fields.iter().filter(|(f, _)| *f == h.field).map(|(_, t)| t.as_ref()).collect::<Vec<_>>().join(" ");
+                if let Some(s) = snippet(&text, query, 160) { hit["snippet"] = json!(s); }
+            }
+            hit
+        }).collect();
         let version = self.version();
         let mut bound = Fnv::default();
         { use std::io::Write as _; let _ = write!(bound, "{q}\u{0}{version}"); }
@@ -455,7 +507,7 @@ impl<'a> Surface<'a> {
                 offset.parse::<usize>().map_err(|_| "cursor is not from this search")?
             }
         };
-        let page: Vec<Value> = hits.iter().skip(start).take(limit as usize).map(|(_, path, summary)| json!({ "name": path, "summary": summary })).collect();
+        let page: Vec<Value> = hits.iter().skip(start).take(limit as usize).cloned().collect();
         let next = start + page.len();
         Ok(json!({
             "version": version,
@@ -463,6 +515,31 @@ impl<'a> Surface<'a> {
             "matches": page,
             "nextCursor": if next < hits.len() { Value::String(format!("{next}:{binding}")) } else { Value::Null },
         }))
+    }
+
+    /// `run({code, check: true})`: every problem a program has that can be
+    /// found without running it, all at once (MCP-048): whether it parses
+    /// (`parse`, the host's parser, when the host has one) and whether every
+    /// literal `sdk.<namespace>.<action>` exists for this caller. A name built
+    /// at run time (`const f = sdk.features; f[x](...)`) is not checked: the
+    /// check must never call a valid program wrong.
+    pub fn check_program(&self, code: &str, parse: Option<&dyn Fn(&str) -> Option<String>>) -> Value {
+        let mut problems = Vec::new();
+        let syntax = parse.map(|parse| parse(code));
+        if let Some(Some(message)) = &syntax {
+            problems.push(json!({ "kind": "syntax", "message": message }));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (path, line, column) in sdk_paths(code) {
+            if self.get(&path).is_some() || !seen.insert(path.clone()) { continue; }
+            problems.push(json!({ "kind": "unknown_action", "path": format!("sdk.{path}"), "line": line, "column": column, "message": self.unknown(&path) }));
+        }
+        json!({
+            "checked": { "syntax": syntax.is_some(), "actions": true },
+            "ok": problems.is_empty(),
+            "problems": problems,
+            "version": self.version(),
+        })
     }
 
     /// The `sdk` tool: its arguments (already [`validate_front_door`]ed) to its reply.
@@ -493,7 +570,15 @@ impl<'a> Surface<'a> {
         for near in suggest(path, paths.iter().map(String::as_str)) { hint(near.to_string()); }
         hints.truncate(3);
         let listing = if self.entries.iter().any(|e| e.namespace == namespace) { format!("sdk({{topic: \"{namespace}\"}}) lists sdk.{namespace}.*") } else { "sdk({}) lists the namespaces".to_string() };
-        format!("sdk.{path} does not exist{} (the sdk tool: {listing})", did_you_mean(&hints.iter().map(String::as_str).collect::<Vec<_>>(), "sdk."))
+        // By what it does: a guess spelled nothing like the real name
+        // (`history.features_list` for `history.listing`, "The feature list").
+        let docs: Vec<crate::sdk_search::Doc> = self.entries.iter().map(|e| crate::sdk_search::Doc { fields: vec![
+            (crate::sdk_search::Field::Path, std::borrow::Cow::Owned(e.path())), (crate::sdk_search::Field::Summary, std::borrow::Cow::Owned(e.summary()))] }).collect();
+        let purpose: Vec<String> = crate::sdk_search::rank(&docs, &path.replace(['.', '_'], " ")).into_iter()
+            .filter(|h| h.matched >= 2).map(|h| &self.entries[h.doc]).filter(|e| !hints.contains(&e.path())).take(2)
+            .map(|e| format!("sdk.{} ({})", e.path(), e.summary().chars().take(90).collect::<String>())).collect();
+        let purpose = if purpose.is_empty() { String::new() } else { format!("; by what it does: {}", purpose.join(", ")) };
+        format!("sdk.{path} does not exist{}{purpose} (the sdk tool: {listing})", did_you_mean(&hints.iter().map(String::as_str).collect::<Vec<_>>(), "sdk."))
     }
 }
 
@@ -521,6 +606,131 @@ pub fn returned_images(reply: &Value, max: usize) -> Vec<String> {
         walk(&reply["value"]["output"], 0, max, &mut found);
     }
     found
+}
+
+/// A reply schema's shape in one line, two levels deep (`{listing: {step,
+/// features}, report, canUndo}`, `[{name, faces}]`), at most 240 characters;
+/// empty when the schema names no keys. `$ref`s resolve against `root`.
+pub fn reply_shape(schema: &Value, root: &Value, depth: usize) -> String {
+    let schema = resolve(schema, root);
+    if let Some(items) = schema.get("items") {
+        let inner = reply_shape(items, root, depth);
+        return if inner.is_empty() { String::new() } else { format!("[{inner}]") };
+    }
+    for alternatives in ["oneOf", "anyOf", "allOf"] {
+        if let Some(Value::Array(variants)) = schema.get(alternatives) {
+            let shapes: Vec<String> = variants.iter().map(|v| reply_shape(v, root, depth)).filter(|s| !s.is_empty()).collect();
+            if !shapes.is_empty() { return clip(shapes.join(" | ")); }
+        }
+    }
+    let Some(Value::Object(properties)) = schema.get("properties") else { return String::new() };
+    let parts: Vec<String> = properties.iter().map(|(key, inner)| {
+        let inner = if depth == 0 { reply_shape(inner, root, 1) } else { String::new() };
+        if inner.is_empty() { key.clone() } else { format!("{key}: {inner}") }
+    }).collect();
+    clip(format!("{{{}}}", parts.join(", ")))
+}
+
+fn resolve<'a>(schema: &'a Value, root: &'a Value) -> &'a Value {
+    let mut at = schema;
+    for _ in 0..8 {
+        let Some(reference) = at.get("$ref").and_then(Value::as_str) else { break };
+        let Some(path) = reference.strip_prefix("#/") else { break };
+        match path.split('/').try_fold(root, |v, part| v.get(part)) { Some(found) => at = found, None => break }
+    }
+    at
+}
+
+fn clip(text: String) -> String {
+    if text.chars().count() <= 240 { return text; }
+    format!("{}…", text.chars().take(239).collect::<String>())
+}
+
+/// Every literal `sdk.<namespace>.<action>` in a program, with its 1-based
+/// line and column, outside comments, quoted strings and template text (a
+/// name there is not a call). `${...}` inside a template is not scanned: a
+/// name there goes unchecked. A lexical scan, not a parse: a regular
+/// expression literal holding a quote can make it read what follows as a
+/// string (a name missed) or a string as code (a name reported that is not
+/// a call), so `check` calls these problems advisory.
+pub fn sdk_paths(code: &str) -> Vec<(String, usize, usize)> {
+    let chars: Vec<char> = code.chars().collect();
+    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let (mut out, mut i, mut line, mut col) = (Vec::new(), 0usize, 1usize, 1usize);
+    let advance = |i: &mut usize, line: &mut usize, col: &mut usize| {
+        if chars[*i] == '\n' { *line += 1; *col = 1 } else { *col += 1 }
+        *i += 1;
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c == '/' && next == Some('/') {
+            while i < chars.len() && chars[i] != '\n' { advance(&mut i, &mut line, &mut col); }
+        } else if c == '/' && next == Some('*') {
+            advance(&mut i, &mut line, &mut col);
+            advance(&mut i, &mut line, &mut col);
+            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) { advance(&mut i, &mut line, &mut col); }
+            if i < chars.len() { advance(&mut i, &mut line, &mut col); advance(&mut i, &mut line, &mut col); }
+        } else if c == '\'' || c == '"' || c == '`' {
+            advance(&mut i, &mut line, &mut col);
+            while i < chars.len() && chars[i] != c && !(c != '`' && chars[i] == '\n') {
+                if chars[i] == '\\' && i + 1 < chars.len() { advance(&mut i, &mut line, &mut col); }
+                advance(&mut i, &mut line, &mut col);
+            }
+            if i < chars.len() { advance(&mut i, &mut line, &mut col); }
+        } else if c == 's' && code_word_at(&chars, i, "sdk") && (i == 0 || (!ident(chars[i - 1]) && chars[i - 1] != '.')) {
+            let (start_line, start_col) = (line, col);
+            let mut j = i + 3;
+            let mut parts = Vec::new();
+            for _ in 0..2 {
+                while j < chars.len() && chars[j].is_whitespace() { j += 1; }
+                if chars.get(j) != Some(&'.') { break; }
+                j += 1;
+                while j < chars.len() && chars[j].is_whitespace() { j += 1; }
+                let from = j;
+                while j < chars.len() && ident(chars[j]) { j += 1; }
+                if j == from { break; }
+                parts.push(chars[from..j].iter().collect::<String>());
+            }
+            if parts.len() == 2 { out.push((parts.join("."), start_line, start_col)); }
+            for _ in 0..3 { advance(&mut i, &mut line, &mut col); }
+        } else {
+            advance(&mut i, &mut line, &mut col);
+        }
+    }
+    out
+}
+
+fn code_word_at(chars: &[char], i: usize, word: &str) -> bool {
+    let w: Vec<char> = word.chars().collect();
+    chars.len() >= i + w.len() && chars[i..i + w.len()] == w[..]
+        && !chars.get(i + w.len()).is_some_and(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
+}
+
+/// The argument names of an input schema and the values its enums allow,
+/// one level into nested objects and array items: what a search for
+/// `holeType` or `COUNTERBORE` should find.
+fn argument_words(schema: &Value) -> String {
+    fn walk(schema: &Value, depth: usize, out: &mut Vec<String>) {
+        if depth > 2 { return; }
+        if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+            out.extend(values.iter().filter_map(Value::as_str).map(str::to_owned));
+        }
+        if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+            for (name, sub) in props {
+                if name == "context" { continue; }
+                out.push(name.clone());
+                walk(sub, depth + 1, out);
+            }
+        }
+        if let Some(items) = schema.get("items") { walk(items, depth + 1, out); }
+        for key in ["anyOf", "oneOf", "allOf"] {
+            for sub in schema.get(key).and_then(Value::as_array).into_iter().flatten() { walk(sub, depth + 1, out); }
+        }
+    }
+    let mut out = Vec::new();
+    walk(schema, 0, &mut out);
+    out.join(" ")
 }
 
 fn did_you_mean(names: &[&str], prefix: &str) -> String {

@@ -195,7 +195,7 @@ pub(in super::super) fn analyse_face_sets(file: &IgesFile, scale: f64, pointers:
         } else {
             reader.winding(entity, &parent, carrier.chart, carrier.domain_v, carrier.spline.as_deref(), &boundaries)
         };
-        if std::env::var_os("BREP_DEBUG_IGES_WINDING").is_some() {
+        if brep_geometry::env_read::var_os("BREP_DEBUG_IGES_WINDING").is_some() {
             // Audit: the projected reading beside the file's parameter curves,
             // and every face whose side is still taken as written.
             let kind = file.entity(surface).map(|e| e.de.entity_type).unwrap_or(0);

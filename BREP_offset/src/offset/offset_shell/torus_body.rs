@@ -74,7 +74,7 @@ fn build(source: &BrepSolid, grow: f64) -> Result<Option<OffsetShellResultRecord
     let top = frame.origin.add(frame.axis.scale(c));
     let bottom = frame.origin.sub(frame.axis.scale(c));
     let axis_segment = crate::make_line(top, bottom)?;
-    let solid = crate::revolve_profile_brep(&[arc, axis_segment], frame.origin, frame.axis, std::f64::consts::TAU)?;
+    let solid = crate::revolve_profile_brep_seamed(&[arc, axis_segment], frame.origin, frame.axis, std::f64::consts::TAU)?;
     let pi = std::f64::consts::PI;
     let expected = 2.0 * pi * (pi * big * s * s + 2.0 * c.powi(3) / 3.0 - big * (s * s * phi - big * c));
     let volume = crate::solid_mass_properties(&solid)?.volume;

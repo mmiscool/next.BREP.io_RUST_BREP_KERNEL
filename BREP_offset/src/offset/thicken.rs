@@ -74,10 +74,160 @@ fn ensure_offsets_regular(
 ) -> Result<(), KernelRefusal> {
     let region = TrimRegion::from_pcurve_loops(surface, loops)
         .map_err(|error| error.with_message(|error| format!("thickenSheet: {error}")))?;
+    let mode = fold_certificate_mode();
+    let certified = mode != crate::env_read::Mode::Off && carrier_cannot_fold(surface, distances);
+    if certified && mode == crate::env_read::Mode::On {
+        return Ok(());
+    }
     let mut scan = scan_offset_regularity(surface, &region, distances, FOLD_FACTOR, ScanBudget::SHEET)
         .map_err(|error| error.with_message(|error| format!("thickenSheet: {error}")))?;
-    ensure_scan_regular(surface, &region, distances, &mut scan)
+    let verdict = ensure_scan_regular(surface, &region, distances, &mut scan);
+    if mode == crate::env_read::Mode::Check {
+        eprintln!(
+            "thicken.fold_certificate_check certified={certified} scan={} {}",
+            match &verdict {
+                Ok(()) => "regular".to_string(),
+                Err(refusal) => format!("{:?}", refusal.class),
+            },
+            if !certified { "UNDECIDED" } else if verdict.is_ok() { "AGREES" } else { "DISAGREES" }
+        );
+    }
+    verdict
 }
+
+/// The least fold factor [`carrier_cannot_fold`] answers for. The scan's level
+/// is [`FOLD_FACTOR`], a millionth; the certificate stays five orders above it,
+/// so neither the recognizer's tolerance on the carrier nor the scan's own
+/// reading error near a pole can put a sample of a certified carrier at the
+/// level.
+const CERTIFIED_FOLD_FACTOR: f64 = 0.1;
+
+/// Whether no offset of `surface` by any of `distances`, to either side, can
+/// fold ANYWHERE on the carrier: `1 − |d|·K ≥ 0.1` with `K` a bound on both
+/// principal curvatures' magnitudes over the whole carrier, read in closed
+/// form from a carrier the recognizer has proved by exact reconstruction.
+///
+/// * sphere of radius R: both curvatures are 1/R, `K = 1/R`;
+/// * cylinder or cone frustum (a straight generatrix revolved, radii ρ0, ρ1
+///   at its ends): 0 along the ruling and cos α / ρ ≤ 1/ρ across it,
+///   `K = 1/min(ρ0, ρ1)`, declined where the frustum reaches its apex;
+/// * ring torus, tube radius r about a circle of radius R > r: 1/r round the
+///   tube and cos φ / (R + r cos φ) round the axis, at most 1/(R − r) in
+///   magnitude, `K = max(1/r, 1/(R − r))`;
+/// * any revolution of a circular arc ([`exact_meridian_arc`]): the same two
+///   bounds, the sphere's where the arc's centre is on the axis.
+///
+/// Sign-free and over the whole carrier on purpose: it needs neither the
+/// trim, nor which side the parametrization normal points to, nor which part
+/// of the tube the sheet keeps. Everything else is declined and scanned.
+///
+/// What `true` stands for: every sample the scan could read is at or above
+/// [`CERTIFIED_FOLD_FACTOR`], so the scan cannot answer "folded". The scan's
+/// third answer, "could not decide" (its descent budget spent on a carrier
+/// with more dips than it can follow), is a refusal the certificate does not
+/// reproduce; `BREP_THICKEN_FOLD_CERTIFICATE=check` prints `DISAGREES` for it.
+fn carrier_cannot_fold(surface: &NurbsSurface, distances: &[f64]) -> bool {
+    use crate::analytic_surface::AnalyticSurface;
+    let reach = distances.iter().fold(0.0f64, |worst, distance| worst.max(distance.abs()));
+    let ring = |tube: f64, about: f64| (tube > 0.0 && about > tube).then(|| (1.0 / tube).max(1.0 / (about - tube)));
+    let curvature = match surface.analytic() {
+        Some(AnalyticSurface::Sphere { radius, .. }) => (*radius > 0.0).then(|| 1.0 / radius),
+        Some(AnalyticSurface::RuledRevolution { rho0, rho1, .. }) => {
+            let least = rho0.min(*rho1);
+            (least > 0.0).then(|| 1.0 / least)
+        }
+        Some(AnalyticSurface::Torus { major_radius, minor_radius, .. }) => ring(*minor_radius, *major_radius),
+        Some(AnalyticSurface::Revolution { frame, generatrix, .. }) => {
+            exact_meridian_arc(frame, generatrix).and_then(|(centre, radius)| {
+                let from_axis = centre.sub(frame.origin);
+                let about = from_axis.sub(frame.axis.scale(from_axis.dot(frame.axis))).length();
+                if about <= 1e-9 * radius.max(1.0) {
+                    Some(1.0 / radius)
+                } else {
+                    ring(radius, about)
+                }
+            })
+        }
+        _ => None,
+    };
+    curvature.is_some_and(|curvature| {
+        let factor = 1.0 - reach * curvature;
+        factor.is_finite() && factor >= CERTIFIED_FOLD_FACTOR
+    })
+}
+
+/// The centre and radius of a generatrix that IS a circular arc in the
+/// revolution's start meridian half-plane, proved span by span the way the
+/// recognizer proves a meridian of a sphere: the curve is a rational quadratic
+/// in Bezier form (every interior knot doubled), and of each span the ends lie
+/// at the radius from the one centre, the middle control point lies on both end
+/// tangents at r / cos(half the span's angle) from it, and the middle weight
+/// (normalized by the end weights) is that cosine. The centre is the first
+/// span's: on the line from its middle control point through the middle of its
+/// chord, where the radius to an end is square to the tangent there.
+fn exact_meridian_arc(
+    frame: &crate::analytic_surface::RevolutionFrame,
+    generatrix: &NurbsCurve,
+) -> Option<(Vec3, f64)> {
+    if !crate::analytic_surface::generatrix_is_meridional_half_ray(generatrix, frame) || generatrix.degree != 2 {
+        return None;
+    }
+    let controls = &generatrix.control_points;
+    if controls.len() < 3 || controls.len() % 2 == 0 {
+        return None;
+    }
+    let knots = &generatrix.knots;
+    if knots.len() != controls.len() + 3 {
+        return None;
+    }
+    let spans = (controls.len() - 1) / 2;
+    for span in 1..spans {
+        if knots[2 * span + 1] != knots[2 * span + 2] {
+            return None;
+        }
+    }
+    let tolerance = 1e-9 * crate::analytic_surface::curve_scale(generatrix).max(1.0);
+    let (start, corner, end) = (controls[0].point().ok()?, controls[1].point().ok()?, controls[2].point().ok()?);
+    let tangent = corner.sub(start);
+    let inward = start.add(end).scale(0.5).sub(corner);
+    let lean = inward.dot(tangent);
+    if !(lean < 0.0 && tangent.length() > tolerance && inward.length() > tolerance) {
+        return None;
+    }
+    let centre = corner.add(inward.scale(-tangent.dot(tangent) / lean));
+    let radius = start.sub(centre).length();
+    if !(radius.is_finite() && radius > tolerance) {
+        return None;
+    }
+    for span in 0..spans {
+        let (c0, c1, c2) = (controls[2 * span], controls[2 * span + 1], controls[2 * span + 2]);
+        let (p0, p1, p2) = (c0.point().ok()?, c1.point().ok()?, c2.point().ok()?);
+        let (r0, r2) = (p0.sub(centre), p2.sub(centre));
+        if (r0.length() - radius).abs() > tolerance || (r2.length() - radius).abs() > tolerance {
+            return None;
+        }
+        if p1.sub(p0).dot(r0).abs() > tolerance * radius || p1.sub(p2).dot(r2).abs() > tolerance * radius {
+            return None;
+        }
+        if !(c0.w > 0.0 && c2.w > 0.0) || p2.sub(p0).length() <= tolerance {
+            return None;
+        }
+        let cos_angle = (r0.dot(r2) / (radius * radius)).clamp(-1.0, 1.0);
+        let cos_half = ((1.0 + cos_angle) * 0.5).sqrt();
+        if !(cos_half > 1e-12) || (p1.sub(centre).length() - radius / cos_half).abs() > tolerance / cos_half {
+            return None;
+        }
+        if (c1.w / (c0.w * c2.w).sqrt() - cos_half).abs() > 1e-9 {
+            return None;
+        }
+    }
+    Some((centre, radius))
+}
+
+fn fold_certificate_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_THICKEN_FOLD_CERTIFICATE", true)
+}
+
 
 /// The gate's verdict on a scan already taken: the fold refusal on a collapsed
 /// sample, the certainty refusal where the scan could not decide, `Ok` where

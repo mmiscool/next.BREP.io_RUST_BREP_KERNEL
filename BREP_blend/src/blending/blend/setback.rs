@@ -492,6 +492,9 @@ fn fit_miss(marcher: &Marcher, ts: &[f64], stations: &[Station]) -> Result<f64, 
 /// The parameter where face 1's rail crosses the meridian `u = lock`, from a
 /// station solved at `seed_t`: Newton on (t, v) with u frozen, face 1's pin.
 fn anchored_t(marcher: &Marcher, seed_t: f64, lock: f64) -> Result<f64, KernelRefusal> {
+    if marcher.distances[0].is_none() {
+        return anchored_t_of_the_station(marcher, seed_t, lock);
+    }
     let seed = marcher.station(seed_t, None)?;
     let surface = &marcher.mates[0].face.surface;
     let pin = |t: f64, v: f64| -> Result<[f64; 2], KernelRefusal> {
@@ -519,6 +522,41 @@ fn anchored_t(marcher: &Marcher, seed_t: f64, lock: f64) -> Result<f64, KernelRe
         }
         t -= (d * residual[0] - b * residual[1]) / det;
         v -= (a * residual[1] - c * residual[0]) / det;
+    }
+    Err(KernelRefusal::non_convergence(KernelStage::Refine, "setback_anchor", "asymmetric chamfer: the rail's seam crossing did not converge"))
+}
+
+/// [`anchored_t`] when face 1 is not the chord-pinned face (a distance-angle
+/// chamfer whose distance is measured on the other face: the seam face of a
+/// ball on a flat cap that is a plane, so has no seam of its own). Face 1's
+/// rail point is then not the root of a pin on face 1 alone but the first
+/// point of the whole station, so the same crossing, `uv1.u = lock`, is
+/// solved on the station itself: Newton on t, each station continued from the
+/// last. The crossing is the one [`anchored_t`] defines, read from the same
+/// solver that builds every station of the march.
+fn anchored_t_of_the_station(marcher: &Marcher, seed_t: f64, lock: f64) -> Result<f64, KernelRefusal> {
+    let span = marcher.edge.t1 - marcher.edge.t0;
+    let bar = 1e-13 * (1.0 + lock.abs());
+    let ht = 1e-7 * span.abs().max(1e-12);
+    let mut t = seed_t;
+    let mut here = marcher.station(t, None)?;
+    for _ in 0..NEWTON_ITERATIONS {
+        let residual = here.uv1[0] - lock;
+        if residual.abs() <= bar {
+            return Ok(t);
+        }
+        let previous = Some([here.uv1, here.uv2]);
+        let ahead = marcher.station(t + ht, previous)?;
+        let slope = (ahead.uv1[0] - here.uv1[0]) / ht;
+        if !(slope.abs() > 1e-300) {
+            break;
+        }
+        let step = residual / slope;
+        if !step.is_finite() || step.abs() > span.abs() {
+            break;
+        }
+        t -= step;
+        here = marcher.station(t, previous)?;
     }
     Err(KernelRefusal::non_convergence(KernelStage::Refine, "setback_anchor", "asymmetric chamfer: the rail's seam crossing did not converge"))
 }
@@ -597,12 +635,12 @@ pub(super) fn march_closed(
             fit_miss(&marcher, &ts, &stations)?
         };
         misses.push(miss);
-        if std::env::var_os("BREP_DEBUG_SETBACK").is_some() {
+        if brep_geometry::env_read::var_os("BREP_DEBUG_SETBACK").is_some() {
             eprintln!("setback march: {} stations, rail miss {miss:.3e} (bar {bar:.3e})", stations.len());
         }
         crate::blend::record_count("count.setback.stations", stations.len() as u64);
         if miss <= bar {
-            if std::env::var_os("BREP_DEBUG_SETBACK").is_some() {
+            if brep_geometry::env_read::var_os("BREP_DEBUG_SETBACK").is_some() {
                 for (label, mate) in [("first", first), ("second", second)] {
                     eprintln!(
                         "setback mate {label}: face {} closed {:?} u {:?} v {:?} analytic {:?}",
@@ -700,7 +738,7 @@ pub(super) fn march_open(
         let stations: Vec<Station> = solved.into_iter().flatten().collect();
         let miss = fit_miss(&marcher, &ts, &stations)?;
         misses.push(miss);
-        if std::env::var_os("BREP_DEBUG_SETBACK").is_some() {
+        if brep_geometry::env_read::var_os("BREP_DEBUG_SETBACK").is_some() {
             eprintln!("setback open march: {} stations, rail miss {miss:.3e} (bar {bar:.3e})", stations.len());
         }
         crate::blend::record_count("count.setback.stations", stations.len() as u64);
@@ -886,7 +924,7 @@ fn side_station(
             seeds[k]
         };
         let (solved, point) = solve_side(surfaces[k], start, spine, tangent, pin, tolerance, feet[k]).map_err(|error| {
-            if std::env::var("BREP_BLEND_STATION_TRACE").ok().as_deref() == Some("1") {
+            if brep_geometry::env_read::var("BREP_BLEND_STATION_TRACE").ok().as_deref() == Some("1") {
                 let feet_points: Vec<Vec3> = (0..2).filter_map(|j| frame(surfaces[j], feet[j]).ok().map(|f| f.0)).collect();
                 let seed_points: Vec<Vec3> = (0..2).filter_map(|j| frame(surfaces[j], seeds[j]).ok().map(|f| f.0)).collect();
                 eprintln!(

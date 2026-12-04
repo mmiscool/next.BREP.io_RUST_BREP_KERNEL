@@ -24,6 +24,7 @@
 //! with a waker that repaints, as S7's panel does. Nothing here is constructed
 //! without a server.
 
+use crate::ui_kit::chrome_parts::FitScreen;
 use crate::http::query_component;
 use crate::panels::plm_parts::Pending;
 use crate::plm::PlmFuture;
@@ -1027,7 +1028,7 @@ impl InboxBadge {
         let mut events = Vec::new();
         if self.open {
             let inbox = self.inbox.clone().unwrap_or_default();
-            egui::Window::new("Review inbox").id(egui::Id::new("plm_review:inbox:window")).open(&mut self.open).vscroll(true).show(ui.ctx(), |ui| {
+            egui::Window::new("Review inbox").id(egui::Id::new("plm_review:inbox:window")).open(&mut self.open).fit_screen(ui.ctx()).vscroll(true).show(ui.ctx(), |ui| {
                 for (heading, items) in [("Waiting on you", &inbox.waiting_on_me), ("You submitted", &inbox.submitted)] {
                     ui.strong(heading);
                     if items.is_empty() {

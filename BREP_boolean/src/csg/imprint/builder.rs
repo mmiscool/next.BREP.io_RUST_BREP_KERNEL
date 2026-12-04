@@ -121,7 +121,7 @@ pub fn take_exchange_hull_skips() -> u64 {
 /// `BREP_IMPRINT_MINTED_SPLITS=0|off` restores the eager splits.
 pub(super) fn minted_splits_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let enabled = *ON.get_or_init(|| !matches!(std::env::var("BREP_IMPRINT_MINTED_SPLITS").as_deref(), Ok("0") | Ok("off")));
+    let enabled = *ON.get_or_init(|| !matches!(brep_geometry::env_read::var("BREP_IMPRINT_MINTED_SPLITS").as_deref(), Ok("0") | Ok("off")));
     enabled
 }
 
@@ -353,9 +353,9 @@ pub(super) struct ImprintBuilder<'a> {
 /// `BREP_EXACT_ISO_CENSUS=<file>`: one line per checked pcurve, appended;
 /// `BREP_CENSUS_LABEL` names the run on every line.
 fn exact_iso_census(line: impl FnOnce() -> String) {
-    if let Ok(path) = std::env::var("BREP_EXACT_ISO_CENSUS") {
+    if let Ok(path) = brep_geometry::env_read::var("BREP_EXACT_ISO_CENSUS") {
         use std::io::Write;
-        let label = std::env::var("BREP_CENSUS_LABEL").unwrap_or_default();
+        let label = brep_geometry::env_read::var("BREP_CENSUS_LABEL").unwrap_or_default();
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "exact-iso census: label={label} {}", line());
         }
@@ -560,7 +560,7 @@ impl<'a> ImprintBuilder<'a> {
     /// family hatch `BREP_OVERLAP_JUNCTION_SPLIT=0` (whole exchange).
     pub(super) fn exchange_piece_endpoint_junctions(&mut self) -> Result<(), KernelRefusal> {
         if env_read!("BREP_OVERLAP_JUNCTION_SPLIT").as_deref() == Some("0")
-            || std::env::var("BREP_OVERLAP_PIECE_ENDPOINT_SPLIT").as_deref() == Ok("0")
+            || brep_geometry::env_read::var("BREP_OVERLAP_PIECE_ENDPOINT_SPLIT").as_deref() == Ok("0")
         {
             return Ok(());
         }
@@ -575,8 +575,8 @@ impl<'a> ImprintBuilder<'a> {
         }
         let mut ridden: Vec<(u8, u64)> = self.overlap_ridden_edges.iter().copied().collect();
         ridden.sort_unstable();
-        let debug = std::env::var("BREP_DEBUG_BOOL").is_ok();
-        let stats = std::env::var("BREP_ROT2_STATS").is_ok();
+        let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok();
+        let stats = brep_geometry::env_read::var("BREP_ROT2_STATS").is_ok();
         // web_time::Instant (imported above), NOT std::time::Instant — std's clock
         // is unimplemented on wasm32-unknown-unknown and Instant::now() ABORTS there
         // ("RuntimeError: unreachable"). This pass runs on knife-edge tangency booleans
@@ -786,6 +786,7 @@ impl<'a> ImprintBuilder<'a> {
         refine: bool,
         exact_pcurves: Option<[NurbsCurve; 2]>,
     ) -> Result<(), KernelRefusal> {
+        let _exact_foot = section_circle_foot(&curve);
         let mut record = (self.record_planar_sections
             && section_lies_in_plane(&curve, first, second, self.tolerance)).then(|| PlanarSectionReplay {
                 curve: curve.clone(), supports: [first.key(), second.key()],
@@ -1245,7 +1246,7 @@ impl<'a> ImprintBuilder<'a> {
                             edge_parameter = snapped_t;
                             fuzzy_junction = None;
                         }
-                        if std::env::var("BREP_DEBUG_TANGENT_HIT").is_ok() {
+                        if brep_geometry::env_read::var("BREP_DEBUG_TANGENT_HIT").is_ok() {
                             eprintln!(
                                 "tangent hit edge=({},{}) hit.t={:.9} hit.s={:.9} -> t={:.9} s={:.9}",
                                 face.operand, edge.id, hit.t, hit.s, edge_parameter, curve_parameter
@@ -1448,7 +1449,7 @@ impl<'a> ImprintBuilder<'a> {
                             // already rejected, re-verified against the SAME gate, so
                             // no currently-accepted split changes. Escape hatch
                             // BREP_PIERCE_PARAM_RESCUE=0.
-                            if std::env::var("BREP_PIERCE_PARAM_RESCUE").as_deref() == Ok("0") {
+                            if brep_geometry::env_read::var("BREP_PIERCE_PARAM_RESCUE").as_deref() == Ok("0") {
                                 continue;
                             }
                             let [c_start, c_end] = curve.domain().or_refuse(KernelStage::Intersect, "domain")?;
@@ -1603,7 +1604,7 @@ impl<'a> ImprintBuilder<'a> {
         // the on-carrier band (max excursion below `out_tol`) is left
         // untouched: only a genuine deep exit, the class that errors today,
         // gets a split. Escape hatch `BREP_SECTION_DOMAIN_SPLIT=0`.
-        if refine && std::env::var("BREP_SECTION_DOMAIN_SPLIT").as_deref() != Ok("0") {
+        if refine && brep_geometry::env_read::var("BREP_SECTION_DOMAIN_SPLIT").as_deref() != Ok("0") {
             for face in [first, second] {
                 let Some(analytic) = face.face.surface.analytic() else {
                     continue;
@@ -1693,7 +1694,7 @@ impl<'a> ImprintBuilder<'a> {
         // `overlap_limit`) or that is the section's own end is not added again.
         // The stations are the domain-exit pass's. Escape hatch
         // `BREP_SECTION_CARRIER_SEAM_SPLIT=0`.
-        if refine && std::env::var("BREP_SECTION_CARRIER_SEAM_SPLIT").as_deref() != Ok("0") {
+        if refine && brep_geometry::env_read::var("BREP_SECTION_CARRIER_SEAM_SPLIT").as_deref() != Ok("0") {
             const STATIONS: usize = 96;
             for face in [first, second] {
                 for seam in CarrierSeam::of(&face.face.surface)? {
@@ -2283,4 +2284,27 @@ fn external_touch(section: &NurbsCurve, s: f64, edge: &NurbsCurve, t: f64) -> Op
 
 fn crossing_cap_enabled() -> bool {
     crate::switch!("BREP_FEATURE_SCALE_CROSSING_CAP", true)
+}
+
+/// `BREP_BOOLEAN_EXACT_REVOLUTION_FOOT` (default on; `=0` restores): while a
+/// section curve that is a circle is imprinted, a point projected onto a
+/// general face of revolution reads the exact foot on the generatrix
+/// (`ExactRevolutionFoot`), so a face of revolution cut along one of its own
+/// circles is trimmed on that circle and not up to 1e-7 along the generatrix
+/// from it. `canonicalize_imprint_junctions` opens it as well. Not the whole
+/// imprint: with `build_imprints` under the exact foot from end to end the two
+/// half sweeps of the bench's swept/tumbling-torus-near-orthogonal join along
+/// a marched lens edge whose trims then sit 2.0e-4 and 4.6e-3 off it (1.3e-7
+/// without; `the_near_orthogonal_torus_keeps_its_trims_on_their_edges`).
+/// Circles only is the narrower of two shapes that keep that body: every
+/// section curve here, with the junctions, left it alone as well (host
+/// 2026-12-02), and was not gated. The rest of the boolean does not need it:
+/// opened only around assembly, neither the round cut by a coaxial cylinder
+/// nor the flanged drum moves. The circle scope alone moves the tangent cone
+/// union of `cone_shared_ruling` 3.0e-7 under its settled volume (the
+/// junctions do not move it).
+fn section_circle_foot(curve: &NurbsCurve) -> Option<crate::ExactRevolutionFoot> {
+    let [t0, t1] = curve.domain().ok()?;
+    let circle = curve.degree == 2 && crate::recognize_circle(curve, t0, t1, 1e-9).is_some();
+    crate::ExactRevolutionFoot::open(circle && crate::switch!("BREP_BOOLEAN_EXACT_REVOLUTION_FOOT", true))
 }

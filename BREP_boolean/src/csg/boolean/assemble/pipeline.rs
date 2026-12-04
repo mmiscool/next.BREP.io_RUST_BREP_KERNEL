@@ -179,7 +179,7 @@ fn assemble_fragments_impl(
     // id-index over the immutable operands + imprint, built once. Replaces the
     // per-coedge linear scans of solid.edges/vertices/faces during assembly.
     let index = AssembleIndex::build(solids, imprint);
-    let dbg_asm = std::env::var("BREP_DEBUG_ASM_EDGES").is_ok();
+    let dbg_asm = brep_geometry::env_read::var("BREP_DEBUG_ASM_EDGES").is_ok();
     let mut dbg_edge_src: HashMap<u64, Vec<String>> = HashMap::default();
     // (result face id, operand, touched) per face built, for the scope.
     let mut origins: Vec<(u64, u8, bool)> = Vec::new();
@@ -353,7 +353,7 @@ fn assemble_fragments_impl(
         );
     }
     if dbg_asm {
-        let only_oneuse = std::env::var("BREP_DEBUG_ASM_EDGES").as_deref() != Ok("all");
+        let only_oneuse = brep_geometry::env_read::var("BREP_DEBUG_ASM_EDGES").as_deref() != Ok("all");
         for edge in &assembler.edges {
             let uses = assembler.edge_use_counts.get(&edge.id).copied().unwrap_or(0);
             if only_oneuse && uses > 1 {
@@ -396,7 +396,7 @@ fn assemble_fragments_impl(
             &section_edges,
             tolerance,
         );
-        if !welded_corners.is_empty() && std::env::var("BREP_DEBUG_BOOL").is_ok() {
+        if !welded_corners.is_empty() && brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
             eprintln!(
                 "boolean assembly welded {} open loop corner(s) at vertices {:?}",
                 welded_corners.len(),
@@ -568,7 +568,7 @@ fn assemble_fragments_impl(
     // Tried on copies, so any other failing assembly goes on exactly as before.
     if (numerator < 0 || numerator % 2 != 0)
         && super::refusal_welds::pinch_vertex_fans_enabled()
-        && std::env::var("BREP_CUSP_BEFORE_WELD").as_deref() != Ok("0")
+        && brep_geometry::env_read::var("BREP_CUSP_BEFORE_WELD").as_deref() != Ok("0")
     {
         let mut vertices = assembler.vertices.clone();
         let mut edges = assembler.edges.clone();
@@ -581,7 +581,7 @@ fn assemble_fragments_impl(
             assembler.edges = edges;
             assembler.next_vertex_id = next_vertex_id;
             numerator = candidate;
-            if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
                 eprintln!("boolean assembly split {split} cusp fan(s) before any weld (numerator now {numerator})");
             }
         }
@@ -621,7 +621,7 @@ fn assemble_fragments_impl(
             let euler = assembler.vertices.len() as i64 - edge_count + face_count - hole_count;
             numerator = shells.len() as i64 * 2 - euler;
         }
-        if welded > 0 && std::env::var("BREP_DEBUG_BOOL").is_ok() {
+        if welded > 0 && brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
             eprintln!(
                 "boolean assembly welded {welded} tangency duplicate vertices (numerator now {numerator})"
             );
@@ -665,7 +665,7 @@ fn assemble_fragments_impl(
                     }
                 }
             }
-            if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
                 eprintln!(
                     "boolean assembly conformed {conformed} unmatched one-use edges (numerator now {numerator})"
                 );
@@ -684,7 +684,7 @@ fn assemble_fragments_impl(
         if split > 0 {
             let euler = assembler.vertices.len() as i64 - edge_count + face_count - hole_count;
             numerator = shells.len() as i64 * 2 - euler;
-            if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
                 eprintln!("boolean assembly split {split} pinch vertex fan(s) (numerator now {numerator})");
             }
         }
@@ -707,7 +707,7 @@ fn assemble_fragments_impl(
                 kind: crate::BodyKind::Solid,
             };
             if let Some(repaired) = repair_open_assembly_via_heal_chain(provisional, tolerance) {
-                if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
                     let one_use_before =
                         edge_faces.values().filter(|faces| faces.len() == 1).count();
                     eprintln!(
@@ -851,7 +851,7 @@ fn assemble_fragments_impl(
                 .count() as i64;
             let euler = assembler.vertices.len() as i64 - edge_count + face_count - hole_count;
             numerator = shells.len() as i64 * 2 - euler;
-            if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
                 eprintln!(
                     "boolean assembly split {split} welded node vertex/vertices between shells (numerator now {numerator})"
                 );
@@ -940,7 +940,7 @@ fn assemble_fragments_impl(
             CONFORMANCE_REPAIRS.with(|count| count.set(count.get() + conformed as u64));
             refresh_derived_genus(&mut solid);
             issues = validate_in(&solid);
-            if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
                 eprintln!(
                     "boolean assembly conformed {conformed} unmatched one-use edges at validation ({} issues remain)",
                     issues.len()
@@ -1001,7 +1001,7 @@ fn assemble_fragments_impl(
         if snapped_any {
             refresh_derived_genus(&mut solid);
             issues = validate_in(&solid);
-            if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
                 eprintln!(
                     "boolean assembly snapped curve endpoints onto vertices ({} issues remain)",
                     issues.len()
@@ -1034,7 +1034,7 @@ fn assemble_fragments_impl(
         // of operand edges only, restored first if the stage goes back.
         let separated = super::inherited::separated_faces(&solid, solids, &origins, tolerance);
         let inherited = super::inherited::challenge_inherited_trims_scoped(&mut solid, tolerance, &assembler.edge_boundary_key, &assembler.imprint_edges,
-            std::env::var("BREP_INHERITED_TRIM_REFIT").as_deref() != Ok("0") && !super::exact_sections(), examined_faces.or(inherited_examined.as_ref()), Some(&separated))?;
+            brep_geometry::env_read::var("BREP_INHERITED_TRIM_REFIT").as_deref() != Ok("0") && !super::exact_sections(), examined_faces.or(inherited_examined.as_ref()), Some(&separated))?;
         pass_ms("inherited", &mut pass_started);
         if !rebuilt.is_empty() || !settled.is_empty() || !trims.is_empty() || !inherited.is_empty() {
             // Under the changed ring the gate also reads every face these
@@ -1058,7 +1058,7 @@ fn assemble_fragments_impl(
                 if let (Some(scope), Some(faces)) = (&mut scope, widened) {
                     scope.examined = faces;
                 }
-                if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
                     eprintln!("boolean assembly settled {} vertices and reconstructed {count} edges from their planar trims; {} inherited trims refit", settled.len(), inherited.len());
                 }
             } else {
@@ -1066,7 +1066,7 @@ fn assemble_fragments_impl(
                 restore_trims(&mut solid, trims);
                 restore_edges(&mut solid, rebuilt);
                 restore_vertices(&mut solid, settled);
-                if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
                     eprintln!(
                         "boolean assembly restored {count} reconstructed edges: validate() reported {} issues on them",
                         after.len()
@@ -1110,7 +1110,7 @@ fn assemble_fragments_impl(
                 format!("{}:{start:?}->{end:?}", edge.id)
             })
             .collect::<Vec<_>>();
-        if std::env::var("BREP_DEBUG_VALIDATE").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_VALIDATE").is_ok() {
             for issue in &issues {
                 if let Some(rest) = issue.message.strip_prefix("coedge ") {
                     if let Some(edge_part) = rest.split("edge ").nth(1) {

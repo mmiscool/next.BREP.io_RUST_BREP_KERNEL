@@ -195,7 +195,7 @@ pub use crate::profile::elapsed_ms;
 /// `BREP_PROFILE` is set. Returns whether profiling is on.
 pub fn begin(call: &str) -> Option<(String, Instant)> {
     let enabled = crate::profile::profile_enabled();
-    let face_lines = enabled && std::env::var("BREP_PROFILE_MASS_FACES").is_ok();
+    let face_lines = enabled && brep_geometry::env_read::var("BREP_PROFILE_MASS_FACES").is_ok();
     PROFILE.with(|cell| {
         cell.set(MassProfile {
             enabled,
@@ -297,8 +297,8 @@ thread_local! {
 /// Read the two switches. Returns `None` when neither is set, which is the
 /// only cost on the shipped path.
 pub fn identity_dump() -> Option<IdentityDump> {
-    let directory = std::env::var("BREP_PROFILE_MASS_DUMP").ok();
-    if directory.is_none() && std::env::var("BREP_PROFILE_MASS_IDENTITY").is_err() {
+    let directory = brep_geometry::env_read::var("BREP_PROFILE_MASS_DUMP").ok();
+    if directory.is_none() && brep_geometry::env_read::var("BREP_PROFILE_MASS_IDENTITY").is_err() {
         return None;
     }
     Some(IdentityDump { directory })
@@ -386,7 +386,7 @@ pub fn emit_sign_oracle(solid: &crate::BrepSolid, reading: f64, exact: f64) -> R
     let error = (reading - exact).abs();
     let relative = if exact == 0.0 { 0.0 } else { error / exact.abs() };
     eprintln!("mass.sign_oracle caller={} faces={} relative={relative:.3e}", current_caller(), identity.faces);
-    if let Some(path) = std::env::var_os("BREP_SIGN_TERMS_ORACLE_LOG") {
+    if let Some(path) = brep_geometry::env_read::var_os("BREP_SIGN_TERMS_ORACLE_LOG") {
         use std::io::Write;
         let row = serde_json::json!({
             "faces": identity.faces, "identity": identity.hex(),

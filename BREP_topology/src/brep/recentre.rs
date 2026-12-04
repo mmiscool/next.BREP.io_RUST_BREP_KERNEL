@@ -86,7 +86,7 @@ pub fn translate_solid(solid: &BrepSolid, offset: Vec3) -> Result<BrepSolid, Str
 fn translation_control_offset() -> Option<Vec3> {
     static OFFSET: std::sync::OnceLock<Option<Vec3>> = std::sync::OnceLock::new();
     *OFFSET.get_or_init(|| {
-        let value = std::env::var("BREP_TRANSLATION_CONTROL").ok()?;
+        let value = brep_geometry::env_read::var("BREP_TRANSLATION_CONTROL").ok()?;
         let offset: f64 = value.trim().parse().ok()?;
         (offset != 0.0 && offset.is_finite()).then(|| Vec3::new(offset, offset, offset))
     })
@@ -117,7 +117,7 @@ const DEFAULT_GUARD_MODE: GuardMode = GuardMode::On;
 #[cfg(not(target_arch = "wasm32"))]
 fn guard_mode_from_env() -> GuardMode {
     static MODE: std::sync::OnceLock<GuardMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("BREP_RECENTRE").as_deref() {
+    *MODE.get_or_init(|| match brep_geometry::env_read::var("BREP_RECENTRE").as_deref() {
         Err(_) => DEFAULT_GUARD_MODE,
         Ok("") | Ok("0") => GuardMode::Off,
         Ok("always") => GuardMode::Always,

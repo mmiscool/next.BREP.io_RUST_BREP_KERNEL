@@ -22,6 +22,30 @@
 //! keeps the variable's reading (`None`: unset or not a value the grammar
 //! names); the default is applied at the call, so it may vary per call.
 
+/// FROZEN SWITCHES (SPEED-SIZE, 2026-11-30; cargo feature `frozen-switches`,
+/// off by default). With the feature on, [`switch!`], [`debug_flag!`],
+/// [`mode_switch!`] and [`env_read!`] do not read the environment: a switch
+/// is its default, a flag is off, a mode is its default and a read is unset,
+/// each a constant at its call site, so the path the default does not take is
+/// not compiled in. A build with the feature behaves as the default build
+/// does in a process that sets none of the kernel's variables; it has no
+/// escape hatches, check modes or debug output. For a fixed-purpose binary
+/// (a benchmark runner); never for the kernel's own tests, whose overrides
+/// it would ignore.
+pub const FROZEN: bool = cfg!(feature = "frozen-switches");
+
+/// `std::env::var` for the kernel's own variables: unset when [`FROZEN`].
+#[inline(always)]
+pub fn var<K: AsRef<std::ffi::OsStr>>(name: K) -> Result<String, std::env::VarError> {
+    if FROZEN { Err(std::env::VarError::NotPresent) } else { std::env::var(name) }
+}
+
+/// `std::env::var_os` for the kernel's own variables: unset when [`FROZEN`].
+#[inline(always)]
+pub fn var_os<K: AsRef<std::ffi::OsStr>>(name: K) -> Option<std::ffi::OsString> {
+    if FROZEN { None } else { std::env::var_os(name) }
+}
+
 /// The value of `name` as `std::env::var(name).ok()` reads it, through the
 /// call site's `cell` when the switch is on.
 #[doc(hidden)]
@@ -83,6 +107,15 @@ pub enum Mode {
     On,
 }
 
+impl Mode {
+    /// The mode an unset variable takes: on when `default_on`, off otherwise.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub const fn default_for(default_on: bool) -> Mode {
+        if default_on { Mode::On } else { Mode::Off }
+    }
+}
+
 fn mode_reading(name: &str) -> Option<Mode> {
     match std::env::var(name).as_deref() {
         Ok("0") | Ok("off") => Some(Mode::Off),
@@ -119,4 +152,6 @@ pub fn read_once_enabled() -> bool {
     let enabled = *ON.get_or_init(|| !matches!(std::env::var("BREP_ENV_READ_ONCE").as_deref(), Ok("0") | Ok("off")));
     enabled
 }
+
+
 

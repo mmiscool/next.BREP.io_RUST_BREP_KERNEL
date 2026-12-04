@@ -396,7 +396,7 @@ pub(in crate::watertight_tessellation) fn close_periodic_spiral_annulus(
     // Why a candidate was turned away (BREP_DEBUG_TESS_BAND): these guards are
     // the difference between meshing a thread runout and spraying it.
     let reject = |reason: &str| -> Result<Option<Vec<FaceVertex>>, String> {
-        if std::env::var("BREP_DEBUG_TESS_BAND").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_BAND").is_ok() {
             eprintln!("face {}: not a spiral annulus ({reason})", face.id);
         }
         Ok(None)
@@ -526,7 +526,7 @@ pub(in crate::watertight_tessellation) fn close_periodic_spiral_annulus(
     if !polygon_is_simple(&polygon) {
         return reject("lifted polygon self-intersects");
     }
-    if std::env::var("BREP_DEBUG_TESS_BAND").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_TESS_BAND").is_ok() {
         eprintln!(
             "face {}: spiral annulus, ribbon {} coedge samples over {:.2} periods, rim {} samples \
              {}, cut at ({:.4},{:.4})",

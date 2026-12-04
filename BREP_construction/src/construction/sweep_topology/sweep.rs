@@ -106,7 +106,7 @@ fn exact_arc_sweep(profile: &[NurbsCurve], path: &NurbsCurve) -> Result<Option<B
             }
         }
     }
-    let solid = crate::revolve_profile_brep(&section, circle.centre, circle.axis, turn)
+    let solid = crate::revolve_profile_brep_seamed(&section, circle.centre, circle.axis, turn)
         .or_refuse(KernelStage::Fragment, "revolve")?;
     Ok(Some(crate::accept_sound(solid, "sweepSolid")?))
 }
@@ -1200,7 +1200,7 @@ fn sweep_profile_along_chain_stations(
     //     §4c of `sweep_sections_through_samples`, which stays the backstop.
     if placement_mode == SectionPlacement::Transplant
         && twist_angle == 0.0
-        && std::env::var("BREP_SWEEP_BEND_GUARD").as_deref() != Ok("0")
+        && brep_geometry::env_read::var("BREP_SWEEP_BEND_GUARD").as_deref() != Ok("0")
     {
         let (floor, _) = chain_stations(path.curves.as_slice(), path.closed, SamplerLane::Chain, stations, 0.0, None)?;
         let profile_stations = floor_bend_stations(profile, &placement, path, &floor)?;
@@ -2999,7 +2999,7 @@ fn sweep_sections_through_samples(
     // only where a real section point really does turn back. What it does not see
     // is a bend that peaks BETWEEN two stations — the loft interpolates those,
     // and the acceptance at the exit remains the backstop.
-    if !rigid && std::env::var("BREP_SWEEP_BEND_GUARD").as_deref() != Ok("0") {
+    if !rigid && brep_geometry::env_read::var("BREP_SWEEP_BEND_GUARD").as_deref() != Ok("0") {
         let offsets = section_offsets(profile, &placement)?;
         let profile_stations = bend_stations(points, curvatures, &placed_axes, &offsets);
         if let Some(refusal) = tight_bend_refusal(&profile_stations, stations) {

@@ -749,6 +749,7 @@ pub fn trimmed_tube(
     rims: &[super::chart::Rim],
     loop_jumps: &[Vec<Option<Jump>>],
 ) -> Result<crate::BrepSolid, String> {
+    let _stage = brep_geometry::profile::Stage::open("tube.trim.assemble");
     let in_chart = |sigma: f64, psi: f64| charts.iter().any(|c| c.holds(sigma, psi));
     use std::f64::consts::{FRAC_PI_2, TAU};
     let tolerance = 1e-12 * tube.minor;
@@ -974,7 +975,7 @@ pub fn trimmed_tube(
         if n < 2 {
             return Err("a trim loop of fewer than two points".into());
         }
-        let trace76 = std::env::var("BREP_TUBE_TRACE_LOOPS").is_ok();
+        let trace76 = brep_geometry::env_read::var("BREP_TUBE_TRACE_LOOPS").is_ok();
         if trace76 && li == 0 {
             for (c, chart) in charts.iter().enumerate() {
                 let (cs, cp) = chart.cuts();
@@ -1486,7 +1487,7 @@ pub fn trimmed_tube(
         time: Vec<f64>,
     }
     let mut dense_loops: Vec<(usize, Dense, bool)> = Vec::new();
-    let trace_stages = std::env::var("BREP_TUBE_TRACE_STAGES").is_ok();
+    let trace_stages = brep_geometry::env_read::var("BREP_TUBE_TRACE_STAGES").is_ok();
     for (k, (l, open, cusps)) in curves.iter().enumerate() {
         let (open, cusps) = (*open, *cusps);
         if trace_stages {
@@ -2203,7 +2204,7 @@ pub fn trimmed_tube(
                 continue;
             }
             let pieces = held.remove(&(a, b)).unwrap_or_default();
-            if std::env::var("BREP_TUBE_TRACE_PATCH").ok().is_some_and(|v| v == format!("{a},{b}")) {
+            if brep_geometry::env_read::var("BREP_TUBE_TRACE_PATCH").ok().is_some_and(|v| v == format!("{a},{b}")) {
                 eprintln!("TP patch ({a}, {b}): sigma {:?} psi {:?}", su, pv);
                 for (k, p) in pieces.iter().enumerate() {
                     eprintln!("TP   piece {k}: {:?} -> {:?} from ({:.6}, {:.6}) to ({:.6}, {:.6}) n {} edge {:?} forward {}", p.marks[0], p.marks[1], p.domain[0].0, p.domain[0].1, p.domain.last().unwrap().0, p.domain.last().unwrap().1, p.domain.len(), p.edge, p.forward);
@@ -2319,7 +2320,7 @@ pub fn trimmed_tube(
                     segments.push((m0, m1, Run::Side(t0, t1)));
                 }
             }
-            let trace_patch = std::env::var("BREP_TUBE_TRACE_PATCH").ok().is_some_and(|v| v == format!("{a},{b}"));
+            let trace_patch = brep_geometry::env_read::var("BREP_TUBE_TRACE_PATCH").ok().is_some_and(|v| v == format!("{a},{b}"));
             if trace_patch {
                 for (t, m) in &stops {
                     eprintln!("TP   stop {t:.6} {m:?}");

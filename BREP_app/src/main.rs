@@ -55,6 +55,14 @@ const USAGE: &str = "usage: brep-app [FILE] [--mcp] [--mcp-port PORT] [--session
   --stream-until-stdin-closes
                       end the streamed session when standard input closes (the
                       launching program closed it or exited)
+  --stream-port-file FILE
+                      write the port the stream listens on to FILE once it is
+                      bound (for ADDR port 0: the system picks a free one)
+  --files-root DIR    confine the app's file browser and every file path it is
+                      given to DIR (a session a server runs for a user)
+  --plm-open part/<part>/rev/<revision>
+                      open that PLM revision once signed in (the PLM's Open in
+                      CAD; needs a PLM, from --plm-url or the config dir)
   --session-root DIR  where MCP sessions keep screenshots and call logs (default: the OS temp dir)
   --kicad-library     open the KiCad importer instead of the CAD window: clone
                       KiCad's symbol, footprint and 3D-model libraries (git), or import
@@ -105,6 +113,12 @@ struct Launch {
     stream_token_file: Option<std::path::PathBuf>,
     stream_origins: Vec<String>,
     stream_until_stdin_closes: bool,
+    /// `--stream-port-file`: where the bound port is written.
+    stream_port_file: Option<std::path::PathBuf>,
+    /// `--files-root`: the one folder this session may reach on disk.
+    files_root: Option<std::path::PathBuf>,
+    /// `--plm-open`: a PLM revision key to open once signed in.
+    plm_open: Option<String>,
     help: bool,
     /// `--version`: print the app's version and exit.
     version: bool,
@@ -152,6 +166,14 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Launch, String> 
             "--stream-token-file" => launch.stream_token_file = Some(args.next().ok_or("--stream-token-file needs a file")?.into()),
             "--stream-origin" => launch.stream_origins.push(args.next().ok_or("--stream-origin needs an origin")?),
             "--stream-until-stdin-closes" => launch.stream_until_stdin_closes = true,
+            "--stream-port-file" => launch.stream_port_file = Some(args.next().ok_or("--stream-port-file needs a file")?.into()),
+            "--files-root" => launch.files_root = Some(args.next().ok_or("--files-root needs a directory")?.into()),
+            "--plm-open" => {
+                let key = args.next().ok_or("--plm-open needs a revision key, part/<part>/rev/<revision>")?;
+                let parsed = brep_app::panels::plm_launch::open_key(&format!("open={key}"))
+                    .ok_or_else(|| format!("--plm-open: `{key}` is not part/<part>/rev/<revision>"))?;
+                launch.plm_open = Some(parsed);
+            }
             "--kicad-library" => launch.kicad_library = true,
             "--install-file-associations" => launch.associations = Some(true),
             "--uninstall-file-associations" => launch.associations = Some(false),
@@ -179,8 +201,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Launch, String> 
     if usize::from(launch.mcp_instance.is_some()) + usize::from(launch.mcp_state_dir.is_some()) + usize::from(launch.mcp_ephemeral) > 1 {
         return Err("give only one of --mcp-instance, --mcp-state-dir, --mcp-ephemeral".into());
     }
-    if (launch.stream_token_file.is_some() || !launch.stream_origins.is_empty() || launch.stream_until_stdin_closes) && launch.stream.is_none() {
-        return Err("--stream-token-file, --stream-origin and --stream-until-stdin-closes need --stream".into());
+    if (launch.stream_token_file.is_some() || !launch.stream_origins.is_empty() || launch.stream_until_stdin_closes || launch.stream_port_file.is_some()) && launch.stream.is_none() {
+        return Err("--stream-token-file, --stream-origin, --stream-port-file and --stream-until-stdin-closes need --stream".into());
+    }
+    if launch.plm_open.is_some() && (launch.open.is_some() || launch.kicad_library || launch.associations.is_some()) {
+        return Err("--plm-open opens a PLM revision; it does not combine with a file, --kicad-library or the association flags".into());
     }
     if launch.stream.is_some() && (launch.kicad_library || launch.associations.is_some()) {
         return Err("--stream streams the CAD window; it does not combine with --kicad-library or the association flags".into());
@@ -325,6 +350,14 @@ fn main() -> eframe::Result<()> {
         run_plm_command(command, &launch.plm);
     }
 
+    // Before any store exists: every file door checks the root from here on.
+    if let Some(dir) = &launch.files_root {
+        if let Err(e) = brep_app::files_root::set(dir) {
+            eprintln!("brep-app: {e}");
+            std::process::exit(1);
+        }
+    }
+
     // The PLM this launch would use (plan D5). No URL from any source is
     // `Ok(None)`, having read nothing but two absent files: the file-based app,
     // built exactly as before the PLM existed. A PLM asked for but unusable as
@@ -398,6 +431,15 @@ fn main() -> eframe::Result<()> {
                     // to a server, so it stays out of request logs.
                     println!("brep-app --stream: session token: {token}");
                     println!("brep-app --stream: open http://{addr}/stream/#token={token}");
+                    if let Some(path) = &launch.stream_port_file {
+                        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+                        // Written whole, then renamed: a reader never sees half a number.
+                        let partial = path.with_extension("partial");
+                        if let Err(e) = std::fs::write(&partial, port.to_string()).and_then(|()| std::fs::rename(&partial, path)) {
+                            eprintln!("brep-app --stream: --stream-port-file {}: {e}", path.display());
+                            std::process::exit(1);
+                        }
+                    }
                     Some(brep_app::stream::Serve { listener, token, token_file: token_path, origins: cfg.origins, until_stdin_closes: launch.stream_until_stdin_closes })
                 }
                 Err(e) => {
@@ -458,6 +500,9 @@ fn main() -> eframe::Result<()> {
             // the window never shows the seed document and then swap it.
             if let Some(path) = launch.open.as_deref() {
                 app.open_path_from_command_line(path);
+            }
+            if let Some(key) = launch.plm_open.clone() {
+                app.open_plm_revision_at_start(key);
             }
             app.start_update_check(&cc.egui_ctx);
             app.start_help_download();

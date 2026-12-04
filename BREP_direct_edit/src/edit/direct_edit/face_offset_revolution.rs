@@ -1593,7 +1593,7 @@ struct BoundaryTrace {
 
 impl BoundaryTrace {
     fn open(solid: &BrepSolid, face_id: u64, distance: f64) -> Self {
-        let path = std::env::var_os("BREP_OFFSET_REVOLUTION_TRACE")
+        let path = brep_geometry::env_read::var_os("BREP_OFFSET_REVOLUTION_TRACE")
             .filter(|value| !value.is_empty() && value != "0")
             .map(std::path::PathBuf::from);
         let trace = Self { path };

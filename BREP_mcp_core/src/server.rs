@@ -151,7 +151,7 @@ Discover them with the sdk tool: sdk({}) lists the namespaces and guides, sdk({t
 sdk({topic: 'scene.mass_properties'}) one TypeScript signature, sdk({query: 'fillet edge'}) searches. \
 Use skills/list to discover optional workflows and resources/read to load a selected skill. \
 Use document identities and expected revisions when editing; await writes sequentially and inspect the result before saving. \
-Supply a unique retry key for each program and reuse it after a lost response; run({executionId}) fetches a result again and run({executionId, halt: true}) stops a program. \
+Leave run's key out unless re-sending a program whose reply was lost; a key is then a fresh random value of at least 16 characters (a UUID) per program, answers until 10 minutes after its program finishes, and is your credential's own. run({executionId}) fetches a result again and run({executionId, halt: true}) stops a program. \
 Scripts may have partial effects; halting a script does not undo changes or cancel accepted CAD operations. \
 The local credential grants application and file access. Coordinates are egui points, origin top-left. \
 Return compact summaries and artifact references; return sdk.capture.screenshot's result to get its image inline. \
@@ -663,7 +663,12 @@ impl ServerHandler for BrepServer {
             let task_mode = starts && args.get("wait_ms").and_then(Value::as_u64) == Some(0) && context.client_capabilities().is_some_and(|c| c.supports_tasks());
             let task_form = task_mode && crate::cad::inputs::supports_task_form(&context);
             let progress = crate::progress::waits(&request.name, &args);
-            let operation = crate::cad::inputs::with_task_form_support(task_form, (spec.handler)(args));
+            // An HTTP request's key scope (its token, and a legacy client's
+            // session); stdio's is `local`.
+            let key_scope = context.extensions.get::<hyper::http::request::Parts>()
+                .and_then(|parts| parts.extensions.get::<crate::http::KeyScope>())
+                .map_or_else(|| "local".to_string(), |scope| scope.0.clone());
+            let operation = crate::cad::tools::with_key_scope(key_scope, crate::cad::inputs::with_task_form_support(task_form, (spec.handler)(args)));
             match crate::progress::waiting(&context, progress, &self.state.slot, operation).await {
                 Ok(out) => {
                     if task_mode && out.json["value"]["running"] == true {

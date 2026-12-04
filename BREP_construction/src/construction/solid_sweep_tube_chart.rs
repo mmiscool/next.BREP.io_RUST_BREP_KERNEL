@@ -519,6 +519,7 @@ impl Pinch {
     /// gradient). Declines a run that leaves the boxes nowhere near a crossing,
     /// or a crossing no run reaches.
     pub fn rim(&self, tube: &Tube, window: f64) -> Result<Rim, String> {
+        let _stage = brep_geometry::profile::Stage::open("tube.trim.rim");
         let count = 64usize;
         let mut crossings: Vec<RimCrossing> = Vec::new();
         for plus in [true, false] {
@@ -965,7 +966,10 @@ fn whole_least(tube: &Tube, q: Vec3, own: f64, range: f64) -> (f64, f64) {
     let count = 1024usize;
     let h = range / count as f64;
     let times: Vec<f64> = (0..=count).map(|k| tube.from + h * k as f64).collect();
-    let values: Vec<f64> = times.iter().map(|&t| tube.reach(q, t)).collect();
+    let values: Vec<f64> = match whole_poses_on().then(|| whole_poses(tube, &times)) {
+        Some(poses) => poses.iter().map(|pose| tube.reach_at(pose, q)).collect(),
+        None => times.iter().map(|&t| tube.reach(q, t)).collect(),
+    };
     let mut minima: Vec<usize> = (0..=count).filter(|&k| (k == 0 || values[k] <= values[k - 1]) && (k == count || values[k] <= values[k + 1])).collect();
     minima.sort_by(|&x, &y| values[x].total_cmp(&values[y]));
     let mut best = (f64::INFINITY, own);
@@ -1002,6 +1006,46 @@ fn whole_least(tube: &Tube, q: Vec3, own: f64, range: f64) -> (f64, f64) {
     }
     // No competitor at all: depth +∞ (uncovered), as the engine's sampled read.
     best
+}
+
+/// Whether the whole read takes its sample poses from those kept for the
+/// tube's motion at the same times (default on, `BREP_TUBE_WHOLE_POSES=0`
+/// builds each again; the same distances, bit for bit: a kept pose is the
+/// motion's pose at the very same time).
+fn whole_poses_on() -> bool {
+    crate::switch!("BREP_TUBE_WHOLE_POSES", true)
+}
+
+/// Poses kept on the thread: the motion's and the times' bits, and the poses.
+type KeptWhole = (Vec<u64>, std::rc::Rc<Vec<crate::solid_sweep_trim::Rigid>>);
+
+thread_local! {
+    static WHOLE_POSES: std::cell::RefCell<Vec<KeptWhole>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The motion's poses at `times`: kept, or built and kept (a few motions a
+/// thread; an old one makes room).
+fn whole_poses(tube: &Tube, times: &[f64]) -> std::rc::Rc<Vec<crate::solid_sweep_trim::Rigid>> {
+    let m = &tube.motion;
+    let mut key: Vec<u64> = [m.rates[0], m.rates[1]].iter().map(|r| r.to_bits()).collect();
+    for p in [m.points[0], m.points[1], m.directions[0], m.directions[1]] {
+        key.extend([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+    }
+    key.push(times.len() as u64);
+    // The times are an even run: its ends and step name it, read whole to be sure.
+    key.extend(times.iter().map(|t| t.to_bits()));
+    WHOLE_POSES.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        if let Some((_, poses)) = kept.iter().find(|(k, _)| *k == key) {
+            return poses.clone();
+        }
+        let poses = std::rc::Rc::new(times.iter().map(|&t| m.pose(t)).collect::<Vec<_>>());
+        if kept.len() >= 8 {
+            kept.remove(0);
+        }
+        kept.push((key, poses.clone()));
+        poses
+    })
 }
 
 /// The θ part of the last step of a chart path (metric units, θ/π).
@@ -1237,6 +1281,7 @@ impl Tube {
 
     /// The pinches and bands of the range, as charts the trim engine treats alike.
     pub fn charts(&self, lattice: &Lattice) -> Result<Vec<TubeChart>, String> {
+        let _stage = brep_geometry::profile::Stage::open("tube.envelope.charts");
         let pinches = self.pinches(lattice)?;
         let bands = self.bands(lattice, &pinches)?;
         Ok(pinches.into_iter().map(TubeChart::Pinch).chain(bands.into_iter().map(TubeChart::Band)).collect())
@@ -1545,6 +1590,7 @@ impl Band {
     /// chord's normal). Runs end on the box's sides (`join` pairs them within
     /// their box); curves wholly inside are `closed`.
     pub fn rim(&self, tube: &Tube, window: f64) -> Result<Rim, String> {
+        let _stage = brep_geometry::profile::Stage::open("tube.trim.rim");
         let singular = || "K is singular in a band".to_string();
         let nq = BAND_CELLS_PER_PSI * (((self.box_psi[1] - self.box_psi[0]) / (TAU / 64.0)).round().max(1.0) as usize);
         let [psi0, psi1] = self.box_psi;
@@ -2011,6 +2057,7 @@ impl TubeChart {
     /// curves as the chart traces them, then cut into pieces and paired
     /// (`pair_twins`).
     pub fn rim(&self, tube: &Tube, window: f64) -> Result<Rim, String> {
+        let _stage = brep_geometry::profile::Stage::open("tube.trim.rim");
         let mut rim = match self {
             TubeChart::Pinch(p) => p.rim(tube, window),
             TubeChart::Band(b) => b.rim(tube, window),

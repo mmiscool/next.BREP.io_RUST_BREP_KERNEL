@@ -1002,7 +1002,7 @@ pub(super) fn open_profile_end_neighbours(
 fn convex_sphere_source(face: &FaceRecord) -> Result<Option<crate::NurbsSurface>, KernelRefusal> {
     // Imported and canonical charts describe the same physical component.
     // Canonical and transposed sphere charts share the physical continuation rules.
-    let canonical = std::env::var("BREP_OFFSET_SPHERE_CHART_PARITY").as_deref() != Ok("0")
+    let canonical = brep_geometry::env_read::var("BREP_OFFSET_SPHERE_CHART_PARITY").as_deref() != Ok("0")
         && face.surface.analytic().and_then(|shape| shape.sphere_geometry()).is_some();
     let turned = if canonical { face.surface.clone() }
         else { crate::offset::transpose_offset_surface(&face.surface)? };
@@ -1046,7 +1046,7 @@ fn rebuild_carrier_full_domain(
         // construction must work in either chart. Normalize only a
         // proved sphere, preserving the physical face normal and
         // transforming every pcurve with its surface.
-        if distance > 0.0 && std::env::var("BREP_OFFSET_SPHERE_SECTION_REACH").as_deref() != Ok("0") {
+        if distance > 0.0 && brep_geometry::env_read::var("BREP_OFFSET_SPHERE_SECTION_REACH").as_deref() != Ok("0") {
             // This branch changes a V-periodic imported chart into a
             // U-periodic one. An already analytic source is not a chart
             // transposition candidate, even when neighbour parity is on.
@@ -1293,7 +1293,7 @@ pub(super) fn rebuild_reflex_rim_carriers(
         // At a cropped sphere junction all participating supports need
         // construction reach: continuing only the sphere leaves the planar
         // or extruded neighbour clipped at the old sphere's section.
-        if distance > 0.0 && std::env::var("BREP_OFFSET_SPHERE_SECTION_REACH").as_deref() != Ok("0")
+        if distance > 0.0 && brep_geometry::env_read::var("BREP_OFFSET_SPHERE_SECTION_REACH").as_deref() != Ok("0")
             && face_reflex_miter_tan(source, source_face)?.is_some()
             && (source_face.surface.is_affine().or_refuse(KernelStage::Refine, "is_affine")?
                 || (source_face.surface.degree_u == 1 && source_face.surface.control_points.len() == 2))
@@ -1398,13 +1398,13 @@ pub(super) fn continued_sphere_neighbours(
     source_faces: &[&FaceRecord],
     scale: f64,
 ) -> Result<Option<Vec<usize>>, KernelRefusal> {
-    if std::env::var("BREP_OFFSET_SPHERE_SECTION_REACH").as_deref() == Ok("0") {
+    if brep_geometry::env_read::var("BREP_OFFSET_SPHERE_SECTION_REACH").as_deref() == Ok("0") {
         return Ok(None);
     }
     let own = &carriers[index];
     let Some(source) = source_faces.iter().find(|face| face.id == own.source_face_id) else { return Ok(None); };
     if (source.surface.analytic().is_some()
-            && std::env::var("BREP_OFFSET_SPHERE_CHART_PARITY").as_deref() == Ok("0"))
+            && brep_geometry::env_read::var("BREP_OFFSET_SPHERE_CHART_PARITY").as_deref() == Ok("0"))
         || own.solid.shells[0].faces[0].surface.analytic().and_then(|shape| shape.sphere_geometry()).is_none()
     {
         return Ok(None);
@@ -2339,7 +2339,7 @@ pub fn outward_fold_the_carve_missed(
     face: &FaceRecord,
     distance: f64,
 ) -> Result<Option<crate::offset_regularity::FoldSample>, KernelRefusal> {
-    let enabled = !std::env::var("BREP_OFFSET_SPHERE_FOLD_CERT")
+    let enabled = !brep_geometry::env_read::var("BREP_OFFSET_SPHERE_FOLD_CERT")
         .is_ok_and(|value| value == "0" || value == "off");
     outward_fold_the_carve_missed_with_certificate(face, distance, enabled)
 }
@@ -2926,7 +2926,7 @@ pub(super) fn sharp_side_continued_source(
 ) -> Result<Option<BrepSolid>, KernelRefusal> {
     use crate::SurfaceSide;
     let profile_reach = distance > 0.0
-        && std::env::var("BREP_OFFSET_PROFILE_REACH").as_deref() != Ok("0");
+        && brep_geometry::env_read::var("BREP_OFFSET_PROFILE_REACH").as_deref() != Ok("0");
     if (distance >= 0.0 && !profile_reach) || face.loops.len() != 1 || face.loops[0].coedges.len() != 4 {
         return Ok(None);
     }

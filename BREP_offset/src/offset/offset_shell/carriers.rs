@@ -111,7 +111,7 @@ pub const COLLAPSE_FACTOR: f64 = 1e-6;
 /// a regular station with the shared outward-normal evaluator. No fold
 /// threshold or non-spherical scan changes.
 fn certified_sphere_offset_factor(face: &FaceRecord, distance: f64) -> Result<Option<f64>, KernelRefusal> {
-    if std::env::var("BREP_OFFSET_FOLD_CHART").as_deref() == Ok("0") {
+    if brep_geometry::env_read::var("BREP_OFFSET_FOLD_CHART").as_deref() == Ok("0") {
         return Ok(None);
     }
     let mut geometry = face.surface.analytic().and_then(|shape| shape.sphere_geometry());

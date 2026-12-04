@@ -510,7 +510,7 @@ fn solve_from_seeds(
             let gap = (result.t - t).abs();
             if chord > tolerance * 10.0
                 && gap > capped
-                && std::env::var("BREP_DEBUG_CS_DUPLICATE").is_ok()
+                && crate::env_read::var("BREP_DEBUG_CS_DUPLICATE").is_ok()
             {
                 eprintln!(
                     "cs-duplicate: dropped t={t:.12} against t={:.12} gap={gap:.6e} ptol={parameter_tolerance:.6e} \

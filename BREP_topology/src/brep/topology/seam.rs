@@ -288,7 +288,7 @@ pub fn analyze_doubly_periodic_seam_band(
             // The flat closure then sits at the rim's OWN level (flat_level =
             // rim_level), not at a domain extreme. Escape hatch:
             // BREP_BAND_INDOMAIN_RIM=0 restores the unconditional decline.
-            if std::env::var("BREP_BAND_INDOMAIN_RIM").as_deref() == Ok("0") {
+            if brep_geometry::env_read::var("BREP_BAND_INDOMAIN_RIM").as_deref() == Ok("0") {
                 continue;
             }
             let rim_level = shapes[rim_index].level;

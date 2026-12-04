@@ -470,7 +470,7 @@ pub fn stopped_end_tail(
         let (t_cross, station) = match solve_crossing(edge, [&current[0], &current[1]], radius_at, &work, crossing, scale) {
             Ok(solved) => solved,
             Err(error) => {
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!("stopped-end rollover: frozen-rail solve declined ({}); bisecting the march", error.message);
                 }
                 bisect_crossing(solid, edge, [&current[0], &current[1]], radius_at, &work, &ts, crossing, scale)?
@@ -883,7 +883,7 @@ pub(super) fn plan_closed(
                 crossing.solved = Some((t, station));
             }
             Err(error) => {
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!("closed-rim rollover: crossing station did not solve: {error}");
                 }
             }
@@ -1254,7 +1254,7 @@ pub(super) fn march_pieces(
             let misses = closed_rail_interval_misses(&fitted, &marched, &parameters, surfaces)?;
             let failing: Vec<usize> = misses.iter().enumerate().filter(|(_, &miss)| !(miss <= rail_bar)).map(|(k, _)| k).collect();
             let worst = misses.iter().copied().fold(0.0_f64, f64::max);
-            if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                 eprintln!(
                     "closed-rim rollover: piece {index} ({}) round {round}: {} stations, {} interval(s) over the rail bar {rail_bar:.3e}, worst {worst:.3e}",
                     if rolled_side.is_some() { "rolled" } else { "on the mates" },

@@ -32,7 +32,7 @@ fn sym3_accumulate(m: &mut [[f64; 3]; 3], d: Vec3, weight: f64) {
 fn kasa_qr_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        match std::env::var("BREP_CARRIER_KASA_QR").as_deref().map(str::to_ascii_lowercase).as_deref() {
+        match brep_geometry::env_read::var("BREP_CARRIER_KASA_QR").as_deref().map(str::to_ascii_lowercase).as_deref() {
             Ok("1" | "on" | "true") => true,
             Ok("0" | "off" | "false") => false,
             _ => false,

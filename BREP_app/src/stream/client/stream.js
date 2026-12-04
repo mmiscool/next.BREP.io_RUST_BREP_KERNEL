@@ -150,7 +150,7 @@ export function connect({ url, token, canvas, role = "control", onEvent } = {}) 
     const { w, h, dpr } = cssSize();
     ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
-    ws.onopen = () => ws.send(JSON.stringify({ t: "hello", v: PROTOCOL, token, role, w, h, dpr }));
+    ws.onopen = () => ws.send(JSON.stringify({ t: "hello", v: PROTOCOL, token: token || "", role, w, h, dpr }));
     ws.onmessage = (ev) => {
       if (typeof ev.data === "string") onControl(JSON.parse(ev.data));
       else onFrame(ev.data);
@@ -171,7 +171,9 @@ export function connect({ url, token, canvas, role = "control", onEvent } = {}) 
   // ---- files ---------------------------------------------------------------
   // HTTP beside the socket (/stream/ws -> /stream): file bytes never queue input.
   const httpBase = url.replace(/^ws/, "http").replace(/\/ws(\?.*)?$/, "");
-  const auth = { Authorization: `Bearer ${token}` };
+  // No token: a proxy in front holds it and adds it (the PLM's CAD sessions),
+  // so the page sends no Authorization of its own.
+  const auth = token ? { Authorization: `Bearer ${token}` } : {};
   // Uploads go one at a time: the server answers each `drop` in order.
   const uploads = [];
   let announcing = null;

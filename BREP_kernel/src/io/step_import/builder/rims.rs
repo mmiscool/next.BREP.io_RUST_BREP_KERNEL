@@ -258,7 +258,7 @@ impl<'a> SolidBuilder<'a> {
             // Only the two-rim wall/band and the pointed cone are stitched
             // here; other periodic configurations fall through (and error
             // clearly if unclosable).
-            if std::env::var("BREP_DEBUG_RIMS").is_ok() && !bounds.is_empty() {
+            if brep_geometry::env_read::var("BREP_DEBUG_RIMS").is_ok() && !bounds.is_empty() {
                 let shape: Vec<usize> = bounds.iter().map(|(s, _)| s.len()).collect();
                 eprintln!("STITCH bail: rims={} apexes={} bounds={shape:?}", rim_infos.len(), apexes.len());
                 for (specs, _) in bounds.iter() {
@@ -344,7 +344,7 @@ impl<'a> SolidBuilder<'a> {
         } else if let Some(arc) = curved_seam_ruling(surface, p1, p2)? {
             arc
         } else {
-            if std::env::var("BREP_DEBUG_RIMS").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_RIMS").is_ok() {
                 let d = RULING_INTERIOR_STATIONS
                     .into_iter()
                     .filter_map(|fraction| {
@@ -537,7 +537,7 @@ impl<'a> SolidBuilder<'a> {
         specs: &[(u64, bool)],
         pcurve_tol: f64,
     ) -> Result<Option<Vec<NurbsCurve>>, String> {
-        if std::env::var("BREP_LOOP_BRANCH_JOINT").as_deref() == Ok("0") {
+        if brep_geometry::env_read::var("BREP_LOOP_BRANCH_JOINT").as_deref() == Ok("0") {
             return Ok(None);
         }
         // Structural class. The wrap-aliasing pathology exists only on a general
@@ -545,7 +545,7 @@ impl<'a> SolidBuilder<'a> {
         // self-overlaps in 3D. Periodic carriers are excluded: their legitimate
         // seam wrap looks like a branch jump and is owned by the seam machinery.
         let (closed_u, closed_v) = surface.closed_directions()?;
-        let dbg = std::env::var("BREP_DEBUG_PCURVE").is_ok();
+        let dbg = brep_geometry::env_read::var("BREP_DEBUG_PCURVE").is_ok();
         if closed_u || closed_v || surface.analytic().is_some() || surface.is_affine()? {
             return Ok(None);
         }
@@ -775,7 +775,7 @@ impl<'a> SolidBuilder<'a> {
                 }
             }
         }
-        if std::env::var("BREP_DEBUG_PCURVE").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_PCURVE").is_ok() {
             eprintln!(
                 "joint-branch: adopted loop m={m} anchor=ce{anchor_ci} anchorRes={best_res:.2e} worstRes={worst_res_all:.2e} closure={closure:.2e}"
             );
@@ -827,7 +827,7 @@ impl<'a> SolidBuilder<'a> {
         if !switch!("BREP_JOINT_CHAIN_REFINE", true) {
             return Ok(plain);
         }
-        let debug = std::env::var("BREP_DEBUG_PCURVE").is_ok();
+        let debug = brep_geometry::env_read::var("BREP_DEBUG_PCURVE").is_ok();
         let edge = self.edge_record(edge_id);
         let edge_point = |fraction: f64| {
             let along = if forward { fraction } else { 1.0 - fraction };

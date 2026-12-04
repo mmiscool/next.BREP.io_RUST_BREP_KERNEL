@@ -63,6 +63,176 @@ impl<'a> SolidBuilder<'a> {
         Ok(())
     }
 
+    /// A face on a ring torus whose every loop runs clockwise about the
+    /// face's normal is the torus OUTSIDE those loops, not the patches inside
+    /// them: material lies to the left of a bound, and on a surface closed
+    /// both ways the left of a clockwise loop is everything else. Parasolid
+    /// states such a face by its hole alone, and Onshape's STEP export adds a
+    /// `VERTEX_LOOP` on the torus to say "all of it" (ABC 00000978: a closed
+    /// spring's end ring, less the sliver where the coil runs into it; read
+    /// as the sliver, the part came in at 59.9 mm³ for 339.4, its integral
+    /// and its tessellation on opposite sides of the two faces).
+    ///
+    /// Such a face is given the bound our own writer gives a torus with a
+    /// hole in it: the carrier's two seam circles, each run both ways, as its
+    /// outer loop, the file's loops as the holes they are. The carrier is
+    /// rebuilt with its seam round the axis in the middle of the widest
+    /// stretch the holes leave free, and, where a hole runs across the outer
+    /// equator (a ring is most often holed where it is joined to something:
+    /// ABC 00004426, a ring through a pin), its tube started clear of the
+    /// holes too.
+    ///
+    /// Left as read: a loop some bound calls the outer one (unless a
+    /// `VERTEX_LOOP` says the whole torus), a loop that winds round the hole
+    /// or the tube, a loop counter-clockwise about the normal (a patch), and
+    /// holes that leave no stretch of either angle free.
+    /// `BREP_STEP_TORUS_OUTSIDE_ITS_LOOPS=0` leaves every face as read.
+    pub(super) fn bound_tori_outside_their_loops(&mut self, faces: &mut [PendingFace]) -> Result<(), String> {
+        use std::f64::consts::{PI, TAU};
+        if !crate::switch!("BREP_STEP_TORUS_OUTSIDE_ITS_LOOPS", true) {
+            return Ok(());
+        }
+        // The middle of the widest stretch of the circle `angles` leave
+        // free, and its width.
+        fn widest_gap(mut angles: Vec<f64>) -> (f64, f64) {
+            for angle in &mut angles {
+                *angle = angle.rem_euclid(TAU);
+            }
+            angles.sort_by(f64::total_cmp);
+            let mut best = (0.0, 0.0);
+            for (index, &from) in angles.iter().enumerate() {
+                let to = if index + 1 < angles.len() { angles[index + 1] } else { angles[0] + TAU };
+                if to - from > best.1 {
+                    best = (from + 0.5 * (to - from), to - from);
+                }
+            }
+            best
+        }
+        let mut replaced: Vec<u64> = Vec::new();
+        for face in faces.iter_mut() {
+            let (placement, major, minor) = {
+                let entity = self.resolver.get(face.surface_ref)?;
+                let Some(args) = entity.find("TOROIDAL_SURFACE") else {
+                    continue;
+                };
+                (self.resolver.placement(args[1].as_ref_id()?)?, self.resolver.length(args[2].as_real()?), self.resolver.length(args[3].as_real()?))
+            };
+            if !(minor > 0.0 && major > minor * (1.0 + 1e-6)) {
+                continue;
+            }
+            let is_point = |builder: &Self, specs: &[(u64, bool)]| specs.len() == 1 && builder.edge_record(specs[0].0).degenerate;
+            let points: Vec<u64> = face.bounds.iter().filter(|(specs, _)| is_point(self, specs)).map(|(specs, _)| specs[0].0).collect();
+            let loops: Vec<Vec<(u64, bool)>> = face.bounds.iter().filter(|(specs, _)| !is_point(self, specs)).map(|(specs, _)| specs.clone()).collect();
+            if loops.is_empty() || (points.is_empty() && face.bounds.iter().any(|(_, outer)| *outer)) {
+                continue;
+            }
+            // A point's two angles on the torus as the file places it: round
+            // the axis, and round the tube from its outer equator.
+            let angles = |point: Vec3| {
+                let delta = point.sub(placement.origin);
+                let height = delta.dot(placement.z);
+                let radial = delta.sub(placement.z.scale(height));
+                (radial.dot(placement.y).atan2(radial.dot(placement.x)), height.atan2(radial.length() - major))
+            };
+            let short_way = |step: f64| step - TAU * (step / TAU).round();
+            let mut holes = true;
+            let mut on_the_equator = false;
+            let (mut all_u, mut all_v) = (Vec::new(), Vec::new());
+            for specs in &loops {
+                // The loop as it runs, unrolled in the two angles from its
+                // first point, each step taken the short way.
+                let mut unrolled: Vec<(f64, f64)> = Vec::new();
+                for &(edge_id, forward) in specs {
+                    let edge = self.edge_record(edge_id);
+                    for index in 0..32 {
+                        let fraction = index as f64 / 32.0;
+                        let t = if forward { edge.t0 + (edge.t1 - edge.t0) * fraction } else { edge.t1 - (edge.t1 - edge.t0) * fraction };
+                        let (u, v) = angles(edge.curve.evaluate(t)?);
+                        match unrolled.last().copied() {
+                            None => unrolled.push((u, v)),
+                            Some(last) => unrolled.push((last.0 + short_way(u - last.0), last.1 + short_way(v - last.1))),
+                        }
+                    }
+                }
+                let Some(&from) = unrolled.first() else {
+                    holes = false;
+                    break;
+                };
+                let last = unrolled[unrolled.len() - 1];
+                let to = (last.0 + short_way(from.0 - last.0), last.1 + short_way(from.1 - last.1));
+                unrolled.push(to);
+                // Round neither the hole nor the tube.
+                if (to.0 - from.0).abs() > PI || (to.1 - from.1).abs() > PI {
+                    holes = false;
+                    break;
+                }
+                let area = 0.5
+                    * unrolled
+                        .windows(2)
+                        .map(|pair| (pair[0].0 - from.0) * (pair[1].1 - from.1) - (pair[1].0 - from.0) * (pair[0].1 - from.1))
+                        .sum::<f64>();
+                // The two angles turn counter-clockwise about the torus's own
+                // normal, and so does a patch about the face's.
+                if area.abs() < 1e-9 || (area > 0.0) == face.same_sense {
+                    holes = false;
+                    break;
+                }
+                // Whether the hole runs across the outer equator, where the
+                // tube's angle starts (it may touch it).
+                let (low, high) = unrolled.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), at| (low.min(at.1), high.max(at.1)));
+                on_the_equator |= ((low + 1e-6) / TAU).ceil() <= ((high - 1e-6) / TAU).floor();
+                all_u.extend(unrolled.iter().map(|at| at.0));
+                all_v.extend(unrolled.iter().map(|at| at.1));
+            }
+            if !holes {
+                continue;
+            }
+            let (seam_u, free_u) = widest_gap(all_u);
+            let (seam_v, free_v) = widest_gap(all_v);
+            if free_u < 1e-3 || free_v < 1e-3 {
+                continue;
+            }
+            let x = placement.x.scale(seam_u.cos()).add(placement.y.scale(seam_u.sin()));
+            let frame = Frame { origin: placement.origin, x, y: placement.z.cross(x).normalized()?, z: placement.z };
+            // The tube's seam moves only for a hole across it: started
+            // anywhere but its outer equator the carrier is no longer the
+            // torus the kernel knows in closed form, only the same surface
+            // as a revolution.
+            let surface = build_torus_from(&frame, major, minor, if on_the_equator { seam_v } else { 0.0 })?;
+            // Around the chart's rectangle from (u0, v0), as
+            // `close_vertex_loop_tori` runs it; the other way for a face
+            // that reverses its carrier.
+            let ([u0, _], [v0, _]) = (surface.domain_u()?, surface.domain_v()?);
+            let corner_point = surface.evaluate(u0, v0)?;
+            let tube = surface.iso_curve_u(u0)?;
+            let around = surface.iso_curve_v(v0)?;
+            let [tube_t0, tube_t1] = tube.domain()?;
+            let [around_t0, around_t1] = around.domain()?;
+            let (corner, tube_id, around_id) = (self.fresh(), self.fresh(), self.fresh());
+            self.push_vertex(VertexRecord { id: corner, point: corner_point });
+            self.edges.push(EdgeRecord { id: around_id, curve: around, t0: around_t0, t1: around_t1, start_vertex_id: corner, end_vertex_id: corner, degenerate: false, name: None });
+            self.edges.push(EdgeRecord { id: tube_id, curve: tube, t0: tube_t0, t1: tube_t1, start_vertex_id: corner, end_vertex_id: corner, degenerate: false, name: None });
+            self.rebuild_edge_index();
+            let mut outer = vec![(around_id, true), (tube_id, true), (around_id, false), (tube_id, false)];
+            if !face.same_sense {
+                outer.reverse();
+                for member in &mut outer {
+                    member.1 = !member.1;
+                }
+            }
+            face.surface = surface;
+            face.bounds = std::iter::once((outer, true)).chain(loops.into_iter().map(|specs| (specs, false))).collect();
+            replaced.extend(points);
+        }
+        // The vertex loops that said "all of it": their point edges bound
+        // nothing now.
+        if !replaced.is_empty() {
+            self.edges.retain(|edge| !replaced.contains(&edge.id));
+            self.rebuild_edge_index();
+        }
+        Ok(())
+    }
+
     /// Pre-pass over all faces: re-seat OCC full-cylinder/cone rim circles onto
     /// the surface seam meridian.
     ///
@@ -207,7 +377,7 @@ impl<'a> SolidBuilder<'a> {
         // between edges) narrows on seven of a 2000-file Parasolid sample's
         // bodies and widens on none, there or over the 1026 step-import
         // fixture solids. At 1e-2 two fixture bodies widen.
-        let upper_rel = std::env::var("BREP_RECONCILE_MAX")
+        let upper_rel = brep_geometry::env_read::var("BREP_RECONCILE_MAX")
             .ok()
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(2e-3);
@@ -323,7 +493,7 @@ impl<'a> SolidBuilder<'a> {
                 }
             }
         }
-        if std::env::var("BREP_DEBUG_STEP_LOOP").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_STEP_LOOP").is_ok() {
             eprintln!("RECONCILE replaced {replaced} edge curves (band {band:.6})");
         }
         Ok(())
@@ -489,7 +659,7 @@ impl<'a> SolidBuilder<'a> {
             // Handle ordinary two-rim walls and pointed cones represented by
             // one circular rim plus a VERTEX_LOOP at the apex. Other layouts
             // fall through to the general periodic paths.
-            if std::env::var("BREP_DEBUG_RIMS").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_RIMS").is_ok() {
                 eprintln!("RIMS bail: rims={} pointed={}", rims.len(), pointed_cone);
                 for (specs, _) in &face.bounds {
                     if specs.len() != 1 {
@@ -534,7 +704,7 @@ impl<'a> SolidBuilder<'a> {
                 // one circle. If another edge shares it, moving it would break
                 // that edge — leave the whole pair for the clear error path.
                 if self.vertex_incident_edge_count(vertex_id) != 1 {
-                    if std::env::var("BREP_DEBUG_RIMS").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_RIMS").is_ok() {
                         eprintln!(
                             "RIMS bail: shared vertex {} ({} incident edges)",
                             vertex_id,

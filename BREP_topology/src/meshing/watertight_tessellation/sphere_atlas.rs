@@ -116,7 +116,7 @@ struct ChartChain {
 /// decline is indistinguishable from the lane never having engaged, and that
 /// difference is most of what a diagnostic session needs to know.
 fn decline(face_id: u32, why: &str) -> Result<bool, String> {
-    if std::env::var("BREP_DEBUG_SPHERE_CHARTS").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_SPHERE_CHARTS").is_ok() {
         eprintln!("[sphere-atlas] face {face_id}: DECLINED — {why}");
     }
     Ok(false)
@@ -374,7 +374,7 @@ pub(super) fn tessellate_spherical_face_watertight(
     //    solid-angle test the trim query uses.
     let keep = material_regions(&triangles, &blocking, &vertices, &atlas, &region);
 
-    if std::env::var("BREP_DEBUG_SPHERE_CHARTS").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_SPHERE_CHARTS").is_ok() {
         let kept = keep.iter().filter(|value| **value).count();
         eprintln!(
             "[sphere-atlas] face {face_id}: boundary={} segments={} whole={} triangles={} kept={} outward={outward} same_sense={}",
@@ -606,7 +606,7 @@ fn mesh_chart(
 ) -> Result<Option<Vec<[usize; 3]>>, String> {
     use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
     let refuse = |why: &str, points: &[([f64; 2], usize)], ring: usize| -> Option<Vec<[usize; 3]>> {
-        if std::env::var("BREP_DEBUG_SPHERE_CHARTS").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_SPHERE_CHARTS").is_ok() {
             eprintln!("[sphere-atlas] face {face_id} chart {chart}: {why}");
             for (slot, (uv, vertex)) in points.iter().enumerate() {
                 if uv[0].abs() < 1.0 - 1e-9 && uv[1].abs() < 1.0 - 1e-9 {
@@ -956,7 +956,7 @@ fn material_regions(
         }
         regions.push(members);
     }
-    if std::env::var("BREP_DEBUG_SPHERE_CHARTS").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_SPHERE_CHARTS").is_ok() {
         let mut present: rustc_hash::FxHashSet<(usize, usize)> = rustc_hash::FxHashSet::default();
         for triangle in triangles {
             for (a, b) in [(0, 1), (1, 2), (2, 0)] {
@@ -979,7 +979,7 @@ fn material_regions(
             );
         }
     }
-    let debug = std::env::var("BREP_DEBUG_SPHERE_CHARTS").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_SPHERE_CHARTS").is_ok();
     let mut keep = vec![false; triangles.len()];
     for members in &regions {
         // Probe the members whose classification is least marginal first, and

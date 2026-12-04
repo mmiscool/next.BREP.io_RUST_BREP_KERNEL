@@ -396,7 +396,7 @@ fn prepare_profile(
     // face i+1 and the junction edge at curve i+1's start. A gap kept here is a
     // trim gap along the whole junction rim, and the shell does not close.
     // Hatch: `BREP_REVOLVE_WELD=0`.
-    if std::env::var("BREP_REVOLVE_WELD").as_deref() != Ok("0") && weld_junctions(&mut curves)? {
+    if brep_geometry::env_read::var("BREP_REVOLVE_WELD").as_deref() != Ok("0") && weld_junctions(&mut curves)? {
         points = closure_points(&curves)?;
     }
     let axis_curves = curves
@@ -421,7 +421,7 @@ fn prepare_profile(
     };
     let mut radial_curves = radial_of(&curves)?;
     // Hatch: `BREP_REVOLVE_FLAT_RADIAL=0`.
-    let flatten_radial = flatten_radial && std::env::var("BREP_REVOLVE_FLAT_RADIAL").as_deref() != Ok("0");
+    let flatten_radial = flatten_radial && brep_geometry::env_read::var("BREP_REVOLVE_FLAT_RADIAL").as_deref() != Ok("0");
     if flatten_radial && flatten_radial_generatrices(&mut curves, &radial_curves, axis_point, axis)? {
         points = closure_points(&curves)?;
         radial_curves = radial_of(&curves)?;
@@ -567,6 +567,22 @@ fn radial_plane_face(
     })
 }
 
+/// Revolve a closed planar profile about an axis in its plane, by `angle`
+/// radians in (0, 2π].
+///
+/// A profile segment straight and perpendicular to the axis sweeps a flat
+/// face, and that face is a plane in the body: on a full turn a plane with no
+/// seam, its loops its rim circles (`BREP_REVOLVE_FULL_FLAT_CAP`, default on;
+/// `=0` restores the revolution carrier with a seam).
+///
+/// Bodies of a saved feature history are NOT built by this entry but by
+/// [`revolve_profile_brep_seamed`]: the application's revolve feature, and
+/// every kernel operation a feature reaches, keep the flat face of a full turn
+/// on its revolution carrier whatever the switch says, because the seam edge
+/// that carrier has is an edge a saved reference may name and a plane has
+/// none. So with the switch on the same profile gives a plane here and a
+/// seamed rational face in a replayed model; the two bodies are the same
+/// solid.
 pub fn revolve_profile_brep(
     input: &[NurbsCurve],
     axis_point: Vec3,
@@ -589,6 +605,50 @@ pub fn revolve_profile_brep_named(
     side_names: &[Option<String>],
     cap_names: &[Option<String>],
 ) -> Result<BrepSolid, String> {
+    revolve_profile_brep_named_with(input, axis_point, axis_direction, angle, side_names, cap_names, full_turn_flat_caps())
+}
+
+/// [`revolve_profile_brep`] with a full turn's flat faces on the revolution
+/// carrier (a rational net, not recognised as a plane, exported as a
+/// B-spline surface), each with its seam edge, as every revolve built them
+/// before the plane face. This is the entry saved models use: the seam is an
+/// edge of the scene (`{face}|BOUNDARY[0]`) that a saved reference may name,
+/// and a plane has none, so a replayed history must keep it. The feature
+/// pipeline and every kernel operation a feature reaches build through this,
+/// so `BREP_REVOLVE_FULL_FLAT_CAP` never reaches them; call
+/// [`revolve_profile_brep`] instead unless a body must keep that edge.
+/// A partial turn is the same body through either entry.
+pub fn revolve_profile_brep_seamed(
+    input: &[NurbsCurve],
+    axis_point: Vec3,
+    axis_direction: Vec3,
+    angle: f64,
+) -> Result<BrepSolid, String> {
+    revolve_profile_brep_named_with(input, axis_point, axis_direction, angle, &[], &[], false)
+}
+
+/// [`revolve_profile_brep_named`] as [`revolve_profile_brep_seamed`] builds.
+pub fn revolve_profile_brep_named_seamed(
+    input: &[NurbsCurve],
+    axis_point: Vec3,
+    axis_direction: Vec3,
+    angle: f64,
+    side_names: &[Option<String>],
+    cap_names: &[Option<String>],
+) -> Result<BrepSolid, String> {
+    revolve_profile_brep_named_with(input, axis_point, axis_direction, angle, side_names, cap_names, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn revolve_profile_brep_named_with(
+    input: &[NurbsCurve],
+    axis_point: Vec3,
+    axis_direction: Vec3,
+    angle: f64,
+    side_names: &[Option<String>],
+    cap_names: &[Option<String>],
+    flat_caps: bool,
+) -> Result<BrepSolid, String> {
     if angle <= 1e-9 || angle > std::f64::consts::TAU + 1e-9 {
         return Err("revolveSolid: angle must be in (0, 2*PI]".into());
     }
@@ -605,7 +665,7 @@ pub fn revolve_profile_brep_named(
     timing.lap("profile");
     let built = prepared.and_then(|profile| {
         if full_turn {
-            revolve_full(profile, axis_point, side_names)
+            revolve_full(profile, axis_point, side_names, flat_caps)
         } else {
             revolve_partial(profile, axis_point, angle, side_names, cap_names)
         }
@@ -626,7 +686,7 @@ fn dump_revolve(
     built: &Result<BrepSolid, String>,
 ) {
     static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let Some(directory) = std::env::var("BREP_REVOLVE_DUMP").ok().filter(|value| !value.is_empty()) else {
+    let Some(directory) = brep_geometry::env_read::var("BREP_REVOLVE_DUMP").ok().filter(|value| !value.is_empty()) else {
         return;
     };
     let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -657,10 +717,118 @@ fn side_name(
         .flatten()
 }
 
+/// `BREP_REVOLVE_FULL_FLAT_CAP` (default on: the plane; `=0` restores the
+/// revolution carrier): [`full_turn_flat_cap`]. The lanes that read the
+/// revolution carrier's seam (the asymmetric chamfer, the revolved offset
+/// erosion, the soundness certificate) take the plane.
+fn full_turn_flat_caps() -> bool {
+    crate::switch!("BREP_REVOLVE_FULL_FLAT_CAP", true)
+}
+
+fn edges_by_id(edges: &[EdgeRecord], id: u64) -> Result<&EdgeRecord, String> {
+    edges.iter().find(|edge| edge.id == id).ok_or_else(|| format!("revolveSolid: rim edge {id} was not built"))
+}
+
+/// The face a full turn sweeps from a generatrix that is straight and exactly
+/// perpendicular to the axis: a flat disc or annulus, built on a `make_plane`
+/// carrier as the partial turn builds it ([`radial_plane_face`]), so it IS a
+/// plane in the body (recognised, exported as `PLANE`, intersected exactly)
+/// instead of a rational revolution net that nothing recognises. Its loops
+/// are its rim circles, each one closed edge, as a cylinder primitive's caps
+/// are: the outer rim first, then the inner one; a rim at the axis is a point
+/// and bounds nothing, so a disc has one loop. No seam runs across a plane.
+///
+/// `None` (the caller builds the revolution face as before) when the segment
+/// has a slope past rounding — `is_straight_radial` admits one, and a plane
+/// would stand off the rims by it — or when a pole edge this face would leave is
+/// still run on by another face (`pole_free`).
+///
+/// Takes four ids from `counter` after the seam's, as the revolution face
+/// takes its four coedge ids, so every later id of the body is the same
+/// either way; the rim coedges keep the ids they had.
+#[allow(clippy::too_many_arguments)]
+fn full_turn_flat_cap(
+    profile: &RevolveProfile,
+    index: usize,
+    origin: Vec3,
+    revolution: &NurbsSurface,
+    rims: [&NurbsCurve; 2],
+    rim_ids: [u64; 2],
+    pole_free: [bool; 2],
+    counter: &mut u64,
+    name: Option<String>,
+) -> Result<Option<FaceRecord>, String> {
+    let count = profile.curves.len();
+    let next = (index + 1) % count;
+    if !profile.radial_curves[index] || !pole_free[0] || !pole_free[1] {
+        return Ok(None);
+    }
+    let axis = profile.axis;
+    let ends = [profile.points[index], profile.points[next]];
+    let axial = ends.map(|point| point.sub(origin).dot(axis));
+    let radius = ends.map(|point| {
+        let delta = point.sub(origin);
+        delta.sub(axis.scale(delta.dot(axis))).length()
+    });
+    let at_axis = [profile.axis_points[index], profile.axis_points[next]];
+    if at_axis[0] && at_axis[1] {
+        return Ok(None);
+    }
+    let outer_radius = radius[0].max(radius[1]);
+    // Flat to rounding (an axis that is not a coordinate axis leaves a few
+    // ulps between the two ends); the plane sits at their mean.
+    if (axial[0] - axial[1]).abs() > 1e-12 * (1.0 + outer_radius + axial[0].abs().max(axial[1].abs())) {
+        return Ok(None);
+    }
+    let level = 0.5 * (axial[0] + axial[1]);
+    let e1 = profile.radial;
+    let e2 = axis.cross(e1);
+    let padding = 2.0 * outer_radius * 0.05 + 1e-6;
+    let half = outer_radius + padding;
+    let corner = origin.add(axis.scale(level)).sub(e1.scale(half)).sub(e2.scale(half));
+    let plane = make_plane(corner, e1, e2, 2.0 * half, 2.0 * half)?;
+    // The outward side is the revolution face's own (it was `same_sense`).
+    let [ru0, ru1] = revolution.domain_u()?;
+    let [rv0, rv1] = revolution.domain_v()?;
+    let same_sense = revolution.normal((ru0 + ru1) * 0.5, (rv0 + rv1) * 0.5)?.dot(e1.cross(e2)) >= 0.0;
+    // the revolution face's coedge ids, in its order: start rim, seam, end rim, seam
+    let ids = [next_id(counter), next_id(counter), next_id(counter), next_id(counter)];
+    let loop_id = next_id(counter);
+    let mut loops = Vec::with_capacity(2);
+    // start rim forward, end rim reversed: the senses they had around the revolution face
+    let mut rim_loops = [(0usize, true, ids[0], loop_id), (1usize, false, ids[2], ids[1])];
+    if radius[1] > radius[0] {
+        rim_loops.swap(0, 1);
+    }
+    for (rim, forward, coedge_id, id) in rim_loops {
+        if at_axis[rim] {
+            continue;
+        }
+        let mapped = curve_to_plane_parameters(rims[rim], corner, e1, e2)?;
+        loops.push(LoopRecord {
+            id,
+            coedges: vec![CoedgeRecord {
+                id: coedge_id,
+                edge_id: rim_ids[rim],
+                forward,
+                pcurve: if forward { mapped } else { mapped.reversed()? },
+            }],
+        });
+    }
+    Ok(Some(FaceRecord {
+        id: next_id(counter),
+        surface: plane,
+        same_sense,
+        loops,
+        name,
+    }))
+}
+
 fn revolve_full(
     profile: RevolveProfile,
     origin: Vec3,
     side_names: &[Option<String>],
+    flat_caps: bool,
 ) -> Result<BrepSolid, String> {
     let mut timing = crate::loft_topology::ConstructionProfile::new("revolve_full");
     let count = profile.curves.len();
@@ -749,6 +917,30 @@ fn revolve_full(
         let curve = profile.curves[index].clone();
         let [start, end] = curve.domain()?;
         let seam_id = next_id(&mut counter);
+        if flat_caps {
+            let next = (index + 1) % count;
+            let pinch_at = |at: usize| end_circle_ids[at] != circle_ids[at];
+            if let Some(cap) = full_turn_flat_cap(
+                &profile,
+                index,
+                origin,
+                surfaces[index].as_ref().unwrap(),
+                [&edges_by_id(&edges, circle_ids[index])?.curve, &edges_by_id(&edges, end_circle_ids[next])?.curve],
+                [circle_ids[index], end_circle_ids[next]],
+                // A pole edge is left out of the cap; it may go only when no
+                // other face runs on it: the neighbour there is an axis curve
+                // (no face), or the point is a pinch with a pole edge per face.
+                [
+                    !profile.axis_points[index] || profile.axis_curves[(index + count - 1) % count] || pinch_at(index),
+                    !profile.axis_points[next] || profile.axis_curves[next] || pinch_at(next),
+                ],
+                &mut counter,
+                side_name(&profile, index, side_names),
+            )? {
+                faces.push(cap);
+                continue;
+            }
+        }
         edges.push(EdgeRecord {
             id: seam_id,
             curve,
@@ -796,6 +988,17 @@ fn revolve_full(
             }],
             name: side_name(&profile, index, side_names),
         });
+    }
+    if flat_caps {
+        // A flat cap runs on no seam and no pole edge: what it leaves unused goes.
+        let used: std::collections::HashSet<u64> =
+            faces.iter().flat_map(|face| &face.loops).flat_map(|l| &l.coedges).map(|coedge| coedge.edge_id).collect();
+        if edges.iter().any(|edge| !used.contains(&edge.id)) {
+            edges.retain(|edge| used.contains(&edge.id));
+            let ends: std::collections::HashSet<u64> =
+                edges.iter().flat_map(|edge| [edge.start_vertex_id, edge.end_vertex_id]).collect();
+            vertices.retain(|vertex| ends.contains(&vertex.id));
+        }
     }
     let solid = BrepSolid {
         mass_properties_cache: Default::default(),

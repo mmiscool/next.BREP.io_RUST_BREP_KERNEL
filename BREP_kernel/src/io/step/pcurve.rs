@@ -415,6 +415,11 @@ pub(crate) struct PcurveOutcome {
     /// rejected one when nothing was accepted (infinite when no candidate was
     /// even proposed).
     pub deviation: f64,
+    /// `Some` when the candidate was accepted on a proof instead of the
+    /// sample walk ([`straight_certificate`], [`rim_certificate`]): the proved
+    /// bound on its deviation. `deviation` is then the largest of the
+    /// deviations MEASURED for it: at its two ends, and mid-span for a rim.
+    pub bound: Option<f64>,
 }
 
 /// Build the 2D curve for one coedge use of one edge.
@@ -428,11 +433,27 @@ pub(crate) fn build_pcurve(
     pcurve: &NurbsCurve,
     tolerance: f64,
 ) -> Result<PcurveOutcome, String> {
+    build_pcurve_walking(stored_surface, emitted_surface, emitted_curve, pcurve, tolerance, false)
+}
+
+/// [`build_pcurve`]; `walk_refused` measures every refused proposal in full
+/// as it is proposed and samples the first fit level afresh (the earlier
+/// order of work, kept as the tests' reference: the outcome is the same to
+/// the bit).
+fn build_pcurve_walking(
+    stored_surface: &NurbsSurface,
+    emitted_surface: &EmittedSurface,
+    emitted_curve: &EmittedCurve,
+    pcurve: &NurbsCurve,
+    tolerance: f64,
+    walk_refused: bool,
+) -> Result<PcurveOutcome, String> {
     let [s0, s1] = emitted_curve.domain()?;
     if s1 <= s0 {
         return Ok(PcurveOutcome {
             curve: None,
             deviation: f64::INFINITY,
+            bound: None,
         });
     }
     let parameters: Vec<f64> = (0..FIT_SAMPLES)
@@ -447,21 +468,64 @@ pub(crate) fn build_pcurve(
     )?;
 
     let mut best_rejected = f64::INFINITY;
+    // A proposal the gate refuses is refused at its first sample past the
+    // band; its full deviation is wanted only for the report of an edge NO
+    // candidate serves, so it is set aside and measured in full only then
+    // (the end of this function). A line through a circle's ends was
+    // otherwise walked along all 97 samples to learn what the second says.
+    // A sample that fails to evaluate fails in the same place either way.
+    let mut set_aside: Vec<Pcurve2d> = Vec::new();
+    let certificate = straight_certificate_mode();
     let mut accept = |candidate: Option<Pcurve2d>| -> Option<PcurveOutcome> {
         let candidate = candidate?;
-        let deviation = verify(
+        // A straight proposal the certificate proves inside the band is taken
+        // on that proof, with the proved bound as its deviation; one it does
+        // not prove is walked as before. `check` walks it as well, takes the
+        // walk's answer and says whether the two agree.
+        if certificate != crate::env_read::Mode::Off {
+            let proved = straight_certificate(emitted_surface, emitted_curve, &candidate)
+                .or_else(|| rim_certificate(emitted_surface, emitted_curve, &candidate, s0, s1))
+                .and_then(|allowance| proved_bound(stored_surface, emitted_surface, emitted_curve, &candidate, s0, s1, allowance));
+            if let Some((ends, bound)) = proved.filter(|(_, bound)| *bound <= tolerance) {
+                if certificate == crate::env_read::Mode::On {
+                    return Some(PcurveOutcome { curve: Some(candidate), deviation: ends, bound: Some(bound) });
+                }
+                let walked = verify(stored_surface, emitted_surface, emitted_curve, &candidate, s0, s1);
+                let agrees = walked.as_ref().is_ok_and(|walked| *walked <= bound);
+                eprintln!(
+                    "step.pcurve_certificate {} edge={} carrier={} bound={bound:e} ends={ends:e} walked={walked:?} tolerance={tolerance:e}",
+                    if agrees { "AGREES" } else { "DISAGREES" },
+                    if matches!(emitted_curve, EmittedCurve::Circle { .. }) { "circle" } else { "line" },
+                    match emitted_surface {
+                        EmittedSurface::Plane { .. } => "plane",
+                        EmittedSurface::Cylinder { .. } => "cylinder",
+                        EmittedSurface::Cone { .. } => "cone",
+                        EmittedSurface::Sphere { .. } => "sphere",
+                        EmittedSurface::Torus { .. } => "torus",
+                        _ => "other",
+                    }
+                );
+            }
+        }
+        let (deviation, complete) = verify_until(
             stored_surface,
             emitted_surface,
             emitted_curve,
             &candidate,
             s0,
             s1,
+            (!walk_refused).then_some(tolerance),
         )
         .ok()?;
+        if !complete {
+            set_aside.push(candidate);
+            return None;
+        }
         if deviation <= tolerance {
             return Some(PcurveOutcome {
                 curve: Some(candidate),
                 deviation,
+                bound: None,
             });
         }
         best_rejected = best_rejected.min(deviation);
@@ -527,14 +591,14 @@ pub(crate) fn build_pcurve(
         let dense: Vec<f64> = (0..count)
             .map(|index| s0 + (s1 - s0) * index as f64 / (count - 1) as f64)
             .collect();
-        let Some(points) = sample_uv(
-            stored_surface,
-            emitted_surface,
-            emitted_curve,
-            pcurve,
-            &dense,
-        )?
-        else {
+        // The first level's parameters are the ones `samples` was read at
+        // (the same expression over the same count), so its points are those.
+        let points = if count == FIT_SAMPLES && !walk_refused {
+            samples.clone()
+        } else {
+            sample_uv(stored_surface, emitted_surface, emitted_curve, pcurve, &dense)?
+        };
+        let Some(points) = points else {
             break;
         };
         let Some(candidate) = fitted_candidate(&points, &dense)? else {
@@ -561,14 +625,24 @@ pub(crate) fn build_pcurve(
             return Ok(PcurveOutcome {
                 curve: Some(candidate),
                 deviation,
+                bound: None,
             });
         }
         best_rejected = best_rejected.min(deviation);
+    }
+    // Nothing served: the proposals set aside are now measured in full, as
+    // each was when it was proposed (one that fails to evaluate counts for
+    // nothing, as it did).
+    for candidate in &set_aside {
+        if let Ok(deviation) = verify(stored_surface, emitted_surface, emitted_curve, candidate, s0, s1) {
+            best_rejected = best_rejected.min(deviation);
+        }
     }
 
     Ok(PcurveOutcome {
         curve: None,
         deviation: best_rejected,
+        bound: None,
     })
 }
 
@@ -850,6 +924,194 @@ fn verify(
     s0: f64,
     s1: f64,
 ) -> Result<f64, String> {
+    verify_until(stored_surface, emitted_surface, emitted_curve, candidate, s0, s1, None).map(|(worst, _)| worst)
+}
+
+/// `BREP_STEP_PCURVE_STRAIGHT_CERTIFICATE` (default on; `0` off; `check`
+/// walks the samples beside every proof, takes the walk's answer and prints
+/// `step.pcurve_certificate AGREES` or `DISAGREES`): [`straight_certificate`].
+fn straight_certificate_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_STEP_PCURVE_STRAIGHT_CERTIFICATE", true)
+}
+
+
+/// What a certificate proves about a proposal's deviation, before the two
+/// ends are measured ([`proved_bound`]).
+enum Proof {
+    /// The deviation is greatest at an end: the bound is the larger end
+    /// deviation plus rounding, the size of the carrier's own terms given.
+    AtAnEnd { size: f64 },
+    /// The deviation is at most this everywhere.
+    Within(f64),
+}
+
+/// The deviations of `candidate` at its two ends (and, for a proof that is
+/// not about the ends, mid-span too), measured as [`verify`] measures a
+/// sample; and the bound `proof` gives on every sample between them.
+fn proved_bound(
+    stored_surface: &NurbsSurface,
+    emitted_surface: &EmittedSurface,
+    emitted_curve: &EmittedCurve,
+    candidate: &Pcurve2d,
+    s0: f64,
+    s1: f64,
+    proof: Proof,
+) -> Option<(f64, f64)> {
+    let mut ends: f64 = 0.0;
+    let mut size: f64 = 0.0;
+    for parameter in [s0, s1] {
+        let (u, v) = candidate.evaluate(parameter).ok()?;
+        let on_surface = emitted_surface.evaluate(stored_surface, u, v).ok()?;
+        let on_curve = emitted_curve.evaluate(parameter).ok()?;
+        ends = ends.max(on_surface.sub(on_curve).length());
+        size = size.max(on_surface.length()).max(on_curve.length()).max(u.abs()).max(v.abs());
+    }
+    let bound = match proof {
+        Proof::AtAnEnd { size: terms } => ends + 256.0 * f64::EPSILON * 4.0 * size.max(terms),
+        Proof::Within(bound) => {
+            // A rim's deviation is not greatest at an end: one more reading,
+            // mid-span, joins the two measured. The bound is never under them.
+            let parameter = s0 + (s1 - s0) * 0.5;
+            let (u, v) = candidate.evaluate(parameter).ok()?;
+            let on_surface = emitted_surface.evaluate(stored_surface, u, v).ok()?;
+            ends = ends.max(on_surface.sub(emitted_curve.evaluate(parameter).ok()?).length());
+            bound.max(ends)
+        }
+    };
+    (ends.is_finite() && bound.is_finite()).then_some((ends, bound))
+}
+
+/// The proof for a straight 2D proposal, where one follows in closed form;
+/// `None` everywhere else.
+///
+/// Where the emitted edge is a `LINE` and the proposal a 2D line on a carrier
+/// that is affine along it (any line on a plane; a ruling, `u` constant, on a
+/// cylinder or a cone), both the carrier point and the edge point are affine
+/// in the shared parameter, so their difference is: `e(s) = e₀ + s·e₁`. The
+/// length of an affine vector is convex, so over `[s0, s1]` it is greatest at
+/// an end, and every sample `verify` reads lies strictly between the ends.
+/// The bound is the larger of the two end deviations, read through the same
+/// two evaluations `verify` uses, plus the rounding of those evaluations
+/// (each within a few ε of the size of the terms it adds; 1024 ε of the
+/// largest is added, a cone's radius and its `v·tan α` counted among them,
+/// since near the apex those two cancel and the point alone is small).
+fn straight_certificate(emitted_surface: &EmittedSurface, emitted_curve: &EmittedCurve, candidate: &Pcurve2d) -> Option<Proof> {
+    let (EmittedCurve::Line { .. }, Pcurve2d::Line { point, vector }) = (emitted_curve, candidate) else {
+        return None;
+    };
+    // The carrier's own terms: its origin, its radius, and for a cone the
+    // largest `v·tan α` along the proposal (`v` is at most |point| + |vector|
+    // times the parameter, which [`proved_bound`] reads at the ends).
+    let size = match emitted_surface {
+        EmittedSurface::Plane { origin, .. } => origin.length(),
+        // A ruling: the azimuth does not move at all along the proposal.
+        EmittedSurface::Cylinder { frame, radius } if vector[0] == 0.0 => frame.origin.length().max(radius.abs()),
+        EmittedSurface::Cone { frame, radius, semi_angle } if vector[0] == 0.0 => {
+            let slope = semi_angle.tan().abs().max(1.0);
+            frame.origin.length().max(radius.abs()).max(slope * (point[1].abs() + vector[1].abs()))
+        }
+        _ => return None,
+    };
+    Some(Proof::AtAnEnd { size })
+}
+
+/// A bound on the deviation [`verify`] would measure for a proposal that
+/// traces a circle against an emitted `CIRCLE`, where one follows in closed
+/// form; `None` everywhere else.
+///
+/// Two shapes. A 2D circle on a plane: the carrier point is
+/// `m + cos a·p + sin a·q` for fixed vectors. A 2D line along the azimuth of a
+/// revolution carrier (a rim): at the latitude `v` the proposal starts from,
+/// with the azimuth running at exactly ±1 per unit of the parameter, the
+/// carrier point is again `m + cos s·p + sin s·q`. The edge is
+/// `c + cos s·rX + sin s·rY`. So the deviation is `K + cos s·P + sin s·Q` with
+/// `K = m − c`, `P = p − rX`, `Q = q − rY`, and its length is at most
+/// `|K| + √(|P|² + |Q|²)` at every parameter. A rim proposal is not exactly
+/// that: its azimuth rate differs from ±1 by `d` and its latitude drifts at
+/// rate `w`, which move the carrier point by at most `ρ·|d|·|s|` and
+/// `L·|w|·|s|` (`ρ` the rim's radius, `L` the carrier's speed along `v`);
+/// both are added, with the rounding of the terms (1024 ε of the largest).
+/// A proposal whose rate is not within 1e-6 of ±1 is not a rim and gets no
+/// answer.
+fn rim_certificate(
+    emitted_surface: &EmittedSurface,
+    emitted_curve: &EmittedCurve,
+    candidate: &Pcurve2d,
+    s0: f64,
+    s1: f64,
+) -> Option<Proof> {
+    let EmittedCurve::Circle { center, x_axis, y_axis, radius, .. } = emitted_curve else {
+        return None;
+    };
+    let reach = s0.abs().max(s1.abs());
+    // The carrier's circle: its centre, the vectors on cos and sin of the
+    // shared parameter, and what the proposal's departure from it can add.
+    let (middle, on_cos, on_sin, drift, mut size) = match (emitted_surface, candidate) {
+        (EmittedSurface::Plane { origin, x_axis: px, y_axis: py }, Pcurve2d::Circle { center: c, ref_direction: d, radius: r }) => (
+            origin.add(px.scale(c[0])).add(py.scale(c[1])),
+            px.scale(r * d[0]).add(py.scale(r * d[1])),
+            px.scale(-r * d[1]).add(py.scale(r * d[0])),
+            0.0,
+            origin.length().max(c[0].abs()).max(c[1].abs()).max(r.abs() * (d[0].abs() + d[1].abs())),
+        ),
+        (surface, Pcurve2d::Line { point, vector }) => {
+            let frame = surface.frame()?;
+            let v = point[1];
+            // radius of the rim at v, its height along the axis, the carrier's speed along v, and the
+            // largest term the radius is made of (a cone's two cancel near its apex, a torus's two on
+            // its inner equator: the rounding is of those, not of their small sum)
+            let (rho, along, speed, terms) = match surface {
+                EmittedSurface::Cylinder { radius, .. } => (*radius, v, 1.0, radius.abs()),
+                EmittedSurface::Cone { radius, semi_angle, .. } => {
+                    let slope = semi_angle.tan();
+                    (radius + v * slope, v, 1.0 + slope.abs(), radius.abs().max((v * slope).abs()))
+                }
+                EmittedSurface::Sphere { radius, .. } => (radius * v.cos(), radius * v.sin(), radius.abs(), radius.abs()),
+                EmittedSurface::Torus { major_radius, minor_radius, .. } => (
+                    major_radius + minor_radius * v.cos(),
+                    minor_radius * v.sin(),
+                    minor_radius.abs(),
+                    major_radius.abs().max(minor_radius.abs()),
+                ),
+                _ => return None,
+            };
+            let turn = if vector[0] >= 0.0 { 1.0 } else { -1.0 };
+            let off_rate = (vector[0] - turn).abs();
+            if !(off_rate <= 1e-6) {
+                return None;
+            }
+            let (sin, cos) = point[0].sin_cos();
+            (
+                frame.origin.add(frame.axis.scale(along)),
+                frame.x_axis.scale(rho * cos).add(frame.y_axis.scale(rho * sin)),
+                frame.x_axis.scale(-turn * rho * sin).add(frame.y_axis.scale(turn * rho * cos)),
+                (rho.abs() * off_rate + speed * vector[1].abs()) * reach,
+                frame.origin.length().max(terms).max(along.abs()).max(terms * point[0].abs()),
+            )
+        }
+        _ => return None,
+    };
+    let k = middle.sub(*center);
+    let p = on_cos.sub(x_axis.scale(*radius));
+    let q = on_sin.sub(y_axis.scale(*radius));
+    size = size.max(center.length()).max(radius.abs()).max(radius.abs() * reach).max(on_cos.length() * reach);
+    let bound = k.length() + p.length().hypot(q.length()) + drift + 256.0 * f64::EPSILON * 4.0 * size;
+    bound.is_finite().then_some(Proof::Within(bound))
+}
+
+/// [`verify`], stopping at the first sample whose running maximum passes
+/// `limit`: the maximum so far and `false`. Without a limit, or when no sample
+/// passes it, the full maximum and `true`. The running maximum only grows, so
+/// a walk stopped here is one whose full maximum is past the limit too.
+fn verify_until(
+    stored_surface: &NurbsSurface,
+    emitted_surface: &EmittedSurface,
+    emitted_curve: &EmittedCurve,
+    candidate: &Pcurve2d,
+    s0: f64,
+    s1: f64,
+    limit: Option<f64>,
+) -> Result<(f64, bool), String> {
     let mut worst: f64 = 0.0;
     for index in 0..VERIFY_SAMPLES {
         // Offset off the endpoints and off the builder's own sample grid, so a
@@ -860,9 +1122,14 @@ fn verify(
         let on_surface = emitted_surface.evaluate(stored_surface, u, v)?;
         let on_curve = emitted_curve.evaluate(parameter)?;
         worst = worst.max(on_surface.sub(on_curve).length());
+        if limit.is_some_and(|limit| worst > limit) {
+            return Ok((worst, false));
+        }
     }
-    Ok(worst)
+    Ok((worst, true))
 }
+
+
 
 
 

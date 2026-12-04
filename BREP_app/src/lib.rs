@@ -39,6 +39,8 @@ pub mod family_table;
 /// file association to claim.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_association;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod files_root;
 pub mod handles;
 pub mod fonts;
 pub mod form;
@@ -102,6 +104,8 @@ pub mod store;
 pub mod template;
 /// Theme tokens of the UI refresh; read only by `ui_kit` and its preview so far.
 pub mod theme;
+/// A page left running after the app was updated on its server: say so, offer the reload.
+pub mod stale_page;
 /// The UI refresh's components and the developer gallery that shows them.
 pub mod ui_kit;
 /// The desktop app's signed updates from next.brep.io (offered, never silent).

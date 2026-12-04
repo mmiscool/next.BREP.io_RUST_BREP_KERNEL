@@ -296,7 +296,7 @@ fn merged_carrier(solid: &BrepSolid, f: &FaceRecord, g: &FaceRecord, edge: &Edge
             worst[slot] = worst[slot].max(on_piece.sub(on_profile).length());
         }
     }
-    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
         eprintln!("g1 support merge: faces {} and {}: the joined profile stands {:.3e} / {:.3e} off its pieces (join at u {la:.6} of [{u0}, {u1}])", f.id, g.id, worst[0], worst[1]);
     }
     if worst[0].max(worst[1]) > bar {
@@ -390,7 +390,7 @@ pub(super) fn merge_g1_supports(solid: &BrepSolid, edge_points: &[Vec3], radius:
         }
         let Some(carrier) = merged_carrier(&body, f, g, edge) else { continue };
         if !ball_crosses(&body, &carrier, [f.id, g.id], short_edge, corner, corner_point, radius) {
-            if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                 eprintln!("g1 support merge: faces {} and {}: the corner ball at vertex {corner} stays on its own face; left as they came", f.id, g.id);
             }
             continue;
@@ -439,7 +439,7 @@ pub(super) fn merge_g1_supports(solid: &BrepSolid, edge_points: &[Vec3], radius:
         let mut merged = merged;
         for vertex in [edge.start_vertex_id, edge.end_vertex_id] {
             if let Some(joined) = join_edges_at(&merged, vertex) {
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!("g1 support merge: the two edges at vertex {vertex} joined into one");
                 }
                 merged = joined;
@@ -448,7 +448,7 @@ pub(super) fn merge_g1_supports(solid: &BrepSolid, edge_points: &[Vec3], radius:
         if !merged.validate().is_empty() || merged.shells.iter().map(|s| s.faces.len()).sum::<usize>() + 1 != body.shells.iter().map(|s| s.faces.len()).sum::<usize>() {
             continue;
         }
-        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             eprintln!("g1 support merge: faces {} and {} across ruling {} are one extrusion", ids[0], ids[1], edge.id);
         }
         body = merged;

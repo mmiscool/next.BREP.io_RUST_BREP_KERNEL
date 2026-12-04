@@ -84,7 +84,7 @@ pub(super) fn heal_open_transition_mixed(
     let tolerance = (scale * 1e-7).max(1e-9);
     let plane_tolerance = (scale * 1e-6).max(1e-7);
     let face_id = solid.shells[shell_index].faces[face_index].id;
-    let debug = std::env::var("BREP_DEBUG_HEAL").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_HEAL").is_ok();
     let missing_neighbour = |id: u64| {
         KernelRefusal::internal(
             KernelStage::Collect,

@@ -488,7 +488,7 @@ fn fit_ruled_charts_to_trims(input: &BrepSolid, result: &mut BrepSolid) -> Resul
     // (shell, face, re-spanned carrier, the coedge ids to rebuild, excursion,
     // the missed edges' distance off the extension)
     let mut respans: Vec<(usize, usize, crate::NurbsSurface, Vec<u64>, f64, f64, bool)> = Vec::new();
-    let debug = std::env::var("BREP_DEBUG_RULED_CHART").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_RULED_CHART").is_ok();
     if debug {
         eprintln!("ruled chart: pass over {} faces", result.shells.iter().map(|shell| shell.faces.len()).sum::<usize>());
     }
@@ -630,7 +630,7 @@ fn fit_ruled_charts_to_trims(input: &BrepSolid, result: &mut BrepSolid) -> Resul
             // lies to the carrier; past that, the refinement floor.
             let floor = off_surface + PCURVE_REFINEMENT_TOLERANCE;
             let (miss, _) = pcurve_miss(&surface, &coedge.pcurve, curve, along)?;
-            if std::env::var("BREP_DEBUG_RULED_CHART").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_RULED_CHART").is_ok() {
                 eprintln!("ruled chart: face {name} re-spanned; coedge {} on edge {} rebuilt, {miss:.3e} off its edge (floor {floor:.3e})", coedge.id, coedge.edge_id);
             }
             if miss > floor {

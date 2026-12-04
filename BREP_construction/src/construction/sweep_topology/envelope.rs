@@ -497,7 +497,7 @@ fn revolve_lobe(
 ) -> Result<BrepSolid, KernelRefusal> {
     // The revolve is still a stringly builder: its text is kept and classed
     // Internal here, at the consuming site.
-    let solid = crate::revolve_profile_brep(profile, centre, axis, turn).map_err(|error| {
+    let solid = crate::revolve_profile_brep_seamed(profile, centre, axis, turn).map_err(|error| {
         KernelRefusal::internal(
             KernelStage::Fragment,
             "revolve",

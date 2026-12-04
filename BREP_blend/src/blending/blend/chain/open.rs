@@ -496,7 +496,7 @@ fn refit_open_piece_pcurve(
         let head = if t0 > c0 { edge.curve.split(t0).or_refuse(KernelStage::Refine, "split")?.1 } else { edge.curve.clone() };
         if t1 < c1 { head.split(t1).or_refuse(KernelStage::Refine, "split")?.0 } else { head }
     };
-    if std::env::var_os("BREP_DEBUG_TRACK_FIT").is_some() {
+    if brep_geometry::env_read::var_os("BREP_DEBUG_TRACK_FIT").is_some() {
         // The piece against its carrier: a piece that is itself off the
         // carrier holds the pcurve ladder at its top however fine the fit.
         let mut worst = (0.0f64, 0.0f64);
@@ -545,7 +545,7 @@ fn refit_open_piece_pcurve(
     // fraction, the edge at t0 + fraction (t1 - t0).
     let rail = |t: f64| piece.evaluate(t0 + (t - f0) / (f1 - f0) * (t1 - t0));
     let (miss, standoff, samples, worst) = crate::blend::track_fit::read_shipped_pcurve(surface, &rail, &fitted, f0, f1)?;
-    if std::env::var_os("BREP_DEBUG_TRACK_FIT").is_some() {
+    if brep_geometry::env_read::var_os("BREP_DEBUG_TRACK_FIT").is_some() {
         eprintln!("TRACK_FIT open-chain support: shipped pcurve miss {miss:.3e} at fraction {worst:.9} ({samples} samples); rail standoff from its carrier {standoff:.3e}");
     }
     if !(miss <= crate::pcurve::PCURVE_REFINEMENT_TOLERANCE) {
@@ -576,7 +576,7 @@ fn open_chain_surgery(
         start_end,
         finish_end,
     } = rows;
-    let debug = std::env::var("BREP_DEBUG_CHAIN").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_CHAIN").is_ok();
     let mut result = solid.clone();
     let mut take_id = crate::blend::edge::fresh_id_source(solid);
     let n = segments.len();

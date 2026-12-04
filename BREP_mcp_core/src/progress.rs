@@ -13,7 +13,7 @@ pub(crate) fn waits(name: &str, args: &Value) -> bool {
         "run" => match crate::script_sdk::run_form(args) {
             crate::script_sdk::RunForm::Start => args.get("wait_ms").and_then(Value::as_u64).unwrap_or(60_000) > 0,
             crate::script_sdk::RunForm::Result => args.get("wait_ms").and_then(Value::as_u64).unwrap_or(0) > 0,
-            crate::script_sdk::RunForm::Halt => false,
+            crate::script_sdk::RunForm::Halt | crate::script_sdk::RunForm::Check => false,
         },
         _ => false,
     }

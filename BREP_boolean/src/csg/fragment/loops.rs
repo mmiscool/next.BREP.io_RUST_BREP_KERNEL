@@ -190,7 +190,7 @@ pub(crate) fn sequential_cut_speed() -> (bool, bool) {
 /// Check mode: a lever's two readings differed. Appended to the file
 /// `BREP_SEQUENTIAL_CUT_SPEED_CENSUS` names, when set, one line per mismatch.
 pub(crate) fn sequential_cut_speed_mismatch(lever: &str) {
-    if let Ok(path) = std::env::var("BREP_SEQUENTIAL_CUT_SPEED_CENSUS") {
+    if let Ok(path) = brep_geometry::env_read::var("BREP_SEQUENTIAL_CUT_SPEED_CENSUS") {
         use std::io::Write;
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "mismatch {lever}");
@@ -275,13 +275,13 @@ pub fn interior_points_in_polygons(
     area: f64,
     count: usize,
 ) -> Vec<Vec2> {
-    let mode = std::env::var("BREP_FRAGMENT_INTERIOR_INDEX").unwrap_or_else(|_| "on".into());
+    let mode = brep_geometry::env_read::var("BREP_FRAGMENT_INTERIOR_INDEX").unwrap_or_else(|_| "on".into());
     let enabled = mode == "on" || mode == "1";
     if mode == "check" {
         let old = interior_points_in_polygons_indexed(outer_polygon, hole_polygons, area, count, false);
         let new = interior_points_in_polygons_indexed(outer_polygon, hole_polygons, area, count, true);
         let identical = old.len() == new.len() && old.iter().zip(&new).all(|(a, b)| a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits());
-        if let Ok(path) = std::env::var("BREP_INTERIOR_INDEX_CENSUS") {
+        if let Ok(path) = brep_geometry::env_read::var("BREP_INTERIOR_INDEX_CENSUS") {
             use std::io::Write;
             if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
                 let _ = writeln!(file, "fragment.interior_census identical={identical} edges={} holes={} points={}", outer_polygon.len(), hole_polygons.len(), old.len());
@@ -1091,7 +1091,7 @@ fn build_loop_uses<U: LoopUse>(
                 // landed endpoint-weld path unchanged.
                 match shared_ring {
                     Some((operand, edge_id, aligned)) => {
-                        if std::env::var("BREP_DEBUG_SHARED_SECTION").is_ok() {
+                        if brep_geometry::env_read::var("BREP_DEBUG_SHARED_SECTION").is_ok() {
                             eprintln!("fragment: SharedBoundary emit {}:{} aligned={} fwd={}", operand, edge_id, aligned, chain_forward);
                         }
                         coedges.push(FragmentCoedge {

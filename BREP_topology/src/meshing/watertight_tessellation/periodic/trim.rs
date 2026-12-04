@@ -132,6 +132,10 @@ struct PeriodicRing {
     /// material side of a rim is to its left, so this is what tells the two
     /// candidate bands of a bi-periodic surface apart.
     direction: i32,
+    /// A rim that winds the periodic parameter once without keeping a cross level
+    /// (the cut of a doubly closed tube by a plane off its axis). Such a wall is
+    /// built from the loops' own chains, never from the level.
+    wavy: bool,
 }
 
 /// Rebuild the outer trim polygon for a periodic (closed) wall whose loops are
@@ -195,6 +199,12 @@ pub(in crate::watertight_tessellation) fn close_periodic_trim(
     Ok(None)
 }
 
+/// `BREP_TESS_WAVY_BIPERIODIC_RIMS` (default on, `=0` restores the generic path for these walls):
+/// see the wavy rim in `close_periodic_trim_dir`.
+fn wavy_biperiodic_rims_enabled() -> bool {
+    crate::switch!("BREP_TESS_WAVY_BIPERIODIC_RIMS", true)
+}
+
 /// `BREP_TESS_UNALIGNED_RIMS` (default on, `=0` restores the seam-cut rectangle for these walls).
 fn unaligned_rims_enabled() -> bool {
     crate::switch!("BREP_TESS_UNALIGNED_RIMS", true)
@@ -217,6 +227,7 @@ fn unaligned_rim_wall(
     p0: f64,
     period: f64,
     chord_tolerance: f64,
+    clear_cut: bool,
 ) -> Result<Option<Vec<FaceVertex>>, String> {
     let p_of = |v: &FaceVertex| if p_is_u { v.uv[0] } else { v.uv[1] };
     let set_p = |v: &mut FaceVertex, p: f64| if p_is_u { v.uv[0] = p } else { v.uv[1] = p };
@@ -263,6 +274,23 @@ fn unaligned_rim_wall(
         return Ok(None);
     };
     let (a, b) = (lower[0], upper[0]);
+    // Rims that wander can run across the straight cut from `a` to `b` (level rims
+    // cannot): such a wall is declined, not folded. The cut is tried against both
+    // rims where it stands and a period on, apart from the rim spans that end on it.
+    if clear_cut {
+        let crosses = |p: [f64; 2], q: [f64; 2], r: [f64; 2], t: [f64; 2]| {
+            let side = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            side(p, q, r) * side(p, q, t) < 0.0 && side(r, t, p) * side(r, t, q) < 0.0
+        };
+        let on = |uv: [f64; 2], shift: f64| if p_is_u { [uv[0] + shift, uv[1]] } else { [uv[0], uv[1] + shift] };
+        for rim in [&lower, &upper] {
+            for span in rim[1..rim.len() - 1].windows(2) {
+                if [0.0, period].iter().any(|&shift| crosses(on(a.uv, shift), on(b.uv, shift), span[0].uv, span[1].uv)) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
     let eval = |uv: [f64; 2]| face.surface.evaluate_extended(uv[0], uv[1]);
     let at = |t: f64| [a.uv[0] + t * (b.uv[0] - a.uv[0]), a.uv[1] + t * (b.uv[1] - a.uv[1])];
     let mut ts = vec![0.0, 1.0];
@@ -410,6 +438,7 @@ fn close_periodic_trim_dir(
                 pole: true,
                 raw: chain.clone(),
                 direction,
+                wavy: false,
             });
         } else if (pmax - pmin) >= 0.6 * period && (qmax - qmin) <= 0.05 * q_extent {
             // Full rim: an open line spanning (nearly) the whole period at a
@@ -451,6 +480,7 @@ fn close_periodic_trim_dir(
                 pole: false,
                 raw: chain.clone(),
                 direction,
+                wavy: false,
             });
         } else {
             // A genuine interior loop that does NOT straddle the seam (a hole
@@ -459,6 +489,20 @@ fn close_periodic_trim_dir(
             // here. Collect it as a hole to bridge into the seam-cut rectangle.
             // A hole whose parametric span reaches the seam is rejected (the
             // straddle path owns it) so we never mis-bridge across u0/u1.
+            // WAVY RIM of a doubly closed wall (`BREP_TESS_WAVY_BIPERIODIC_RIMS`, default
+            // on, `=0` restores): a loop that winds the periodic parameter exactly once
+            // but wanders in the cross one, as the cut of a ring by a plane off its axis
+            // does (ABC 00007866, a torus with a wedge cut out: the two cuts wander 8% of
+            // the turn, both fell here as holes that reach the seam, and the generic path
+            // meshed the wedge for the ring). It is a rim like any other; only its wall
+            // cannot be the level rectangle, so it is marked and built from the chains.
+            let cross_continuous = chain.windows(2).all(|pair| (coord(&pair[1]).1 - coord(&pair[0]).1).abs() < 0.25 * q_extent)
+                && (coord(&chain[chain.len() - 1]).1 - coord(&chain[0]).1).abs() < 0.25 * q_extent;
+            if q_closed && direction != 0 && (net.abs() - period).abs() <= 0.05 * period && cross_continuous && wavy_biperiodic_rims_enabled() {
+                let level = chain.iter().map(|vertex| coord(vertex).1).sum::<f64>() / chain.len() as f64;
+                rings.push(PeriodicRing { level, points: chain.clone(), pole: false, raw: chain.clone(), direction, wavy: true });
+                continue;
+            }
             if pmin <= p0 + 1e-6 * period || pmax >= p1 - 1e-6 * period {
                 return Ok(None);
             }
@@ -493,7 +537,7 @@ fn close_periodic_trim_dir(
         } else if let Some((level, position)) = pole {
             let uv = if p_is_u { [p0, level] } else { [level, p0] };
             let vertex = FaceVertex { uv, position };
-            rings.push(PeriodicRing { level, points: vec![vertex], pole: true, raw: vec![vertex], direction: 0 });
+            rings.push(PeriodicRing { level, points: vec![vertex], pole: true, raw: vec![vertex], direction: 0, wavy: false });
         }
     }
     // A wall has exactly two cross-level boundaries; at least one must be a rim
@@ -523,7 +567,7 @@ fn close_periodic_trim_dir(
     // conclusively name the complement (an unreadable orientation falls back to
     // the historical choice rather than inventing a region).
     let wraps_cross_seam = q_closed && !inconclusive && between_rims_is_ccw_uv != face.same_sense;
-    if std::env::var("BREP_DEBUG_TESS_BAND").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_TESS_BAND").is_ok() {
         eprintln!(
             "face {}: periodic rims p_is_u={p_is_u} q_closed={q_closed} \
              senses=({lower_direction:+},{upper_direction:+}) same_sense={} levels {:.5}/{:.5} -> {}",
@@ -534,6 +578,34 @@ fn close_periodic_trim_dir(
             if wraps_cross_seam { "CROSS-SEAM band" } else { "between-rims band" },
         );
     }
+    if rings.iter().any(|ring| ring.wavy) {
+        // No level to fall back on: an unreadable sense, a pole, a hole or rims whose
+        // cross ranges overlap keep the path they had.
+        let cross_range = |ring: &PeriodicRing| {
+            ring.raw.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), vertex| (lo.min(coord(vertex).1), hi.max(coord(vertex).1)))
+        };
+        if inconclusive || !holes.is_empty() || cross_range(&rings[0]).1 >= cross_range(&rings[1]).0 {
+            return Ok(None);
+        }
+        // The complement runs from the upper rim across the cross seam to the lower
+        // rim a cross period on.
+        let lifted;
+        let pair: [&PeriodicRing; 2] = if wraps_cross_seam {
+            let mut ring = rings[0].clone();
+            for vertex in &mut ring.raw {
+                if p_is_u {
+                    vertex.uv[1] += q1 - q0;
+                } else {
+                    vertex.uv[0] += q1 - q0;
+                }
+            }
+            lifted = ring;
+            [&rings[1], &lifted]
+        } else {
+            [&rings[0], &rings[1]]
+        };
+        return Ok(unaligned_rim_wall(face, pair, &holes, p_is_u, p0, period, chord_tolerance, true)?.map(|polygon| (polygon, true)));
+    }
     if !wraps_cross_seam && rings.iter().all(|ring| !ring.pole) && unaligned_rims_enabled() {
         let outside = rings.iter().any(|ring| {
             ring.raw.iter().any(|vertex| {
@@ -542,7 +614,7 @@ fn close_periodic_trim_dir(
             })
         });
         if outside {
-            return Ok(unaligned_rim_wall(face, [&rings[0], &rings[1]], &holes, p_is_u, p0, period, chord_tolerance)?
+            return Ok(unaligned_rim_wall(face, [&rings[0], &rings[1]], &holes, p_is_u, p0, period, chord_tolerance, false)?
                 .map(|polygon| (polygon, true)));
         }
     }

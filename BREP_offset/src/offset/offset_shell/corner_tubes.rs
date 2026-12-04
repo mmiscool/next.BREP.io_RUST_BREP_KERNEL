@@ -25,7 +25,7 @@
 //! arc. A union that does not close (the wedges touch the grown body's flat
 //! at the arcs' ends) declines, and the body is built as before.
 use super::*;
-use crate::{extrude_profile_brep, make_arc, make_line, revolve_profile_brep, solid_mass_properties, BooleanOperation, BooleanOptions, KernelRefusal, KernelStage, NurbsCurve, OrRefuse};
+use crate::{extrude_profile_brep, make_arc, make_line, revolve_profile_brep_seamed, solid_mass_properties, BooleanOperation, BooleanOptions, KernelRefusal, KernelStage, NurbsCurve, OrRefuse};
 
 /// The switch, default on (`=0` restores).
 fn corner_tubes_on() -> bool {
@@ -233,7 +233,7 @@ fn tube_wedge(corner: &Corner, d: f64) -> Result<BrepSolid, KernelRefusal> {
     } else {
         curves.push(line((reach, 0.0), (0.0, 0.0))?);
     }
-    revolve_profile_brep(&curves, corner.origin, corner.axis, corner.span).or_refuse(KernelStage::Sew, "revolve")
+    revolve_profile_brep_seamed(&curves, corner.origin, corner.axis, corner.span).or_refuse(KernelStage::Sew, "revolve")
 }
 
 /// Every concave cylindrical face of radius under `distance` that is a

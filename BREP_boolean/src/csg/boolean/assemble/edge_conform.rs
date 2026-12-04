@@ -280,7 +280,7 @@ fn one_use_census_signature(
         acc ^= h;
         acc = acc.wrapping_mul(1099511628211);
     }
-    if std::env::var("BREP_DEBUG_CONFORM_DUMP").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_CONFORM_DUMP").is_ok() {
         let mut rows: Vec<String> = Vec::new();
         for edge in &assembler.edges {
             if use_counts.get(&edge.id) != Some(&1) || edge.degenerate {
@@ -322,7 +322,7 @@ pub(super) fn conform_overlapping_one_use_edges(
     // when it runs out means an unconformed (or oscillating) edge set —
     // fail loudly rather than hand the genus check silently corrupt input.
     const MAXIMUM_PASSES: usize = 8;
-    let debug_pass = std::env::var("BREP_DEBUG_CONFORM_PASS").is_ok();
+    let debug_pass = brep_geometry::env_read::var("BREP_DEBUG_CONFORM_PASS").is_ok();
     for pass in 0..MAXIMUM_PASSES {
         if debug_pass {
             let sig = one_use_census_signature(assembler, faces);
@@ -424,7 +424,7 @@ fn conform_overlapping_one_use_edges_pass(
     // so no useful split is lost and the loop reaches a fixpoint. Additive — it
     // only suppresses provably-degenerate slivers; a genuine interior split (its
     // point ≫ weld tol from both endpoints) is untouched. Escape hatch for A/B.
-    let endpoint_sliver_guard = std::env::var("BREP_CONFORM_ENDPOINT_GUARD").as_deref() != Ok("0");
+    let endpoint_sliver_guard = brep_geometry::env_read::var("BREP_CONFORM_ENDPOINT_GUARD").as_deref() != Ok("0");
     let endpoint_weld = assembler_weld(assembler.tolerance);
     // Splits are judged in absolute geometry at the vertex identity radius,
     // the radius at which `Assembler::vertex` fuses points and
@@ -456,10 +456,10 @@ fn conform_overlapping_one_use_edges_pass(
     // are refused. Interior samples (0.25/0.5/0.75) dodge the endpoint
     // range-guard false-miss in `edge_lies_on`. Escape hatch for A/B.
     let weldable_guide_gate =
-        std::env::var("BREP_CONFORM_WELDABLE_GUIDE").as_deref() != Ok("0");
+        brep_geometry::env_read::var("BREP_CONFORM_WELDABLE_GUIDE").as_deref() != Ok("0");
     let weld_scale = assembler_weld(assembler.tolerance);
-    let debug_conform = std::env::var("BREP_DEBUG_CONFORM").is_ok();
-    if std::env::var("BREP_DEBUG_CONFORM_DUMP").is_ok() {
+    let debug_conform = brep_geometry::env_read::var("BREP_DEBUG_CONFORM").is_ok();
+    if brep_geometry::env_read::var("BREP_DEBUG_CONFORM_DUMP").is_ok() {
         eprintln!(
             "conform tolerances: geometric={geometric_tolerance:.3e} weld_scale={weld_scale:.3e} endpoint_weld={endpoint_weld:.3e} candidates={}",
             candidates.len()

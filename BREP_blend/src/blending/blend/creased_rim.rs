@@ -515,7 +515,7 @@ pub fn split_creased_rims(
     if appended == 0 {
         return Ok(None);
     }
-    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
         eprintln!(
             "creased rim: {} mate(s) split along a smooth meridian, selection {} -> {} edges",
             wall_pairs.len(),

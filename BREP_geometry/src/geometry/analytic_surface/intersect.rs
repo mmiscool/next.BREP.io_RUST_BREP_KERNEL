@@ -196,7 +196,7 @@ pub enum RuledGate {
 /// Escape hatch for measurement: `BREP_RULED_GATE_GEOMETRY=0` runs the count
 /// gate.
 pub fn ruled_gate() -> RuledGate {
-    if std::env::var("BREP_RULED_GATE_GEOMETRY").as_deref() == Ok("0") {
+    if crate::env_read::var("BREP_RULED_GATE_GEOMETRY").as_deref() == Ok("0") {
         RuledGate::Count
     } else {
         RuledGate::Geometry
@@ -895,7 +895,7 @@ fn intersect_cones_sharing_a_ruling(
         let (s0, s1) = (a0.max(b0), a1.min(b1));
         let (start, end) = (first.apex.add(line.scale(s0)), first.apex.add(line.scale(s1)));
         let middle = start.add(end).scale(0.5);
-        if std::env::var_os("BREP_DEBUG_CONE_RULING").is_some() {
+        if crate::env_read::var_os("BREP_DEBUG_CONE_RULING").is_some() {
             eprintln!(
                 "cone ruling: s [{s0:.6}, {s1:.6}] from {start:?} to {end:?}; middle theta first {:?} (sweep {:.6}) second {:?} (sweep {:.6})",
                 first.frame.cylindrical(middle).0, first.sweep, second.frame.cylindrical(middle).0, second.sweep
@@ -931,7 +931,7 @@ fn intersect_cones_sharing_a_ruling(
                         outside += 1;
                     }
                 }
-                if std::env::var_os("BREP_DEBUG_CONE_RULING").is_some() {
+                if crate::env_read::var_os("BREP_DEBUG_CONE_RULING").is_some() {
                     let ends = (conic.evaluate(c0).ok(), conic.evaluate(c1).ok());
                     eprintln!("cone ruling conic: inside {inside} outside {outside}; ends {ends:?}; sweeps {:.6} {:.6}", first.sweep, second.sweep);
                 }
@@ -1013,7 +1013,7 @@ fn intersect_equal_cylinders_meeting_axes(
     let offset = frame_b.origin.sub(frame_a.origin);
     let skew = offset.dot(cross.scale(1.0 / sine)).abs();
     let meet = 16.0 * f64::EPSILON * 1.0f64.max(rho0_a.abs()).max(frame_a.origin.length()).max(frame_b.origin.length());
-    if std::env::var_os("BREP_DEBUG_EQUAL_CYLINDERS").is_some() {
+    if crate::env_read::var_os("BREP_DEBUG_EQUAL_CYLINDERS").is_some() {
         eprintln!("equal cylinders: skew {skew:.3e} (round-off bar {meet:.3e}), radii {rho0_a} / {rho0_b}");
     }
     if skew > meet {
@@ -1240,7 +1240,7 @@ pub fn ruled_gate_census(surface: &NurbsSurface, tolerance: f64) -> Option<Strin
 /// 1e-12 acceptance remains as a floor at the call site. Escape hatch:
 /// BREP_CONE_APEX_GUARD=0 restores the bare 1e-12 discrimination.
 fn degenerate_apex_frustum(rho0: f64, rho1: f64, height: f64) -> bool {
-    if std::env::var("BREP_CONE_APEX_GUARD").as_deref() == Ok("0") {
+    if crate::env_read::var("BREP_CONE_APEX_GUARD").as_deref() == Ok("0") {
         return false;
     }
     let delta = rho1 - rho0;

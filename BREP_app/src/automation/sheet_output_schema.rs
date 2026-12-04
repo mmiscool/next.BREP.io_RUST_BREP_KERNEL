@@ -14,7 +14,10 @@ pub(super) fn sheet_state_schema() -> Value {
     defs["DetailCircle"]=closed_object_optional(json!({"source":text,"centre":text,"rim":text,"label":text}), &[]);
     defs["PlacedView"]=closed_object_optional(json!({"id":text,"view":text,"position":v2,"scale":number,"projection":text,"flattenText":boolean,"threeD":boolean,
         "section":reference("SectionCut"),"detail":reference("DetailCircle")}), &["threeD","section","detail"]);
-    defs["Dimension"]=toleranced(json!({"id":text,"kind":text,"alignment":text,"anchors":strings,"offsetMm":number,"precision":precision}));
+    // `angleDeg`: a radial or diametral dimension's leader angle; absent on every other kind and on one written before it was stored.
+    let mut dimension=toleranced(json!({"id":text,"kind":text,"alignment":text,"anchors":strings,"offsetMm":number,"precision":precision}));
+    dimension["properties"]["angleDeg"]=number.clone();
+    defs["Dimension"]=dimension;
     defs["Ordinate"]=toleranced(json!({"id":text,"axis":text,"datum":text,"members":strings,"offsetMm":number,"precision":precision}));
     defs["Revision"]=closed_object_optional(json!({"rev":text,"date":text,"description":text}), &[]);
     defs["BomTable"]=closed_object_optional(json!({"position":v2,"columnWidthMm":number,"columns":strings}), &[]);
@@ -28,7 +31,7 @@ pub(super) fn sheet_state_schema() -> Value {
     defs["SectionDrawing"]=closed_object_optional(json!({"label":text,"hatch":lines,"cut":lines,"texts":texts}), &[]);
     defs["SectionMark"]=closed_object_optional(json!({"id":text,"label":text,"lines":lines,"texts":texts}), &[]);
     defs["AnnotationDrawing"]=closed_object_optional(json!({"id":text,"type":text,"text":text,"lines":lines,"texts":texts,"note":text}), &["note"]);
-    defs["Anchor"]=closed_object_optional(json!({"ref":text,"kind":text,"at":v2,"model":vector(3),"dir":v2,"radius":number,"u":v2,"v":v2}), &["dir","radius","u","v"]);
+    defs["Anchor"]=closed_object_optional(json!({"ref":text,"kind":text,"at":v2,"model":vector(3),"dir":v2,"radius":number,"u":v2,"v":v2,"sweep":number}), &["dir","radius","u","v","sweep"]);
     defs["ViewDrawing"]=closed_object_optional(json!({"id":text,"view":text,"name":text,"position":v2,"scale":number,"error":text,"solids":strings,
         "edges":lines,"highlighted":lines,"annotations":array(reference("AnnotationDrawing")),"anchors":array(reference("Anchor")),"textMm":number,
         "section":reference("SectionDrawing"),"sectionMarks":array(reference("SectionMark")),"detail":reference("DetailDrawing"),

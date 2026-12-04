@@ -183,7 +183,9 @@ fn offset_solid_joined_rest(
         }
     }
     let widened_before = super::outward_side_widen::widened_count();
-    let sharp = match offset_body(source, &[], -distance, Body::Whole, "offset_solid") {
+    let sharp_body = || offset_body(source, &[], -distance, Body::Whole, "offset_solid");
+    let sharp = if corners == OffsetCorners::Rounded && distance < 0.0 { super::pipeline::without_coincident_merge(sharp_body) } else { sharp_body() };
+    let sharp = match sharp {
         // A rounded growth whose sharp body was assembled only because a
         // curved face's side was widened (`outward_side_widen`) used to be
         // refused there and built by the revolved-parallel lane, which is

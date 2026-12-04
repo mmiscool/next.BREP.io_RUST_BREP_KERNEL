@@ -601,7 +601,7 @@ fn rebuild(solid: &BrepSolid, axis: &Axis, meridian: &[Piece], tol: f64) -> Resu
         curves.push(curve);
         tags.push(Some(format!("__turned_heal_{k}")));
     }
-    let mut body = crate::revolve_profile_brep_named(&curves, axis.origin, up, std::f64::consts::TAU, &tags, &[]).map_err(|e| refuse(e))?;
+    let mut body = crate::revolve_profile_brep_named_seamed(&curves, axis.origin, up, std::f64::consts::TAU, &tags, &[]).map_err(|e| refuse(e))?;
     // Each face back to its source face: its id and name.
     let source = |id: u64| solid.shells.iter().flat_map(|shell| &shell.faces).find(|face| face.id == id);
     // Every kept piece must come back as a face (the revolve builder reads a

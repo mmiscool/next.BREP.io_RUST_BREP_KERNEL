@@ -746,7 +746,7 @@ fn build_region(
         .map(|tag| Some(tag.to_string()))
         .collect::<Vec<_>>();
     let cap_names = vec![Some(CAP_START.to_string()), Some(CAP_END.to_string())];
-    let mut solid = crate::revolve_profile_brep_named(
+    let mut solid = crate::revolve_profile_brep_named_seamed(
         &profile,
         wedge.origin,
         axis,

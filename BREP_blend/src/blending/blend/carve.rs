@@ -59,7 +59,7 @@ use crate::{fit, NurbsCurve, NurbsSurface, Vec3};
 /// it. The crease becomes a trim boundary, so a reader has to be able to see the
 /// samples themselves rather than the interpolant through them.
 pub fn carve_trace(message: std::fmt::Arguments<'_>) {
-    if std::env::var("BREP_BLEND_CARVE_TRACE").ok().as_deref() == Some("1") {
+    if brep_geometry::env_read::var("BREP_BLEND_CARVE_TRACE").ok().as_deref() == Some("1") {
         eprintln!("{message}");
     }
 }
@@ -383,7 +383,7 @@ pub fn trace_wall_crease(
     // Private diagnostic: distinguish an occupied full period from a local
     // fold lens crossing the parameter seam, before the existing refusal.
     // This does not change the carve, its samples, or any acceptance bar.
-    if std::env::var("BREP_BLEND_CARVE_TRACE").ok().as_deref() == Some("1") {
+    if brep_geometry::env_read::var("BREP_BLEND_CARVE_TRACE").ok().as_deref() == Some("1") {
         let mut occupied = vec![0usize; samples_u + 1];
         for point in &inside {
             let index = (((point[0] - u0) / (u1 - u0)) * samples_u as f64).round() as usize;

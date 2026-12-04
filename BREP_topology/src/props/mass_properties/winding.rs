@@ -59,7 +59,7 @@ pub fn winding_band_integral_with(
 ) -> Result<Option<Vec<f64>>, String> {
     static POLE_GAUGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let pole_gauge = *POLE_GAUGE.get_or_init(|| {
-        std::env::var("BREP_MASS_SPHERE_POLE_GAUGE").as_deref() != Ok("0")
+        brep_geometry::env_read::var("BREP_MASS_SPHERE_POLE_GAUGE").as_deref() != Ok("0")
     });
     winding_band_integral_with_pole_gauge(face, kinds, refine, pole_gauge)
 }

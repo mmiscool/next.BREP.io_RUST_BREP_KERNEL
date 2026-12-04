@@ -19,9 +19,13 @@ use std::collections::BTreeMap;
 /// The signature of an assembly document a published motion was made from:
 /// the document's content hash with every study's published motion left out,
 /// so it reads the same before and after a publish and differs once anything
-/// else in the document (parts, mates, a study) changes.
+/// else in the document (parts, mates, a study) changes. A constraint's
+/// `open` (its dialog shown in the Constraints tab) is interface state the
+/// saved form leaves out: it is left out here too, so the live document and
+/// a saved copy of it sign alike.
 pub fn assembly_signature(document: &Value) -> String {
     let mut stripped = document.clone();
+    super::history_ops::strip_constraint_open_flags(&mut stripped);
     if let Some(studies) = stripped.get_mut(BLOCK_KEY).and_then(|block| block.get_mut("studies")).and_then(Value::as_array_mut) {
         for study in studies {
             if let Some(object) = study.as_object_mut() {

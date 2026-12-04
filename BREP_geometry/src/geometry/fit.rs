@@ -536,7 +536,7 @@ pub fn interpolate_curve(
     degree: usize,
     parameters: &[f64],
 ) -> Result<NurbsCurve, String> {
-    let option = std::env::var("BREP_INTERPOLANT_AXIS_REUSE").unwrap_or_default();
+    let option = crate::env_read::var("BREP_INTERPOLANT_AXIS_REUSE").unwrap_or_default();
     let enabled = matches!(option.as_str(), "on" | "1" | "check");
     if option == "check" {
         let before = interpolate_curve_with_axis_reuse(points, degree, parameters, false);
@@ -647,7 +647,7 @@ pub fn interpolate_curve_with_end_tangents(
     const PT_KNOTS_DEFAULT: bool = true;
     static PT_KNOTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let pt_knots = *PT_KNOTS.get_or_init(|| {
-        match std::env::var("BREP_FIT_PT_KNOTS").as_deref() {
+        match crate::env_read::var("BREP_FIT_PT_KNOTS").as_deref() {
             Ok("0") => false,
             Ok("1") => true,
             _ => PT_KNOTS_DEFAULT,
@@ -1361,7 +1361,7 @@ fn fit_station_set(
     } else if closed
         && degree > 3
         && degree % 2 == 1
-        && std::env::var("BREP_SECTION_FIT_PERIODIC").as_deref() != Ok("0")
+        && crate::env_read::var("BREP_SECTION_FIT_PERIODIC").as_deref() != Ok("0")
     {
         interpolate_curve_closed_of_degree(&kept[..kept.len() - 1], &parameters, degree)?
     } else {
@@ -1499,7 +1499,7 @@ pub fn fit_polyline_of_degree_with_recovery(
     local_interpolation: bool,
     degree: usize,
 ) -> Result<(PolylineFit, bool), String> {
-    let refine = std::env::var("BREP_POLYLINE_FIT_REFINE").as_deref() != Ok("0");
+    let refine = crate::env_read::var("BREP_POLYLINE_FIT_REFINE").as_deref() != Ok("0");
     let asked = fit_polyline_inner(points, tolerance, maximum_points, local_interpolation, refine, degree)?;
     if asked.report.met_tolerance() || !refine {
         record_polyline_fit(&asked.report);
@@ -1730,7 +1730,7 @@ pub fn fit_polyline_seeded_with_path(
     if points.len() < 3 {
         return full_refit(SeededFallback::Degenerate);
     }
-    if std::env::var("BREP_POLYLINE_FIT_REFINE").as_deref() == Ok("0") {
+    if crate::env_read::var("BREP_POLYLINE_FIT_REFINE").as_deref() == Ok("0") {
         return full_refit(SeededFallback::RefineDisabled);
     }
     let pool = station_pool(points, tolerance);
@@ -1902,7 +1902,7 @@ pub fn fit_polyline_representatives_with_witnesses(
     if points.len() < 3 {
         return full_refit(SeededFallback::Degenerate, cost);
     }
-    if std::env::var("BREP_POLYLINE_FIT_REFINE").as_deref() == Ok("0") {
+    if crate::env_read::var("BREP_POLYLINE_FIT_REFINE").as_deref() == Ok("0") {
         return full_refit(SeededFallback::RefineDisabled, cost);
     }
     let mut tight: Vec<usize> = tight.iter().copied().filter(|&index| index < points.len()).collect();
@@ -2351,7 +2351,7 @@ impl Drop for PolylineFitScope {
 fn record_polyline_fit(report: &PolylineFitReport) {
     // Per-fit trace for the fit bench and the lane census, the way
     // `BREP_DEBUG_PCURVE_FIT` traces a pcurve fit.
-    if std::env::var_os("BREP_DEBUG_POLYLINE_FIT").is_some() {
+    if crate::env_read::var_os("BREP_DEBUG_POLYLINE_FIT").is_some() {
         eprintln!("POLYLINE-FIT {report:?}");
     }
     POLYLINE_FIT_SCOPES.with(|scopes| {

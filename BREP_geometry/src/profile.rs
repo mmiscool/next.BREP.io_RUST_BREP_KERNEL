@@ -57,6 +57,57 @@ pub fn profile_emit(args: std::fmt::Arguments<'_>) {
     });
 }
 
+thread_local! {
+    static STAGES: std::cell::RefCell<(usize, std::collections::BTreeMap<&'static str, (u64, f64)>, f64)> =
+        const { std::cell::RefCell::new((0, std::collections::BTreeMap::new(), 0.0)) };
+}
+
+/// A stage of a construction under `BREP_PROFILE`: the time between
+/// [`Stage::open`] and the drop, less what the stages opened inside it took,
+/// goes to `label`. When the outermost stage on the thread closes, one
+/// `stage label=… calls=… ms=…` line per label is written and the rows are
+/// cleared, so the lines of one outermost call sum to its wall time. No clock
+/// is read and nothing is kept without `BREP_PROFILE`.
+#[doc(hidden)]
+pub struct Stage(Option<(Instant, f64, &'static str)>);
+
+impl Stage {
+    #[inline]
+    pub fn open(label: &'static str) -> Self {
+        if !profile_enabled() {
+            return Self(None);
+        }
+        Self(Some(STAGES.with(|stages| {
+            let mut stages = stages.borrow_mut();
+            stages.0 += 1;
+            (Instant::now(), stages.2, label)
+        })))
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let Some((started, before, label)) = self.0 else { return };
+        let ms = started.elapsed().as_secs_f64() * 1_000.0;
+        let rows = STAGES.with(|stages| {
+            let mut stages = stages.borrow_mut();
+            let own = ms - (stages.2 - before);
+            let row = stages.1.entry(label).or_default();
+            row.0 += 1;
+            row.1 += own;
+            stages.2 += own;
+            stages.0 -= 1;
+            (stages.0 == 0).then(|| {
+                stages.2 = 0.0;
+                std::mem::take(&mut stages.1)
+            })
+        });
+        for (label, (calls, ms)) in rows.into_iter().flatten() {
+            crate::profile_line!("stage label={label} calls={calls} ms={ms:.3}");
+        }
+    }
+}
+
 /// Opens the operation's line buffer when `BREP_PROFILE` is set and no sink
 /// is open on this thread (a nested operation writes into its parent's);
 /// dropping the outermost sink writes the buffer in one call.

@@ -67,6 +67,15 @@ pub(crate) fn same_parameter_on() -> bool {
 /// the trigger. Returns how many trims were rebuilt. No-op with the switch
 /// off.
 pub fn same_parameter_trims(input: &BrepSolid, result: &mut BrepSolid) -> usize {
+    // `BREP_DEBUG_SAME_PARAMETER`: every exit of a blend passes here, so the
+    // body is read as built and as shipped.
+    audit_trims("built", Some(input), result, 1e-3);
+    let rebuilt = same_parameter_trims_unread(input, result);
+    audit_trims("shipped", Some(input), result, 1e-3);
+    rebuilt
+}
+
+fn same_parameter_trims_unread(input: &BrepSolid, result: &mut BrepSolid) -> usize {
     if !same_parameter_on() {
         return 0;
     }
@@ -82,6 +91,9 @@ pub fn same_parameter_trims(input: &BrepSolid, result: &mut BrepSolid) -> usize 
         .iter()
         .map(|edge| (edge.id, (edge.curve.clone(), edge.t0, edge.t1, edge.degenerate)))
         .collect();
+    if brep_geometry::env_read::var_os("BREP_DEBUG_SAME_PARAMETER").is_some() {
+        eprintln!("SAME_PARAMETER call: {} faces, diagonal {diagonal:.3}, target {target:.3e}", result.shells.iter().map(|s| s.faces.len()).sum::<usize>());
+    }
     let mut rebuilt = 0;
     for shell in &mut result.shells {
         for face in &mut shell.faces {
@@ -110,6 +122,16 @@ pub fn same_parameter_trims(input: &BrepSolid, result: &mut BrepSolid) -> usize 
                 // only between them.
                 let Some(old) = matched_gap(&surface, &coedge.pcurve, curve, *t0, *t1, coedge.forward, 64) else { continue };
                 let Some(old) = matched_gap(&surface, &coedge.pcurve, curve, *t0, *t1, coedge.forward, 97).map(|odd| old.max(odd)) else { continue };
+                let debug = brep_geometry::env_read::var_os("BREP_DEBUG_SAME_PARAMETER").is_some();
+                if debug && old > 2e-7 && iso_line(&coedge.pcurve).is_none() {
+                    eprintln!(
+                        "SAME_PARAMETER edge {} face {} surface ({}, {}) {}x{} edge degree {} controls {} pcurve degree {} controls {} old {old:.3e} geometric {:.3e} not an iso line",
+                        coedge.edge_id, face.id, surface.degree_u, surface.degree_v,
+                        surface.control_points.len(), surface.control_points.first().map_or(0, |row| row.len()),
+                        curve.degree, curve.control_points.len(), coedge.pcurve.degree, coedge.pcurve.control_points.len(),
+                        geometric_gap(&surface, &coedge.pcurve, curve, *t0, *t1).unwrap_or(f64::NAN)
+                    );
+                }
                 if old <= trigger || iso_line(&coedge.pcurve).is_none() {
                     continue;
                 }
@@ -129,6 +151,15 @@ pub fn same_parameter_trims(input: &BrepSolid, result: &mut BrepSolid) -> usize 
                     }
                     Ok(pcurve)
                 });
+                if debug {
+                    eprintln!(
+                        "SAME_PARAMETER edge {} face {} surface ({}, {}) {}x{} edge degree {} controls {} old {old:.3e} geometric {old_geometric:.3e} owed {owed:.3e} {}",
+                        coedge.edge_id, face.id, surface.degree_u, surface.degree_v,
+                        surface.control_points.len(), surface.control_points.first().map_or(0, |row| row.len()),
+                        curve.degree, curve.control_points.len(),
+                        match &verified { Ok(pcurve) => format!("rebuilt with {} controls", pcurve.control_points.len()), Err(why) => format!("kept: {why}") }
+                    );
+                }
                 // A trim that cannot be rebuilt to the target keeps its old
                 // pcurve.
                 if let Ok(pcurve) = verified {
@@ -139,6 +170,74 @@ pub fn same_parameter_trims(input: &BrepSolid, result: &mut BrepSolid) -> usize 
         }
     }
     rebuilt
+}
+
+/// How many of `solid`'s trims stand more than `bar` off their edge at the
+/// same parameter (the matched gap at 64 and 97 fractions), and the worst.
+pub fn trims_over(solid: &BrepSolid, bar: f64) -> (usize, f64) {
+    let edges: std::collections::HashMap<u64, &crate::topology::EdgeRecord> = solid.edges.iter().map(|edge| (edge.id, edge)).collect();
+    let (mut over, mut worst) = (0usize, 0.0f64);
+    for face in solid.shells.iter().flat_map(|shell| &shell.faces) {
+        for coedge in face.loops.iter().flat_map(|l| &l.coedges) {
+            let Some(edge) = edges.get(&coedge.edge_id).filter(|edge| !edge.degenerate) else { continue };
+            let read = |samples| matched_gap(&face.surface, &coedge.pcurve, &edge.curve, edge.t0, edge.t1, coedge.forward, samples);
+            let (Some(even), Some(odd)) = (read(64), read(97)) else { continue };
+            let gap = even.max(odd);
+            worst = worst.max(gap);
+            if gap > bar {
+                over += 1;
+            }
+        }
+    }
+    (over, worst)
+}
+
+/// `BREP_DEBUG_SAME_PARAMETER` only: every trim of `solid` read against its
+/// edge (matched gap at 64 and 97 fractions), counted by size, with one line
+/// for each trim over `detail`. `input` marks the edges the operation was
+/// given.
+pub fn audit_trims(label: &str, input: Option<&BrepSolid>, solid: &BrepSolid, detail: f64) {
+    if brep_geometry::env_read::var_os("BREP_DEBUG_SAME_PARAMETER").is_none() {
+        return;
+    }
+    let detail = brep_geometry::env_read::var("BREP_DEBUG_SAME_PARAMETER").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v < 1.0).unwrap_or(detail);
+    let existing: HashSet<u64> = input.map(|input| input.edges.iter().map(|edge| edge.id).collect()).unwrap_or_default();
+    let edges: std::collections::HashMap<u64, &crate::topology::EdgeRecord> = solid.edges.iter().map(|edge| (edge.id, edge)).collect();
+    let (mut counts, mut worst, mut trims) = ([0usize; 4], 0.0f64, 0usize);
+    for face in solid.shells.iter().flat_map(|shell| &shell.faces) {
+        for coedge in face.loops.iter().flat_map(|l| &l.coedges) {
+            let Some(edge) = edges.get(&coedge.edge_id) else { continue };
+            if edge.degenerate {
+                continue;
+            }
+            let read = |samples| matched_gap(&face.surface, &coedge.pcurve, &edge.curve, edge.t0, edge.t1, coedge.forward, samples);
+            let (Some(even), Some(odd)) = (read(64), read(97)) else { continue };
+            let gap = even.max(odd);
+            trims += 1;
+            worst = worst.max(gap);
+            for (slot, bar) in [2e-7, 1e-5, 1e-3, 1e-2].into_iter().enumerate() {
+                if gap > bar {
+                    counts[slot] += 1;
+                }
+            }
+            if gap > detail {
+                eprintln!(
+                    "SAME_PARAMETER audit {label}: edge {} ({}) face {} surface ({}, {}) {}x{} rational {} edge degree {} controls {} pcurve degree {} controls {} iso {} matched {gap:.3e} geometric {:.3e}",
+                    coedge.edge_id, if existing.contains(&coedge.edge_id) { "given" } else { "new" }, face.id,
+                    face.surface.degree_u, face.surface.degree_v, face.surface.control_points.len(),
+                    face.surface.control_points.first().map_or(0, |row| row.len()),
+                    face.surface.control_points.iter().flatten().any(|c| (c.w - 1.0).abs() > 1e-15),
+                    edge.curve.degree, edge.curve.control_points.len(), coedge.pcurve.degree, coedge.pcurve.control_points.len(),
+                    iso_line(&coedge.pcurve).is_some(),
+                    geometric_gap(&face.surface, &coedge.pcurve, &edge.curve, edge.t0, edge.t1).unwrap_or(f64::NAN)
+                );
+            }
+        }
+    }
+    eprintln!(
+        "SAME_PARAMETER audit {label}: {trims} trims, over 2e-7 {}, over 1e-5 {}, over 1e-3 {}, over 1e-2 {}, worst {worst:.3e}",
+        counts[0], counts[1], counts[2], counts[3]
+    );
 }
 
 /// The iso line's fixed coordinate and its row: `(fixed_is_v, fixed, s_start, s_end)`.

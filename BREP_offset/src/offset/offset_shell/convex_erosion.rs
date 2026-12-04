@@ -229,7 +229,7 @@ pub(super) fn horn_torus_growth(source: &BrepSolid, distance: f64) -> Option<Off
         crate::make_arc(centre, frame.x_axis, frame.axis, radius, -std::f64::consts::PI, 0.0).ok()?,
         crate::make_arc(centre, frame.x_axis, frame.axis, radius, 0.0, std::f64::consts::PI).ok()?,
     ];
-    let solid = crate::revolve_profile_brep(&halves, frame.origin, frame.axis, std::f64::consts::TAU).ok()?;
+    let solid = crate::revolve_profile_brep_seamed(&halves, frame.origin, frame.axis, std::f64::consts::TAU).ok()?;
     if !solid.validate().is_empty() {
         os_debug!("horn torus: the revolved disk does not validate");
         return None;

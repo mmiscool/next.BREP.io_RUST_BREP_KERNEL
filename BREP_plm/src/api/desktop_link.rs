@@ -129,6 +129,7 @@ fn mint(db: &crate::db::Db, user_id: &str, name: String, device: DesktopDevice) 
         last_used_at: None,
         expires_at: None,
         desktop: Some(device),
+        cad_session: None,
     };
     let username = db.mutate(move |state| {
         let owner = state.user(&token.user_id).ok_or_else(|| Error::not_found("user"))?;

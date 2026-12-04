@@ -470,7 +470,7 @@ pub fn round_mixed_concave_open_corner(
         .find(|f| on_plane(f, nc, corner) && !common_edges(solid, f.id, fillet_a_id).is_empty() && !common_edges(solid, f.id, pad_id).is_empty())
         .map(|f| f.id)
         .ok_or_else(|| {
-            if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                 for f in solid.shells.iter().flat_map(|s| &s.faces).filter(|f| on_plane(f, nc, corner)) {
                     eprintln!(
                         "{CTX}: cap-plane face {} {:?} area {:.6} borders wall {} pad {}",
@@ -724,7 +724,7 @@ pub fn round_mixed_concave_open_corner(
     if !issues.is_empty() {
         return Err(internal("validate", format!("{issues:?}")));
     }
-    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
         eprintln!("{CTX}: closed the open mixed corner at {corner:?} ({} junk faces dropped)", junk.len());
     }
     Ok(result)

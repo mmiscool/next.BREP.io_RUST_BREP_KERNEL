@@ -93,7 +93,7 @@ pub(super) fn blend_open_edge_mated(
     // blend's transverse arc meets our contact line right at its base).
     // March with a growing overshoot until every crossing lands strictly
     // inside the fitted-row domain so the surgery can trim cleanly.
-    let debug = std::env::var("BREP_DEBUG_BLEND_MARCH").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_BLEND_MARCH").is_ok();
     if debug {
         let sp = edge.curve.evaluate(edge.t0);
         let ep = edge.curve.evaluate(edge.t1);
@@ -933,7 +933,7 @@ impl RailWindowReader {
 pub(in crate::blend) fn network_rail_reuse_on() -> bool {
     // The private halving diagnostic compares every requested foot against
     // its reference algorithm, including repeats. Preserve that coverage.
-    std::env::var("BREP_NETWORK_RAIL_REUSE").map_or(true, |value| value != "0" && value != "off")
+    brep_geometry::env_read::var("BREP_NETWORK_RAIL_REUSE").map_or(true, |value| value != "0" && value != "off")
 }
 
 /// The JUNCTION stencil across the station between interval `left` and
@@ -2376,7 +2376,19 @@ pub fn build_open_surgery_with_tail(
         }
         (None, None) => (cr_domain[0], rows.cr_pcurve.evaluate(cr_domain[0]).or_refuse(KernelStage::Refine, "evaluate")?),
     };
-    let blend_normal = raw_normal(&rows.surface, mid_u, 0.0)?;
+    // A collapsed cr row is a pole of the wall: the normal there is a quotient
+    // of two vanishing derivatives and its sign is noise (media-found item I,
+    // 2026-12-02: one of a drafted tub's four still-ball corners came out
+    // inside out, and no check flagged it). The wall turns less than a half
+    // turn from its first carrier, so across the strip's middle its normal
+    // still has the first carrier's side.
+    let sense_v = if cr_rail.is_none() && cs_rail.is_some() {
+        let knots = &rows.surface.knots_v;
+        0.5 * (knots[0] + knots[knots.len() - 1])
+    } else {
+        0.0
+    };
+    let blend_normal = raw_normal(&rows.surface, mid_u, sense_v)?;
     let n1 = raw_normal(&first.face.surface, station_uv.x, station_uv.y)?;
     let out1 = if first.face.same_sense {
         n1
@@ -2779,7 +2791,7 @@ fn retrace_stopped_end_footprint(
             }
         }
     }
-    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
         eprintln!("stopped-end rollover: footprint faces {:?}, interior edges {:?}, boundary vertices {:?}", footprint.faces, interior, boundary_vertices);
     }
     let edge_ends: std::collections::HashMap<u64, (u64, u64)> = result.edges.iter().map(|edge| (edge.id, (edge.start_vertex_id, edge.end_vertex_id))).collect();

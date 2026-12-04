@@ -16,20 +16,20 @@ use crate::topology::{BrepSolid, CoedgeRecord, EdgeRecord, FaceRecord, LoopRecor
 use crate::{AnalyticSurface, KernelTolerances, NurbsCurve, Vec3, Vec4};
 
 /// A ball as a primitive builds it: one face, a seam between two poles.
-struct Ball<'a> {
-    face: &'a FaceRecord,
-    centre: Vec3,
+pub(super) struct Ball<'a> {
+    pub(super) face: &'a FaceRecord,
+    pub(super) centre: Vec3,
     /// Unit, from the `v = 0` pole to the `v = 1` pole.
-    axis: Vec3,
-    radius: f64,
+    pub(super) axis: Vec3,
+    pub(super) radius: f64,
     /// The loop's coedges: the `v = 0` pole, the seam upward, the `v = 1`
     /// pole, the seam downward.
-    low_pole: &'a CoedgeRecord,
-    high_pole: &'a CoedgeRecord,
-    seam: &'a EdgeRecord,
+    pub(super) low_pole: &'a CoedgeRecord,
+    pub(super) high_pole: &'a CoedgeRecord,
+    pub(super) seam: &'a EdgeRecord,
 }
 
-fn recognise(solid: &BrepSolid) -> Result<Ball<'_>, Decline> {
+pub(super) fn recognise(solid: &BrepSolid) -> Result<Ball<'_>, Decline> {
     const NOT: Decline = "the body is not a whole ball";
     let [shell] = solid.shells.as_slice() else { return Err(NOT) };
     let [face] = shell.faces.as_slice() else { return Err(NOT) };
@@ -56,6 +56,7 @@ fn recognise(solid: &BrepSolid) -> Result<Ball<'_>, Decline> {
         || down.forward
         || seam.t0 != 0.0
         || seam.t1 != 1.0
+        || !unit_domain(&seam.curve.knots, seam.curve.degree)
         || seam.start_vertex_id != low_edge.start_vertex_id
         || seam.end_vertex_id != high_edge.start_vertex_id
     {
@@ -119,9 +120,20 @@ fn cutting_face<'a>(block: &'a BrepSolid, ball: &Ball, margin: f64) -> Result<(&
 }
 
 /// A line in parameter space over the parameter range `[t0, t1]`.
-fn ranged_line(from: (f64, f64), to: (f64, f64), t0: f64, t1: f64) -> Result<NurbsCurve, Decline> {
+pub(super) fn ranged_line(from: (f64, f64), to: (f64, f64), t0: f64, t1: f64) -> Result<NurbsCurve, Decline> {
     let control = |(u, v): (f64, f64)| Vec4 { x: u, y: v, z: 0.0, w: 1.0 };
     NurbsCurve::new(1, vec![t0, t0, t1, t1], vec![control(from), control(to)]).map_err(|_| "a seam pcurve does not build")
+}
+
+/// `pcurve` walked backwards, as a coedge against its edge carries it: the
+/// controls in reverse over the mirrored parameter `1 − t` of an edge curve
+/// whose own range is `[0, 1]`. (Not `NurbsCurve::reversed`, which keeps the
+/// range where it was: for a trimmed edge that is another parametrisation,
+/// one the validator accepts and a later boolean misreads.)
+pub(super) fn backwards(pcurve: &NurbsCurve) -> Result<NurbsCurve, Decline> {
+    let knots = pcurve.knots.iter().rev().map(|knot| 1.0 - knot).collect();
+    let controls = pcurve.control_points.iter().rev().copied().collect();
+    NurbsCurve::new(pcurve.degree, knots, controls).map_err(|_| "a reversed pcurve does not build")
 }
 
 /// `ball ∩ block` (`inside`) or `ball − block`.
@@ -195,7 +207,7 @@ pub(super) fn cut(ball_solid: &BrepSolid, block: &BrepSolid, inside: bool, polic
         id: 0,
         edge_id: seam.id,
         forward: false,
-        pcurve: ranged_line((0.0, t0), (0.0, t1), t0, t1)?.reversed().map_err(|_| BUILD)?,
+        pcurve: backwards(&ranged_line((0.0, t0), (0.0, t1), t0, t1)?)?,
     };
     let rim = EdgeRecord {
         id: rim_edge,

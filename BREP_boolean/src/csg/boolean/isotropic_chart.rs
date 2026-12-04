@@ -119,7 +119,7 @@ pub(crate) fn isotropic(solid: &BrepSolid) -> Option<BrepSolid> {
             coedge.pcurve = pcurve.expect("checked");
         }
         changed += 1;
-        if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
             eprintln!("isotropic chart: face {} {} scaled by {k:.3e} (speeds {su:.3e} / {sv:.3e})", face.id, if along_u { "u" } else { "v" });
         }
     }

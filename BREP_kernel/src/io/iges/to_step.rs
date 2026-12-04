@@ -339,7 +339,7 @@ impl<'a> Translator<'a> {
             "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n{}ENDSEC;\nEND-ISO-10303-21;\n",
             self.text
         );
-        if let Ok(path) = std::env::var("BREP_DEBUG_IGES_STEP") {
+        if let Ok(path) = brep_geometry::env_read::var("BREP_DEBUG_IGES_STEP") {
             // A debugging aid must not be able to fail the import.
             let _ = std::fs::write(format!("{path}.{tag}"), &document);
         }

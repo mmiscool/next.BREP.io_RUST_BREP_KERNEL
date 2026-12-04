@@ -976,10 +976,10 @@ pub fn project_point_to_surface_from_seed(
 fn seeded_answer_admitted(caller: &std::panic::Location<'_>) -> bool {
     static SITES: std::sync::OnceLock<Option<Option<Vec<String>>>> = std::sync::OnceLock::new();
     let sites = SITES.get_or_init(|| {
-        if std::env::var("BREP_PROJECTION_FROM_SEED").as_deref() == Ok("0") {
+        if crate::env_read::var("BREP_PROJECTION_FROM_SEED").as_deref() == Ok("0") {
             return None;
         }
-        Some(std::env::var("BREP_PROJECTION_FROM_SEED_SITES").ok().map(|value| {
+        Some(crate::env_read::var("BREP_PROJECTION_FROM_SEED_SITES").ok().map(|value| {
             value.split(',').map(str::to_string).filter(|site| !site.is_empty()).collect()
         }))
     });
@@ -1011,7 +1011,7 @@ fn seed_audit_record(
     static SINK: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
         std::sync::OnceLock::new();
     let sink = SINK.get_or_init(|| {
-        let directory = std::env::var_os("BREP_PROJECTION_AUDIT")?;
+        let directory = crate::env_read::var_os("BREP_PROJECTION_AUDIT")?;
         let path = std::path::Path::new(&directory)
             .join(format!("projection-seed-audit-{}.tsv", std::process::id()));
         std::fs::OpenOptions::new()
@@ -1747,13 +1747,13 @@ pub fn global_site_filter_active() -> bool {
     // 2026-11-02), and nothing sets these variables after start-up.
     static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ACTIVE.get_or_init(|| {
-        std::env::var_os("BREP_PROJECTION_GLOBAL_SITES").is_some() || std::env::var_os("BREP_PROJECTION_GLOBAL_EXCEPT").is_some()
+        crate::env_read::var_os("BREP_PROJECTION_GLOBAL_SITES").is_some() || crate::env_read::var_os("BREP_PROJECTION_GLOBAL_EXCEPT").is_some()
     })
 }
 
 fn global_answer_admitted(caller: &std::panic::Location<'_>) -> bool {
     fn list(name: &str) -> Option<Vec<String>> {
-        std::env::var(name)
+        crate::env_read::var(name)
             .ok()
             .map(|value| value.split(',').map(str::to_string).filter(|site| !site.is_empty()).collect())
     }
@@ -1780,7 +1780,7 @@ fn audit_record(caller: &std::panic::Location<'_>, surface: &NurbsSurface, local
     static SINK: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
         std::sync::OnceLock::new();
     let sink = SINK.get_or_init(|| {
-        let directory = std::env::var_os("BREP_PROJECTION_AUDIT")?;
+        let directory = crate::env_read::var_os("BREP_PROJECTION_AUDIT")?;
         let path = std::path::Path::new(&directory)
             .join(format!("projection-audit-{}.tsv", std::process::id()));
         std::fs::OpenOptions::new()

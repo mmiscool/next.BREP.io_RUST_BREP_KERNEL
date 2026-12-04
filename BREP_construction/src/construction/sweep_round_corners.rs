@@ -9,7 +9,7 @@
 //! fills the wedge the two runs leave open (for a disc, a piece of a ball),
 //! and the part inside it lies where the runs overlap. The pieces are united.
 use crate::{
-    boolean_operation, boolean_operation_nary, extrude_profile_brep, face_from_surface_trimmed, make_plane, revolve_profile_brep, solid_from_polygons,
+    boolean_operation, boolean_operation_nary, extrude_profile_brep, face_from_surface_trimmed, make_plane, revolve_profile_brep_seamed, solid_from_polygons,
     BooleanOperation, BooleanOptions, BrepSolid, KernelRefusal, KernelStage, NurbsCurve, OrRefuse, Vec3, Vec4,
 };
 
@@ -107,7 +107,7 @@ pub fn sweep_profile_round_corners(section: &[NurbsCurve], path: &[Vec3]) -> Res
                     }
                     outline.push(if coedge.forward { piece } else { piece.reversed().or_refuse(stage, "sweepRoundCorners.reverse")? });
                 }
-                let turned = revolve_profile_brep(&outline, corner, axis, angle).or_refuse(KernelStage::Fragment, "sweepRoundCorners.turn")?;
+                let turned = revolve_profile_brep_seamed(&outline, corner, axis, angle).or_refuse(KernelStage::Fragment, "sweepRoundCorners.turn")?;
                 // where the section crosses the corner's axis the turn has a point that does not move
                 for vertex in &turned.vertices {
                     let d = vertex.point.sub(corner);

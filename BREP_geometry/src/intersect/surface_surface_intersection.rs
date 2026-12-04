@@ -612,7 +612,7 @@ pub fn hull_sets_proved_apart(first: &SpanHullSet, second: &SpanHullSet, margin:
             level_b = next_b;
             first_level = false;
         }
-        if std::env::var_os("BREP_DEBUG_SEPARATION").is_some() {
+        if crate::env_read::var_os("BREP_DEBUG_SEPARATION").is_some() {
             eprintln!("separation (local): unproved after refinement {}", unproved.len());
         }
         return unproved.is_empty();
@@ -651,7 +651,7 @@ pub fn hull_sets_proved_apart(first: &SpanHullSet, second: &SpanHullSet, margin:
         unproved = next;
         levels.push((next_a, next_b, hulls_a, hulls_b));
     }
-    if std::env::var_os("BREP_DEBUG_SEPARATION").is_some() {
+    if crate::env_read::var_os("BREP_DEBUG_SEPARATION").is_some() {
         let (a, b) = match levels.last() {
             Some((_, _, ha, hb)) => (ha.as_slice(), hb.as_slice()),
             None => (a.as_slice(), b.as_slice()),
@@ -1302,9 +1302,9 @@ struct TraceSwitches {
 impl TraceSwitches {
     fn from_env() -> Self {
         Self {
-            first_step_ceiling: std::env::var("BREP_SSI_FIRST_STEP_BUDGET").as_deref() != Ok("0"),
+            first_step_ceiling: crate::env_read::var("BREP_SSI_FIRST_STEP_BUDGET").as_deref() != Ok("0"),
             oriented_continuation: crate::switch!(live "BREP_SSI_ORIENTED_CONTINUATION", true),
-            debug: std::env::var_os("BREP_DEBUG_SSI_TRACE").is_some(),
+            debug: crate::env_read::var_os("BREP_DEBUG_SSI_TRACE").is_some(),
             turn_rate_retrace: crate::switch!(live "BREP_SSI_TURN_RATE_RETRACE", true),
             turn_rate_ceiling: false,
         }

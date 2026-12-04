@@ -52,6 +52,8 @@ fn embedded(path: &str, mime: &'static str) -> Response {
         "used-by.js" => include_bytes!("../../web/used-by.js"),
         "workbench.js" => include_bytes!("../../web/workbench.js"),
         "open-pages.js" => include_bytes!("../../web/open-pages.js"),
+        "cad-session.js" => include_bytes!("../../web/cad-session.js"),
+        "cad-session.css" => include_bytes!("../../web/cad-session.css"),
         "file-documents.js" => include_bytes!("../../web/file-documents.js"),
         "markdown-editor.js" => include_bytes!("../../web/markdown-editor.js"),
         "vendor/toastui-editor.js" => include_bytes!("../../web/vendor/toastui-editor.js"),

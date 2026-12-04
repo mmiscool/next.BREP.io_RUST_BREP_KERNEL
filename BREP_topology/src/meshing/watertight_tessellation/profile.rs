@@ -224,7 +224,7 @@ fn profile_switch() -> bool {
 /// `parallel` feature a worker thread's counters are its own and unarmed.
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::watertight_tessellation) fn face_lines_enabled() -> bool {
-    std::env::var("BREP_PROFILE_TESS_FACES").is_ok()
+    brep_geometry::env_read::var("BREP_PROFILE_TESS_FACES").is_ok()
 }
 
 #[cfg(target_arch = "wasm32")]

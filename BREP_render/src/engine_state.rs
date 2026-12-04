@@ -420,6 +420,11 @@ pub struct EngineState {
     /// (the page's wasm no longer matched the redeployed glue) was respawned by
     /// the give-up itself, died, was restarted and given up on again, forever.
     runner_down: bool,
+    /// What the runner's agent said when it was last left down, until the
+    /// next submit. A model that did not build because its worker could not
+    /// start is not a cancelled run: nobody cancelled, and the next edit does
+    /// not rebuild while the cause stands.
+    runner_stopped: Option<String>,
     /// A TRANSIENT expressions source the runs evaluate instead of the
     /// document's own (the family table's row preview). Never written into
     /// the history: not saved, not undone, not dirty. See
@@ -943,6 +948,7 @@ impl Default for EngineState {
             cancelled_run: None,
             runner_failures: 0,
             runner_down: false,
+            runner_stopped: None,
             expression_preview: None,
             runs_replied: 0,
             superseded_displays: HashMap::new(),
@@ -1197,6 +1203,7 @@ pub use simulation_play::{BakedFrame, SimulationPlayback};
 // template (the offline .html, and what the PLM serves).
 mod simulation_player;
 pub use simulation_player::assembly_signature;
+pub use history_ops::strip_constraint_open_flags;
 // A clip's parts picked in the viewport: the reference-selection lane of
 // the Simulation pane's forms.
 mod simulation_refs;

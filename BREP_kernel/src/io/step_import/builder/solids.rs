@@ -46,6 +46,7 @@ fn build_shell_faces_in_namespace(
         );
     }
     builder.close_vertex_loop_tori(&mut pending)?;
+    builder.bound_tori_outside_their_loops(&mut pending)?;
     builder.relocate_periodic_rim_seams(&pending)?;
     builder.split_seam_crossing_edges(&mut pending)?;
     // Phase 1.75: a planar face whose straight boundary sits off its plane
@@ -69,7 +70,11 @@ fn build_shell_faces_in_namespace(
     Ok(faces)
 }
 
-fn brep_with_voids_volume_tolerance(solid: &BrepSolid) -> f64 {
+/// The volume a `BREP_WITH_VOIDS` shell must exceed on import; the exporter
+/// holds every shell of a several-shell solid to it too
+/// (`step::shells_enclose_volume`), so it never writes a body its own reader
+/// refuses.
+pub(crate) fn brep_with_voids_volume_tolerance(solid: &BrepSolid) -> f64 {
     let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut hi = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     let mut coordinate_scale = 0.0f64;
@@ -693,6 +698,7 @@ pub(in crate::step_import) fn build_solid_from_shell_captured(
     }
     lap("collect_faces", &mut lap_started, &mut laps);
     builder.close_vertex_loop_tori(&mut pending)?;
+    builder.bound_tori_outside_their_loops(&mut pending)?;
     builder.relocate_periodic_rim_seams(&pending)?;
     builder.split_seam_crossing_edges(&mut pending)?;
     lap("seams", &mut lap_started, &mut laps);
@@ -870,7 +876,7 @@ pub(in crate::step_import) fn build_solid_from_shell_captured(
 fn dump_invalid_solid_for_triage(solid: &BrepSolid) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static DUMPED: AtomicBool = AtomicBool::new(false);
-    let Ok(path) = std::env::var("BREP_STEP_DUMP_INVALID") else {
+    let Ok(path) = brep_geometry::env_read::var("BREP_STEP_DUMP_INVALID") else {
         return;
     };
     if DUMPED.swap(true, Ordering::Relaxed) {

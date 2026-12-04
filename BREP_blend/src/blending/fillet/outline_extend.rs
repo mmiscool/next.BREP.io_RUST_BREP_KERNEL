@@ -54,7 +54,7 @@ pub(super) fn build(
 ) -> Option<BrepSolid> {
     STAGE.with(|stage| stage.set("selection"));
     let built = candidate(solid, edge_points, edge_names, radius, name);
-    if built.is_none() && std::env::var_os("BREP_DEBUG_NETWORK").is_some() {
+    if built.is_none() && brep_geometry::env_read::var_os("BREP_DEBUG_NETWORK").is_some() {
         eprintln!("fillet.outline_extend declined at {}", STAGE.with(|stage| stage.get()));
     }
     built

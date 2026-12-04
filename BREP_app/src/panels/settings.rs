@@ -34,6 +34,7 @@
 //! Only the ACTIVE tab's widget rects are published to `__brepSettingsHit`, since
 //! `hits` is rebuilt each frame from what was actually drawn.
 
+use crate::ui_kit::chrome_parts::FitScreen;
 use crate::automation::hit_keys::HitKeyDoc;
 use crate::form;
 use crate::panels::bom_columns;
@@ -202,7 +203,7 @@ impl SettingsPanel {
                 // tab strip) makes the window FREELY resizable LARGER than its
                 // content: without a filling child egui hugs the window to content
                 // and won't grow.
-                .default_size([460.0, 480.0])
+                .fit_default_size(ctx, [460.0, 480.0])
                 // Rest on the right so it floats clear of the left panel; the user
                 // can drag it anywhere.
                 .default_pos(super::below_chrome(ctx, 720.0, 0.0))

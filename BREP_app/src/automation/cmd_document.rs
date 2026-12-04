@@ -359,7 +359,9 @@ fn doc_load_result_schema() -> Value {
         "report":{"description":"The engine's native model-load report."},
         "context":{"anyOf":[{"type":"null"},{"type":"object","properties":{
             "documentId":{"type":"string"},"expectedRevision":{"type":"string"}
-        },"required":["documentId","expectedRevision"],"additionalProperties":false}]}
+        },"required":["documentId","expectedRevision"],"additionalProperties":false}]},
+        "alreadyOpen":{"type":"boolean","description":"Present (true) when the named file was already open in a tab: that tab is activated and nothing is loaded; `report` is null."},
+        "sameContent":{"type":"boolean","description":"With alreadyOpen: whether the text passed is the open tab's document (its content, not its formatting). When false the tab keeps its own state, unsaved edits included; close it first to load the text instead."}
     },"required":["index","name","report","context"],"additionalProperties":false})
 }
 
@@ -373,6 +375,21 @@ fn doc_import_result_schema() -> Value {
 
 fn doc_load(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let a: LoadArgs = parse_args(args)?;
+    // A file the session already has open in a tab is switched to, never
+    // opened a second time (as File > Open does): the tab keeps its own state,
+    // unsaved edits included, and `sameContent` says whether the text passed
+    // is that state.
+    if let Some(index) = a.name.as_deref().and_then(|name| ctx.app.docs.index_of_source(name)) {
+        let session = ctx.app.docs.get(index).map(|d| d.engine.history_request_value());
+        let passed = serde_json::from_str::<Value>(&a.json).ok();
+        let same = matches!((&session, &passed), (Some(s), Some(p)) if crate::document::owned_save::source_hash(s) == crate::document::owned_save::source_hash(p));
+        ctx.app.docs.activate(index);
+        let name = ctx.app.docs.get(index).and_then(|d| d.name().map(str::to_string));
+        return Ok(Outcome::Done(json!({
+            "index": index, "name": name, "report": Value::Null, "context": opened_context(ctx, index),
+            "alreadyOpen": true, "sameContent": same,
+        })));
+    }
     let mut engine = ctx.app.docs.spawn_engine();
     let report = engine.load_model_and_fit(&a.json)?;
     // The name's extension names the class, as File > Open does.
@@ -729,7 +746,7 @@ pub(crate) fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
 pub static COMMANDS: &[CommandSpec] = &[
     app_command!("document", "app_close", "Close the app as its window's close button does: unsaved documents are written for recovery at once (the next start offers them), and the close waits until the store's writes (a Save just made, the recovery blob) have landed, at most 30 s. Watch `__brepClosing` {closing, closed, pending}; the headless host stays up, so follow with session_restart.", NoArgs, app_close, Mutate, MUTATE),
     app_command!("document", "doc_new", "Open a new document as a tab and make it active. Parts start with a datum (D) and its XY/XZ/YZ reference planes. `title` labels the untitled tab; `activate: false` opens it behind the visible document.", NewArgs, doc_new, Mutate, MUTATE, doc_new_result_schema),
-    app_command!("document", "doc_load", "Open a `.nbrep` document (passed as text) in a new tab, run its history and fit the camera. Returns the run report.", LoadArgs, doc_load, Mutate, MUTATE, doc_load_result_schema),
+    app_command!("document", "doc_load", "Open a `.nbrep` document (passed as text) in a new tab, run its history and fit the camera. Returns the run report. A `name` already open in a tab (the same file, as File > Open judges it) switches to that tab instead of opening a second one: `alreadyOpen` is true, nothing is loaded, and `sameContent` says whether the text passed matches the tab.", LoadArgs, doc_load, Mutate, MUTATE, doc_load_result_schema),
     app_command!("document", "doc_json", "The active document as `.nbrep` (the history request with metadata).", NoArgs, doc_json, Read, READ, doc_json_result_schema),
     app_command!("document", "doc_import", "Append an Import 3D Model feature from STEP / IGES / Parasolid (text or binary) / SolidWorks (.sldprt, or a .sldasm whose `name` is its path on disk, its parts beside it) or STL / OBJ / 3MF bytes (base64). STL, OBJ and 3MF go through mesh reconstruction on the runner; a 3MF is read to the 3MF core specification and its build instances are flattened first.", ImportArgs, doc_import, Mutate, MUTATE, doc_import_result_schema),
     app_command!("document", "doc_open_with", "Open a file the way the OS \"Open with\" / a double click hands it to the app, when it is not a model document: a STEP (.step/.stp/.p21), IGES, STL, 3MF, OBJ or KiCad file (`name` with its extension, content as `base64`) goes through the File > Import importer for its extension into a NEW untitled tab labelled with the file's stem (a plain Save then asks for a name). STEP assemblies raise the import-as-assembly choice and meshes the reconstruction preview, as from the menu. Any other extension is refused. Returns the tabs.", OpenWithArgs, doc_open_with, Mutate, MUTATE, schema_of::<Tabs>),

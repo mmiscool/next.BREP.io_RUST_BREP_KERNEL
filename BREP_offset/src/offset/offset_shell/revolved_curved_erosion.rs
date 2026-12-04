@@ -30,7 +30,7 @@
 //! 0.1 to 0.5: the pipeline's fold carving refuses it, and the polygon eroder
 //! (since the straight-meridian reading became exact) declines it.
 use super::*;
-use crate::{interpolate_curve, make_arc, make_line, revolve_profile_brep, AnalyticSurface, NurbsCurve};
+use crate::{interpolate_curve, make_arc, make_line, revolve_profile_brep_seamed, AnalyticSurface, NurbsCurve};
 
 /// The switch, default on (`=0` restores the refusal).
 fn curved_erosion_on() -> bool {
@@ -980,7 +980,7 @@ fn curved_erosion_impl(source: &BrepSolid, depth: f64) -> Result<OffsetShellResu
             }
         }
     }
-    let solid = revolve_profile_brep(&curves, frame.origin, frame.axis, std::f64::consts::TAU)?;
+    let solid = revolve_profile_brep_seamed(&curves, frame.origin, frame.axis, std::f64::consts::TAU)?;
     let issues = solid.validate();
     if !issues.is_empty() {
         return Err(format!("the eroded revolution does not validate: {:?}", issues.first()));

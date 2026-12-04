@@ -26,9 +26,9 @@
 //!   (`SceneMap::resolve_frame(sketchId)` → `z_axis`, after normalizing the
 //!   `{sketch}:FACE` / `{sketch}:PROFILE` aliases to the bare id like every
 //!   other sketch consumer), then flipped so it points
-//!   INTO the target using the target's
-//!   bbox (the "center" is the placement bbox center,
-//!   the headless stand-in for the sketch-group bbox center).
+//!   INTO the target's MATERIAL ([`drill_direction`]): the side of the sketch
+//!   plane the centres have material on, else the side whose material the axis
+//!   meets first, else the target's bbox (the placement bbox centre against it).
 //! - **per-point face prefix** — the point's own scene name `{sketchId}:P{pid}`,
 //!   used as the face-name prefix, so the
 //!   walls land as `{sketchId}:P{pid}_Hole_S` etc.
@@ -47,7 +47,7 @@
 //!   hardcoded `SYMBOLIC`, so a modeled helix is NEVER built: the cutter is a
 //!   plain cylinder core of the crest diameter, identical to SIMPLE. (NPT taper
 //!   is not modeled.)
-//! - **COUNTERSINK / COUNTERBORE** — a revolved profile (`revolve_profile_brep_named`,
+//! - **COUNTERSINK / COUNTERBORE** — a revolved profile (`revolve_profile_brep_named_seamed`,
 //!   full turn about `+Y`), the exact hole-tool profiles.
 //!
 //! # Name fidelity (contract rule 2)
@@ -64,7 +64,7 @@
 use crate::feature_pipeline::features::common;
 use crate::feature_pipeline::{AddedSolid, FeatureContext, FeatureResult};
 use crate::{
-    boolean_operation, make_cylinder_brep, make_line, revolve_profile_brep_named, transform_brep,
+    boolean_operation, make_cylinder_brep, make_line, revolve_profile_brep_named_seamed, transform_brep,
     AffineTransform, BooleanOperation, BooleanOptions, BrepSolid, NurbsCurve, Vec3,
 };
 
@@ -152,7 +152,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
 
     // Target bbox: drives the into-target normal flip AND the through-all reach.
     let target_bbox = with_solid_bbox(target_handle)?;
-    let normal = flip_into_target(sketch_normal, &placements, target_bbox);
+    let normal = drill_direction(sketch_normal, &placements, target_handle, target_bbox)?;
 
     // --- Sizes (numeric params may be expression strings) ---
     let hole_type = ctx
@@ -262,6 +262,66 @@ fn resolve_placements(ctx: &FeatureContext, sketch: &str) -> Vec<Placement> {
         }
     }
     placements
+}
+
+/// The drill axis: `normal` or its reverse, whichever goes INTO the target's
+/// MATERIAL.
+///
+/// The target's bounding box cannot answer this. A sketch on the top face of a
+/// flange that carries a taller body lies INSIDE the part's box, so "towards the
+/// box centre" is up, away from the flange, and the hole cut nothing. The solid
+/// itself answers it, in three steps, each used only when the one before ties:
+///
+/// 1. just off the sketch plane at every placement: the side with more centres
+///    in material wins (a sketch on a face has material on one side only);
+/// 2. along the axis from every placement, both ways, as far as the target is
+///    long: the side whose material is nearer wins (a free plane off the part);
+/// 3. the box rule [`flip_into_target`] (a plane through the middle of the
+///    material, or a target the axis never meets).
+fn drill_direction(
+    normal: Vec3,
+    placements: &[Placement],
+    target: u32,
+    bbox: Option<(Vec3, Vec3)>,
+) -> Result<Vec3, String> {
+    let Some((min, max)) = bbox else {
+        return Ok(normal);
+    };
+    let reach = max.sub(min).length();
+    if !(reach > 0.0) || !reach.is_finite() {
+        return Ok(normal);
+    }
+    let decided = crate::with_registered_solid_str(target, |solid| {
+        // A classifier that cannot be built, or a point it cannot class, decides
+        // nothing: the box rule stands in.
+        let Ok(classifier) = crate::SolidClassifier::new(solid, 1e-7) else {
+            return Ok(None);
+        };
+        let inside = |point: Vec3| classifier.classify(point).is_ok_and(|c| c.class == crate::PointClass::In);
+        let count = |offset: f64| placements.iter().filter(|p| inside(p.position.add(normal.scale(offset)))).count();
+        // 1. Just off the plane. The step clears the classifier's On band and
+        //    stays far thinner than any wall worth drilling.
+        let step = (reach * 1e-5).max(1e-4);
+        let (ahead, behind) = (count(step), count(-step));
+        if ahead != behind {
+            return Ok(Some(ahead > behind));
+        }
+        // 2. March both ways together; the first side to meet material wins.
+        const STATIONS: usize = 256;
+        for station in 1..=STATIONS {
+            let distance = reach * station as f64 / STATIONS as f64;
+            let (ahead, behind) = (count(distance), count(-distance));
+            if ahead != behind {
+                return Ok(Some(ahead > behind));
+            }
+        }
+        Ok(None)
+    })?;
+    Ok(match decided {
+        Some(true) => normal,
+        Some(false) => normal.scale(-1.0),
+        None => flip_into_target(normal, placements, bbox),
+    })
 }
 
 /// Flip `normal` so it points INTO the target: clamp
@@ -506,7 +566,7 @@ fn revolve_full_turn(
     profile: &[NurbsCurve],
     side_names: &[Option<String>],
 ) -> Result<BrepSolid, String> {
-    revolve_profile_brep_named(
+    revolve_profile_brep_named_seamed(
         profile,
         Vec3::new(0.0, 0.0, 0.0),
         Vec3::new(0.0, 1.0, 0.0),

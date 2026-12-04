@@ -4,7 +4,7 @@ use super::*;
 use crate::{make_revolution, AnalyticSurface};
 
 pub(super) fn enabled() -> bool {
-    let requested = match std::env::var("BREP_SOUNDNESS_NURBS_CERTIFICATE") {
+    let requested = match brep_geometry::env_read::var("BREP_SOUNDNESS_NURBS_CERTIFICATE") {
         Ok(value) => value == "1" || value == "on",
         Err(std::env::VarError::NotPresent) => true,
         Err(_) => false,
@@ -177,9 +177,26 @@ fn native(s: &NurbsSurface, reserve: f64) -> Option<Support> {
     })
 }
 
+/// `BREP_SOUNDNESS_CERTIFICATE_RING_CAPS` (default on; `=0` restores): a horizontal cap on a
+/// raw affine plane may be bounded by more than one loop (the annular flat of
+/// a bored revolution built as a plane with its two rims,
+/// `BREP_REVOLVE_FULL_FLAT_CAP`; the polar cap it replaces holds the same
+/// annulus in one loop across its seam). Nothing the proof says of a cap reads
+/// how many loops bound it: the cap is a piece of the plane z = h whatever its
+/// loops, every loop's trim controls stay in the stored carrier, and every
+/// loop's edges are bounded at z = h.
+fn ring_caps_on() -> bool {
+    crate::switch!("BREP_SOUNDNESS_CERTIFICATE_RING_CAPS", true)
+}
+
 pub fn bounded_wire(face: &FaceRecord) -> bool {
-    face.loops.len() == 1
-        && face.loops[0].coedges.iter().all(|c| {
+    face.loops.len() == 1 && bounded_wires(face)
+}
+
+/// [`bounded_wire`]'s reading of every loop of a face that has at least one.
+fn bounded_wires(face: &FaceRecord) -> bool {
+    !face.loops.is_empty()
+        && face.loops.iter().flat_map(|l| &l.coedges).all(|c| {
             let p = &c.pcurve;
             p.degree > 0
                 && p.degree <= 5
@@ -194,14 +211,14 @@ pub fn bounded_wire(face: &FaceRecord) -> bool {
 /// The native polar caps and Cartesian cap qualify; an extended trim keeps
 /// the full scanner rather than relying on extrapolated cached geometry.
 pub fn cap_domain_wire(face: &FaceRecord) -> bool {
-    if !bounded_wire(face) {
+    if !bounded_wires(face) {
         return false;
     }
     let (Ok(u), Ok(v)) = (face.surface.domain_u(), face.surface.domain_v()) else {
         return false;
     };
     let pad = super::TRIM_SAMPLE_TOLERANCE;
-    face.loops[0].coedges.iter().all(|c| {
+    face.loops.iter().flat_map(|l| &l.coedges).all(|c| {
         c.pcurve.control_points.iter().all(|h| {
             let Ok(p) = h.point() else {
                 return false;
@@ -384,8 +401,9 @@ pub fn certifies(solid: &BrepSolid, options: SelfIntersectionOptions) -> bool {
         }
         let mut caps = Vec::new();
         let mut sides = Vec::new();
+        let ring_caps = ring_caps_on();
         for f in faces {
-            if !bounded_wire(f) {
+            if !(bounded_wire(f) || (ring_caps && bounded_wires(f))) {
                 return None;
             }
             let s = &f.surface;
@@ -410,6 +428,10 @@ pub fn certifies(solid: &BrepSolid, options: SelfIntersectionOptions) -> bool {
                 if !cap_domain_wire(f) || (!affine && !native.is_some_and(|n| n.z0 == n.z1)) {
                     return None;
                 }
+                // More than one loop: a raw affine cap only, and only when asked.
+                if f.loops.len() != 1 && !(ring_caps && affine) {
+                    return None;
+                }
                 // Native polar caps charge constructor roundoff above. A raw
                 // affine cap must be exactly horizontal in its stored net.
                 if affine && s.control_points.iter().flatten().any(|p| p.z / p.w != h) {
@@ -420,6 +442,9 @@ pub fn certifies(solid: &BrepSolid, options: SelfIntersectionOptions) -> bool {
                 }
                 caps.push(h);
             } else {
+                if f.loops.len() != 1 {
+                    return None;
+                }
                 sides.push((f, native?));
             }
         }

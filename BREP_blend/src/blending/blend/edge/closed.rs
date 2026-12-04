@@ -564,7 +564,7 @@ fn blend_closed_edge_impl(
             if anchor_u.is_some() {
                 attempt_timing.stop();
                 crate::blend::record_count("count.closed.march.anchor_fallback", 1);
-                if std::env::var("BREP_DEBUG_CLOSED_RAILS").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_CLOSED_RAILS").is_ok() {
                     eprintln!("closed initial anchor fallback: edge {}: {anchored_error}", edge.id);
                 }
                 match march_stations_with_rail_bar(edge, &first_mate, &second_mate, radius_at, None, FoldPolicy::Refuse, depth_budget, rail_bar, wall_check) {
@@ -783,7 +783,7 @@ fn blend_closed_edge_impl(
                         }
                         Ok(None) => {}
                         Err(error) => {
-                            if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                            if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                                 eprintln!("consumed strip: edge {}: {error}", edge.id);
                             }
                         }
@@ -792,7 +792,7 @@ fn blend_closed_edge_impl(
             }
             Ok(None) => {}
             Err(error) => {
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!("closed-rim rollover scan did not read the exit: {error}");
                 }
             }
@@ -831,7 +831,7 @@ fn blend_closed_edge_impl(
             name,
         );
     }
-    if std::env::var("BREP_DEBUG_BLEND_MARCH").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_BLEND_MARCH").is_ok() {
         let last = stations.len() - 1;
         for index in [
             0usize,
@@ -1620,7 +1620,7 @@ fn closed_support_trim(rail: &NurbsCurve, old: &NurbsCurve, surface: &NurbsSurfa
     let within_floor = |candidate: &NurbsCurve, what: &str| -> bool {
         let _read_timing = crate::blend::BlendTimer::start("timing.closed.rows.trim_read_ms");
         let read = crate::blend::track_fit::read_shipped_pcurve(surface, &|t| rail.evaluate(t), candidate, d0, d1);
-        if std::env::var_os("BREP_DEBUG_TRACK_FIT").is_some() {
+        if brep_geometry::env_read::var_os("BREP_DEBUG_TRACK_FIT").is_some() {
             match &read {
                 Ok((miss, standoff, samples, worst)) => eprintln!(
                     "TRACK_FIT closed-edge support, {what} candidate ({} control points): miss {miss:.3e} at t {worst:.9} ({samples} samples), rail standoff {standoff:.3e}, floor {floor:e}",
@@ -1698,7 +1698,8 @@ fn plane_affine_pcurve(rail: &NurbsCurve, surface: &NurbsSurface) -> Option<Nurb
 /// fallback, does not.
 pub(in crate::blend) fn refit_closed_support_pcurve(rail: &NurbsCurve, old: &NurbsCurve, surface: &NurbsSurface) -> Result<NurbsCurve, KernelRefusal> {
     let knot_retry = KNOT_RETRY.with(|flag| flag.get());
-    refit_closed_support_pcurve_read_with(rail, old, surface, &mut crate::blend::track_fit::FootMemo::transient(), knot_retry).map(|(fitted, _)| fitted)
+    // Only the curve is kept: the read is wanted for its verdict alone.
+    refit_closed_support_pcurve_read_with(rail, old, surface, &mut crate::blend::track_fit::FootMemo::transient(), knot_retry, true).map(|(fitted, _)| fitted)
 }
 
 thread_local! {
@@ -1724,7 +1725,7 @@ pub(in crate::blend) fn refit_closed_support_pcurve_read(
     // The open surgery's refit takes the knot-aware retry only inside
     // `with_pcurve_knot_retry` (lane L, 2026-10-16, lCount_229).
     let knot_retry = KNOT_RETRY.with(|flag| flag.get());
-    refit_closed_support_pcurve_read_with(rail, old, surface, memo, knot_retry)
+    refit_closed_support_pcurve_read_with(rail, old, surface, memo, knot_retry, false)
 }
 
 /// Runs `build` with every support refit taking the knot-aware retry on a
@@ -1739,12 +1740,15 @@ pub fn with_pcurve_knot_retry<T>(build: impl FnOnce() -> T) -> T {
 
 /// [`refit_closed_support_pcurve_read`], its first fit taking the knot-aware
 /// retry when `knot_retry` (see [`refit_closed_support_pcurve`]).
+/// `verdict_only`: the caller keeps neither the read nor the memo's feet, so
+/// each shipped read may be `read_shipped_pcurve_verdict`'s.
 fn refit_closed_support_pcurve_read_with(
     rail: &NurbsCurve,
     old: &NurbsCurve,
     surface: &NurbsSurface,
     memo: &mut crate::blend::track_fit::FootMemo,
     knot_retry: bool,
+    verdict_only: bool,
 ) -> Result<(NurbsCurve, (f64, f64, usize, f64)), KernelRefusal> {
     const SHIPPED_READ_REPAIRS: usize = 3;
     let floor = crate::pcurve::PCURVE_REFINEMENT_TOLERANCE;
@@ -1753,7 +1757,7 @@ fn refit_closed_support_pcurve_read_with(
     // The FIRST fit's floor miss is terminal here, so it takes the knot-aware
     // retry (lane L, 2026-10-16, lCount_201); a repair round's miss keeps the
     // last fit, as before.
-    let (mut fitted, mut read) = fit_and_read_support(rail, old, surface, &near, memo, knot_retry)?;
+    let (mut fitted, mut read) = fit_and_read_support(rail, old, surface, &near, memo, knot_retry, verdict_only)?;
     for _ in 0..SHIPPED_READ_REPAIRS {
         if read.0 <= floor || !(d1 > d0) {
             break;
@@ -1762,7 +1766,7 @@ fn refit_closed_support_pcurve_read_with(
         crate::blend::record_count("count.surgery.refit_repairs", 1);
         // A repair that fails keeps the last fit AND its feet: a failed
         // fit or an unreadable read hands nothing to the memo.
-        match fit_and_read_support(rail, old, surface, &near, memo, false) {
+        match fit_and_read_support(rail, old, surface, &near, memo, false, verdict_only) {
             Ok(repaired) => (fitted, read) = repaired,
             Err(_) => break,
         }
@@ -1788,6 +1792,7 @@ fn fit_and_read_support(
     near: &[f64],
     memo: &mut crate::blend::track_fit::FootMemo,
     knot_retry: bool,
+    verdict_only: bool,
 ) -> Result<(NurbsCurve, (f64, f64, usize, f64)), KernelRefusal> {
     let [d0, d1] = rail.domain().or_refuse(KernelStage::Refine, "domain")?;
     // Every foot of the track is sought from the march's own trim `old` at
@@ -1806,7 +1811,7 @@ fn fit_and_read_support(
     for knot in fitted.knots.iter_mut() {
         *knot = d0 + (*knot - f0) / (f1 - f0) * (d1 - d0);
     }
-    let debug = std::env::var_os("BREP_DEBUG_TRACK_FIT").is_some();
+    let debug = brep_geometry::env_read::var_os("BREP_DEBUG_TRACK_FIT").is_some();
     if debug {
         // Diagnostic only: the same read before the period shift and the seam
         // ends are set (the shift alone moves no point of the carrier).
@@ -1853,8 +1858,14 @@ fn fit_and_read_support(
     // the caller's memo holding the feet of the curve the caller keeps,
     // not this curve's.
     let mut own = memo.empty_like();
-    let (miss, standoff, samples, worst) =
-        crate::blend::track_fit::read_shipped_pcurve_memo(surface, &|t| rail.evaluate(t), &fitted, d0, d1, &mut own)?;
+    // The whole read where its numbers are shown or logged.
+    let verdict_only = verdict_only && !debug;
+    let (miss, standoff, samples, worst) = if verdict_only {
+        let floor = crate::pcurve::PCURVE_REFINEMENT_TOLERANCE;
+        crate::blend::track_fit::read_shipped_pcurve_verdict(surface, &|t| rail.evaluate(t), &fitted, d0, d1, floor, &mut own)?
+    } else {
+        crate::blend::track_fit::read_shipped_pcurve_memo(surface, &|t| rail.evaluate(t), &fitted, d0, d1, &mut own)?
+    };
     *memo = own;
     if debug {
         eprintln!("TRACK_FIT closed-edge support: shipped pcurve miss {miss:.3e} at t {worst:.9} of [{d0:.9}, {d1:.9}] ({samples} samples); rail standoff from its carrier {standoff:.3e}");
@@ -2470,7 +2481,7 @@ pub(in crate::blend) fn replace_rim_in_face(
         .collect();
     let seam_edge_ids: Vec<u64> = seam_edge_ends.iter().map(|(id, ..)| *id).collect();
     let pcurve_band = crate::KernelTolerances::for_solid(result, 1e-7).pcurve_consistency;
-    let debug = std::env::var("BREP_DEBUG_NETWORK").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     let face = result
         .shells
         .iter_mut()

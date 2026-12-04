@@ -28,7 +28,7 @@ use super::*;
 
 macro_rules! decline {
     () => {{
-        if std::env::var_os("BREP_DEBUG_DISJOINT_BALLS").is_some() {
+        if brep_geometry::env_read::var_os("BREP_DEBUG_DISJOINT_BALLS").is_some() {
             eprintln!("soundness.disjoint_balls decline line={}", line!());
         }
         return false;
@@ -599,7 +599,7 @@ fn one_sided(face: &FaceRecord, spans: &[Span], cells: &[Cell], own: (Vec3, f64)
     for span in spans {
         sides &= pcurve_sides(span, cells, centre_a, e, level, delta, LEVELS);
         if sides == 0 {
-            if std::env::var_os("BREP_DEBUG_DISJOINT_BALLS").is_some() {
+            if brep_geometry::env_read::var_os("BREP_DEBUG_DISJOINT_BALLS").is_some() {
                 eprintln!("soundness.disjoint_balls one_sided: face {} has a pcurve span on both sides of the plane", face.id);
             }
             return false;
@@ -628,7 +628,7 @@ fn one_sided(face: &FaceRecord, spans: &[Span], cells: &[Cell], own: (Vec3, f64)
             probes.push((point, height - start > 4.0 * delta));
         }
     }
-    let debug = std::env::var_os("BREP_DEBUG_DISJOINT_BALLS").is_some();
+    let debug = brep_geometry::env_read::var_os("BREP_DEBUG_DISJOINT_BALLS").is_some();
     probes.iter().any(|&(probe, deep)| {
         if debug {
             eprintln!("soundness.disjoint_balls one_sided: face {} sides {sides} probe deep {deep}", face.id);

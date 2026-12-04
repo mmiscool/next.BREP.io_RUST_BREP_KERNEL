@@ -633,10 +633,10 @@ fn ruling_side(facts: RulingFacts, index: usize, pcurve: &NurbsCurve, own_same_s
 /// `BREP_SECTOR_CENSUS=<file>`: one line per eligible fragment in check mode
 /// and one per selection, labelled by `BREP_CENSUS_LABEL`.
 pub fn sector_census_line(line: impl FnOnce() -> String) {
-    if let Ok(path) = std::env::var("BREP_SECTOR_CENSUS") {
+    if let Ok(path) = brep_geometry::env_read::var("BREP_SECTOR_CENSUS") {
         use std::io::Write;
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let label = std::env::var("BREP_CENSUS_LABEL").unwrap_or_default();
+            let label = brep_geometry::env_read::var("BREP_CENSUS_LABEL").unwrap_or_default();
             let _ = writeln!(file, "sector census: label {label} {}", line());
         }
     }

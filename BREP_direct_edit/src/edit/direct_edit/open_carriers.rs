@@ -329,7 +329,7 @@ pub(super) fn extend_freeform_neighbour_over(
     if face.surface.analytic().is_some() {
         return Ok(()); // an analytic carrier grows through its own exact lane
     }
-    let debug = std::env::var("BREP_DEBUG_HEAL").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_HEAL").is_ok();
     let mut surface = face.surface.clone();
     if debug {
         let weights: Vec<f64> = surface

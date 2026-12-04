@@ -12,6 +12,11 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub const FIRST_ADMISSION: Duration = Duration::from_secs(300);
+/// How long a client's `run` retry key answers after its execution
+/// finishes; then the key is free and the same text starts a new program.
+/// This, with the key's scope (`Caller::key_scope`), bounds what two agents on
+/// one credential can do to each other by choosing the same key.
+pub const RETRY_KEY_LIFETIME: Duration = Duration::from_secs(600);
 const MAX_KEY_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

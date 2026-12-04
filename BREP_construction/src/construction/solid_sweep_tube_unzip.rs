@@ -154,7 +154,7 @@ pub(crate) fn unzip_creases(solid: &mut BrepSolid) -> Result<usize, String> {
                 break;
             }
         }
-        if std::env::var("BREP_TUBE_TRACE_UNZIP").is_ok() {
+        if brep_geometry::env_read::var("BREP_TUBE_TRACE_UNZIP").is_ok() {
             let mut line = format!("unzip crease: face {} edge {edge_id} length {length:.3e} meet {meet:.4} apart", solid.shells[si].faces[fi].id);
             for k in 0..=16 {
                 line += &format!(" {:.2e}", apart(k as f64 / 16.0)?);
@@ -211,7 +211,7 @@ pub(crate) fn unzip_creases(solid: &mut BrepSolid) -> Result<usize, String> {
             };
             // the line of constant u runs along v, and the other way about
             let (along_v, along_u) = (rate(0.0, h)?, rate(h, 0.0)?);
-            if std::env::var("BREP_TUBE_TRACE_UNZIP").is_ok() {
+            if brep_geometry::env_read::var("BREP_TUBE_TRACE_UNZIP").is_ok() {
                 eprintln!("unzip rates: face {} edge {edge_id} tip ({:.6}, {:.6}) along v {along_v:.3e} along u {along_u:.3e} curve ({:.3e}, {:.3e})", solid.shells[si].faces[fi].id, tip.0, tip.1, along.0, along.1);
             }
             if along_v >= along_u { [0, 1] } else { [1, 0] }
@@ -285,7 +285,7 @@ pub(crate) fn unzip_creases(solid: &mut BrepSolid) -> Result<usize, String> {
         for axis in if (a.0 - b.0).abs() >= (a.1 - b.1).abs() { [0, 1] } else { [1, 0] } {
             let mut trial = solid.clone();
             let cut = cut_face(&mut trial, si, fi, axis, 0.5 * (pick(a, axis) + pick(b, axis)), None, false);
-            if std::env::var("BREP_TUBE_TRACE_UNZIP").is_ok() {
+            if brep_geometry::env_read::var("BREP_TUBE_TRACE_UNZIP").is_ok() {
                 eprintln!("unzip apart: face {face_id} tips ({:.6}, {:.6}) ({:.6}, {:.6}) axis {axis}: {cut:?}", a.0, a.1, b.0, b.1);
             }
             if cut.is_ok() {

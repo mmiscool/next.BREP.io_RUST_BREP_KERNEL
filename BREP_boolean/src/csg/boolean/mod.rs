@@ -157,7 +157,7 @@ pub fn without_perturbation<T>(action: impl FnOnce() -> T) -> T {
 
 /// [`BooleanOptions::touched_assembly`] under its environment override.
 fn touched_assembly(options: &BooleanOptions) -> bool {
-    match std::env::var("BREP_TOUCHED_ASSEMBLY").as_deref() {
+    match brep_geometry::env_read::var("BREP_TOUCHED_ASSEMBLY").as_deref() {
         Ok("0") => false,
         Ok(_) => true,
         Err(_) => options.touched_assembly,
@@ -166,7 +166,7 @@ fn touched_assembly(options: &BooleanOptions) -> bool {
 
 /// [`BooleanOptions::disjoint_fast_path`] under its environment override.
 fn disjoint_fast_path(options: &BooleanOptions) -> bool {
-    match std::env::var("BREP_DISJOINT_FAST_PATH").as_deref() {
+    match brep_geometry::env_read::var("BREP_DISJOINT_FAST_PATH").as_deref() {
         Ok("0") => false,
         Ok(_) => true,
         Err(_) => options.disjoint_fast_path,
@@ -175,7 +175,7 @@ fn disjoint_fast_path(options: &BooleanOptions) -> bool {
 
 /// [`BooleanOptions::contact_fast_path`] under its environment override.
 fn contact_fast_path(options: &BooleanOptions) -> bool {
-    match std::env::var("BREP_CONTACT_FAST_PATH").as_deref() {
+    match brep_geometry::env_read::var("BREP_CONTACT_FAST_PATH").as_deref() {
         Ok("0") => false,
         Ok(_) => true,
         Err(_) => options.contact_fast_path,
@@ -184,7 +184,7 @@ fn contact_fast_path(options: &BooleanOptions) -> bool {
 
 /// [`BooleanOptions::untouched_passthrough`] under its environment override.
 fn untouched_passthrough(options: &BooleanOptions) -> bool {
-    match std::env::var("BREP_UNTOUCHED_PASSTHROUGH").as_deref() {
+    match brep_geometry::env_read::var("BREP_UNTOUCHED_PASSTHROUGH").as_deref() {
         Ok("0") => false,
         Ok(_) => true,
         Err(_) => options.untouched_passthrough,
@@ -330,6 +330,7 @@ pub fn boolean_operation(
     operation: BooleanOperation,
     options: &BooleanOptions,
 ) -> Result<BrepSolid, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("boolean");
     // A dedicated route that recognises both operands answers for them; where
     // it refuses, the general boolean below still runs.
     if let Some(Ok(solid)) = dedicated::dedicated(first, second, operation) {
@@ -339,7 +340,8 @@ pub fn boolean_operation(
         let at_working_scale = || boolean_operation(&scaled.solids[0], &scaled.solids[1], operation, &scaled.options)
             .map_err(|error| scaled.refusal(error))
             .and_then(|solid| scaled.back(&solid));
-        // `BREP_LARGE_SCALE_BEFORE_LADDER` (default off): on a large model the
+        // `BREP_LARGE_SCALE_BEFORE_LADDER` (default on since 2026-11-30; `0`
+        // restores the ladder-first order): on a large model the
         // exact lane is asked at both scales before any operand is nudged.
         // The model-scale attempt runs first without its perturbation ladder;
         // an answer it gives is the one it gave before, bit for bit (the
@@ -355,7 +357,7 @@ pub fn boolean_operation(
         // attempt then built the body exactly. A caller already under
         // [`without_perturbation`] keeps the order it had.
         if scaled.factor < 1.0
-            && switch!("BREP_LARGE_SCALE_BEFORE_LADDER", false)
+            && switch!("BREP_LARGE_SCALE_BEFORE_LADDER", true)
             && !WITHOUT_PERTURBATION.with(|cell| cell.get())
         {
             let exact = without_perturbation(|| {
@@ -450,13 +452,13 @@ fn boolean_operation_unscaled(
                         Ok(result) => match isotropic_chart_identity(first, second, a, b, operation, options, &result) {
                             Ok(()) => return Ok(result),
                             Err(why) => {
-                                if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+                                if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
                                     eprintln!("isotropic chart: the rescaled boolean is not admitted ({why}); on to the perturbation ladder");
                                 }
                             }
                         },
                         Err(second_refusal) => {
-                            if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+                            if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
                                 eprintln!("isotropic chart: the rescaled boolean refused too ({second_refusal}); on to the perturbation ladder");
                             }
                         }
@@ -475,7 +477,7 @@ fn boolean_operation_unscaled(
             // face. Retry once on a rigidly perturbed second operand; accept only
             // an oracle-clean, volume-consistent result. See
             // `perturbation_retry`.
-            if std::env::var("BREP_NO_PERTURB").as_deref() == Ok("1")
+            if brep_geometry::env_read::var("BREP_NO_PERTURB").as_deref() == Ok("1")
                 || !error.class.perturbation_eligible()
             {
                 return Err(error);
@@ -501,7 +503,7 @@ fn boolean_operation_unscaled(
             // 15's identity was read from an intersection with the open shell.
             // Only consulted on the failure path, so nothing that succeeds
             // today changes. Escape hatch: BREP_OPEN_OPERAND_GATE=0.
-            if std::env::var("BREP_OPEN_OPERAND_GATE").as_deref() != Ok("0") {
+            if brep_geometry::env_read::var("BREP_OPEN_OPERAND_GATE").as_deref() != Ok("0") {
                 if let Some((operand, open)) = [first, second]
                     .iter()
                     .enumerate()
@@ -542,7 +544,7 @@ fn boolean_operation_unscaled(
             // change; the honest exact-path error is returned instead.
             // Escape hatch for tamper-verification: BREP_PINCH_GATE=0.
             if matches!(operation, BooleanOperation::Subtract)
-                && std::env::var("BREP_PINCH_GATE").as_deref() != Ok("0")
+                && brep_geometry::env_read::var("BREP_PINCH_GATE").as_deref() != Ok("0")
                 && subtract_pinches_at_internal_tangency(first, second, options.tolerance)
                     .unwrap_or(false)
             {
@@ -574,7 +576,7 @@ fn boolean_operation_unscaled(
             // not take the ladder. Escape hatch for measuring it:
             // BREP_TANGENT_NODE_GATE=0.
             if matches!(error.class, RefusalClass::TangentNodeSingularity)
-                && std::env::var("BREP_TANGENT_NODE_GATE").as_deref() != Ok("0")
+                && brep_geometry::env_read::var("BREP_TANGENT_NODE_GATE").as_deref() != Ok("0")
             {
                 return Err(error);
             }
@@ -1004,7 +1006,7 @@ fn perturbation_retry(
     // the gate and the next rung is tried).
     const FRACTIONS: [f64; 5] = PERTURBATION_FRACTIONS;
 
-    let debug = std::env::var("BREP_DEBUG_BOOL").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok();
     let scale = crate::solid_tolerance::solid_scale(first)
         .max(crate::solid_tolerance::solid_scale(second))
         .max(1.0);
@@ -1015,13 +1017,13 @@ fn perturbation_retry(
     let _caller = crate::mass_caller("boolean.perturbation_rescue");
     let va = solid_signed_volume(first).ok().map(f64::abs);
     let vb = solid_signed_volume(second).ok().map(f64::abs);
-    let hold_identity = std::env::var("BREP_PERTURB_IDENTITY").as_deref() != Ok("0");
+    let hold_identity = brep_geometry::env_read::var("BREP_PERTURB_IDENTITY").as_deref() != Ok("0");
     // (e) is held only with (d): `BREP_PERTURB_MIRROR=0` alone ships a rung
     // with no identity on (a)–(c), as before.
-    let hold_mirror = hold_identity && std::env::var("BREP_PERTURB_MIRROR").as_deref() != Ok("0");
+    let hold_mirror = hold_identity && brep_geometry::env_read::var("BREP_PERTURB_MIRROR").as_deref() != Ok("0");
     // (f) A direction whose mirror errors say no larger offset can clear is
     // closed. Escape hatch: `BREP_MIRROR_EARLY_EXIT=0` walks every rung.
-    let early_exit = std::env::var("BREP_MIRROR_EARLY_EXIT").as_deref() != Ok("0");
+    let early_exit = brep_geometry::env_read::var("BREP_MIRROR_EARLY_EXIT").as_deref() != Ok("0");
     let mut trends = [MirrorTrend::default(); 4];
     // Measured once, on the first rung that clears (a)–(c).
     let mut identity: Option<Option<InclusionExclusion>> = None;
@@ -1029,7 +1031,7 @@ fn perturbation_retry(
     // `BREP_DEBUG_PERTURB_LADDER=1`: every rung's disposition on stderr, and
     // for every rung that builds, its miss against the identity, measured
     // before the ladder starts. Changes no decision.
-    let ladder = std::env::var("BREP_DEBUG_PERTURB_LADDER").is_ok();
+    let ladder = brep_geometry::env_read::var("BREP_DEBUG_PERTURB_LADDER").is_ok();
     let ladder_start = web_time::Instant::now();
     if ladder {
         let measured = inclusion_exclusion_volume(first, second, operation, options, va, vb, false);
@@ -1854,8 +1856,77 @@ pub fn trimmed_face_area_upper_bound(face: &crate::topology::FaceRecord) -> Opti
     face_area_upper_bound(s).map(|bound| 2.0 * bound)
 }
 
-/// Drops the sliver shells of `solid` (see [`sliver_shell_drop_enabled`]) and
-/// returns how many went.
+/// SLIT SHELLS (`BREP_SLIT_SHELL_DROP`, default on, `=0` off). A shell every
+/// proper edge of which is used out and back inside ONE face is a slit: its
+/// face's boundary runs along one curve and returns along the same curve, so
+/// the point set it bounds is that curve and nothing else. Such a shell arises
+/// where an operand's face is cut along two curves closer than the weld (the
+/// nist-ctc-02 tub's 3 mm prisms, ending at the reflex corner's fillet within
+/// 1e-4 of where the round starts): the strip between them has its two rims
+/// welded into one edge, the neighbours on either side close up with each
+/// other, and the strip is left as a closed shell of its own. Its measures
+/// are those of its pcurves' disagreement, not material (one face of 1.3e-4 to 1.6e-4
+/// mm² along a 23 to 24 mm rim, 1e-8 mm³: 6e-6 mm wide, under the weld), and a STEP
+/// written from it carried the strip as a void and read back wrong. It is
+/// dropped when that width is under [`SLIT_SHELL_WIDTH`] of the body's size.
+/// A closed carrier's seam is also used out and back in one face (a sphere,
+/// a full turn), but there the width is the body's own (a sphere's is twice
+/// its diameter), so the bound keeps it.
+pub fn slit_shell_drop_enabled() -> bool {
+    crate::switch!("BREP_SLIT_SHELL_DROP", true)
+}
+
+/// The width, as a fraction of the body's size, under which a slit shell
+/// bounds no material: 1e-7 (8e-5 mm on the 800 mm tub, whose slits read
+/// 5.7e-6 to 6.6e-6 mm wide, under 1e-8 of its size).
+const SLIT_SHELL_WIDTH: f64 = 1e-7;
+
+/// Whether `shell` is a slit (see [`slit_shell_drop_enabled`]) under `width`:
+/// every proper edge used exactly twice, both uses in one face with opposite
+/// senses, and its faces' area over the length of those edges under `width`.
+fn slit_shell(solid: &BrepSolid, shell: &crate::topology::ShellRecord, degenerate: &std::collections::HashSet<u64>, width: f64) -> bool {
+    let mut uses: HashMap<u64, Vec<(u64, bool)>> = HashMap::default();
+    for face in &shell.faces {
+        for coedge in face.loops.iter().flat_map(|lp| &lp.coedges) {
+            if !degenerate.contains(&coedge.edge_id) {
+                uses.entry(coedge.edge_id).or_default().push((face.id, coedge.forward));
+            }
+        }
+    }
+    if uses.is_empty() || !uses.values().all(|u| u.len() == 2 && u[0].0 == u[1].0 && u[0].1 != u[1].1) {
+        return false;
+    }
+    let mut length = 0.0;
+    for edge in solid.edges.iter().filter(|edge| uses.contains_key(&edge.id)) {
+        let mut last: Option<Vec3> = None;
+        for k in 0..=32 {
+            let Ok(point) = edge.curve.evaluate(edge.t0 + (edge.t1 - edge.t0) * k as f64 / 32.0) else {
+                return false;
+            };
+            if let Some(previous) = last {
+                length += point.sub(previous).length();
+            }
+            last = Some(point);
+        }
+    }
+    let alone = BrepSolid { shells: vec![shell.clone()], mass_properties_cache: Default::default(), ..solid.clone() };
+    let Ok(mass) = crate::solid_mass_properties(&alone) else {
+        return false;
+    };
+    if env_read!("BREP_DEBUG_SLIVER_SHELL").is_some() {
+        eprintln!(
+            "slit-shell: {} face(s), volume {:.3e} area {:.3e} rim {length:.3e} width {:.3e} (bound {width:.3e})",
+            shell.faces.len(),
+            mass.volume,
+            mass.surface_area,
+            mass.surface_area / length.max(f64::MIN_POSITIVE)
+        );
+    }
+    length > 0.0 && mass.surface_area < width * length
+}
+
+/// Drops the sliver shells of `solid` (see [`sliver_shell_drop_enabled`] and
+/// [`slit_shell_drop_enabled`]) and returns how many went.
 fn drop_sliver_shells(solid: &mut BrepSolid) -> usize {
     if !sliver_shell_drop_enabled() || !solid.kind.is_solid() || solid.shells.len() < 2 {
         return 0;
@@ -1875,6 +1946,10 @@ fn drop_sliver_shells(solid: &mut BrepSolid) -> usize {
             }
         }
         if uses.is_empty() || uses.values().any(|&count| count != 2) {
+            continue;
+        }
+        if slit_shell_drop_enabled() && slit_shell(solid, shell, &degenerate, SLIT_SHELL_WIDTH * crate::solid_tolerance::solid_scale(solid)) {
+            drop[index] = true;
             continue;
         }
         let alone = BrepSolid { shells: vec![shell.clone()], mass_properties_cache: Default::default(), ..solid.clone() };
@@ -2486,6 +2561,7 @@ pub fn boolean_operation_nary_with_options(
     operation: BooleanOperation,
     options: &BooleanOptions,
 ) -> Result<BrepSolid, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("boolean");
     // More operands than one arrangement takes (255): folded a chunk at a
     // time, the result so far the next chunk's first operand. Union and
     // intersection are associative, and a difference takes the first operand
@@ -2520,6 +2596,12 @@ pub fn boolean_operation_nary_with_options(
                 };
             }
             Ok(whole)
+        }
+        // The arrangement's answer gets the binary path's sliver pass: the
+        // slits a subtract of several thin cuts leaves are dropped here too.
+        Ok(mut solid) if slit_shell_drop_enabled() => {
+            drop_sliver_shells(&mut solid);
+            Ok(solid)
         }
         other => other,
     }
@@ -2597,7 +2679,7 @@ fn boolean_operation_nary_arranged(
     if let Some(aligned) = ball_align::align_balls_nary(operands, operation, options.tolerance) {
         return boolean_operation_nary_with_options(&aligned, operation, options);
     }
-    let debug = std::env::var("BREP_DEBUG_BOOL").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok();
 
     // One tolerance policy for the whole set: the largest-scale operand's policy
     // dominates (every derived band is monotonic in scale), matching how the
@@ -2698,7 +2780,7 @@ fn boolean_operation_nary_arranged(
     };
     nary_clock.lap("nary.assemble_ms");
     let solid = if options.merge_coplanar_faces
-        && std::env::var("BREP_COPLANAR_MERGE").as_deref() != Ok("0")
+        && brep_geometry::env_read::var("BREP_COPLANAR_MERGE").as_deref() != Ok("0")
     {
         let merged = merge_same_surface_faces_excluding(
             &solid,
@@ -2779,7 +2861,7 @@ fn attribute_to_tangent_node(error: KernelRefusal, nodes: &[Vec3]) -> KernelRefu
     {
         return error;
     }
-    if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
         eprintln!(
             "boolean: tear downstream of the tangent node at ({:.6},{:.6},{:.6}) attributed to it; the stage read: {}",
             node.x, node.y, node.z, error.message
@@ -2955,6 +3037,7 @@ pub fn boolean_operation_with_diagnostics(
     operation: BooleanOperation,
     options: &BooleanOptions,
 ) -> Result<KernelOutcome<BrepSolid>, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("boolean");
     if let Some(scaled) = WorkingScale::of(&[first, second], options)? {
         return scaled.run(
             || boolean_operation_with_diagnostics(first, second, operation, options),
@@ -2973,7 +3056,7 @@ pub fn boolean_operation_with_diagnostics(
     // (`ball_align`): its sections become latitudes.
     let (first_aligned, second_aligned) = ball_align::align_balls(first, second, operation, options.tolerance);
     let (first, second) = (first_aligned.as_ref(), second_aligned.as_ref());
-    let closed_inputs = matches!(std::env::var("BREP_CLOSED_OPERAND_INPUT").as_deref(), Err(_) | Ok("1") | Ok("on"));
+    let closed_inputs = matches!(brep_geometry::env_read::var("BREP_CLOSED_OPERAND_INPUT").as_deref(), Err(_) | Ok("1") | Ok("on"));
     if let (true, Some(later)) = (reseat::seam_reseat_enabled(), &options.seam_reseat_later_references) {
         let started = Instant::now();
         let (first, second) = reseat::reseat_tangent_seams(first, second, later, options.tolerance);
@@ -3066,7 +3149,7 @@ pub fn boolean_operation_with_diagnostics_impl(
     // Solid path continues below; no kind is inferred from failed closure.
     if matches!(operation, BooleanOperation::Intersect)
         && [first, second].iter().any(|body| body.kind == crate::BodyKind::Sheet)
-        && match std::env::var("BREP_SHEET_TRIM").as_deref() {
+        && match brep_geometry::env_read::var("BREP_SHEET_TRIM").as_deref() {
             Ok("1") => true,
             Ok("0") => false,
             _ => options.sheet_trim,
@@ -3265,7 +3348,7 @@ struct BooleanStageDump {
 impl BooleanStageDump {
     fn open() -> Option<Self> {
         static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let directory = std::env::var("BREP_BOOLEAN_DUMP").ok().filter(|value| !value.is_empty())?;
+        let directory = brep_geometry::env_read::var("BREP_BOOLEAN_DUMP").ok().filter(|value| !value.is_empty())?;
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Self { directory: directory.into(), serial })
     }
@@ -3322,7 +3405,7 @@ fn refuse_oversized_projection_tables(first: &BrepSolid, second: &BrepSolid) -> 
     let Some((most, surface)) = largest else { return Ok(()) };
     let spans = |knots: &[f64]| knots.windows(2).filter(|pair| pair[1] > pair[0]).count();
     let (spans_u, spans_v) = (spans(&surface.knots_u), spans(&surface.knots_v));
-    if std::env::var_os("BREP_DEBUG_PROJECTION_TABLES").is_some() {
+    if brep_geometry::env_read::var_os("BREP_DEBUG_PROJECTION_TABLES").is_some() {
         eprintln!("boolean: largest projection tables {} MB (limit {} MB), a surface of {spans_u} x {spans_v} spans; {over} faces over the limit", most >> 20, limit >> 20);
     }
     if over == 0 {
@@ -3933,7 +4016,7 @@ fn boolean_pipeline(
     let stage_started = Instant::now();
     let imprint = build_imprints(first, second, &imprint_options)?;
     tangent_nodes.extend_from_slice(&imprint.tangent_nodes);
-    if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
         for piece in &imprint.pieces {
             let start = piece.curve.evaluate(piece.t0);
             let end = piece.curve.evaluate(piece.t1);
@@ -4069,7 +4152,7 @@ fn boolean_pipeline(
     diagnostics.count_n("select.ray_casts", select_census.ray_casts);
     diagnostics.count_n("select.on_votes", select_census.on_votes);
     diagnostics.count_n("select.overturns", select_census.overturns);
-    if sector_mode != sector::SectorMode::Off || std::env::var_os("BREP_SECTOR_CENSUS").is_some() {
+    if sector_mode != sector::SectorMode::Off || brep_geometry::env_read::var_os("BREP_SECTOR_CENSUS").is_some() {
         sector::sector_census_line(|| {
             format!(
                 "selection mode={sector_mode:?} select_ms={stage_ms:.3} selected={} eligible={} primary={} fallback={} disagree={} ray_casts={} on_votes={} overturns={}",
@@ -4107,7 +4190,7 @@ fn boolean_pipeline(
     // restores the unconditional error.
     if selected.is_empty()
         && !imprint.section_evidence
-        && std::env::var("BREP_EMPTY_BOOLEAN").as_deref() != Ok("0")
+        && brep_geometry::env_read::var("BREP_EMPTY_BOOLEAN").as_deref() != Ok("0")
     {
         let strictly_inside = |samples: &[Vec3], other: &BrepSolid| -> Result<bool, KernelRefusal> {
             for &sample in samples {
@@ -4277,7 +4360,7 @@ fn boolean_pipeline(
     let stage_started = Instant::now();
     let declines_before = crate::face_merge::declines_served();
     let area_checks_before = crate::face_merge::boundary_area_checks();
-    if std::env::var("BREP_DEBUG_PREMERGE_VALIDATE").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_PREMERGE_VALIDATE").is_ok() {
         let issues = solid.validate();
         eprintln!(
             "pre-merge validation: {} issue(s){}",
@@ -4289,7 +4372,7 @@ fn boolean_pipeline(
         );
     }
     let solid = if solid.kind != crate::BodyKind::Cellular && options.merge_coplanar_faces
-        && std::env::var("BREP_COPLANAR_MERGE").as_deref() != Ok("0")
+        && brep_geometry::env_read::var("BREP_COPLANAR_MERGE").as_deref() != Ok("0")
     {
         let merged = match &scope {
             // Every pair merges as before (an operand's own coplanar
@@ -4374,7 +4457,7 @@ fn boolean_pipeline(
     // point-membership expectation and scan for residual coincident-but-unwelded
     // geometry. Purely diagnostic and NON-rejecting — a statistical check must
     // never fail a valid op (see oracle.rs) — so it only ever warns.
-    if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
         if let Ok(report) =
             crate::oracle::boolean_semantic_disagreement(first, second, operation, &solid, 200)
         {

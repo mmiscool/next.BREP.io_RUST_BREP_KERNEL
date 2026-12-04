@@ -247,7 +247,7 @@ pub fn read_step_assembly(text: &str) -> Result<Option<StepAssembly>, String> {
     if !text.contains("ISO-10303-21") {
         return Err("step_import: not an ISO-10303-21 Part 21 file".into());
     }
-    let debug_timing = std::env::var("BREP_DEBUG_STEP_LOOP").is_ok();
+    let debug_timing = brep_geometry::env_read::var("BREP_DEBUG_STEP_LOOP").is_ok();
     let parse_started = debug_timing.then(web_time::Instant::now);
     let entities = parse_data_section(text)?;
     if let Some(started) = parse_started {

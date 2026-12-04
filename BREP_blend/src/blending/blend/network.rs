@@ -946,6 +946,9 @@ pub fn blend_star_network_laws(
     corner_name: &dyn Fn(&[usize]) -> Option<String>,
     wrap_concave: bool,
 ) -> Result<BrepSolid, KernelRefusal> {
+    // The mitre corner style ([`with_mitre_sharp_corners`]) rolls no ball
+    // round a sharp edge, whatever lane asked for this network.
+    let wrap_concave = wrap_concave && !mitre_sharp_corners_on();
     // A network that refuses takes back the notes its stripes recorded.
     let mark = super::blend_notes_mark();
     let wrap_before = WRAP_OUTCOME.with(|cell| (cell.borrow().candidates, cell.borrow().wrapped));
@@ -963,7 +966,7 @@ pub fn blend_star_network_laws(
     // network is built once more with them; a retry that also refuses keeps
     // the first refusal.
     if outer_shallow && result.is_err() && SHALLOW_REACH.with(|requests| !requests.borrow().is_empty()) {
-        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             eprintln!("shallow miter: retrying the network with reach {:?}", SHALLOW_REACH.with(|requests| requests.borrow().clone()));
         }
         let retried = super::miter::with_shallow_reach(|| blend_star_network_building(solid, edge_ids, laws, chamfer, edge_names, corner_name, wrap_concave));
@@ -1222,7 +1225,7 @@ fn blend_star_network_building(
                 let (join_a, join_b) = (at_end(a), at_end(b));
                 match flush_join(solid, &join_a, &join_b, *vertex_id, point, scale) {
                     Ok(join) => {
-                        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                             match &join {
                                 Some(join) => eprintln!(
                                     "flush join at vertex {vertex_id} (edges {} and {}): ball centre ({:.6}, {:.6}, {:.6}); contacts {}",
@@ -1252,7 +1255,7 @@ fn blend_star_network_building(
                     Err(refusal)
                         if matches!(&refusal.class, crate::RefusalClass::UnsupportedGeometry { what } if what == "flush_join") =>
                     {
-                        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                             eprintln!("creased seam at vertex {vertex_id}: {refusal}; trying the miter lane");
                         }
                         creased = true;
@@ -1387,11 +1390,11 @@ fn blend_star_network_building(
         };
         let prepared = corner_faces(&face_refs, &rho_of, seed)?;
         let ball = solve_corner_ball(&prepared, scale).inspect_err(|error| {
-            if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                 eprintln!("corner ball at vertex {vertex_id} on faces {:?} refused: {}", face_refs.iter().map(|face| face.id).collect::<Vec<_>>(), error.message);
             }
         })?;
-        if creased && std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+        if creased && brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             eprintln!("creased seam corner ball at vertex {vertex_id}: centre {:?} residual {:.3e} contacts {:?}", ball.center, ball.residual, ball.contacts.iter().map(|c| (c.face_id, c.point)).collect::<Vec<_>>());
         }
         // The residual IS the common-ball test: N = 3 always has a root, and
@@ -1590,7 +1593,7 @@ fn blend_star_network_building(
                         )));
                     }
                 }
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!(
                         "network unequal miter at vertex {vertex_id}: rail/rail point {:?} on face {} \
                          (uv {:?}, residual {:.3e}), centres {:?}",
@@ -1633,7 +1636,7 @@ fn blend_star_network_building(
                 }
                 let described = [rail_rail_stripe(bordering[0], face.id), rail_rail_stripe(bordering[1], face.id)];
                 let point_on = solve_rail_rail_point(face, [&described[0], &described[1]], point, scale)?;
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!(
                         "network ribbon star at vertex {vertex_id}: rail/rail point {:?} on face {} \
                          (residual {:.3e})",
@@ -1718,7 +1721,20 @@ fn blend_star_network_building(
                 corners.iter().find(|(id, _, _)| *id == vertex)
             {
                 let before = ends[slot];
-                ends[slot] = section_parameter_through(edge, join.center, ends[slot], scale)
+                // A ball that stands still along this edge (a mate that is a
+                // round of the blend's own radius, `stationary_ball`) is the
+                // join's ball at every section: the stripe ends at the edge's
+                // own end. Its edge need not be a circle about the ball (under
+                // a drafted upright round it is an ellipse arc), so no normal
+                // plane of it need hold the centre, and the Newton below has
+                // nothing to find.
+                let still = || {
+                    first.rho.abs() == second.rho.abs()
+                        && super::stations::stationary_ball::enabled()
+                        && super::stations::stationary_ball::still_centre(edge, first, second)
+                            .is_some_and(|centre| centre.sub(join.center).length() <= 1e-9 * (1.0 + scale))
+                };
+                ends[slot] = if still() { Ok(before) } else { section_parameter_through(edge, join.center, ends[slot], scale) }
                     .map_err(|error| {
                         format!(
                             "blend network: edge {}'s section through the flush join's ball at \
@@ -1726,7 +1742,7 @@ fn blend_star_network_building(
                             edge.id
                         )
                     }).or_refuse(KernelStage::Refine, "map_err")?;
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!(
                         "flush join at vertex {vertex}: edge {}'s end moves from t={before:.6} to the seam ball's section t={:.6} (edge t in [{:.6}, {:.6}]); ball centre {:?}",
                         edge.id, ends[slot], edge.t0, edge.t1, join.center
@@ -2041,8 +2057,8 @@ fn blend_star_network_building(
             // `BREP_BLEND_STATIONARY_BALL`: a ball that cannot roll (a mate
             // that is a concave round of the blend's own radius) has exact
             // stations; its rows are fitted from them.
-            let stationary = if certified.is_none() && poles == [false, false] && bounded_ends == [false, false] {
-                wall_radius.and_then(|radius| super::stations::stationary_ball::construct(edge, first, second, radius, overshoot, ends, station_count))
+            let stationary = if certified.is_none() && bounded_ends == [false, false] {
+                wall_radius.and_then(|radius| super::stations::stationary_ball::construct(edge, first, second, radius, overshoot, ends, station_count, poles))
             } else { None };
             let marched = if let Some(certified) = certified {
                 certified_rows = Some(certified.rows);
@@ -2105,7 +2121,7 @@ fn blend_star_network_building(
                             }
                         }
                         super::record_count("count.march.boundary_stations_coincident", 1);
-                        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                             eprintln!("open march: edge {}'s boundary station {inserted} coincides with its neighbour in the rows' chord parameter; dropped", edge.id);
                         }
                     }
@@ -2127,7 +2143,7 @@ fn blend_star_network_building(
                                 // the stripe from its first rung, every
                                 // probe on.
                                 super::record_count("count.march.exact_revolution_declined", 1);
-                                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                                     eprintln!("open march: edge {}'s stations are not an exact revolution ({reason}); the ladder takes it", edge.id);
                                 }
                                 revolution = None;
@@ -2149,7 +2165,7 @@ fn blend_star_network_building(
                         // section: not this lane.  The ladder takes the stripe
                         // from its first rung, with every probe on.
                         super::record_count("count.march.exact_lane_declined", 1);
-                        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                             eprintln!("open march: edge {}'s stations are not an exact extrusion; the ladder takes it", edge.id);
                         }
                         exact_lane = false;
@@ -2210,7 +2226,7 @@ fn blend_star_network_building(
                                 })
                             });
                             let settled = settled_ends.iter().all(|reached| *reached);
-                            if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                            if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                                 eprintln!(
                                     "rung: edge {} overshoot {overshoot:.3} stations {} ends [{:.6}, {:.6}] marched t [{:.6}, {:.6}] vertex stations {:?} settled {settled_ends:?}",
                                     edge.id,
@@ -2318,7 +2334,7 @@ fn blend_star_network_building(
         if stationary_end && !(reading.rails_read() && reading.rails <= rail_bar) {
             reading.rails = f64::NAN;
         }
-        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             // Beside it, the lane's former instrument (clamped carrier
             // projection between the vertex stations), for comparison only.
             let clamped = rails_off_carriers(&rows, &parameters, [&first.face.surface, &second.face.surface]);
@@ -2353,7 +2369,7 @@ fn blend_star_network_building(
                 // wall ships (a body that built before is never turned into a
                 // refusal here), UNACCEPTED, and step 7 reports it typed.
                 if stationary_end {
-                    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                         eprintln!(
                             "open march: edge {} is stationary at a vertex; its rails' reading is \
                              reported unread, never as a distance",
@@ -2473,7 +2489,7 @@ fn blend_star_network_building(
                 "blend network: edge {}'s contact rail on face {face_id} misses the corner \
                  ball's tangency point by {distance:.3e}{}",
                 stripe.edge.id,
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     let domain = row.domain().unwrap_or([0.0, 1.0]);
                     format!(" (tangency {point:?}; rail ends {:?} .. {:?})", row.evaluate(domain[0]).ok(), row.evaluate(domain[1]).ok())
                 } else {
@@ -2702,7 +2718,7 @@ fn blend_star_network_building(
         }
         let frame = HoodFrame { n_top, n_side, origin, a, r: radius_here };
         let hood = hood_rows(&r_stripe.rows, top_is_first_r, &frame)?;
-        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             eprintln!(
                 "network crossed stripe {}: rail/rail point {:?} (residual {:.3e}), hood semi-axes {a:.6} by {radius_here:.6}",
                 r_stripe.edge.id, m.point, m.residual
@@ -3255,7 +3271,7 @@ fn blend_star_network_building(
                         Ok(support_crossing(solid, side_row, sharp, stripe.at_start(*vertex_id))?.2)
                     };
                     let apart = rail_on_seam(ia)?.sub(rail_on_seam(ib)?).length();
-                    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                         eprintln!("creased seam at vertex {vertex_id}: the side rails reach the seam {apart:.3e} apart");
                     }
                     (apart > 1e-9 * (1.0 + scale)).then(|| 1e-10 * (1.0 + radius))
@@ -3281,7 +3297,7 @@ fn blend_star_network_building(
                 // leader's own and its crossing is transversal.
                 let closure = match solve(&described) {
                     Err(refusal) if super::miter::is_miter_seam_fold(&refusal) => {
-                        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                             eprintln!("miter at vertex {vertex_id}: {refusal}; marching the seam on the other stripe");
                         }
                         super::record_count("count.miter.fold_swapped", 1);
@@ -3290,12 +3306,12 @@ fn blend_star_network_building(
                         solve(&described)?
                     }
                     other => other.inspect_err(|refusal| {
-                        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                             eprintln!("miter at vertex {vertex_id} (edges {} and {}) refused: {}", stripes[ia].edge.id, stripes[ib].edge.id, refusal.message);
                         }
                     })?,
                 };
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     let seam = match &closure {
                         MiterClosure::Symmetric { seam, .. } => seam,
                         MiterClosure::Asymmetric { seam, .. } => seam,
@@ -4042,6 +4058,25 @@ fn blend_star_network_building(
                     )
                 };
                 let station_bar = corner_station_bar(scale, radius);
+                // A still ball (`stations/stationary_ball.rs`) is the join's
+                // ball along its whole stripe, so no rail names the station:
+                // its rail on a plane is one point, and the join's contact on
+                // a round whose axis holds the centre is any point of a great
+                // circle. The stripe stops at its own vertex station, where
+                // its rows are that ball's contacts behind the vertex, the
+                // same points the neighbouring stripe reaches there.
+                if let (Some(centre_path), Some(vertex_stations)) = (stripe.rows.center.as_ref(), stripe.rows.vertex_stations) {
+                    let still = [0.0, 0.5, 1.0].iter().all(|&u| centre_path.evaluate(u).is_ok_and(|c| c.sub(join.center).length() <= station_bar));
+                    if still {
+                        let station = vertex_stations[usize::from(!stripe.at_start(*vertex_id))];
+                        return Ok((
+                            station,
+                            stripe.rows.cr.evaluate(station).or_refuse(KernelStage::Refine, "evaluate")?,
+                            stripe.rows.cs.evaluate(station).or_refuse(KernelStage::Refine, "evaluate")?,
+                            join.center,
+                        ));
+                    }
+                }
                 let station = rail_station(lead_row, lead.point, station_bar).map_err(
                     |reason| match reason {
                         RailMiss::OffRail(distance) => format!(
@@ -4989,7 +5024,7 @@ fn blend_star_network_building(
                 let curved_cap = solid.shells.iter().flat_map(|shell| &shell.faces)
                     .find(|face| face.id == horn.cap_face)
                     .filter(|face| !matches!(face.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. })));
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!(
                         "canal corner at vertex {} (cap face {}, {}): poles {:.3e} apart",
                         horn.vertex,
@@ -5411,7 +5446,7 @@ fn blend_star_network_building(
             let Some(plan) = plan_carrier_seam_split(&result, &rail_edges, face_id)? else {
                 break;
             };
-            if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                 match &plan {
                     CarrierSeamRepair::Split(plan) => eprintln!(
                         "carrier seam: face {face_id} seam {} crossed by rail {} — split",
@@ -5466,7 +5501,7 @@ fn blend_star_network_building(
             })
         })
         .collect::<Result<Vec<_>, KernelRefusal>>()?;
-    if std::env::var("BREP_NO_THIRD_FACE_TRIM").is_err() {
+    if brep_geometry::env_read::var("BREP_NO_THIRD_FACE_TRIM").is_err() {
         let policy = crate::KernelTolerances::for_solid(solid, 1e-7);
         let third_faces_timing = super::BlendTimer::start("timing.restriction.third_faces_ms");
         let fragments = restrict_third_faces(&mut result, &mut take_id, &stripe_faces, &policy)?;
@@ -5506,7 +5541,7 @@ fn blend_star_network_building(
     if collapse.changed() {
         check_collapse_closure(solid, &result)?;
     }
-    if let Ok(path) = std::env::var("BREP_DEBUG_NETWORK_DUMP") {
+    if let Ok(path) = brep_geometry::env_read::var("BREP_DEBUG_NETWORK_DUMP") {
         // Diagnostic: the sewn body before the gate, for an invalid-topology
         // read (stopped-end rollover lane, 2026-11-02).
         if let Ok(text) = serde_json::to_string(&result) {
@@ -5846,7 +5881,7 @@ fn plan_stopped_end_rollover(
     if crossings.is_empty() {
         return Ok(None);
     }
-    let debug = std::env::var("BREP_DEBUG_NETWORK").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     if debug {
         for crossing in &crossings {
             eprintln!(
@@ -6448,7 +6483,7 @@ fn corner_rails_reach(
             return false;
         };
         let station = rail_station(row, point, bar);
-        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             eprintln!(
                 "corner reach: face {face_id} point ({:.6}, {:.6}, {:.6}) -> {}",
                 point.x,
@@ -6840,7 +6875,7 @@ fn tilted_horn_patch(
             worst = worst.max((point.sub(center).length() - radius).abs());
         }
     }
-    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
         eprintln!("tilted horn: ruled closure {worst:.3e} off the pivoting ball (bar {bar:.3e})");
     }
     if worst > bar {
@@ -6934,9 +6969,42 @@ pub fn reject_wrapped_network() {
     }
 }
 
-/// Whether [`with_wrap_sharp_corners`] is on for the running build.
+/// Whether [`with_wrap_sharp_corners`] is on for the running build. The
+/// mitre corner style ([`with_mitre_sharp_corners`]) wins over it.
 pub fn wrap_sharp_corners_on() -> bool {
-    WRAP_SHARP_CORNERS.with(|cell| cell.get())
+    WRAP_SHARP_CORNERS.with(|cell| cell.get()) && !mitre_sharp_corners_on()
+}
+
+thread_local! {
+    /// [`with_mitre_sharp_corners`]'s scope: on while a caller asks for it.
+    static MITRE_SHARP_CORNERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `action` with the MITRE corner style (`FilletCornerStyle::Mitre`):
+/// where two selected blends meet over an unselected sharp edge of the other
+/// convexity, the two blend walls run on and meet in a seam down to that
+/// edge, instead of the ball rolling round it (the default, a horn-torus
+/// sector or the ball's envelope on a curved face). Both corners are built
+/// at the same radius; the mitre's seam is sharp, the rolled corner is
+/// tangent, and the two bodies differ only inside the corner. It covers both
+/// mirror cases: two concave blends over a convex edge (the foot of a boss
+/// with corners) and two convex blends over a concave edge (the rim of a
+/// pocket, [`with_reentrant_miter`]). It wins over
+/// [`with_wrap_sharp_corners`].
+pub fn with_mitre_sharp_corners<T>(action: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MITRE_SHARP_CORNERS.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(MITRE_SHARP_CORNERS.with(|cell| cell.replace(true)));
+    with_reentrant_miter(action)
+}
+
+/// Whether [`with_mitre_sharp_corners`] is on for the running build.
+pub fn mitre_sharp_corners_on() -> bool {
+    MITRE_SHARP_CORNERS.with(|cell| cell.get())
 }
 
 /// The unit normal of `face`'s carrier at its point nearest `point`.
@@ -7285,7 +7353,7 @@ fn canal_corner_patch(
             let (_, p1, c1) = station(1.0, poles[1])?;
             let gaps = [pole_a.sub(p0), cap_a.sub(c0.add(cap_up.scale(radius))), pole_b.sub(p1), cap_b.sub(c1.add(cap_up.scale(radius)))];
             let worst = gaps.iter().map(|gap| gap.length()).fold(0.0, f64::max);
-            if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                 eprintln!("canal chamfer corner: stops {worst:.3e} off the ball family (bar {bar:.3e})");
             }
             if !(worst <= 100.0 * bar) {
@@ -7370,7 +7438,7 @@ fn canal_corner_patch(
                 worst = worst.max(on_patch.sub(row.evaluate(v).or_refuse(KernelStage::Refine, "evaluate")?).length());
             }
         }
-        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             eprintln!("canal corner: {count} stations, {worst:.3e} off the envelope (bar {bar:.3e})");
         }
         if worst <= bar {
@@ -7396,7 +7464,7 @@ fn canal_corner_patch(
             // r = 0.2, bound 5e-2, fit 1.8e-7).
             let unfolded_admitted = !chamfer && crease && curved_cap_reentrant_on();
             if !chamfer && creases.is_empty() && highest.get() > CANAL_MAX_FOOT_HEIGHT * radius && !unfolded_admitted {
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!("canal corner: no crease, foot {:.3e} off the centres' plane (bound {:.3e})", highest.get(), CANAL_MAX_FOOT_HEIGHT * radius);
                 }
                 return Err(unsolved("canal_foot_height"));
@@ -7515,7 +7583,7 @@ fn canal_stop_crease(
         Ok((8.0 * inside_stop_ball(STEP, v)? - inside_stop_ball(2.0 * STEP, v)?) / (4.0 * STEP * STEP))
     };
     let fold_at = |v: f64| -> Result<bool, KernelRefusal> { Ok(bend(v)? < -1e-6 * radius) };
-    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
         let bends: Vec<String> = [1.0 / 256.0, 0.1, 0.5, 0.9].iter().map(|v| bend(*v).map(|b| format!("{b:.3e}")).unwrap_or_default()).collect();
         eprintln!("canal crease probe at stop {stop} (rows above stop {}): bends {bends:?}", stripe.rows_above_stop);
     }
@@ -7583,7 +7651,7 @@ fn canal_stop_crease(
             let foot = crate::project_point_to_curve(&curve, point).or_refuse(KernelStage::Refine, "project_point_to_curve")?;
             worst = worst.max(foot.distance);
         }
-        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             eprintln!("canal crease at stop {stop}: cusp at v = {v_k:.6}, {count} rows, {worst:.3e} off the crease (bar {bar:.3e})");
         }
         if worst <= bar {
@@ -7969,7 +8037,7 @@ fn mixed_tilt_patch(tilt: &MixedTilt, radius: f64, bar: f64) -> Result<(crate::N
                 worst = worst.max(on_patch.sub(exact.evaluate(v).or_refuse(KernelStage::Refine, "evaluate")?).length());
             }
         }
-        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             eprintln!("tilted mixed star: {count} stations, {worst:.3e} off the envelope (bar {bar:.3e})");
         }
         if worst <= bar {
@@ -8841,7 +8909,7 @@ pub(in crate::blend) fn plan_carrier_seam_split(
                     .point;
                 let off = crate::project_point_to_curve(&seam.curve, point).or_refuse(KernelStage::Refine, "project_point_to_curve")?.distance;
                 let reach = seam_meeting_reach(result);
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!("carrier seam: rim vertex {rim_vertex} off the seam curve by {off:.3e} (reach {reach:.3e})");
                 }
                 off <= reach

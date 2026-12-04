@@ -436,11 +436,19 @@ async fn script() -> Response {
     no_store("text/javascript; charset=utf-8", STREAM_JS)
 }
 
+/// `GET /stream/ws`. A reverse proxy that holds the token (the PLM's CAD
+/// sessions, whose browsers never see it) sends it as `Authorization: Bearer`
+/// on the upgrade: then the socket is signed in and the hello's own token is
+/// not looked at. A wrong bearer is refused before the upgrade.
 async fn upgrade(State(hub): State<Arc<Hub>>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
     if !hub.origin_ok(&headers) {
         return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
     }
-    ws.max_message_size(64 << 20).on_upgrade(move |socket| serve(hub, socket))
+    let signed_in = headers.contains_key(header::AUTHORIZATION);
+    if signed_in && !bearer_ok(&hub, &headers).await {
+        return (StatusCode::UNAUTHORIZED, "wrong token").into_response();
+    }
+    ws.max_message_size(64 << 20).on_upgrade(move |socket| serve(hub, socket, signed_in))
 }
 
 /// A client's file name with no path in it: the last component, control and
@@ -583,7 +591,7 @@ fn json(value: serde_json::Value) -> Message {
     Message::Text(value.to_string())
 }
 
-async fn serve(hub: Arc<Hub>, mut socket: WebSocket) {
+async fn serve(hub: Arc<Hub>, mut socket: WebSocket, signed_in: bool) {
     // The first message is the hello, within ten seconds.
     let hello = tokio::time::timeout(Duration::from_secs(10), socket.recv()).await;
     let Ok(Some(Ok(Message::Text(text)))) = hello else { return };
@@ -591,7 +599,7 @@ async fn serve(hub: Arc<Hub>, mut socket: WebSocket) {
         let _ = socket.send(json(serde_json::json!({"t": "error", "code": "protocol", "msg": "the first message must be hello"}))).await;
         return;
     };
-    if !hub.token_ok(&token) {
+    if !signed_in && !hub.token_ok(&token) {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let _ = socket.send(json(serde_json::json!({"t": "error", "code": "auth", "msg": "wrong token"}))).await;
         return;

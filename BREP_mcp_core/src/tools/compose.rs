@@ -1820,7 +1820,7 @@ pub fn document_tools(slot: SessionSlot, describe: &Value) -> Vec<ToolSpec> {
         ToolSpec::new(
             "document_open",
             "document",
-            "Open a .nbrep file in a new tab and run it (the host reads the file — the filesystem natively, the page's document store in the browser; the app sees only its content).",
+            "Open a .nbrep file in a new tab and run it (the host reads the file — the filesystem natively, the page's document store in the browser; the app sees only its content). A file already open in a tab is switched to instead of opened again (`alreadyOpen`, with `sameContent` saying whether the file matches the tab).",
             object_schema(json!({ "path": { "type": "string" }, "timeout_ms": { "type": "integer", "default": 60000 } }), &["path"]),
             Annotations { read_only: false, destructive: false, idempotent: false, waits: true },
             move |args| {

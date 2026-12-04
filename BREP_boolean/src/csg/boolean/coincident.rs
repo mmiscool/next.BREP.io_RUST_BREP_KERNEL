@@ -109,10 +109,10 @@ pub(super) fn coincident_pairs(
     tolerance: f64,
 ) -> Result<CoincidentPairs, KernelRefusal> {
     let mut pairs = CoincidentPairs::default();
-    if std::env::var("BREP_COINCIDENT_KEEPER").as_deref() == Ok("0") {
+    if brep_geometry::env_read::var("BREP_COINCIDENT_KEEPER").as_deref() == Ok("0") {
         return Ok(pairs);
     }
-    let debug = std::env::var("BREP_DEBUG_BOOL").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok();
     let weld = assembler_weld(tolerance);
     for (first, second) in cosurface_pairs {
         let (a_key, b_key) = if first.operand == 0 { (first, second) } else { (second, first) };
@@ -328,10 +328,10 @@ pub(super) fn resew_coincident_rims(
     operation: BooleanOperation,
     tolerance: f64,
 ) -> Result<usize, KernelRefusal> {
-    if cosurface_pairs.is_empty() || std::env::var("BREP_RIM_RESEW").as_deref() == Ok("0") {
+    if cosurface_pairs.is_empty() || brep_geometry::env_read::var("BREP_RIM_RESEW").as_deref() == Ok("0") {
         return Ok(0);
     }
-    let debug = std::env::var("BREP_DEBUG_BOOL").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok();
     let weld = assembler_weld(tolerance);
     // (operand, face id) -> the other operand's coincident copies.
     let mut partners: HashMap<(u8, u64), Vec<&FaceRecord>> = HashMap::default();

@@ -180,7 +180,7 @@ pub use gears::{spur_sector_solid, lobed_section, lobed_sizes, lobed_solid, beve
 #[path = "construction/revolve_topology.rs"]
 #[doc(hidden)]
 pub mod revolve_topology;
-pub use revolve_topology::{revolve_profile_brep, revolve_profile_brep_named};
+pub use revolve_topology::{revolve_profile_brep, revolve_profile_brep_named, revolve_profile_brep_named_seamed, revolve_profile_brep_seamed};
 #[path = "construction/loft_topology.rs"]
 #[doc(hidden)]
 pub mod loft_topology;

@@ -7,7 +7,7 @@
 //! folded solid (`fold = 1`) and the flat pattern (`fold = 0`, the "unfold").
 //!
 //! Geometry is built entirely from existing kernel ops: a flat is an
-//! `extrude_profile_brep` plate; a bend is a `revolve_profile_brep_named` annular
+//! `extrude_profile_brep` plate; a bend is a `revolve_profile_brep_named_seamed` annular
 //! wedge; the parts fold into place via `transform_brep` and merge via
 //! `boolean_operation` (union). No mesh, ever.
 

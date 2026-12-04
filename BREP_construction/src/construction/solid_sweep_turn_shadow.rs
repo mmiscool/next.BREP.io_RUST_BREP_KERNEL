@@ -372,6 +372,6 @@ pub(crate) fn revolved_turn_shadow(tool: &SweptTool, motion: &SolidMotion, clip:
     if top_start > 1e-12 {
         curves.extend(arc_about([0.0, 0.0], r_lo, -top_start, top_start)?);
     }
-    let body = crate::revolve_profile_brep(&curves, origin_o, ez, wedge[1] - wedge[0]).or_refuse(KernelStage::Fragment, "revolve_profile_brep")?;
+    let body = crate::revolve_profile_brep_seamed(&curves, origin_o, ez, wedge[1] - wedge[0]).or_refuse(KernelStage::Fragment, "revolve_profile_brep")?;
     Ok(Some(body))
 }

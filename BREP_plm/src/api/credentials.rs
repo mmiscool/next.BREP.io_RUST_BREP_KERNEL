@@ -162,6 +162,9 @@ pub async fn list_tokens(
         state
             .api_tokens
             .iter()
+            // A server CAD session's token lives and dies with the session
+            // and is no one's to manage: not listed.
+            .filter(|token| token.cad_session.is_none())
             .filter(|token| everyone || token.user_id == user.id)
             .map(|token| {
                 let owner = state.user(&token.user_id).map(|u| u.username.as_str()).unwrap_or("");
@@ -225,6 +228,7 @@ pub async fn create_token(
         last_used_at: None,
         expires_at: body.expires_days.filter(|d| *d > 0).map(|d| created + d * 86_400),
         desktop: None,
+        cad_session: None,
     };
     let stored = token.clone();
     let username = db.mutate(move |state| {

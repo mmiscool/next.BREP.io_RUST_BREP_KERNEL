@@ -270,7 +270,7 @@ pub fn orient_mesh_coherently_with(
     if vcount == 0 {
         return Ok(());
     }
-    let _timer = std::env::var("BREP_TIME_ORIENT")
+    let _timer = brep_geometry::env_read::var("BREP_TIME_ORIENT")
         .ok()
         .map(|_| web_time::Instant::now());
 
@@ -576,7 +576,7 @@ pub fn orient_mesh_coherently_with(
             }
         }
     }
-    if std::env::var("BREP_DEBUG_ORIENT_SHELLS").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_ORIENT_SHELLS").is_ok() {
         let mut roots: std::collections::BTreeMap<u32, usize> = Default::default();
         for t in 0..tri_count {
             *roots.entry(root_of[comp_of[t] as usize]).or_insert(0) += 1;

@@ -155,7 +155,7 @@ pub fn heal_operands(
     let original = solid.clone();
 
     let moved = heal_operands_inner(solid, heal_tol, policy.model)?;
-    let debug = std::env::var("BREP_DEBUG_BOOL").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok();
     if !moved {
         // Nothing was dirty enough to touch — output is byte-identical.
         if debug {
@@ -794,7 +794,7 @@ pub fn pcurve_bits(curve: &crate::NurbsCurve) -> u64 {
 /// `BREP_DEBUG_TRIM_REFIT`: one line per candidate; `=all` adds the entry
 /// identity ([`pcurve_bits`]) of every coedge read. Debug only.
 fn trim_refit_tracing() -> Option<bool> {
-    std::env::var("BREP_DEBUG_TRIM_REFIT").ok().map(|value| value == "all")
+    brep_geometry::env_read::var("BREP_DEBUG_TRIM_REFIT").ok().map(|value| value == "all")
 }
 
 /// Refit, on the operand's own carriers, the trims an operand brings in off
@@ -808,7 +808,7 @@ pub fn refit_inherited_trims(
     // DIAGNOSTIC hatch, never a production setting: `BREP_DEBUG_TRIM_REFIT_OFF`
     // skips the pass entirely, so a test can be read with and without it on
     // ONE binary (attribution only).
-    if std::env::var_os("BREP_DEBUG_TRIM_REFIT_OFF").is_some() {
+    if brep_geometry::env_read::var_os("BREP_DEBUG_TRIM_REFIT_OFF").is_some() {
         return Ok(TrimRefitReport::default());
     }
     // An operand that carries an edge as halves (a vertex put on it by an
@@ -1025,7 +1025,7 @@ pub fn refit_inherited_trims_reused(solid: &mut BrepSolid, policy: &KernelTolera
     }
     let diagnostics = ["BREP_DEBUG_TRIM_REFIT", "BREP_DEBUG_TRIM_REFIT_OFF", "BREP_DEBUG_TRIM_REFIT_NO_REPLAY", "BREP_DEBUG_TRIM_REFIT_PROFILE"]
         .iter()
-        .any(|name| std::env::var_os(name).is_some());
+        .any(|name| brep_geometry::env_read::var_os(name).is_some());
     let counts = refit_memo_counts(solid);
     if !refit_solid_memo_enabled() || diagnostics || counts[3] > REFIT_SOLID_MEMO_FACES {
         return refit_inherited_trims(solid, policy).map(|_| ());
@@ -1500,7 +1500,7 @@ pub fn refit_inherited_trims_gated(
     let mut read_keys: HashMap<u64, [u64; 2]> = HashMap::default();
     // The old claims' feet, replayed by the final claims ([`edge_standoff_replay`]);
     // off under `BREP_DEBUG_TRIM_REFIT_NO_REPLAY` (a same-binary A/B).
-    let replay_on = std::env::var_os("BREP_DEBUG_TRIM_REFIT_NO_REPLAY").is_none();
+    let replay_on = brep_geometry::env_read::var_os("BREP_DEBUG_TRIM_REFIT_NO_REPLAY").is_none();
     let mut records: HashMap<u64, ClaimRecord> = HashMap::default();
     // (use, replacement, entry index)
     let mut replacements: Vec<(CoedgeIndex, crate::NurbsCurve, usize)> = Vec::new();
@@ -3339,7 +3339,7 @@ pub fn edge_standoff_read(
 /// anything else takes the full read (a global projection plus the hint). On
 /// a swept torus union the global projection was 28% of the boolean.
 fn claim_hint_first() -> bool {
-    crate::switch!(live "BREP_HEAL_CLAIM_HINT_FIRST", true)
+    crate::switch!("BREP_HEAL_CLAIM_HINT_FIRST", true)
 }
 
 /// `BREP_HEAL_CLAIM_HINT_BOUNDARY` (default on, `0` off): with the hint-first
@@ -3347,7 +3347,7 @@ fn claim_hint_first() -> bool {
 /// the bar) is taken as well: half of the swept bull-nose cut's stations and a
 /// tenth of the torus union's lie on a boundary edge and fell to the full read.
 fn claim_hint_boundary() -> bool {
-    crate::switch!(live "BREP_HEAL_CLAIM_HINT_BOUNDARY", true)
+    crate::switch!("BREP_HEAL_CLAIM_HINT_BOUNDARY", true)
 }
 
 /// `BREP_HEAL_CLAIM_HINT_FLOOR` (default on since 2026-11-23, `0` off): with the hint-first read on,
@@ -3363,7 +3363,7 @@ fn claim_hint_boundary() -> bool {
 /// only where a second basin lies nearer than the hint's foot, which
 /// `BREP_HEAL_CLAIM_HINT_CHECK` counts, still at twice the strict bar.
 fn claim_hint_floor() -> bool {
-    crate::switch!(live "BREP_HEAL_CLAIM_HINT_FLOOR", true)
+    crate::switch!("BREP_HEAL_CLAIM_HINT_FLOOR", true)
 }
 
 /// Whether `(u, v)` lies in the surface's domain as it stands, unwrapped.
@@ -3381,7 +3381,7 @@ fn in_raw_domain(surface: &crate::NurbsSurface, u: f64, v: f64) -> bool {
 /// A full foot a rounding past a boundary edge the hint-first foot sits on
 /// moves only the diagnostic outside/witnessed counts, never a verdict.
 fn claim_hint_check() -> bool {
-    crate::switch!(live "BREP_HEAL_CLAIM_HINT_CHECK", false)
+    crate::switch!("BREP_HEAL_CLAIM_HINT_CHECK", false)
 }
 
 thread_local! {
@@ -3400,7 +3400,7 @@ thread_local! {
 /// step and exact replay resumes. On the swept bull-nose cut and torus union,
 /// over nine in ten such stations had a recorded foot within the bar.
 fn claim_replay_near() -> bool {
-    crate::switch!(live "BREP_HEAL_CLAIM_REPLAY_NEAR", true)
+    crate::switch!("BREP_HEAL_CLAIM_REPLAY_NEAR", true)
 }
 
 /// `BREP_HEAL_CLAIM_REPLAY_CHECK` (default off): every foot
@@ -3409,7 +3409,7 @@ fn claim_replay_near() -> bool {
 /// bar apart are reported (`HEAL-CLAIM-REPLAY DISAGREE`) and counted
 /// ([`CLAIM_REPLAY_DISAGREEMENTS`]). The recorded foot is kept either way.
 fn claim_replay_check() -> bool {
-    crate::switch!(live "BREP_HEAL_CLAIM_REPLAY_CHECK", false)
+    crate::switch!("BREP_HEAL_CLAIM_REPLAY_CHECK", false)
 }
 
 thread_local! {
@@ -3463,6 +3463,20 @@ fn near_replay_foot(surface: &crate::NurbsSurface, point: Vec3, uv: [f64; 2], hi
 /// uv)` it reaches (the iteration [`unclamped_foot`] runs from each seed).
 fn hint_newton_foot(surface: &crate::NurbsSurface, point: Vec3, seed: [f64; 2]) -> Option<(f64, [f64; 2])> {
     const ITERATIONS: usize = 50;
+    // Under `BREP_HEAL_NEWTON_IMAGE_REUSE` the seed's own distance is read
+    // from the first step's partials too (the same point bits, see
+    // [`newton_image_reuse`]), and those partials start the descent: one
+    // surface read for the seed instead of two. Partials that do not read
+    // leave the seed to the evaluation below, as before. The check mode
+    // takes the evaluation and compares every descent as it always did.
+    if newton_image_reuse() && !newton_image_reuse_check() {
+        if let Ok(first) = surface.deriv1_extended(seed[0], seed[1]) {
+            let d = first.0.sub(point).length();
+            let mut best = (d.is_finite().then_some(d)?, seed);
+            newton_descent_from(surface, point, seed, Ok(first), &mut best, ITERATIONS, true);
+            return Some(best);
+        }
+    }
     let d = surface.evaluate_extended(seed[0], seed[1]).ok()?.sub(point).length();
     let mut best = (d.is_finite().then_some(d)?, seed);
     newton_descent(surface, point, seed, &mut best, ITERATIONS);
@@ -3480,14 +3494,14 @@ fn hint_newton_foot(surface: &crate::NurbsSurface, point: Vec3, seed: [f64; 2]) 
 /// the evaluation. Over the swept bull-nose cut's 840k hinted feet each took
 /// three steps, so this is one surface read in two.
 fn newton_image_reuse() -> bool {
-    crate::switch!(live "BREP_HEAL_NEWTON_IMAGE_REUSE", true)
+    crate::switch!("BREP_HEAL_NEWTON_IMAGE_REUSE", true)
 }
 
 /// `BREP_HEAL_NEWTON_IMAGE_REUSE_CHECK` (default off): run both readings,
 /// keep the evaluation's, and count and print every foot whose distance or
 /// uv bits differ ([`NEWTON_IMAGE_DISAGREEMENTS`]).
 fn newton_image_reuse_check() -> bool {
-    crate::switch!(live "BREP_HEAL_NEWTON_IMAGE_REUSE_CHECK", false)
+    crate::switch!("BREP_HEAL_NEWTON_IMAGE_REUSE_CHECK", false)
 }
 
 thread_local! {
@@ -3528,12 +3542,24 @@ fn newton_descent_with(
     iterations: usize,
     reuse: bool,
 ) -> usize {
+    newton_descent_from(surface, point, start, surface.deriv1_extended(start[0], start[1]), best, iterations, reuse)
+}
+
+/// [`newton_descent_with`] from `start`'s own first partials, already read.
+fn newton_descent_from(
+    surface: &crate::NurbsSurface,
+    point: Vec3,
+    start: [f64; 2],
+    mut partials: Result<(Vec3, Vec3, Vec3), String>,
+    best: &mut (f64, [f64; 2]),
+    iterations: usize,
+    reuse: bool,
+) -> usize {
     let distance = |u: f64, v: f64| -> Option<f64> {
         let d = surface.evaluate_extended(u, v).ok()?.sub(point).length();
         d.is_finite().then_some(d)
     };
     let [mut u, mut v] = start;
-    let mut partials = surface.deriv1_extended(u, v);
     let mut steps = 0_usize;
     for _ in 0..iterations {
         steps += 1;

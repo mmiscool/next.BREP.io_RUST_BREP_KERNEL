@@ -11,6 +11,10 @@
 //!                [--bake-worker-executable <file> --bake-worker-token-file <file>
 //!                 --bake-worker-url <url>]
 //!                [--cad-app <dir>] [--cad-connect-src <origin>]...
+//!                [--cad-sessions-executable <brep-app> [--cad-sessions-url <url>]
+//!                 [--cad-sessions-per-user <n>] [--cad-sessions-total <n>]
+//!                 [--cad-sessions-idle-minutes <n>] [--cad-sessions-max-hours <n>]
+//!                 [--cad-sessions-memory-mb <n>]]
 //! brep-plm backup  [--data <dir>] [--scripts <dir>] --out <file.tar.gz>
 //! brep-plm restore --from <file.tar.gz> --data <new dir>
 //! brep-plm export  [--data <dir>] --out <file> [--format json|parts-csv|structure-csv]
@@ -70,7 +74,14 @@ fn usage() -> ! {
              --bake-worker-token-file <file>  worker API token file (never the token itself)\n    \
              --bake-worker-url <url>   address the worker uses to reach this server\n    \
              --cad-app <dir>          the hosted CAD app's web/ and pkg/   [default: <data>/cad-app]\n    \
-             --cad-connect-src <url>  an origin the hosted app may call (repeatable)\n"
+             --cad-connect-src <url>  an origin the hosted app may call (repeatable)\n    \
+             --cad-sessions-executable <file>  turn on CAD sessions run on this server, with this brep-app\n    \
+             --cad-sessions-url <url>  the address a session reaches this server at [default: http://<bind>]\n    \
+             --cad-sessions-per-user <n>      sessions one user may run      [default: 2]\n    \
+             --cad-sessions-total <n>         sessions at once, all users    [default: 8]\n    \
+             --cad-sessions-idle-minutes <n>  close a session no browser shows [default: 30]\n    \
+             --cad-sessions-max-hours <n>     close a session this old       [default: 12]\n    \
+             --cad-sessions-memory-mb <n>     close a session using more     [default: 4096]\n"
     );
     std::process::exit(2)
 }
@@ -106,6 +117,16 @@ async fn main() {
     let mut secure_cookies: Option<CookieSecurity> = None;
     let mut tls_cert: Option<std::path::PathBuf> = None;
     let mut tls_key: Option<std::path::PathBuf> = None;
+    let mut session_executable: Option<std::path::PathBuf> = None;
+    let mut session_url: Option<String> = None;
+    let mut session_limits = brep_plm::cad_sessions::Limits::default();
+    let number = |flag: &str, text: Option<String>| -> u64 {
+        let text = text.unwrap_or_else(|| usage());
+        text.parse().ok().filter(|n| *n > 0).unwrap_or_else(|| {
+            eprintln!("brep-plm: {flag} takes a whole number above 0, not '{text}'");
+            usage()
+        })
+    };
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--bind" => bind = args.next().unwrap_or_else(|| usage()),
@@ -141,6 +162,13 @@ async fn main() {
             "--bake-worker-executable" => worker_executable = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--bake-worker-token-file" => worker_token = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--bake-worker-url" => worker_url = Some(args.next().unwrap_or_else(|| usage())),
+            "--cad-sessions-executable" => session_executable = Some(args.next().unwrap_or_else(|| usage()).into()),
+            "--cad-sessions-url" => session_url = Some(args.next().unwrap_or_else(|| usage())),
+            "--cad-sessions-per-user" => session_limits.per_user = number(&flag, args.next()) as usize,
+            "--cad-sessions-total" => session_limits.total = number(&flag, args.next()) as usize,
+            "--cad-sessions-idle-minutes" => session_limits.idle = std::time::Duration::from_secs(number(&flag, args.next()) * 60),
+            "--cad-sessions-max-hours" => session_limits.max_life = std::time::Duration::from_secs(number(&flag, args.next()) * 3600),
+            "--cad-sessions-memory-mb" => session_limits.memory_bytes = number(&flag, args.next()) << 20,
             "--cad-app" => config.cad_app_dir = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--cad-connect-src" => {
                 let origin = args.next().unwrap_or_else(|| usage());
@@ -225,6 +253,38 @@ async fn main() {
         };
         config.bake_worker = Some(brep_plm::bake_worker::Config { executable, token_file, server_url });
     }
+    // Bound before the CAD session settings: a session reaches this server
+    // at the port actually bound, which --bind 127.0.0.1:0 learns only here.
+    let listener = match tokio::net::TcpListener::bind(&bind).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("brep-plm: cannot bind {bind}: {error}");
+            std::process::exit(1);
+        }
+    };
+    match session_executable {
+        Some(executable) => {
+            let executable = std::fs::canonicalize(&executable).unwrap_or(executable);
+            // The session reaches this server on loopback unless told otherwise.
+            let plm_url = session_url.unwrap_or_else(|| {
+                let scheme = if tls_cert.is_some() { "https" } else { "http" };
+                match listener.local_addr() {
+                    Ok(addr) if addr.ip() == std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST) => format!("{scheme}://[::1]:{}", addr.port()),
+                    Ok(addr) => format!("{scheme}://127.0.0.1:{}", addr.port()),
+                    Err(_) => format!("{scheme}://127.0.0.1:{}", bind.rsplit(':').next().unwrap_or("8088")),
+                }
+            });
+            if tls_cert.is_some() {
+                eprintln!("brep-plm: note: CAD sessions on the server need a TLS-terminating proxy in front; the built-in TLS does not carry their WebSocket yet");
+            }
+            config.cad_sessions = Some(brep_plm::cad_sessions::Config { executable, plm_url, limits: session_limits });
+        }
+        None if session_url.is_some() => {
+            eprintln!("brep-plm: --cad-sessions-url needs --cad-sessions-executable");
+            usage();
+        }
+        None => {}
+    }
     let (db, seeded) = match Db::open_with_scripts(&data, scripts) {
         Ok(opened) => opened,
         Err(error) => {
@@ -259,6 +319,22 @@ async fn main() {
         println!("brep-plm: the in-browser script editor is locked off");
     }
     let db = Arc::new(db);
+    // A session never outlives the server that ran it: what an earlier run
+    // left (directories, tokens) goes now, before anything can start one.
+    let swept = brep_plm::cad_sessions::Manager::sweep(db.root());
+    match db.revoke_cad_session_tokens(None) {
+        Ok(tokens) if swept + tokens > 0 => println!("brep-plm: removed {swept} CAD session folder(s) and {tokens} session token(s) left by an earlier run"),
+        Ok(_) => {}
+        Err(error) => eprintln!("brep-plm: revoking old CAD session tokens: {}", error.message),
+    }
+    if let Some(sessions) = &db.security().config.cad_sessions {
+        let l = &sessions.limits;
+        println!(
+            "brep-plm: CAD sessions on the server are ON with {} ({} per user, {} in total, {} min idle, {} h at most, {} MB each)",
+            sessions.executable.display(), l.per_user, l.total, l.idle.as_secs() / 60, l.max_life.as_secs() / 3600, l.memory_bytes >> 20
+        );
+        api::cad_sessions::spawn_ticker(db.clone());
+    }
     let every = db.security().config.backup_every_minutes;
     if every > 0 {
         println!(
@@ -282,13 +358,6 @@ async fn main() {
     }
     let worker_db = db.clone();
     let app = api::router(db);
-    let listener = match tokio::net::TcpListener::bind(&bind).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            eprintln!("brep-plm: cannot bind {bind}: {error}");
-            std::process::exit(1);
-        }
-    };
     let shutdown = async move {
         #[cfg(unix)]
         {
@@ -300,6 +369,8 @@ async fn main() {
         if let Err(error) = worker_db.stop_bake_worker() {
             eprintln!("brep-plm: stopping bake worker: {error}");
         }
+        let sessions_db = worker_db.clone();
+        let _ = tokio::task::spawn_blocking(move || sessions_db.stop_cad_sessions()).await;
         println!("\nbrep-plm: shutting down");
     };
     // One line naming the address actually bound, so a runner that asked

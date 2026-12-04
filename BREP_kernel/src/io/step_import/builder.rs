@@ -120,5 +120,6 @@ mod wires;
 pub(in crate::step_import) mod prefit;
 
 pub(super) use solids::*;
+pub(crate) use solids::brep_with_voids_volume_tolerance;
 pub(super) use wires::build_wire;
 pub(in crate::step_import) use closure::ClosureNote;

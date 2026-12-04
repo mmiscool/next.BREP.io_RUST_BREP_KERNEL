@@ -68,7 +68,7 @@
 //!   tumbling torus).
 use crate::{
     extrude_profile_brep, interpolate_curve, loft_profile_brep, make_arc, make_line,
-    revolve_profile_brep, BrepSolid, KernelRefusal, KernelStage, NurbsCurve, OrRefuse, Vec3,
+    revolve_profile_brep_seamed, BrepSolid, KernelRefusal, KernelStage, NurbsCurve, OrRefuse, Vec3,
 };
 use std::f64::consts::{PI, TAU};
 
@@ -1784,7 +1784,7 @@ impl<'a> Engine<'a> {
         let clock = web_time::Instant::now();
         let before = self.counters.get();
         let intervals = if extremum_jet_check_on() { self.intervals_checked(level)? } else { self.intervals_uncached(level)? };
-        if clock.elapsed().as_secs_f64() > 0.5 && std::env::var("BREP_DEBUG_SOLID_SWEEP").is_ok() {
+        if clock.elapsed().as_secs_f64() > 0.5 && brep_geometry::env_read::var("BREP_DEBUG_SOLID_SWEEP").is_ok() {
             let after = self.counters.get();
             eprintln!(
                 "  slow level {level:.12}: {:.2}s, candidates {:.2}s, oracle calls {} steps {} ({:.2}s), {} intervals",
@@ -1815,7 +1815,7 @@ impl<'a> Engine<'a> {
             (plain, exact) => {
                 if plain.is_ok() != exact.is_ok() {
                     jet_check_record(|stats| stats.mismatches += 1);
-                    if std::env::var("BREP_DEBUG_SOLID_SWEEP").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_SOLID_SWEEP").is_ok() {
                         eprintln!("extremum jet check: level {level}: refusal differs ({} / {})", plain.is_ok(), exact.is_ok());
                     }
                 }
@@ -1866,7 +1866,7 @@ impl<'a> Engine<'a> {
                 stats.worst_end = stats.worst_end.max(worst / self.scale);
             }
         });
-        if bad && std::env::var("BREP_DEBUG_SOLID_SWEEP").is_ok() {
+        if bad && brep_geometry::env_read::var("BREP_DEBUG_SOLID_SWEEP").is_ok() {
             eprintln!("extremum jet check: level {level} (near a tip: {near_tip}): {plain:?} vs {exact:?}");
         }
         Ok(plain)
@@ -3106,7 +3106,7 @@ fn level_sweep(tool: &SweptTool, motion: &SolidMotion, clip: &SweepClip, complem
     for &level in &levels {
         structure.push(engine.intervals_at(level)?);
     }
-    let debug = std::env::var("BREP_DEBUG_SOLID_SWEEP").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_SOLID_SWEEP").is_ok();
     let scan_events = |shortcut: bool| -> Result<Vec<f64>, KernelRefusal> {
         let mut breaks = vec![l0];
         for k in 0..scan {
@@ -3422,7 +3422,7 @@ fn level_sweep(tool: &SweptTool, motion: &SolidMotion, clip: &SweepClip, complem
         }
     }
 
-    if std::env::var("BREP_DEBUG_SOLID_SWEEP").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_SOLID_SWEEP").is_ok() {
         eprintln!("solid sweep: breaks {breaks:?}");
         for piece in &pieces {
             let a = piece.points[0];
@@ -3432,7 +3432,7 @@ fn level_sweep(tool: &SweptTool, motion: &SolidMotion, clip: &SweepClip, complem
                 if piece.level_segment { "LEVEL" } else { "edge " },
                 a.0, a.1, b.0, b.1, piece.points.len()
             );
-            if std::env::var("BREP_DEBUG_SOLID_SWEEP").as_deref() == Ok("2") {
+            if brep_geometry::env_read::var("BREP_DEBUG_SOLID_SWEEP").as_deref() == Ok("2") {
                 for p in piece.points.iter().take(6) {
                     eprintln!("      {:.12} {:.12}", p.0, p.1);
                 }
@@ -3510,7 +3510,7 @@ pub fn screw_profile_brep(profile: &[NurbsCurve], axis_origin: Vec3, axis_direct
         return Err(bad("screw_profile", "no profile"));
     }
     if rise == 0.0 {
-        return revolve_profile_brep(profile, axis_origin, ez, angle).map_err(|e| bad("screw_revolve", &e));
+        return revolve_profile_brep_seamed(profile, axis_origin, ez, angle).map_err(|e| bad("screw_revolve", &e));
     }
     // A profile of one closed curve (a circle) is lofted as its two halves.
     let halves;
@@ -4241,7 +4241,7 @@ fn find_events(
     if compatible(engine, sa, sb) {
         return Ok(());
     }
-    if depth <= 2 && std::env::var("BREP_DEBUG_SOLID_SWEEP").is_ok() {
+    if depth <= 2 && brep_geometry::env_read::var("BREP_DEBUG_SOLID_SWEEP").is_ok() {
         let summary = |s: &[Interval]| -> Vec<(usize, usize, f64, f64)> {
             s.iter().map(|x| (x.lo_source, x.hi_source, (x.lo * 1e4).round() / 1e4, (x.hi * 1e4).round() / 1e4)).collect()
         };
@@ -4405,7 +4405,7 @@ fn sample_band(
                 }
             }
         }
-        if std::env::var("BREP_DEBUG_SOLID_SWEEP").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_SOLID_SWEEP").is_ok() {
             eprintln!("  band {a:.9}..{b:.9} n {n} worst {worst:.3e} at {worst_at:?}");
         }
         if n >= n_cap && worst > 1e-6 * engine.scale {
@@ -4509,7 +4509,7 @@ fn lean_fit_piece(engine: &Engine, reduced: &[(f64, f64)], points: &[Vec3]) -> R
         Ok(worst)
     };
     let tolerance = (LEAN_FIT_TOLERANCE * engine.scale).max(miss(&cubic)?);
-    let debug = std::env::var("BREP_DEBUG_SOLID_SWEEP").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_SOLID_SWEEP").is_ok();
     for even in [4usize, 6, 8, 12, 16, 24, 32, 48, 64] {
         let mut at: Vec<usize> = (1..even).map(|k| (k * last + even / 2) / even).collect();
         for ramp in [1usize, 2, 4] {
@@ -4942,7 +4942,7 @@ fn build_body(engine: &Engine, pieces: &[Piece]) -> Result<BrepSolid, KernelRefu
         }
         Class::Turn => {
             let angle = clip.angle.map(|a| a[1] - a[0]).unwrap_or(TAU);
-            revolve_profile_brep(&profile, clip.axis_origin, engine.frame.ez, angle)
+            revolve_profile_brep_seamed(&profile, clip.axis_origin, engine.frame.ez, angle)
                 .or_refuse(KernelStage::Fragment, "revolve")
         }
         Class::Planar => extrude_profile_brep(&profile, engine.frame.ez, clip.axial[1] - clip.axial[0]),
@@ -5037,7 +5037,7 @@ fn clip_region(body: &BrepSolid, clip: &SweepClip) -> Option<BrepSolid> {
     let ([r0, r1], [z0, z1]) = (clip.radius, clip.axial);
     let corners = [at(r0, z0), at(r1, z0), at(r1, z1), at(r0, z1)];
     let profile: Vec<NurbsCurve> = (0..4).map(|k| crate::make_line(corners[k], corners[(k + 1) % 4]).ok()).collect::<Option<_>>()?;
-    let region = crate::revolve_profile_brep(&profile, clip.axis_origin, ez, wedge[1] - wedge[0]).ok()?;
+    let region = crate::revolve_profile_brep_seamed(&profile, clip.axis_origin, ez, wedge[1] - wedge[0]).ok()?;
     crate::boolean_operation(body, &region, crate::BooleanOperation::Intersect, &crate::BooleanOptions::default()).ok()
 }
 

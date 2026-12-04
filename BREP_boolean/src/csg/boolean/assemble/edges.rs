@@ -436,8 +436,8 @@ pub fn reconstruct_edges_from_carriers_in(
     let policy = KernelTolerances::for_solid(solid, 1e-7);
     let bar = policy.model.min(tolerance.max(1e-12));
     let carrier_band = policy.pcurve_consistency;
-    let debug = std::env::var("BREP_DEBUG_BOOL").is_ok() || std::env::var("BREP_DEBUG_JOINTS").is_ok();
-    if std::env::var("BREP_RECONSTRUCT_EDGES").as_deref() == Ok("0") || super::exact_sections() {
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() || brep_geometry::env_read::var("BREP_DEBUG_JOINTS").is_ok();
+    if brep_geometry::env_read::var("BREP_RECONSTRUCT_EDGES").as_deref() == Ok("0") || super::exact_sections() {
         // Diagnostic A/B hatch, not a policy (the record's before column).
         return Ok(Vec::new());
     }

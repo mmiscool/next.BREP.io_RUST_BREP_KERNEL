@@ -34,6 +34,12 @@ pub(super) const SEALED_HOLLOW: &str = "offset_shell_sealed_hollow";
 pub(super) const SHADOW_RETRY_STALLED: &str = "offset_shell_shadow_retry_stalled";
 /// The nested passes passed `MAXIMUM_PASS_DEPTH` without settling.
 pub(super) const PASS_BUDGET: &str = "offset_shell_pass_budget";
+/// Two offset carriers on one surface kept the same piece of it: the body
+/// would carry that wall twice (`BREP_OFFSET_COINCIDENT_OFFSETS`).
+pub(super) const COINCIDENT_OFFSETS: &str = "offset_shell_coincident_offsets";
+/// A rim welded into a cap as a hole runs along a loop the cap already has:
+/// the face between them has no area (`BREP_OFFSET_COINCIDENT_OFFSETS`).
+pub(super) const ZERO_AREA_FACE: &str = "offset_shell_zero_area_face";
 pub(super) const UNWELDED_CURVED_RIM: &str = "offset_shell_unwelded_curved_rim";
 pub(super) const EMPTY_SHELL: &str = "offset_shell_empty_shell";
 /// The sharp-side lane could not continue a curved carrier past its sharp

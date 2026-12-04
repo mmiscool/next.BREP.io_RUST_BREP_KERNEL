@@ -81,7 +81,7 @@ use crate::{KernelRefusal, KernelStage, OrRefuse, RefusalClass, SoundnessDefect,
 /// wrong branch, and a silent `continue` would hide exactly the case this
 /// module exists for.
 fn fold_trace(message: std::fmt::Arguments<'_>) {
-    if std::env::var("BREP_BLEND_STATION_TRACE").ok().as_deref() == Some("1") {
+    if brep_geometry::env_read::var("BREP_BLEND_STATION_TRACE").ok().as_deref() == Some("1") {
         eprintln!("{message}");
     }
 }
@@ -347,7 +347,7 @@ fn worst_fold(
     let mut unmeasured = 0usize;
     let t_low = stations.iter().map(|(t, _)| *t).fold(f64::INFINITY, f64::min);
     let t_high = stations.iter().map(|(t, _)| *t).fold(f64::NEG_INFINITY, f64::max);
-    let trace = std::env::var("BREP_BLEND_STATION_TRACE").ok().as_deref() == Some("1");
+    let trace = brep_geometry::env_read::var("BREP_BLEND_STATION_TRACE").ok().as_deref() == Some("1");
     let measure = |radius: f64, t: f64, probed: &Probe, difference: Difference| -> Option<FoldSample> {
         let measured = if tapered {
             sample_section(radius, t, probed, difference)
@@ -695,7 +695,7 @@ pub(super) fn fold_number(
             worst = worst.max(radius * curvature);
         }
     }
-    if std::env::var("BREP_DEBUG_RELIEF").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_RELIEF").is_ok() {
         eprintln!(
             "  fold number at t {t:.6} r {radius:.5}: factor {factor:?} centre turn radius {:.6} rails {rails:?}",
             1.0 / turn.length()
@@ -768,7 +768,7 @@ pub(super) fn check_rows_loop(
     }
     let to_u = |p: f64| u0 + (u1 - u0) * (p - p_first) / (p_last - p_first);
     let bar = 1.0e-7 * (1.0 + scale);
-    let debug = std::env::var_os("BREP_DEBUG_ROWS_LOOP").is_some();
+    let debug = brep_geometry::env_read::var_os("BREP_DEBUG_ROWS_LOOP").is_some();
     let mut least = f64::INFINITY;
     for index in low..high {
         let advance = stations[index + 1].center.sub(stations[index].center);

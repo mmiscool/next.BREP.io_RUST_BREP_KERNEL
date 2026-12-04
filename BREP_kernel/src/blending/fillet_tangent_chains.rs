@@ -38,9 +38,33 @@ pub fn fillet_edges_tangent_chains(
     fillet_edges(solid, &points, names.as_deref(), radius, false, name)
 }
 
+/// How a fillet closes the corner where two selected edges meet over an
+/// unselected sharp edge of the other convexity: the foot of a boss with
+/// corners (two concave edges over the boss's convex vertical edge), the rim
+/// of a pocket with corners (two convex edges over the pocket's concave
+/// vertical edge). Both are built at the fillet's radius and differ only
+/// inside the corner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FilletCornerStyle {
+    /// The ball rolls round the sharp edge: the corner is the surface it
+    /// sweeps (a horn-torus sector on a flat face), tangent to both fillets.
+    /// On a curved shared face this is asked for separately
+    /// (`brep_blend::blend::with_wrap_sharp_corners`); without it such a
+    /// corner keeps its seam.
+    #[default]
+    Rolled,
+    /// The two fillet walls run on and meet in a sharp seam down to the
+    /// sharp edge (between two equal cylinders, a plane ellipse arc), as most
+    /// CAD systems close this corner. A corner the mitre cannot close is
+    /// refused: the call never returns a rolled corner instead.
+    Mitre,
+}
+
 /// How [`fillet_edges_with_options`] reads a selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FilletOptions {
+    /// The corner between two selected edges over an unselected sharp edge.
+    pub corner_style: FilletCornerStyle,
     /// Also fillet every edge the picked edges' tangent chains continue into
     /// ([`fillet_edges_tangent_chains`]).
     pub follow_tangent_chains: bool,
@@ -65,6 +89,9 @@ pub fn fillet_edges_with_options(
     options: FilletOptions,
     name: Option<&str>,
 ) -> Result<BrepSolid, KernelRefusal> {
+    if options.corner_style == FilletCornerStyle::Mitre && !brep_blend::blend::mitre_sharp_corners_on() {
+        return brep_blend::blend::with_mitre_sharp_corners(|| fillet_edges_with_options(solid, edge_points, edge_names, radius, options, name));
+    }
     let (points, names) = widen_along_tangent_chains(solid, edge_points, edge_names, options.follow_tangent_chains)?;
     if options.refuse_pinch {
         if let Some(refusal) = brep_blend::fillet::pinch_refusal(solid, &points, radius) {

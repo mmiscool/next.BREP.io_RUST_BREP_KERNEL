@@ -463,7 +463,7 @@ pub fn offset_ruled_face_unchecked(
                 match reintersect_carriers(&s_prime, neighbour_surface, &policy) {
                     Ok(found) => {
                         marched = found.lane == RimLane::Marched;
-                        if std::env::var("BREP_PUSH_HOLE_DEBUG").is_ok() {
+                        if brep_geometry::env_read::var("BREP_PUSH_HOLE_DEBUG").is_ok() {
                             eprintln!(
                                 "RIM neighbour {neighbour}: lane {:?}, {} branch(es), \
                                  residual {:.3e} (gate {:.3e})",
@@ -658,7 +658,7 @@ pub fn offset_ruled_face_unchecked(
         let middle = project_point_to_curve(&rim.conic, rim.old_mid).or_refuse(KernelStage::Fragment, "project_point_to_curve")?.u;
         let (a, b) = (rim.start.parameter(), rim.end.parameter());
         let (low, high) = if a <= b { (a, b) } else { (b, a) };
-        if std::env::var("BREP_PUSH_HOLE_DEBUG").is_ok() {
+        if brep_geometry::env_read::var("BREP_PUSH_HOLE_DEBUG").is_ok() {
             let describe = |end: RimEnd| match end {
                 RimEnd::Corner(u) => format!("Corner({u:.9})"),
                 RimEnd::Seam(u) => format!("Seam({u:.9})"),
@@ -1157,7 +1157,7 @@ pub fn offset_ruled_face_unchecked(
 
     let issues = result.validate();
     if !issues.is_empty() {
-        if std::env::var("BREP_PUSH_HOLE_DEBUG").is_ok() {
+        if brep_geometry::env_read::var("BREP_PUSH_HOLE_DEBUG").is_ok() {
             // Which coedge of the pushed face drifted, and by how much, with
             // the pcurve's endpoints so a re-anchoring or direction mistake is
             // visible next to a fitting one.
@@ -1884,7 +1884,7 @@ fn single_neighbour_hole(
     frame_axis: Vec3,
     scale: f64,
 ) -> Result<Option<SingleNeighbourHole>, KernelRefusal> {
-    let debug = std::env::var("BREP_PUSH_HOLE_DEBUG").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_PUSH_HOLE_DEBUG").is_ok();
     let mut neighbour: Option<u64> = None;
     let mut edge_ids: Vec<u64> = Vec::new();
     for coedge in &loop_record.coedges {
@@ -2090,7 +2090,7 @@ fn rebuild_single_neighbour_hole(
         ),
         ));
     }
-    if std::env::var("BREP_PUSH_HOLE_DEBUG").is_ok() {
+    if brep_geometry::env_read::var("BREP_PUSH_HOLE_DEBUG").is_ok() {
         eprintln!(
             "HOLE rebuild neighbour {}: lane {:?}, {} branch(es), residual {:.3e} \
              (gate {:.3e})",

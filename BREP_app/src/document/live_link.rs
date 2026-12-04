@@ -157,6 +157,51 @@ impl Documents {
 }
 
 impl Documents {
+    /// The part the SESSION holds for source `key` (File > Open of a part
+    /// already open, owner 2026-12-02): the newest state a tab published, else
+    /// the tab named by it, else the first copy an open assembly holds. `None`
+    /// when no open document holds it. The active tab is published first, so
+    /// an edit made in it counts.
+    pub fn session_part_state(&mut self, key: &str) -> Option<Value> {
+        self.publish_live(self.active);
+        let wanted = (self.canon)(key);
+        if let Some((_, text)) = self.live.current.get(&wanted) {
+            return serde_json::from_str(text).ok();
+        }
+        if let Some(index) = self.index_of_source(key) {
+            return Some(self.open[index].engine.history_request_value());
+        }
+        for doc in &self.open {
+            let mut copies = Vec::new();
+            embedded_copies(self.canon.as_ref(), None, &doc.engine.history_request_value(), &mut copies);
+            if let Some(copy) = copies.into_iter().find(|c| c.key == wanted) {
+                return Some(copy.document);
+            }
+        }
+        None
+    }
+
+    /// Publish the active tab's sources now (as leaving it would): a part's
+    /// Save that also saves its assemblies calls this first, because once the
+    /// part is saved it IS its baseline and leaving it publishes nothing.
+    pub fn publish_active(&mut self) {
+        self.publish_live(self.active);
+        self.publish_embedded(self.active);
+    }
+
+    /// Make `state` the session's newest state of source `key`: every open
+    /// document holding it takes it when it is next entered (the answer to
+    /// File > Open's keep-or-take question).
+    pub fn prefer_part_state(&mut self, key: &str, state: &Value) {
+        self.publish_live(self.active);
+        let wanted = (self.canon)(key);
+        self.live.current.insert(wanted, (source_hash(state), state.to_string()));
+        // The tab on screen takes it now, not on its next entry.
+        self.pull_live(self.active);
+    }
+}
+
+impl Documents {
     /// The sources tab `index` holds: its own document (when it has a store
     /// name) and its embedded copies.
     fn sources_of(&self, index: usize) -> (Vec<Copy>, Value) {

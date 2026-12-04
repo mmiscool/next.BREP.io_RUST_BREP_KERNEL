@@ -352,7 +352,7 @@ pub fn mesh_regions_to_brep(
 fn plane_corners_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        match std::env::var("BREP_MESH_PLANE_CORNERS").as_deref().map(str::to_ascii_lowercase).as_deref() {
+        match brep_geometry::env_read::var("BREP_MESH_PLANE_CORNERS").as_deref().map(str::to_ascii_lowercase).as_deref() {
             Ok("1" | "on" | "true") => true,
             Ok("0" | "off" | "false") => false,
             _ => true,
@@ -512,7 +512,7 @@ pub fn mesh_regions_to_brep_with(
     }
     if plane_corners {
         let moved = snap_plane_corners(&mut data, &seg);
-        if std::env::var("BREP_DEBUG_SEG").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_SEG").is_ok() {
             eprintln!("[plane-corners] {moved} corner(s) moved onto their planes' intersection");
         }
     }

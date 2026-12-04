@@ -67,6 +67,9 @@ impl std::str::FromStr for CookieSecurity {
 /// nothing in the browser can change it.
 #[derive(Debug, Clone, Default)]
 pub struct ServerConfig {
+    /// Server-side CAD sessions ([`crate::cad_sessions`]); `None` (the
+    /// default) is off.
+    pub cad_sessions: Option<crate::cad_sessions::Config>,
     /// Native worker pinned by the server operator, controlled by admins.
     pub bake_worker: Option<crate::bake_worker::Config>,
     pub secure_cookies: CookieSecurity,
@@ -370,6 +373,29 @@ pub fn is_credential_route(path: &str) -> bool {
         || path.starts_with("/api/tokens/")
         || path == "/api/me/password"
         || path == "/api/logout-all"
+}
+
+/// Why a server CAD session's token ([`crate::model::ApiToken::cad_session`])
+/// may not make this request, or `None` when it may. On top of every
+/// token's limits: no account, user, group, setting, server or session
+/// administration, whoever owns it (an administrator's session too). The
+/// session edits parts; it does not run the server.
+pub fn cad_session_refusal(method: &Method, path: &str) -> Option<String> {
+    let account = path == "/api/users"
+        || path.starts_with("/api/users/")
+        || path.starts_with("/api/me/password")
+        || path == "/api/tokens"
+        || path.starts_with("/api/tokens/")
+        || path.starts_with("/api/desktop/")
+        || path.starts_with("/api/admin/")
+        || path.starts_with("/api/security/")
+        || path.starts_with("/api/scripts")
+        || path.starts_with("/api/bake/worker")
+        || path.starts_with("/api/cad/sessions")
+        || path.starts_with("/api/setup")
+        || path == "/api/logout-all";
+    let settings = path == "/api/settings" && is_mutating(method);
+    (account || settings).then(|| "a CAD session on the server cannot manage accounts, tokens, settings or sessions".into())
 }
 
 /// `/api/parts/<id>/revisions/<rev>/thumbnail`: the bake worker pictures

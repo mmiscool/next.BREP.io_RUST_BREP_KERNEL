@@ -216,7 +216,7 @@ fn cosurface_on(
     partners: &HashMap<u64, Vec<&FaceRecord>>,
     tolerance: f64,
 ) -> Result<Option<crate::PointClassification>, KernelRefusal> {
-    if std::env::var("BREP_COSURFACE_PAIR_ON").as_deref() == Ok("0") {
+    if brep_geometry::env_read::var("BREP_COSURFACE_PAIR_ON").as_deref() == Ok("0") {
         return Ok(None);
     }
     let Some(faces) = partners.get(&fragment.source_face_id) else {
@@ -580,7 +580,7 @@ pub(super) fn select_fragments(
     mode: SectorMode,
     census: &mut SelectCensus,
 ) -> Result<Vec<FaceFragmentRecord>, KernelRefusal> {
-    let debug = std::env::var("BREP_DEBUG_BOOL").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok();
     let cosurface_pairs = &imprint.cosurface_pairs;
     let context = SectorContext::new(imprint, pristine_a, pristine_b, tolerance);
     let sector = (mode != SectorMode::Off).then_some((&context, mode));

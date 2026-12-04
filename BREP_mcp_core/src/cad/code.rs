@@ -340,8 +340,29 @@ impl Executions {
         })).map_err(|e| ApiError::new("invalid_arguments", "validation", e))
     }
 
+    /// A client's retry key binds within its key scope: `front-door` for the
+    /// local scope (stdio and the app, so a journal written before key scopes
+    /// still replays), `front-door/<key scope>` for any other.
     fn durable_binding(caller: &Caller, issued: &str, retry: Option<&str>) -> String {
-        super::journal::Journal::binding(&caller.scope, &caller.actor, if retry.is_some() { "front-door" } else { "issued" }, retry.unwrap_or(issued))
+        let namespace = match retry {
+            None => "issued".to_string(),
+            Some(_) if caller.key_scope == "local" => "front-door".to_string(),
+            Some(_) => format!("front-door/{}", caller.key_scope),
+        };
+        super::journal::Journal::binding(&caller.scope, &caller.actor, &namespace, retry.unwrap_or(issued))
+    }
+
+    /// Whether an issued key a client's retry key stands for (ephemeral mode,
+    /// no journal) is free to replace: its execution finished more than
+    /// [`keys::RETRY_KEY_LIFETIME`] ago or is gone, or it never started one
+    /// and its first-admission window has closed.
+    pub fn issued_key_lapsed(&self, caller: &Caller, issued: &str) -> bool {
+        let Ok(key) = keys::verify(issued, &caller.scope, Purpose::Execution) else { return true };
+        let st = self.state.lock().unwrap();
+        match st.bindings.get(&(caller.scope.clone(), key.nonce.clone())).and_then(|id| st.execs.get(id)) {
+            Some(e) => e.terminal() && e.updated_at.elapsed() >= keys::RETRY_KEY_LIFETIME,
+            None => key.expired() || st.bindings.contains_key(&(caller.scope.clone(), key.nonce)),
+        }
     }
 
     fn stored_status(record: &super::journal::Record) -> Value {
@@ -387,7 +408,7 @@ impl Executions {
         caller.require(&["execution.read"])?;
         if caller.execution.is_some() { return Err(ApiError::new("capability_denied", "authorization", "programs cannot inspect executions")); }
         let record = journal.by_binding(binding, &canon::sha256_hex(envelope.as_bytes()))
-            .map_err(|e| ApiError::new("idempotency_conflict", "admission", e))?;
+            .map_err(|e| ApiError::new("idempotency_conflict", "admission", if e == "idempotency_conflict" { KEY_REUSED.to_string() } else { e }))?;
         let Some(record) = record else { return Ok(None) };
         if let Some(exec) = state.execs.get(&record.admission.execution_id) {
             let service = self.service.upgrade().ok_or_else(|| ApiError::new("host_stopping", "lookup", "the service is stopping"))?;
@@ -482,7 +503,7 @@ impl Executions {
             caller.require(&["execution.read"])?;
             let e = &st.execs[&id];
             if e.envelope != envelope {
-                return Err(ApiError::new("idempotency_conflict", "admission", "this key was used for a different submission").exec(&id));
+                return Err(ApiError::new("idempotency_conflict", "admission", KEY_REUSED).exec(&id));
             }
             let ops = service.ops.of_execution(&id);
             return Ok(e.status(&ops));
@@ -551,7 +572,8 @@ impl Executions {
         let status = exec.status(&[]);
         if let Some(journal) = &mut st.journal {
             journal.admit(super::journal::Admission { binding: durable_binding, submission: canon::sha256_hex(envelope.as_bytes()),
-                execution_id:id.clone(),scope:caller.scope.clone(),actor:caller.actor.clone(),status:status.clone(),bridge_evidence:true })
+                execution_id:id.clone(),scope:caller.scope.clone(),actor:caller.actor.clone(),status:status.clone(),bridge_evidence:true,
+                key_scope:(caller.key_scope != "local").then(|| caller.key_scope.clone()) })
                 .map_err(|e| ApiError::new("persistence_failed", "admission", e).exec(&id).effects(Effects::unknown()))?;
         }
         service.artifacts.set_execution_budget(&id, limits.artifact_count, limits.artifact_bytes);
@@ -559,9 +581,10 @@ impl Executions {
         st.bindings.insert(binding, id.clone());
         drop(st);
 
-        let program_caller = Caller { scope: caller.scope.clone(), actor: caller.actor.clone(), execution: Some(id.clone()), grants };
+        let program_caller = Caller { scope: caller.scope.clone(), actor: caller.actor.clone(), execution: Some(id.clone()), grants, key_scope: caller.key_scope.clone() };
         // The granted names are all a worker is told of the SDK.
         let names = service.script_names(&program_caller);
+        let about = service.script_about(&program_caller);
         let runtime = tokio::runtime::Handle::current();
         let (bridge_tx, bridge_rx) = tokio::sync::mpsc::channel::<BridgeCall>(limits.outstanding_host_calls as usize);
         runtime.spawn(dispatch(service.clone(), program_caller, bridge_rx, wake_tx.clone()));
@@ -570,7 +593,7 @@ impl Executions {
         let spawned = std::thread::Builder::new()
             .name(format!("brep-code-{}", &id[id.len() - 6..]))
             .spawn(move || {
-                let outcome = realm(&svc, &exec_id, names, source, limits, cancel, bridge_tx, wake_tx, wake_rx);
+                let outcome = realm(&svc, &exec_id, names, about, source, limits, cancel, bridge_tx, wake_tx, wake_rx);
                 svc.code.finish(&svc, &exec_id, outcome);
             });
         if let Err(error) = spawned {
@@ -896,7 +919,9 @@ fn call_observation(body: &Result<String, String>) -> super::journal::CallComple
         let effects = observation["effects"]["disposition"].as_str().filter(|s| matches!(*s, "none" | "committed" | "unknown" | "partial")).map(str::to_owned);
         Some(super::journal::OperationObservation { operation_id:id.into(),state,effects })
     });
-    super::journal::CallCompletion {reply_received:body.is_ok(),ok,operation}
+    let code = value.as_ref().filter(|_| ok == Some(false)).and_then(|v| v["error"]["code"].as_str())
+        .filter(|c| super::journal::error_code_shape(c)).map(str::to_owned);
+    super::journal::CallCompletion {reply_received:body.is_ok(),ok,operation,code}
 }
 
 /// One script call, `sdk.<method>(body)`: a registry tool's own handler or a
@@ -906,6 +931,11 @@ fn call_observation(body: &Result<String, String>) -> super::journal::CallComple
 async fn serve(service: &CadService, caller: &Caller, method: &str, body: Value) -> Result<String, String> {
     Ok(wire::respond(service.script_call(caller, method, body).await).to_string())
 }
+
+/// A retry key sent again with different code. Agents reuse descriptive
+/// keys (`bracket-inspect-1`) across tasks; the benchmark's baseline saw 12
+/// such refusals whose whole message was the code (MCP-048, 2026-12-02).
+pub const KEY_REUSED: &str = "this key was already used with a different program. A key names ONE program, so that sending the same code with it again recovers that program's result (until 10 minutes after it finishes). Send this program with a fresh random key such as a UUID, or with no key";
 
 /// The hidden argument a host binary starts ITSELF with to be a code
 /// worker: every shipped app is one executable, so it is its own worker.
@@ -967,6 +997,7 @@ fn realm(
     service: &CadService,
     id: &str,
     names: Vec<String>,
+    about: Value,
     source: String,
     limits: Limits,
     cancel: Arc<AtomicBool>,
@@ -1015,8 +1046,9 @@ fn realm(
             let _ = tx.send(Wake::Eof);
         })
     };
-    // All a worker is told: the names it may call, its limits, the program.
-    let start = json!({ "names": names, "limits": limits.to_json(), "source": source });
+    // All a worker is told: the names it may call (with what each does, for
+    // its "did you mean"), its limits, the program.
+    let start = json!({ "names": names, "about": about, "limits": limits.to_json(), "source": source });
     if write_tx.try_send(start.to_string()).is_err() {
         let _ = child.kill();
         let _ = child.wait();

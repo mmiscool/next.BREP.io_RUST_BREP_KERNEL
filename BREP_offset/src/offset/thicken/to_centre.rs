@@ -80,7 +80,7 @@ pub(super) fn build(surface: &NurbsSurface, thickness: f64) -> Result<Option<Bre
             profile.push(crate::make_line(from, to).or_refuse(KernelStage::Refine, "make_line")?);
         }
     }
-    let solid = crate::revolve_profile_brep(&profile, frame.origin, frame.axis, sweep.min(std::f64::consts::TAU))
+    let solid = crate::revolve_profile_brep_seamed(&profile, frame.origin, frame.axis, sweep.min(std::f64::consts::TAU))
         .or_refuse(KernelStage::Refine, "revolve_profile_brep")?;
     // The revolve must bound the sheet's sector: a positive volume, and the
     // sheet's middle on its boundary.

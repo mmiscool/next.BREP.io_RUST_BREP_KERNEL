@@ -18,7 +18,7 @@ pub type Net = Vec<Vec<[f64; 4]>>;
 pub(super) fn enabled() -> bool {
     // On by default (promoted 2026-10-16); `BREP_SOUNDNESS_BLEND_BODY=0`
     // (any value but 1/on) is the escape hatch back to the full scan.
-    match std::env::var("BREP_SOUNDNESS_BLEND_BODY") {
+    match brep_geometry::env_read::var("BREP_SOUNDNESS_BLEND_BODY") {
         Ok(value) => value == "1" || value == "on",
         Err(std::env::VarError::NotPresent) => true,
         Err(_) => false,
@@ -40,7 +40,7 @@ pub(super) fn certifies(solid: &BrepSolid, options: SelfIntersectionOptions) -> 
     match verdict(solid, options) {
         Ok(_) => true,
         Err(reason) => {
-            if std::env::var_os("BREP_DEBUG_BLEND_BODY").is_some() {
+            if brep_geometry::env_read::var_os("BREP_DEBUG_BLEND_BODY").is_some() {
                 eprintln!("soundness.blend_body decline: {reason}");
             }
             false

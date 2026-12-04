@@ -35,6 +35,15 @@ pub struct Script {
     /// leave the assembly import's part documents THERE, in the checkout.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixtures: Vec<String>,
+    /// File names among `fixtures` copied READ-ONLY, so a Save that writes
+    /// them fails the way a write-protected file does on disk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_only: Vec<String>,
+    /// Keep this script's session store on disk even when the runner holds
+    /// stores on tmpfs ([`crate::runner::store_tmpfs`]). For a script whose
+    /// pass depends on the disk's slowness: name the bug that makes it so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub store_on_disk: bool,
     #[serde(default = "default_timeout")]
     pub timeout_ms: u64,
     /// Record an annotated walkthrough GIF from the steps that carry a

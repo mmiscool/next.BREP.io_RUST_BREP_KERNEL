@@ -180,7 +180,7 @@ impl SurfaceClassifyData {
     /// Only geometry and tolerance enter this read. Renumbering a face or
     /// moving it to the next boolean operand does not require new samples.
     pub fn memoized(surface: &NurbsSurface, tolerance: f64) -> Result<std::rc::Rc<Self>, String> {
-        let enabled = std::env::var("BREP_CLASSIFY_MEMO").as_deref() != Ok("0");
+        let enabled = brep_geometry::env_read::var("BREP_CLASSIFY_MEMO").as_deref() != Ok("0");
         let mut hash = crate::mass_properties::TwoLane::new();
         crate::mass_properties::hash_surface(&mut hash, surface);
         hash.f64(tolerance);

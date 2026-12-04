@@ -11,7 +11,7 @@ pub fn extrude_brep_json(request_json: &str) -> Result<String, JsValue> {
 #[wasm_bindgen]
 pub fn revolve_brep_json(request_json: &str) -> Result<String, JsValue> {
     let request: RevolveBrepRequest = json_in(request_json)?;
-    let solid = revolve_profile_brep_named(
+    let solid = revolve_profile_brep_named_seamed(
         &request.profile,
         request.axis_point,
         request.axis_direction,
@@ -366,7 +366,7 @@ pub fn rib_from_profile_buffer(request_json: &str) -> Result<WasmSolidBuffer, Js
 #[wasm_bindgen]
 pub fn revolve_brep_buffer(request_json: &str) -> Result<WasmSolidBuffer, JsValue> {
     let request: RevolveBrepRequest = json_in(request_json)?;
-    let solid = revolve_profile_brep_named(
+    let solid = revolve_profile_brep_named_seamed(
         &request.profile,
         request.axis_point,
         request.axis_direction,

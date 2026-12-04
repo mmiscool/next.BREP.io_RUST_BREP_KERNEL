@@ -12,6 +12,7 @@
 //! shows that face's draft (and the near-limit note for a sampled face close
 //! to the minimum).
 
+use crate::ui_kit::chrome_parts::FitScreen;
 use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use crate::form_view::{form_view, FormViewSpec};
@@ -85,7 +86,7 @@ impl DraftAnalysisWindow {
             .open(&mut open)
             .movable(true)
             .resizable(true)
-            .default_size([340.0, 360.0])
+            .fit_default_size(ctx, [340.0, 360.0])
             .default_pos(super::below_chrome(ctx, 860.0, 0.0))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.body(ui, state));

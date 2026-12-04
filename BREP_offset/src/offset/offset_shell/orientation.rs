@@ -170,6 +170,34 @@ pub(super) fn weld_coplanar_orphan_rims(solid: &mut BrepSolid, tolerance: f64) -
         let Some((shell_index, face_index)) = target else {
             continue;
         };
+        // A hole that runs along a loop the cap already has bounds nothing:
+        // the cap between the two has no area (the rim of a wall the body
+        // carries twice, `pipeline::refuse_coincident_offsets`). Refused by
+        // name; a rim that only touches a loop is left to the weld.
+        if super::pipeline::coincident_offsets_refused() {
+            let stations = [0.0, 0.25, 0.5, 0.75].map(|fraction| edge.curve.evaluate(edge.t0 + (edge.t1 - edge.t0) * fraction));
+            let face = &solid.shells[shell_index].faces[face_index];
+            for loop_record in &face.loops {
+                let curves: Vec<&crate::NurbsCurve> = loop_record
+                    .coedges
+                    .iter()
+                    .filter_map(|coedge| solid.edges.iter().find(|other| other.id == coedge.edge_id))
+                    .filter(|other| !other.degenerate)
+                    .map(|other| &other.curve)
+                    .collect();
+                let on_the_loop = |point: &Result<Vec3, String>| {
+                    point.as_ref().is_ok_and(|point| {
+                        curves.iter().any(|curve| crate::project_point_to_curve(curve, *point).is_ok_and(|foot| foot.distance <= 10.0 * tolerance))
+                    })
+                };
+                if !curves.is_empty() && stations.iter().all(on_the_loop) {
+                    return Err(KernelRefusal::unsupported(KernelStage::Sew, super::refusals::ZERO_AREA_FACE, format!(
+                        "offset_shell: the rim edge {edge_id} would be welded into face {} as a hole along a loop that face already has, leaving a face of no area between them — refusing rather than returning it",
+                        face.id
+                    )));
+                }
+            }
+        }
         // Exactness upgrade (best effort, full fallback): when the rim is a
         // circle that runs along a v-isoline of its owner surface, swap the
         // carrier's fitted polyline for the owner's EXACT isoline and pin the

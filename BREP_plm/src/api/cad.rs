@@ -153,6 +153,9 @@ pub async fn config(State(db): State<Shared>, headers: HeaderMap) -> Response {
         // feature is unavailable here instead of letting the browser refuse
         // its request (BREP_app's `offsite` module).
         "connect_src": security.cad_connect_src,
+        // Whether this caller may open a part in a CAD session on the
+        // server ([`crate::cad_sessions`]): turned on, and allowed.
+        "server_sessions": super::cad_sessions::offered(&db, &headers),
     }))
     .into_response();
     set(&mut response, header::CACHE_CONTROL, "no-store");

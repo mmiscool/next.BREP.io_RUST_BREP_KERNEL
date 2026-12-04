@@ -42,7 +42,7 @@ const MAX_GRID_PASSES: usize = 10;
 const SAMPLE_AGREEMENT: f64 = 1e-7;
 
 fn decline(face_id: u32, why: &str) -> Result<bool, String> {
-    if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
         eprintln!("[pole-patch] face {face_id}: DECLINED — {why}");
     }
     Ok(false)
@@ -100,7 +100,7 @@ pub(super) fn tessellate_pole_patch_watertight(
     face_id: u32,
     mesh: &mut Mesh,
 ) -> Result<bool, String> {
-    if std::env::var("BREP_NO_POLE_PATCH").is_ok() {
+    if brep_geometry::env_read::var("BREP_NO_POLE_PATCH").is_ok() {
         return Ok(false);
     }
     if face.surface.analytic().is_some() {
@@ -371,7 +371,7 @@ pub(super) fn tessellate_pole_patch_watertight(
         }
         mesh.face_ids.push(face_id);
     }
-    if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
         eprintln!(
             "[pole-patch] face {face_id}: {} columns × {} rows, {} triangles",
             nc,

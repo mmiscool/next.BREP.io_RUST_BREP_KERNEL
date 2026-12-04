@@ -125,7 +125,7 @@ pub fn insert_periodic_band_seam_edges(
         edge: EdgeRecord,
         merged_loop: LoopRecord,
     }
-    let debug_face: Option<u64> = std::env::var("BREP_DEBUG_BAND_FACE")
+    let debug_face: Option<u64> = brep_geometry::env_read::var("BREP_DEBUG_BAND_FACE")
         .ok()
         .and_then(|v| v.parse().ok());
     macro_rules! band_dbg {
@@ -158,7 +158,7 @@ pub fn insert_periodic_band_seam_edges(
             let mut transposed_chart: Option<FaceRecord> = None;
             'charts: for transposed in [false, true] {
                 let (face, closed_u, closed_v) = if transposed {
-                    if !closed_along_v || std::env::var("BREP_BAND_SEAM_V").as_deref() == Ok("0") {
+                    if !closed_along_v || brep_geometry::env_read::var("BREP_BAND_SEAM_V").as_deref() == Ok("0") {
                         continue 'faces;
                     }
                     let Ok(chart) = transposed_band_chart(original) else {
@@ -278,7 +278,7 @@ pub fn insert_periodic_band_seam_edges(
                 let mut wrapped = false;
                 if !plain
                     && closed_v
-                    && std::env::var("BREP_BAND_SEAM_WRAP").as_deref() != Ok("0")
+                    && brep_geometry::env_read::var("BREP_BAND_SEAM_WRAP").as_deref() != Ok("0")
                 {
                     let (va, vb) = (pair_a.v.min(pair_b.v), pair_a.v.max(pair_b.v));
                     let rim_at_top = (vb - v1).abs() <= v_eps * 10.0;
@@ -409,7 +409,7 @@ pub fn insert_periodic_band_seam_edges(
                     pcurve: pcurve_down,
                 });
                 next_coedge_id += 1;
-                if std::env::var("BREP_DEBUG_BOOL").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
                     eprintln!(
                         "band_seams: face {} gets seam (wrapped={wrapped} transposed={transposed} feet=[{foot_a:.6},{foot_b:.6}])",
                         face.id
@@ -805,10 +805,10 @@ fn plan_rim_seam_crossing(
 /// Returns the ids of the faces normalized (for the caller's atomicity check).
 /// Escape hatch: BREP_COVERING_RIM_NORMALIZE=0.
 fn normalize_covering_rim_strips(solid: &mut BrepSolid) -> Result<Vec<u64>, KernelRefusal> {
-    if std::env::var("BREP_COVERING_RIM_NORMALIZE").as_deref() == Ok("0") {
+    if brep_geometry::env_read::var("BREP_COVERING_RIM_NORMALIZE").as_deref() == Ok("0") {
         return Ok(Vec::new());
     }
-    let debug = std::env::var("BREP_DEBUG_BOOL").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok();
     let edges_by_id: HashMap<u64, &EdgeRecord> =
         solid.edges.iter().map(|edge| (edge.id, edge)).collect();
     let mut splits: HashMap<u64, Vec<f64>> = HashMap::default();
@@ -942,7 +942,7 @@ pub fn normalize_operand_band_seams(solid: &mut BrepSolid) -> Result<(), KernelR
     let lazy = band_seam_lazy_baseline_enabled();
     let mut baseline = if lazy { None } else { Some(backup.validate().len()) };
     let mut baseline_issues = |backup: &BrepSolid| *baseline.get_or_insert_with(|| backup.validate().len());
-    let debug = std::env::var("BREP_DEBUG_BOOL").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok();
 
     // ATTEMPT 1 — COVERING-PLANE RIM NORMALIZATION + seam insertion. The
     // normalization splits mid-edge rim seam crossings so

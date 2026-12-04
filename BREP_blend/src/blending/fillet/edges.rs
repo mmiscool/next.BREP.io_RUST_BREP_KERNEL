@@ -1003,6 +1003,20 @@ pub fn fillet_edges(
             return fillet_edges(solid, &points, names.as_deref(), radius, chamfer, name);
         }
     }
+    // Two picks that name one edge select it once (media-found item H,
+    // 2026-12-01): the second used to reach a staged build after its edge
+    // was rounded away and refuse "no edge within tolerance of the point",
+    // which read as a wrong point. The first pick's name stands.
+    let once = if outer {
+        let (points, names) = super::g1_support::dedup_picks(solid, edge_points, edge_names);
+        (points.len() < edge_points.len()).then_some((points, names))
+    } else {
+        None
+    };
+    let (edge_points, edge_names) = match &once {
+        Some((points, names)) => (&points[..], names.as_deref()),
+        None => (edge_points, edge_names),
+    };
     // Two G1 extrusion supports at a flush join of the selection are one
     // support (`g1_support.rs`, `BREP_FILLET_G1_SUPPORT_MERGE`), but only for
     // a selection that REFUSES on the body as it came: the merge fuses the two
@@ -1021,7 +1035,7 @@ pub fn fillet_edges(
     // picks then name one edge, which is selected once.
     let (points, names) = super::g1_support::dedup_picks(&merged, edge_points, edge_names);
     fillet_edges_on_supports(&merged, &points, names.as_deref(), radius, chamfer, name, outer).map_err(|merged_refusal| {
-        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             eprintln!("g1 support merge: the merged round refused too ({merged_refusal})");
         }
         refusal
@@ -1149,22 +1163,26 @@ fn fillet_edges_composed(
                     return Ok(built);
                 }
             }
-            let ordinary = fillet_edges_prepared(solid, edge_points, edge_names, radius, chamfer, name);
             // A selected seam between two earlier rounds of this radius has
             // its ball pinned where their axes cross: the seam's blend is the
             // ball itself, closed on the body the rest of the selection
             // builds (`pinned_ball.rs`; default on, `BREP_FILLET_PINNED_BALL=0`
-            // off). Only a refusal asks.
-            let ordinary = match ordinary {
-                Err(refusal) if !chamfer => {
-                    let build = |body: &BrepSolid, points: &[Vec3], names: Option<&[String]>| fillet_edges_prepared(body, points, names, radius, false, name);
-                    match super::pinned_ball::pinned_ball_corners(solid, edge_points, edge_names, radius, &build) {
-                        Some(Ok(built)) => Ok(built),
-                        Some(Err(pinned)) => Err(refusal.with_message(|message| format!("{message} The pinned-ball corner refused too: {}", pinned.message))),
-                        None => Err(refusal),
-                    }
-                }
-                other => other,
+            // off). It is asked FIRST: where it certifies the corner it builds
+            // the exact sphere, and the network's still ball of two rounds
+            // (`stations/stationary_ball.rs`), which takes the seams this lane
+            // does not admit (drafted walls), would fit a patch there.
+            let pinned = if chamfer {
+                None
+            } else {
+                let build = |body: &BrepSolid, points: &[Vec3], names: Option<&[String]>| fillet_edges_prepared(body, points, names, radius, false, name);
+                super::pinned_ball::pinned_ball_corners(solid, edge_points, edge_names, radius, &build)
+            };
+            let ordinary = match pinned {
+                Some(Ok(built)) => Ok(built),
+                pinned => match (fillet_edges_prepared(solid, edge_points, edge_names, radius, chamfer, name), pinned) {
+                    (Err(refusal), Some(Err(pinned))) => Err(refusal.with_message(|message| format!("{message} The pinned-ball corner refused too: {}", pinned.message))),
+                    (ordinary, _) => ordinary,
+                },
             };
             // A closed rim written as a chain of edges along the halves of a
             // split carrier, refused because only the closed-rim rollover
@@ -1259,7 +1277,7 @@ fn fillet_edges_prepared(
     let entry = if chamfer { "chamfer_edges" } else { "fillet_edges" };
     // The search is capped at one dropped edge here (lane F row 3);
     // `BREP_SUBSET_SEARCH_FULL=1` restores the full search.
-    let cap = std::env::var_os("BREP_SUBSET_SEARCH_FULL").is_none().then_some(1);
+    let cap = brep_geometry::env_read::var_os("BREP_SUBSET_SEARCH_FULL").is_none().then_some(1);
     let _cap = SubsetDropCap::set(cap);
     let (result, selection) = match fillet_edges_reported(solid, edge_points, edge_names, radius, chamfer, name) {
         // A wall that folds is relieved where it folds, not refused
@@ -1347,7 +1365,7 @@ fn relieve_fold(
     fold: KernelRefusal,
 ) -> Result<BrepSolid, KernelRefusal> {
     let _relieving = crate::blend::relief::Relieving::enter();
-    let debug = std::env::var("BREP_DEBUG_NETWORK").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     let selected: Vec<u64> = edge_points.iter().map(|point| resolve_edge_by_point(solid, *point)).collect::<Result<_, _>>()?;
     // One edge per carrier continued (`relief::join_continuations`): the
     // selection is read again on the joined body, two points on one joined
@@ -1619,6 +1637,7 @@ pub fn fillet_edges_reported(
     // edges' parameter, read against the solid the operation started from so
     // every face it made counts as touched (corner sectors and patches close
     // after the per-edge lanes, past their own post-passes). No-op off.
+    crate::blend::same_parameter::audit_trims("given", None, solid, 1e-3);
     let (mut result, selection) = fillet_edges_reported_inner(solid, edge_points, edge_names, radius, chamfer, name)?;
     crate::blend::same_parameter_trims(solid, &mut result);
     Ok((result, selection))
@@ -1762,7 +1781,7 @@ fn fillet_edges_reported_inner(
         let mut corners = crate::blend::mixed_convexity_corners(solid, &selected_ids, radius);
         corners.extend(crate::blend::runout::one_ended_runout_corners(solid, &selected_ids, radius));
         corner_analysis.stop();
-        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             for corner in &corners {
                 eprintln!(
                     "mixed corner at vertex {} ({:.4}, {:.4}, {:.4}): convex {:?} concave {:?}",
@@ -1780,14 +1799,14 @@ fn fillet_edges_reported_inner(
             let composed = rounded_boss_composition(
                 solid, &selected_ids, edge_points, edge_names, radius, name, &corners,
             ).or_else(|error| {
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!("rounded boss composition refused: {error}");
                 }
                 runout_composition(
                     solid, &selected_ids, edge_points, edge_names, radius, name, &corners, entry,
                 )
             }).or_else(|error| {
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!("runout composition refused: {error}");
                 }
                 // The open-pad composition (2026-10-17 face-ring report): one
@@ -1798,7 +1817,7 @@ fn fillet_edges_reported_inner(
                 open_pad_composition(
                     solid, &selected_ids, edge_points, edge_names, radius, name, &corners, entry,
                 ).map_err(|pad_error| {
-                    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                         eprintln!("open-pad composition refused: {pad_error}");
                     }
                     // The decline is carried in the refusal's CLASS (`what`),
@@ -1814,7 +1833,7 @@ fn fillet_edges_reported_inner(
                 // tangent. Declines by class on any other corner, and every
                 // other refusal keeps the one before it: it is the last try.
                 cusp_composition(solid, &selected_ids, edge_points, edge_names, radius, name, &corners).map_err(|cusp_error| {
-                    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                         eprintln!("cusp composition refused: {cusp_error}");
                     }
                     error
@@ -1856,7 +1875,7 @@ fn fillet_edges_reported_inner(
                     ));
                 }
                 Err(error) => {
-                    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                         eprintln!("runout composition refused: {error}");
                     }
                     // Where the corner analysis sees the corners but no
@@ -2020,7 +2039,7 @@ fn fillet_edges_reported_inner(
             let result = match subset {
                 Ok(result) => result,
                 Err(error) => {
-                    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                         eprintln!("subset dropped={dropped:?} refused: {error}");
                     }
                     continue;
@@ -2700,7 +2719,7 @@ fn rounded_boss_composition(
         KernelRefusal::unsupported(KernelStage::Classify, "rounded_boss_selection",
         "the rounded boss composition requires a convex group meeting transverse mixed corners at one end of each spine")
     };
-    if std::env::var("BREP_NO_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_NO_NETWORK").is_ok() {
         return Err(decline());
     }
     // Select by topology id so reversing the requested edges preserves the
@@ -3076,7 +3095,7 @@ fn open_pad_composition(
     entry: &str,
 ) -> Result<BrepSolid, KernelRefusal> {
     let shape = |message: String| KernelRefusal::unsupported(KernelStage::Classify, "open_pad_shape", message);
-    if std::env::var("BREP_NO_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_NO_NETWORK").is_ok() {
         return Err(shape("the open-pad composition is a network construction and BREP_NO_NETWORK is set".into()));
     }
     if corners.is_empty() || corners.iter().any(|corner| corner.convex.len() != 1 || corner.concave.len() != 1) {
@@ -3120,7 +3139,7 @@ fn open_pad_composition(
             .map(|composed| composed.strip_prefix(&format!("{base}:")).unwrap_or(composed).to_string())
             .unwrap_or_else(|| selected_ids[index].to_string())
     };
-    let debug = std::env::var("BREP_DEBUG_NETWORK").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
 
     // ---- Stage 1: the convex edges, as the group they are. ----
     let convex_points: Vec<Vec3> = convex.iter().map(|index| edge_points[*index]).collect();
@@ -3243,7 +3262,7 @@ fn cusp_composition(
     corners: &[crate::blend::MixedCorner],
 ) -> Result<BrepSolid, KernelRefusal> {
     let shape = |message: String| KernelRefusal::unsupported(KernelStage::Classify, "cusp_composition_shape", message);
-    if std::env::var("BREP_NO_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_NO_NETWORK").is_ok() {
         return Err(shape("the cusp composition is a network construction and BREP_NO_NETWORK is set".into()));
     }
     let edge_of = |index: usize| solid.edges.iter().find(|edge| edge.id == selected_ids[index]);
@@ -3276,7 +3295,7 @@ fn cusp_composition(
     }
     let names_of = |indices: &[usize]| -> Option<Vec<String>> { edge_names.map(|names| indices.iter().map(|index| names[*index].clone()).collect()) };
     let points_of = |indices: &[usize]| -> Vec<Vec3> { indices.iter().map(|index| edge_points[*index]).collect() };
-    let debug = std::env::var("BREP_DEBUG_NETWORK").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     let stage1 = fillet_edges_group_in(solid, &points_of(&concave), names_of(&concave).as_deref(), radius, false, name, None)
         .map_err(|error| error.with_message(|error| format!("cusp composition, the concave rounds: {error}")))?;
     if debug {
@@ -3309,7 +3328,7 @@ fn runout_composition(
     corners: &[crate::blend::MixedCorner],
     entry: &str,
 ) -> Result<BrepSolid, KernelRefusal> {
-    if std::env::var("BREP_NO_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_NO_NETWORK").is_ok() {
         return Err(KernelRefusal::unsupported(KernelStage::Classify, "runout_no_network", "the runout composition is a network construction and BREP_NO_NETWORK is set"));
     }
     let convexity = crate::blend::selection_convexity(solid, selected_ids, radius)
@@ -3415,7 +3434,7 @@ fn check_mixed_corner_convexity(
             let measured = match crate::blend::plan_runout(solid, edge_ids, radius, &corner) {
                 Ok(plan) => Some(plan),
                 Err(error) => {
-                    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                         eprintln!("runout not measured: {error}");
                     }
                     None
@@ -3758,8 +3777,11 @@ fn fillet_edges_group_with_corner_policy(
 ) -> Result<BrepSolid, KernelRefusal> {
     GROUP_BUILDS.with(|count| count.set(count.get() + 1));
     let entry = if chamfer { "chamfer_edges" } else { "fillet_edges" };
-    let GroupBody { body: result, bowtie_clean } =
+    let GroupBody { body: mut result, bowtie_clean } =
         fillet_edges_group_unchecked(solid, edge_points, edge_names, radius, chamfer, name, memo, wrap_concave)?;
+    // A round ending flush on an earlier round leaves the step between them
+    // with no area: the face goes and the round ends on the earlier one's edge.
+    super::analyze::drop_flush_end_faces(&mut result, solid);
     if !accept {
         return Ok(result);
     }
@@ -3772,7 +3794,10 @@ fn fillet_edges_group_with_corner_policy(
     } else {
         check_loop_self_crossings(&result, entry)?;
         check_blend_wall_loops(&result, entry)?;
+        super::analyze::check_closure(&result, solid, entry)?;
     }
+    // Every scan below, and the volume, takes a face's sense as given.
+    super::analyze::check_face_senses(&result, solid, entry)?;
     let soundness = crate::blend::BlendTimer::start("timing.soundness_ms");
     // The BODY's own soundness, beside the loop's. A blend wall is a FITTED
     // surface and a fit can carry two parameters of one wall to one point in
@@ -3856,7 +3881,7 @@ fn concave_first_network_stage(
     radius: f64,
     wrap_concave: bool,
 ) -> Option<BrepSolid> {
-    let debug = std::env::var("BREP_DEBUG_NETWORK").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     let mut body = match crate::blend::blend_star_network_with_corner_policy(
         input, edge_ids, radius, false, network_names, corner_name, wrap_concave,
     ) {
@@ -3906,7 +3931,7 @@ fn concave_first_stages(
     name: Option<&str>,
     wrap_concave: bool,
 ) -> Option<BrepSolid> {
-    let debug = std::env::var("BREP_DEBUG_NETWORK").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     let convex = crate::blend::selection_convexity(solid, selected_edge_ids, radius)?;
     let concave_indices: Vec<usize> = (0..convex.len()).filter(|&index| !convex[index]).collect();
     let convex_indices: Vec<usize> = (0..convex.len()).filter(|&index| convex[index]).collect();
@@ -4277,7 +4302,7 @@ fn fillet_edges_group_lanes(
     //     result gets, and under the same `BREP_NO_NETWORK` A/B.
     // Refusals remembered for the rest of this group's lanes.
     let _closed_refusals = crate::blend::ClosedRefusalScope::enter();
-    if std::env::var("BREP_NO_NETWORK").is_err() {
+    if brep_geometry::env_read::var("BREP_NO_NETWORK").is_err() {
         if selected_edge_ids.len() == 1 {
             let edge_id = selected_edge_ids[0];
             let closed = solid
@@ -4317,7 +4342,7 @@ fn fillet_edges_group_lanes(
                         {
                             return Ok(GroupBody { body: rim, bowtie_clean: true });
                         }
-                        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                             eprintln!(
                                 "closed-rim result rejected: heal={healed:?} issues={issues:?} \
                                  interference={interference:?} bowtie={bowtie:?}"
@@ -4325,7 +4350,7 @@ fn fillet_edges_group_lanes(
                         }
                     }
                     Err(refusal) => {
-                        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                             eprintln!("closed-rim refused: {refusal}");
                         }
                         // The composition below asks the ladder the same
@@ -4369,6 +4394,10 @@ fn fillet_edges_group_lanes(
                 // self-intersecting solid is still a watertight one.
                 let entry = if chamfer { "chamfer_edges" } else { "fillet_edges" };
                 let heal = crate::blend::BlendTimer::start("timing.heal_vertex_gaps_ms");
+                // A round ending flush on an earlier round leaves the step
+                // between them with no area; it goes before the scans below
+                // read its two coincident edges as a loop crossing itself.
+                super::analyze::drop_flush_end_faces(&mut network, solid);
                 let healed = heal_edge_vertex_gaps(&mut network, built_radius);
                 heal.stop();
                 // See the closed-rim lane above: widen a planar carrier the
@@ -4391,7 +4420,8 @@ fn fillet_edges_group_lanes(
                     return Ok(Some(GroupBody { body: network, bowtie_clean: true }));
                 }
                 crate::blend::reject_wrapped_network();
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                crate::blend::record_count("count.network.rejected", 1);
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!(
                         "network result rejected: heal={healed:?} issues={issues:?} \
                          interference={interference:?} bowtie={bowtie:?}"
@@ -4415,7 +4445,7 @@ fn fillet_edges_group_lanes(
             match crate::blend::blend_consumed_ring(solid, &selected_edge_ids, radius, &network_names, &network_corner_name, wrap_concave) {
                 Ok(built) => built,
                 Err(error) => {
-                    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                         eprintln!("consumed ring: {error}");
                     }
                     None
@@ -4445,7 +4475,7 @@ fn fillet_edges_group_lanes(
                 }
             }
             Err(refusal) => {
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!("network refused: {refusal}");
                 }
                 // `BREP_FILLET_ROLLOVER_BUILD`: one open edge recorded
@@ -4467,7 +4497,7 @@ fn fillet_edges_group_lanes(
                         }
                         Ok(None) => {}
                         Err(error) => {
-                            if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                            if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                                 eprintln!("consumed open strip: edge {}: {error}", selected_edge_ids[0]);
                             }
                         }
@@ -4504,7 +4534,7 @@ fn fillet_edges_group_lanes(
                         let built = crate::blend::blend_star_network_with_corner_policy(
                             solid, &selected_edge_ids, reduced, chamfer, &network_names, &network_corner_name, wrap_concave,
                         );
-                        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                             eprintln!(
                                 "taper pinch ladder: r {reduced:.4} -> {}",
                                 match &built {
@@ -4552,7 +4582,7 @@ fn fillet_edges_group_lanes(
                 if !chamfer && !crate::blend::is_wall_fold(&refusal) && crate::blend::relief::radius_relief_on() {
                     let started = web_time::Instant::now();
                     let misfit = crate::blend::relief::first_misfit(solid, &selected_edge_ids, radius);
-                    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                         eprintln!("radius relief: misfit probe {misfit:?} in {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
                     }
                     if let Some((edge_id, least)) = misfit {
@@ -4759,7 +4789,7 @@ fn fillet_edges_group_lanes(
             // is named after the FIRST such input edge processed here (input
             // order), the chain's representative.
             let edge_name = per_edge_name(edge_names, name, index);
-            if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                 eprintln!(
                     "sequential build: selection #{index} {} is edge {edge_id} on the evolving body (ends {ends:?}, {composition_lane:?})",
                     selection_label(index, edge_points, edge_names, name)
@@ -4778,7 +4808,7 @@ fn fillet_edges_group_lanes(
             if let Some(memo) = memo.as_deref_mut() {
                 let key = (memo.prefix.clone(), chain.clone());
                 let hit = memo.sequential.get(&key);
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!(
                         "sequential memo: {} components before, step {} {} ({} chains stored)",
                         memo.prefix.len(),
@@ -4807,6 +4837,13 @@ fn fillet_edges_group_lanes(
                 memo.sequential.insert((memo.prefix.clone(), chain.clone()), built.clone());
             }
             sequential = built?;
+            if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
+                eprintln!(
+                    "sequential build: after selection #{index}: {} faces, volume {:?}",
+                    sequential.shells.iter().map(|shell| shell.faces.len()).sum::<usize>(),
+                    crate::solid_mass_properties(&sequential).map(|m| m.volume)
+                );
+            }
         }
         Ok(sequential)
     };
@@ -5001,7 +5038,7 @@ fn fillet_edges_group_lanes(
             match crate::blend::round_convex_corner(&result, *corner, radius, corner_name.as_deref()) {
                 Ok(rounded) => result = rounded,
                 Err(error) => {
-                    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                         eprintln!("corner at {corner:?} left as the edge fillets: {error}");
                     }
                 }
@@ -5019,7 +5056,7 @@ fn fillet_edges_group_lanes(
         match crate::blend::round_mixed_concave_open_corner(&body, solid, *corner, *pair, radius, corner_name.as_deref()) {
             Ok(rounded) => body = rounded,
             Err(error) => {
-                if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!("open mixed corner at {corner:?} left as the composition built it: {error}");
                 }
             }
@@ -5716,7 +5753,7 @@ fn fillet_variable_network(
         .map(|index| per_edge_name(edge_names, name, index).map(str::to_string))
         .collect();
     let network_corner_name = |adjacent: &[usize]| corner_face_name(edge_names, name, adjacent);
-    let debug = std::env::var("BREP_DEBUG_NETWORK").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     // A support pcurve off the floor is re-run ONCE with the knot-aware
     // support fit, as the constant group's network is; a re-run that also
     // fails keeps the first refusal. A radius relief's law crowds the
@@ -5748,6 +5785,7 @@ fn fillet_variable_network(
     // the vertex-gap heal, the planar charts, validation, the interference
     // classifier and the bowtie scan; then the soundness acceptance the
     // variable lane's exit takes.
+    super::analyze::drop_flush_end_faces(&mut network, solid);
     let healed = heal_edge_vertex_gaps(&mut network, max_radius);
     crate::blend::fit_planar_charts_to_trims(solid, &mut network)?;
     let issues = network.validate();
@@ -5784,6 +5822,43 @@ fn fillet_variable_network(
     )))
 }
 
+/// Fillet (or chamfer) a selection with ITS OWN radius stops per edge:
+/// `per_edge_stops[i]` is edge `i`'s `(parameter fraction, radius)` list in
+/// that edge's own `t0 → t1` fraction, the radius linear between stops (a
+/// crease in the radius at a stop is kept, where a [`crate::law::RadiusLaw`]
+/// smooths every junction of its segments). The edges are blended together
+/// through the shared variable core (no sequential fallback for a tapered
+/// chain), an open chain or a closed ring alike; edges that meet must carry
+/// the same radius at the vertex they share. This is how a rim is rounded
+/// wider along its sides and eased to its corners' own radius at each end
+/// (bench case `fillet/pocket-floor-round-eased-through-tighter-corners`).
+pub fn fillet_edges_variable_stops(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    per_edge_stops: &[Vec<(f64, f64)>],
+    chamfer: bool,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
+    let _operation = crate::blend::BlendOperation::enter();
+    if edge_points.is_empty() || per_edge_stops.len() != edge_points.len() {
+        return Err(KernelRefusal::input(
+            KernelStage::Collect,
+            "variable_selection",
+            "fillet_edges_variable_stops: one stop list per selected edge is required",
+        ));
+    }
+    fillet_edges_variable_impl(
+        solid,
+        edge_points,
+        edge_names,
+        per_edge_stops,
+        chamfer,
+        name,
+        "fillet_edges_variable_stops",
+        false,
+    )
+}
 
 /// One selected edge placed on the ordered chain, with its arc-length
 /// parameterization (the caller-side mapping from chain abscissa to the
@@ -5862,20 +5937,25 @@ fn arc_length_at_fraction(table: &[(f64, f64)], fraction: f64) -> f64 {
     a + (b - a) * local
 }
 
-/// Resolve the selected edges and order them into ONE OPEN CHAIN with
-/// cumulative arc-length abscissas.  The chain starts at the free endpoint
+/// Resolve the selected edges and order them into ONE OPEN CHAIN or ONE
+/// CLOSED RING with cumulative arc-length abscissas; the flag says which.
+/// An open chain starts at the free endpoint
 /// belonging to the EARLIEST-selected end edge (so users get the natural
 /// "first pick carries the law start" orientation); a single selected edge is
 /// its own chain oriented t0→t1 (which also admits a closed edge — the law's
 /// end radii must then match, enforced downstream by `blend_edge_variable`).
-/// Branching (a vertex shared by 3+ selected edges), closed rings of several
-/// edges, and disconnected selections refuse with named errors.
+/// A closed ring of several edges starts with the FIRST selected edge, at
+/// its end away from the second selected edge when the two touch (so the
+/// ring is walked first pick, second pick, and on round), else at its own
+/// t0 end; a ring of two edges starts at the first one's t0 end.
+/// Branching (a vertex shared by 3+ selected edges) and disconnected
+/// selections (two rings, a ring and a chain) refuse with named errors.
 fn resolve_selected_chain(
     solid: &BrepSolid,
     edge_points: &[Vec3],
     entry: &str,
     tol: f64,
-) -> Result<Vec<ChainLink>, KernelRefusal> {
+) -> Result<(Vec<ChainLink>, bool), KernelRefusal> {
     // Endpoint identity uses the kernel-wide COINCIDENCE_DISTANCE_FLOOR — the
     // same band the constant-radius group's corner detector applies.
     let band = crate::tolerance::COINCIDENCE_DISTANCE_FLOOR;
@@ -5933,13 +6013,10 @@ fn resolve_selected_chain(
     let n = resolved.len();
     if n == 1 {
         let only = resolved.remove(0);
-        return Ok(vec![ChainLink {
-            input_index: 0,
-            forward: true,
-            arc: only.arc,
-            length: only.length,
-            abscissa: 0.0,
-        }]);
+        return Ok((
+            vec![ChainLink { input_index: 0, forward: true, arc: only.arc, length: only.length, abscissa: 0.0 }],
+            false,
+        ));
     }
 
     // Cluster the 2n endpoints; each entry is (edge index, is_start_end).
@@ -5971,21 +6048,32 @@ fn resolve_selected_chain(
         .filter(|(_, (_, members))| members.len() == 1)
         .map(|(c, _)| c)
         .collect();
-    if free.len() != 2 {
+    // A ring: no free end, every vertex shared by exactly two edge ends.
+    // (Two rings, or a ring beside a closed edge, read the same here and are
+    // refused by the walk below, which cannot reach every edge.)
+    let ring = free.is_empty();
+    if free.len() != 2 && !ring {
         return Err(KernelRefusal::input(
             KernelStage::Collect,
             "chain_open",
             format!(
-                "{entry}: selected edges must form one OPEN chain \
-                 (closed rings and disconnected selections are not supported)"
+                "{entry}: selected edges must form one OPEN chain or one closed ring \
+                 (disconnected selections are not supported)"
             ),
         ));
     }
-    // Start at the free end whose edge appears EARLIEST in the selection.
-    let start_cluster = *free
-        .iter()
-        .min_by_key(|&&c| clusters[c].1[0].0)
-        .expect("two free ends");
+    let start_cluster = if ring {
+        // The first pick's end away from the second pick; its t0 end when
+        // the two do not touch, or touch at both ends (a ring of two).
+        let cluster_of = |point: Vec3| clusters.iter().position(|(anchor, _)| anchor.sub(point).length() < band);
+        let (at_start, at_end) = (cluster_of(resolved[0].start), cluster_of(resolved[0].end));
+        let holds_second = |cluster: Option<usize>| cluster.is_some_and(|c| clusters[c].1.iter().any(|(edge, _)| *edge == 1));
+        let chosen = if holds_second(at_start) && !holds_second(at_end) { at_end } else { at_start };
+        chosen.ok_or_else(|| KernelRefusal::internal(KernelStage::Collect, "chain_cluster", format!("{entry}: the ring's first edge lost its endpoint cluster")))?
+    } else {
+        // Start at the free end whose edge appears EARLIEST in the selection.
+        *free.iter().min_by_key(|&&c| clusters[c].1[0].0).expect("two free ends")
+    };
 
     // Walk the chain.
     let mut links: Vec<ChainLink> = Vec::with_capacity(n);
@@ -5993,6 +6081,8 @@ fn resolve_selected_chain(
     let mut abscissa = 0.0_f64;
     let mut cluster = start_cluster;
     for _ in 0..n {
+        // (members stand in selection order, so a ring's start vertex
+        // gives the first pick, not the edge that closes the ring)
         let Some(&(edge_index, entered_at_start)) = clusters[cluster]
             .1
             .iter()
@@ -6037,7 +6127,7 @@ fn resolve_selected_chain(
             ),
         ));
     }
-    Ok(links)
+    Ok((links, ring))
 }
 
 /// `BREP_LAW_STOPS_THIRDS`: on by default; `=0` checks a law's stops at
@@ -6130,8 +6220,12 @@ fn law_stops_for_link(
 /// Fillet (or chamfer) a chain of edges under a composable radius law
 /// evaluated on the chain's cumulative arc-length abscissa (the OCCT
 /// `Law_Composite` model; see [`crate::law::RadiusLaw`]).  The selected edges
-/// must form ONE OPEN CHAIN (or be a single edge); the chain starts at the
-/// free end of the earliest-selected end edge, and the law's abscissa maps
+/// must form ONE OPEN CHAIN (or be a single edge) or ONE CLOSED RING.  An
+/// open chain starts at the free end of the earliest-selected end edge.  A
+/// closed ring starts with the first selected edge, at its end away from the
+/// second selected edge (its own start when the two do not touch), and runs
+/// first pick, second pick and on round; on a ring the law must end at the
+/// radius it starts with, or the call refuses.  The law's abscissa maps
 /// proportionally onto the chain's measured arc length (a law built with the
 /// chain's own lengths — e.g. [`crate::law::RadiusLaw::from_vertex_radii`] —
 /// maps 1:1).  Endpoint radii are met exactly; radii at shared chain vertices
@@ -6162,12 +6256,13 @@ pub fn fillet_edges_variable_law(
         return built;
     }
     let tolerances = crate::KernelTolerances::for_solid(solid, 1e-7);
-    let chain = resolve_selected_chain(solid, edge_points, ENTRY, tolerances.intersection_fit)?;
+    let (chain, ring) = resolve_selected_chain(solid, edge_points, ENTRY, tolerances.intersection_fit)?;
     let built = fillet_variable_law_on_chain(
         solid,
         edge_points,
         edge_names,
         &chain,
+        ring,
         law,
         chamfer,
         name,
@@ -6242,7 +6337,9 @@ pub fn fillet_edges_radii(
 /// vertex `i` (in CHAIN order, starting at the free end of the
 /// earliest-selected edge), smoothly interpolated along the chain
 /// (monotone C1 — every vertex radius met exactly, no overshoot).  Requires
-/// exactly one radius per chain vertex (`edges + 1`).
+/// exactly one radius per chain vertex (`edges + 1`).  A closed ring is
+/// taken as in [`fillet_edges_variable_law`]; its start vertex is listed
+/// first and again last, with the same radius.
 pub fn fillet_edges_variable_vertex_radii(
     solid: &BrepSolid,
     edge_points: &[Vec3],
@@ -6263,7 +6360,7 @@ pub fn fillet_edges_variable_vertex_radii(
         ));
     }
     let tolerances = crate::KernelTolerances::for_solid(solid, 1e-7);
-    let chain = resolve_selected_chain(solid, edge_points, ENTRY, tolerances.intersection_fit)?;
+    let (chain, ring) = resolve_selected_chain(solid, edge_points, ENTRY, tolerances.intersection_fit)?;
     let lengths: Vec<f64> = chain.iter().map(|link| link.length).collect();
     let law = crate::law::RadiusLaw::from_vertex_radii(&lengths, vertex_radii)
         .map_err(|error| error.with_message(|error| format!("{ENTRY}: {error}")))?;
@@ -6272,6 +6369,7 @@ pub fn fillet_edges_variable_vertex_radii(
         edge_points,
         edge_names,
         &chain,
+        ring,
         &law,
         chamfer,
         name,
@@ -6289,12 +6387,22 @@ fn fillet_variable_law_on_chain(
     edge_points: &[Vec3],
     edge_names: Option<&[String]>,
     chain: &[ChainLink],
+    ring: bool,
     law: &crate::law::RadiusLaw,
     chamfer: bool,
     name: Option<&str>,
     entry: &str,
     tol: f64,
 ) -> Result<BrepSolid, KernelRefusal> {
+    // Round a ring the law comes back to the vertex it left: one radius there.
+    let (first, last) = (law.radius_at(0.0), law.radius_at(law.total_length()));
+    if ring && (first - last).abs() > tol {
+        return Err(KernelRefusal::input(
+            KernelStage::Collect,
+            "ring_law_open",
+            format!("{entry}: on a closed ring the law must end at the radius it starts with ({first} at the start, {last} at the end)"),
+        ));
+    }
     let chain_length: f64 = chain.iter().map(|link| link.length).sum();
     let scale = law.total_length() / chain_length;
     let mut per_edge_stops: Vec<Vec<(f64, f64)>> = vec![Vec::new(); edge_points.len()];

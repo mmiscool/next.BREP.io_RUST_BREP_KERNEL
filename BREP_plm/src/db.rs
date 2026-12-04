@@ -228,6 +228,8 @@ pub struct Db {
     /// The last backup this process took, and whether one is running.
     backups: Arc<crate::backup::Status>,
     pub(crate) bake_worker: Arc<crate::bake_worker::Controller>,
+    /// Server-side CAD sessions ([`crate::cad_sessions`]).
+    pub(crate) cad_sessions: Arc<crate::cad_sessions::Manager>,
 }
 
 /// Whole seconds since the epoch.
@@ -341,6 +343,7 @@ impl Db {
             _lock: Arc::new(lock),
             backups: Arc::new(crate::backup::Status::default()),
             bake_worker: Arc::new(crate::bake_worker::Controller::default()),
+            cad_sessions: Arc::new(crate::cad_sessions::Manager::default()),
         };
         // What a crash between an upload's move and its commit can leave:
         // nothing else is running yet, and the directory is ours alone.
@@ -367,6 +370,33 @@ impl Db {
     /// Stop only the child owned by this server, including on shutdown.
     pub fn stop_bake_worker(&self) -> Result<crate::bake_worker::Status, Error> {
         self.bake_worker.stop(self.security.config.bake_worker.as_ref())
+    }
+
+    /// The server's CAD sessions.
+    pub fn cad_sessions(&self) -> &crate::cad_sessions::Manager {
+        &self.cad_sessions
+    }
+
+    /// Revoke CAD session tokens: these ids, or with `None` every one (the
+    /// start-up sweep: a session never outlives the process that ran it).
+    pub fn revoke_cad_session_tokens(&self, ids: Option<&[String]>) -> Result<usize, Error> {
+        self.mutate(|state| {
+            let before = state.api_tokens.len();
+            state.api_tokens.retain(|t| match (&t.cad_session, ids) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(_), Some(ids)) => !ids.contains(&t.id),
+            });
+            Ok(before - state.api_tokens.len())
+        })
+    }
+
+    /// Stop every CAD session (server shutdown) and revoke their tokens.
+    pub fn stop_cad_sessions(&self) {
+        let tokens = self.cad_sessions.stop_all();
+        if !tokens.is_empty() {
+            let _ = self.revoke_cad_session_tokens(Some(&tokens));
+        }
     }
 
     pub fn scripts(&self) -> &Scripts {
@@ -1410,6 +1440,11 @@ impl Db {
                     part.number
                 )));
             }
+            // The index rows of every revision carry the part's name and
+            // number: the feed names them, so a client's index (the CAD app's
+            // recent list, its follow notices) reads the rename, not only a
+            // whole-index reload.
+            state.touch_part(&id);
             Ok(updated)
         })
     }

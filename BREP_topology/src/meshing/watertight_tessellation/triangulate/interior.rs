@@ -1,5 +1,5 @@
 use super::*;
-use super::earclip::{lawson_flips, lawson_flips_guarded_with_memo, FaceMemo};
+use super::earclip::{edge_key, lawson_flips, lawson_flips_guarded_with_memo, FaceMemo};
 use std::cell::Cell;
 
 /// `BREP_TESS_RULING_SEED`: the seed's diagonal correction with a relative
@@ -37,7 +37,7 @@ pub(in crate::watertight_tessellation) const RULING_SEED_SLACK: f64 = 1e-9;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn ruling_seed_from_env() -> bool {
-    match std::env::var("BREP_TESS_RULING_SEED") {
+    match brep_geometry::env_read::var("BREP_TESS_RULING_SEED") {
         Err(_) => RULING_SEED_DEFAULT,
         Ok(value) => !(value.is_empty() || value == "0"),
     }
@@ -312,7 +312,6 @@ pub(in crate::watertight_tessellation) fn seed_interior_grid(
     tess_profile(|p| p.stations += (nu.saturating_sub(1) * nv.saturating_sub(1)) as u64);
     let station_count = nu.saturating_sub(1).saturating_mul(nv.saturating_sub(1));
     let mut hosts = super::host_index::HostIndex::new(vertices, triangles, [u0, u1, v0, v1], station_count);
-    let mut candidates = Vec::new();
     for iu in 1..nu {
         for iv in 1..nv {
             let uv = [
@@ -328,7 +327,6 @@ pub(in crate::watertight_tessellation) fn seed_interior_grid(
             tess_profile(|p| p.stations_placed += 1);
             let host_timer = stage_timer(Stage::Host);
             let mut visits = 0u64;
-            let indexed = hosts.candidates(uv, &mut candidates);
             let mut contains = |triangle_index: usize| {
                 let triangle = &triangles[triangle_index];
                 visits += 1;
@@ -339,15 +337,15 @@ pub(in crate::watertight_tessellation) fn seed_interior_grid(
                 if total <= 1e-30 {
                     return false;
                 }
-                let w0 = triangle_area(uv, b, c) / total;
-                let w1 = triangle_area(uv, c, a) / total;
-                let w2 = triangle_area(uv, a, b) / total;
-                w0 > 1e-6 && w1 > 1e-6 && w2 > 1e-6
+                // The three weights, each read only while the ones before it
+                // pass (the same three comparisons, in the same order).
+                triangle_area(uv, b, c) / total > 1e-6
+                    && triangle_area(uv, c, a) / total > 1e-6
+                    && triangle_area(uv, a, b) / total > 1e-6
             };
-            let host = if indexed {
-                candidates.iter().rev().copied().find(|&id| contains(id))
-            } else {
-                (0..triangles.len()).rev().find(|&id| contains(id))
+            let host = match hosts.host(uv, &mut contains) {
+                Some(host) => host,
+                None => (0..triangles.len()).rev().find(|&id| contains(id)),
             };
             tess_profile(|p| p.host_visits += visits);
             drop(host_timer);
@@ -425,18 +423,24 @@ pub(in crate::watertight_tessellation) fn refine_interior(
     // Midpoint and normal readings shared across the passes and with the
     // guarded flipper; vertices never move once placed.
     let mut memo = FaceMemo::default();
+    let mut corners: Vec<u64> = Vec::new();
     for _ in 0..MAX_REFINE_PASSES {
         tess_profile(|p| p.refine_passes += 1);
         // Corner list sorted into edge groups rather than a map of `Vec`s: the
         // groups come out in ascending edge order, which is what the explicit
         // `candidates.sort_unstable()` below produced, so the midpoint indices
         // — and therefore `lawson_flips`' cocircular tie-break — are unchanged.
-        let mut corners: Vec<(usize, usize, usize)> = Vec::with_capacity(triangles.len() * 3);
-        for (triangle_index, triangle) in triangles.iter().enumerate() {
+        //
+        // Each corner is its edge packed in one word (`edge_key`: the same
+        // order as the `(min, max)` pairs); the triangle index the triples
+        // carried was only ever counted, so the groups and their sizes are
+        // the same ones.
+        assert!(vertices.len() <= u32::MAX as usize);
+        corners.clear();
+        corners.reserve(triangles.len() * 3);
+        for triangle in triangles.iter() {
             for corner in 0..3 {
-                let a = triangle[corner];
-                let b = triangle[(corner + 1) % 3];
-                corners.push((a.min(b), a.max(b), triangle_index));
+                corners.push(edge_key(triangle[corner], triangle[(corner + 1) % 3]));
             }
         }
         corners.sort_unstable();
@@ -451,9 +455,10 @@ pub(in crate::watertight_tessellation) fn refine_interior(
         // different ways — the snapshot round-trip fixtures caught exactly that.
         let mut group = 0usize;
         while group < corners.len() {
-            let (a, b, _) = corners[group];
+            let edge = corners[group];
+            let (a, b) = ((edge >> 32) as usize, (edge & u32::MAX as u64) as usize);
             let mut end = group + 1;
-            while end < corners.len() && corners[end].0 == a && corners[end].1 == b {
+            while end < corners.len() && corners[end] == edge {
                 end += 1;
             }
             let users = end - group;
@@ -496,7 +501,7 @@ pub(in crate::watertight_tessellation) fn refine_interior(
             splits.insert((a, b), index);
             tess_profile(|p| p.splits += 1);
         }
-        if std::env::var("BREP_DEBUG_TESS").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS").is_ok() {
             // Histogram the split midpoints by v-band + the worst sag, so a
             // runaway concentrated at the poles (or anywhere) is visible
             // without printing per-split lines.

@@ -167,7 +167,7 @@ impl UpdateComponents {
         let mut hits = serde_json::json!({});
         let rect = |r: egui::Rect| serde_json::json!([r.min.x, r.min.y, r.width(), r.height()]);
         let modal = egui::Modal::new(egui::Id::new("brep-update-components-conflict")).show(ctx, |ui| {
-            ui.set_width(460.0);
+            ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ctx, 460.0));
             ui.heading("Update components");
             ui.label(format!(
                 "{} changed in its file and was also edited in this document. Updating takes the file's version and discards the edit made here.",

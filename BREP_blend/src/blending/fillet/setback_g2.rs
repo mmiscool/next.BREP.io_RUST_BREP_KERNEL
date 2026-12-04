@@ -892,7 +892,7 @@ impl Fitted {
                 bend_gap = bend_gap.max((ka - kb).abs());
             }
         }
-        if std::env::var("BREP_DEBUG_SETBACK_G2").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_SETBACK_G2").is_ok() {
             eprintln!("setback g2 corner: fit deviation {deviation:.3e} (size {size:.3e}), worst normal angle {angle:.3e}, worst curvature gap {bend_gap:.3e} (scale {curvature_scale:.3e})");
         }
         if !(deviation <= BOUNDARY_BAR * size) {

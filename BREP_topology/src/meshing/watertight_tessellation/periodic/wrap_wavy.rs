@@ -21,11 +21,11 @@ pub(in crate::watertight_tessellation) fn close_periodic_wrap_wall(
     if closed_u == closed_v || chains.len() < 2 {
         return Ok(None);
     }
-    if std::env::var("BREP_NO_PERIODIC_SEAMCUT").is_ok() {
+    if brep_geometry::env_read::var("BREP_NO_PERIODIC_SEAMCUT").is_ok() {
         return Ok(None);
     }
     let [u0, u1, v0, v1] = domains;
-    let dbg = std::env::var("BREP_DEBUG_WRAPWALL").is_ok();
+    let dbg = brep_geometry::env_read::var("BREP_DEBUG_WRAPWALL").is_ok();
     let p_is_u = closed_u;
     let (p0, p1) = if p_is_u { (u0, u1) } else { (v0, v1) };
     let (q0, q1) = if p_is_u { (v0, v1) } else { (u0, u1) };

@@ -272,6 +272,7 @@ async function renderRoute(hash) {
     } else if (section === 'settings') {
       if (!me.is_admin) { location.hash = '#/parts'; return; }
       await renderSettings();
+      await renderCadSessions();
       show('settings');
     } else if (section === 'audit') {
       if (!me.is_admin) { location.hash = '#/parts'; return; }
@@ -333,8 +334,10 @@ async function loadCadConfig() {
   try {
     const config = await api('GET', '/cad/config');
     cadApp = config && config.app ? config.app : null;
+    serverSessions = !!(config && config.server_sessions);
   } catch {
     cadApp = null;
+    serverSessions = false;
   }
 }
 
@@ -346,10 +349,69 @@ const idSegment = value => encodeURIComponent(value).replace(/[.!'()*~]/g, c => 
 const documentKey = (part, revision) => `part/${idSegment(part)}/rev/${idSegment(revision)}`;
 
 function openInCadButton(partId, revisionId, label = 'Open in CAD') {
-  if (!cadApp || !partId || !revisionId) return '';
+  if (!partId || !revisionId) return '';
   const key = documentKey(partId, revisionId);
-  return `<button type="button" data-open-cad="${escape(key)}" title="Open this revision in the CAD app, in a new tab">${escape(label)}</button>`;
+  const browser = cadApp ? `<button type="button" data-open-cad="${escape(key)}" title="Open this revision in the CAD app, in a new tab">${escape(label)}</button>` : '';
+  // The same revision in a CAD session that runs on the server and streams
+  // here: for a phone, a tablet or a machine with no CAD app.
+  const server = serverSessions ? `<button type="button" data-open-cad-server data-part="${escape(partId)}" data-revision="${escape(revisionId)}" title="Open this revision in a CAD session that runs on the server, in a new tab">${escape(label)} (on the server)</button>` : '';
+  return browser + server;
 }
+
+// Whether this user may open a part in a CAD session on the server.
+let serverSessions = false;
+
+document.addEventListener('click', async (event) => {
+  const button = event.target.closest && event.target.closest('[data-open-cad-server]');
+  if (!button) return;
+  event.preventDefault();
+  // Opened now, inside the click, so a popup blocker lets it through; it is
+  // pointed at the session once the server answers.
+  const tab = window.open('about:blank', '_blank');
+  button.disabled = true;
+  const was = button.textContent;
+  button.textContent = 'Starting…';
+  try {
+    const session = await api('POST', '/api/cad/sessions', { part: button.dataset.part, revision: button.dataset.revision });
+    if (tab) tab.location = session.url; else location.href = session.url;
+  } catch (error) {
+    if (tab) tab.close();
+    banner(error.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = was;
+  }
+});
+
+async function renderCadSessions() {
+  let answer;
+  try {
+    answer = await api('GET', '/api/cad/sessions?all=true');
+  } catch (error) {
+    $('cad-sessions-state').textContent = error.message;
+    return;
+  }
+  $('cad-sessions-state').textContent = answer.enabled
+    ? 'Turned on by the server\'s operator (--cad-sessions-executable). The limits are set there too.'
+    : 'Turned off. The server\'s operator turns them on with --cad-sessions-executable.';
+  const rows = answer.sessions.map((s) => `<tr><td>${escape(s.username)}</td><td>${escape(s.label)}</td>`
+    + `<td>${escape(new Date(s.started_at * 1000).toLocaleString())}</td><td>${s.clients}</td>`
+    + `<td>${(s.memory_bytes / 1048576).toFixed(0)} MB</td>`
+    + `<td><button type="button" data-stop-cad-session="${escape(s.id)}">Stop</button></td></tr>`);
+  $('cad-sessions-table').querySelector('tbody').innerHTML = rows.join('') || '<tr><td colspan="6" class="muted">None running.</td></tr>';
+}
+
+document.addEventListener('click', async (event) => {
+  const button = event.target.closest && event.target.closest('[data-stop-cad-session]');
+  if (!button) return;
+  button.disabled = true;
+  try {
+    await api('DELETE', `/api/cad/sessions/${encodeURIComponent(button.dataset.stopCadSession)}`);
+  } catch (error) {
+    banner(error.message);
+  }
+  await renderCadSessions();
+});
 
 document.addEventListener('click', (event) => {
   const button = event.target.closest && event.target.closest('[data-open-cad]');

@@ -22,9 +22,10 @@ pub enum ComponentAction {
     /// Make the component's part the Work part, in place in the assembly tab
     /// (shell-side, like the BOM row's double click).
     WorkPart,
-    /// Open the part in a tab of its own: the live Work part session, so the
-    /// assembly updates as the part is edited (shell-side). The ONE "Open
-    /// part" flow every menu offers (owner 2026-11-05).
+    /// Open the part ALONE in a tab of its own: its own document and frame,
+    /// nothing of the assembly drawn (owner 2026-12-02). The tab and every
+    /// assembly using the part stay one part through the live link
+    /// (`document::open_part`). The ONE "Open part" flow every menu offers.
     OpenPart,
     /// A part with no file of its own (embedded): save it to a new part file
     /// (shell-side: the file dialog).
@@ -124,7 +125,7 @@ impl ComponentAction {
     pub fn tooltip(self) -> &'static str {
         match self {
             ComponentAction::WorkPart => "Edit this part here, in the context of the assembly (double click)",
-            ComponentAction::OpenPart => "Open this part in a tab of its own; the assembly updates as you edit",
+            ComponentAction::OpenPart => "Open this part alone in a tab of its own; the assembly takes your edits",
             ComponentAction::SavePartAs => "This part has no file of its own: save it to a new part file you name",
             ComponentAction::EditFeature => "Roll to this component's feature and open it in the history",
             ComponentAction::Move => "Move/rotate gizmo on-off (arrows + arcs together)",
@@ -157,6 +158,8 @@ pub enum ComponentActionRequest {
     /// Make `component_path` the Work part — in place inside the assembly
     /// tab, or (`in_place: false`) in a tab of its own.
     WorkPart { component_path: String, in_place: bool },
+    /// Open the part `component_path` places alone in a tab of its own.
+    OpenPart { component_path: String },
     /// Open one pinned Info window per entity name.
     Info { targets: Vec<String> },
     /// Focus the history on this feature (the menu already rolled to it).
@@ -422,10 +425,8 @@ pub fn run_component_actions(
             }
         }
         ComponentAction::Replace => Some(ComponentActionRequest::Replace { component_id: target }),
-        ComponentAction::WorkPart | ComponentAction::OpenPart => Some(ComponentActionRequest::WorkPart {
-            component_path: target,
-            in_place: action == ComponentAction::WorkPart,
-        }),
+        ComponentAction::WorkPart => Some(ComponentActionRequest::WorkPart { component_path: target, in_place: true }),
+        ComponentAction::OpenPart => Some(ComponentActionRequest::OpenPart { component_path: target }),
     }
 }
 

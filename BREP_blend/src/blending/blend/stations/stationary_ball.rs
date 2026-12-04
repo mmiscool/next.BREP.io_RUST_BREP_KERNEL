@@ -51,17 +51,23 @@ pub(in crate::blend) fn reading_window(stations: &[Station], station_ts: &[f64],
     (first < last).then(|| crate::blend::edge::shipped_window(parameters, parameters[first], parameters[last])).flatten()
 }
 
-/// The stationary ball's stations, their vertex indices and edge parameters;
-/// None where the edge is not that case (then the blend marches).
-pub(in crate::blend) fn construct(
-    edge: &EdgeRecord,
-    first: &BlendMate,
-    second: &BlendMate,
-    radius: f64,
-    overshoot: f64,
-    ends: [f64; 2],
-    station_count: usize,
-) -> Option<(Vec<Station>, [usize; 2], Vec<f64>)> {
+/// What a still ball touches on one mate.
+#[derive(Clone, Copy)]
+enum Touch {
+    /// A round of the blend's own radius met from inside: its axis (a point
+    /// and its unit direction). The ball touches it along a great circle.
+    Round(Vec3, Vec3),
+    /// Any other mate: the one point the ball touches it at.
+    Point(Vec3),
+}
+
+/// The still ball of `edge`, where a mate is a round of the blend's own
+/// radius met from inside: its centre, and what it touches on `first` and on
+/// `second`. One round and another mate: the centre is the point of the
+/// round's axis at r from that mate. Two rounds (the seam where two fillets
+/// of this radius cross, media-found item I, 2026-12-02): the point their axes
+/// cross at. None where the edge is neither.
+fn still_ball(edge: &EdgeRecord, first: &BlendMate, second: &BlendMate, radius: f64) -> Option<(Vec3, [Touch; 2])> {
     if !enabled() || !(radius.is_finite() && radius > 0.0) || first.rho.abs() != radius || second.rho.abs() != radius {
         return None;
     }
@@ -99,12 +105,31 @@ pub(in crate::blend) fn construct(
         let off_line = |q: Vec3| { let d = q.sub(a); d.sub(direction.scale(d.dot(direction))).length() };
         offsets.iter().all(|&q| off_line(q) <= bar).then_some((a, direction))
     };
-    let (round, other, (origin, axis)) = if let Some(line) = collapsed(first) {
-        (first, second, line)
-    } else if let Some(line) = collapsed(second) {
-        (second, first, line)
-    } else {
-        return None;
+    let (round_first, other, (origin, axis)) = match (collapsed(first), collapsed(second)) {
+        (Some((o1, a1)), Some((o2, a2))) => {
+            // Two rounds: the axes cross (not parallel, and at one point).
+            let normal = a1.cross(a2);
+            if !(normal.length() > 1e-6) {
+                return None;
+            }
+            let between = o2.sub(o1);
+            let s1 = between.cross(a2).dot(normal) / normal.dot(normal);
+            let s2 = between.cross(a1).dot(normal) / normal.dot(normal);
+            let (c1, c2) = (o1.add(a1.scale(s1)), o2.add(a2.scale(s2)));
+            if !(c1.sub(c2).length() <= bar) {
+                return None;
+            }
+            let centre = c1.add(c2).scale(0.5);
+            for k in 0..=8 {
+                if !(at(edge.t0 + span * k as f64 / 8.0)?.sub(centre).length() <= 2.0 * radius) {
+                    return None;
+                }
+            }
+            return Some((centre, [Touch::Round(o1, a1), Touch::Round(o2, a2)]));
+        }
+        (Some(line), None) => (true, second, line),
+        (None, Some(line)) => (false, first, line),
+        (None, None) => return None,
     };
     // C on the axis at r from the other mate: the other mate's offset foot
     // of C is C itself. Secant on the axis parameter s of the residual
@@ -140,109 +165,176 @@ pub(in crate::blend) fn construct(
             return None;
         }
     }
-    let w = wall_foot;
-    let w_uv = { let f = crate::project_point_to_surface(&other.face.surface, w).ok()?; [f.u, f.v] };
+    Some((centre, if round_first { [Touch::Round(origin, axis), Touch::Point(wall_foot)] } else { [Touch::Point(wall_foot), Touch::Round(origin, axis)] }))
+}
+
+/// The centre of the ball that stands still along `edge` (see [`construct`]),
+/// or None where the ball rolls. A flush join at such an edge's end is that
+/// same ball at every section, so the stripe ends at the edge's own end.
+pub(in crate::blend) fn still_centre(edge: &EdgeRecord, first: &BlendMate, second: &BlendMate) -> Option<Vec3> {
+    let radius = first.rho.abs();
+    still_ball(edge, first, second, radius).map(|(centre, _)| centre)
+}
+
+/// The stationary ball's stations, their vertex indices and edge parameters;
+/// None where the edge is not that case (then the blend marches). `poles`:
+/// the ends where the blend closes to a point; only the ball of two rounds
+/// has them (their two great circles cross there).
+pub(in crate::blend) fn construct(
+    edge: &EdgeRecord,
+    first: &BlendMate,
+    second: &BlendMate,
+    radius: f64,
+    overshoot: f64,
+    ends: [f64; 2],
+    station_count: usize,
+    poles: [bool; 2],
+) -> Option<(Vec<Station>, [usize; 2], Vec<f64>)> {
+    let (centre, touches) = still_ball(edge, first, second, radius)?;
+    if poles != [false, false] && !matches!(touches, [Touch::Round(..), Touch::Round(..)]) {
+        return None;
+    }
+    let span = edge.t1 - edge.t0;
+    let at = |t: f64| edge.curve.evaluate(t).ok();
     // As many stations as the network's rung asks for, so its refinement
     // ladder refines this stripe as it does a marched one.
-    let (station_ts, vertex_indices) = crate::blend::edge::open_station_parameters(edge, overshoot, ends, station_count.max(16), [false, false]);
+    let (station_ts, vertex_indices) = crate::blend::edge::open_station_parameters(edge, overshoot, ends, station_count.max(16), poles);
     if station_ts.len() < 3 || station_ts.windows(2).any(|p| !(p[1] > p[0])) {
         return None;
     }
-    // The round's radial direction behind an edge point (from the axis to the
-    // point, square to the axis).
-    let radial_at = |t: f64| -> Option<Vec3> {
-        let d = at(t)?.sub(origin);
-        d.sub(axis.scale(d.dot(axis))).normalized().ok()
-    };
-    // The contact's angle about the axis, read from the edge point itself (the
-    // edge parameter is not an angle: a rational arc runs unevenly), unwrapped
-    // along the edge (a round of more than a half turn is not its
-    // complementary arc). Past the ends, for the overshoot where the edge curve
-    // is clamped, the angle runs on at the edge's mean rate.
     const SAMPLES: usize = 256;
-    let r0 = radial_at(edge.t0)?;
-    let side = axis.cross(r0);
-    let raw_angle = |t: f64| -> Option<f64> { let r = radial_at(t)?; Some(r.dot(side).atan2(r.dot(r0))) };
-    let mut unwrapped = Vec::with_capacity(SAMPLES + 1);
-    unwrapped.push(0.0f64);
-    for k in 1..=SAMPLES {
-        let angle = raw_angle(edge.t0 + span * k as f64 / SAMPLES as f64)?;
-        let previous = unwrapped[k - 1];
-        unwrapped.push(angle + std::f64::consts::TAU * ((previous - angle) / std::f64::consts::TAU).round());
-    }
-    let turn = unwrapped[SAMPLES];
-    if !(turn.abs() > 1e-9) || unwrapped.windows(2).any(|p| !((p[1] - p[0]) * turn > 0.0)) {
-        return None;
-    }
     let step = span / SAMPLES as f64;
-    let rate = turn / span;
-    let angle_at = |t: f64| -> Option<f64> {
+    let contact_bar = 1e-6 * (1.0 + radius);
+    // A round's contact: the ball's great circle square to the round's axis,
+    // at the angle about the axis of the edge point itself (the edge parameter
+    // is not an angle: a rational arc runs unevenly), unwrapped along the edge
+    // (a round of more than a half turn is not its complementary arc). Past
+    // the ends, for the overshoot where the edge curve is clamped, the angle
+    // runs on at the edge's mean rate.
+    struct Turning {
+        r0: Vec3,
+        side: Vec3,
+        unwrapped: Vec<f64>,
+        turn: f64,
+    }
+    let turning = |origin: Vec3, axis: Vec3| -> Option<Turning> {
+        let radial_at = |t: f64| -> Option<Vec3> {
+            let d = at(t)?.sub(origin);
+            d.sub(axis.scale(d.dot(axis))).normalized().ok()
+        };
+        let r0 = radial_at(edge.t0)?;
+        let side = axis.cross(r0);
+        let mut unwrapped = Vec::with_capacity(SAMPLES + 1);
+        unwrapped.push(0.0f64);
+        for k in 1..=SAMPLES {
+            let r = radial_at(edge.t0 + span * k as f64 / SAMPLES as f64)?;
+            let angle = r.dot(side).atan2(r.dot(r0));
+            let previous = unwrapped[k - 1];
+            unwrapped.push(angle + std::f64::consts::TAU * ((previous - angle) / std::f64::consts::TAU).round());
+        }
+        let turn = unwrapped[SAMPLES];
+        if !(turn.abs() > 1e-9) || unwrapped.windows(2).any(|p| !((p[1] - p[0]) * turn > 0.0)) {
+            return None;
+        }
+        Some(Turning { r0, side, unwrapped, turn })
+    };
+    let angle_at = |turning: &Turning, origin: Vec3, axis: Vec3, t: f64| -> Option<f64> {
+        let rate = turning.turn / span;
         if t <= edge.t0 {
             return Some(rate * (t - edge.t0));
         }
         if t >= edge.t1 {
-            return Some(turn + rate * (t - edge.t1));
+            return Some(turning.turn + rate * (t - edge.t1));
         }
-        let near = unwrapped[(((t - edge.t0) / step).round() as usize).min(SAMPLES)];
-        let angle = raw_angle(t)?;
+        let near = turning.unwrapped[(((t - edge.t0) / step).round() as usize).min(SAMPLES)];
+        let d = at(t)?.sub(origin);
+        let r = d.sub(axis.scale(d.dot(axis))).normalized().ok()?;
+        let angle = r.dot(turning.side).atan2(r.dot(turning.r0));
         Some(angle + std::f64::consts::TAU * ((near - angle) / std::f64::consts::TAU).round())
     };
-    let contact_bar = 1e-6 * (1.0 + radius);
+    let turnings: [Option<Turning>; 2] = [
+        match touches[0] { Touch::Round(origin, axis) => Some(turning(origin, axis)?), Touch::Point(_) => None },
+        match touches[1] { Touch::Round(origin, axis) => Some(turning(origin, axis)?), Touch::Point(_) => None },
+    ];
+    let mates = [first, second];
+    // The contact on mate `slot` behind edge parameter `t`.
+    let contact = |slot: usize, t: f64| -> Option<Vec3> {
+        match (touches[slot], &turnings[slot]) {
+            (Touch::Round(origin, axis), Some(turning)) => {
+                let angle = angle_at(turning, origin, axis, t)?;
+                Some(centre.add(turning.r0.scale(angle.cos()).add(turning.side.scale(angle.sin())).scale(radius)))
+            }
+            (Touch::Point(point), _) => Some(point),
+            _ => None,
+        }
+    };
+    // The contact is on the round itself, and the round's offset there is the
+    // centre (a carrier that is the axis's round only at the sampled points, a
+    // bump between them, falls back to the march).
+    let on_round = |slot: usize, p: Vec3| -> Option<(bool, [f64; 2])> {
+        let mate = mates[slot];
+        let f = crate::project_point_to_surface(&mate.face.surface, p).ok()?;
+        let n = raw_normal(&mate.face.surface, f.u, f.v).ok()?.normalized().ok()?;
+        Some((f.point.sub(p).length() <= contact_bar && f.point.add(n.scale(mate.rho)).sub(centre).length() <= contact_bar, [f.u, f.v]))
+    };
+    let point_uv: [Option<[f64; 2]>; 2] = [0, 1].map(|slot| match touches[slot] {
+        Touch::Point(point) => crate::project_point_to_surface(&mates[slot].face.surface, point).ok().map(|f| [f.u, f.v]),
+        Touch::Round(..) => None,
+    });
     let mut stations = Vec::with_capacity(station_ts.len());
     for &t in &station_ts {
-        let angle = angle_at(t)?;
-        let radial = r0.scale(angle.cos()).add(side.scale(angle.sin()));
-        let p_round = centre.add(radial.scale(radius));
-        // The contact is on the round itself, and the round's offset there is
-        // the centre (a carrier that is the axis's round only at the sampled
-        // points, a bump between them, falls back to the march).
-        let round_uv = {
-            let f = crate::project_point_to_surface(&round.face.surface, p_round).ok()?;
-            let n = raw_normal(&round.face.surface, f.u, f.v).ok()?.normalized().ok()?;
-            let inside = t >= edge.t0 && t <= edge.t1;
-            if inside && !(f.point.sub(p_round).length() <= contact_bar && f.point.add(n.scale(round.rho)).sub(centre).length() <= contact_bar) {
-                return None;
-            }
-            [f.u, f.v]
-        };
-        let (d1, d2) = (p_round.sub(centre).scale(1.0 / radius), w.sub(centre).scale(1.0 / radius));
+        let inside = t >= edge.t0 && t <= edge.t1;
+        let mut points = [centre; 2];
+        let mut uvs = [[0.0f64; 2]; 2];
+        for slot in 0..2 {
+            let p = contact(slot, t)?;
+            points[slot] = p;
+            uvs[slot] = match touches[slot] {
+                Touch::Round(..) => {
+                    let (on, uv) = on_round(slot, p)?;
+                    if inside && !on {
+                        return None;
+                    }
+                    uv
+                }
+                Touch::Point(_) => point_uv[slot]?,
+            };
+        }
+        let (d1, d2) = (points[0].sub(centre).scale(1.0 / radius), points[1].sub(centre).scale(1.0 / radius));
         let cosine = d1.dot(d2);
         if !(cosine > -1.0 + 1e-9) {
             return None;
         }
         let weight = ((1.0 + cosine) * 0.5).sqrt();
         let apex = centre.add(d1.add(d2).scale(radius / (1.0 + cosine)));
-        let (p1, uv1, p2, uv2) = if std::ptr::eq(round, first) { (p_round, round_uv, w, w_uv) } else { (w, w_uv, p_round, round_uv) };
-        stations.push(Station { uv1, uv2, p1, p2, center: centre, weight, apex });
+        stations.push(Station { uv1: uvs[0], uv2: uvs[1], p1: points[0], p2: points[1], center: centre, weight, apex });
     }
-    // Between the stations too: the round's offset is the centre at three
+    // Between the stations too: a round's offset is the centre at three
     // points inside every knot span of the round that each interval's contact
     // crosses (a carrier that bends away between stations would meet the
     // sphere in a crease, not tangentially; within one polynomial span it
     // bends smoothly).
-    let on_round = |t: f64| -> Option<bool> {
-        let angle = angle_at(t)?;
-        let p = centre.add(r0.scale(angle.cos()).add(side.scale(angle.sin())).scale(radius));
-        let f = crate::project_point_to_surface(&round.face.surface, p).ok()?;
-        let n = raw_normal(&round.face.surface, f.u, f.v).ok()?.normalized().ok()?;
-        Some(f.point.sub(p).length() <= contact_bar && f.point.add(n.scale(round.rho)).sub(centre).length() <= contact_bar)
-    };
-    let round_surface = &round.face.surface;
     let crossed = |knots: &[f64], a: f64, b: f64| -> usize {
         let (low, high) = (a.min(b), a.max(b));
         let mut distinct: Vec<f64> = knots.iter().copied().filter(|&k| k > low && k < high).collect();
         distinct.dedup();
         distinct.len()
     };
-    let round_uv_of = |station: &Station| if std::ptr::eq(round, first) { station.uv1 } else { station.uv2 };
-    for (pair, ends) in station_ts.windows(2).zip(stations.windows(2)) {
-        let (a, b) = (round_uv_of(&ends[0]), round_uv_of(&ends[1]));
-        let spans = 1 + crossed(&round_surface.knots_u, a[0], b[0]) + crossed(&round_surface.knots_v, a[1], b[1]);
-        let probes = 4 * spans;
-        for k in 1..probes {
-            let t = pair[0] + (pair[1] - pair[0]) * k as f64 / probes as f64;
-            if t > edge.t0 && t < edge.t1 && !on_round(t)? {
-                return None;
+    for slot in 0..2 {
+        if !matches!(touches[slot], Touch::Round(..)) {
+            continue;
+        }
+        let round_surface = &mates[slot].face.surface;
+        let uv_of = |station: &Station| if slot == 0 { station.uv1 } else { station.uv2 };
+        for (pair, ends) in station_ts.windows(2).zip(stations.windows(2)) {
+            let (a, b) = (uv_of(&ends[0]), uv_of(&ends[1]));
+            let spans = 1 + crossed(&round_surface.knots_u, a[0], b[0]) + crossed(&round_surface.knots_v, a[1], b[1]);
+            let probes = 4 * spans;
+            for k in 1..probes {
+                let t = pair[0] + (pair[1] - pair[0]) * k as f64 / probes as f64;
+                if t > edge.t0 && t < edge.t1 && !on_round(slot, contact(slot, t)?)?.0 {
+                    return None;
+                }
             }
         }
     }

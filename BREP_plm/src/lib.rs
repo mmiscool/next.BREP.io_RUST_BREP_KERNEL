@@ -86,6 +86,7 @@ pub mod audit;
 pub mod auth;
 pub mod backup;
 pub mod bake_worker;
+pub mod cad_sessions;
 pub mod bom;
 pub mod bom_config;
 pub mod cad;

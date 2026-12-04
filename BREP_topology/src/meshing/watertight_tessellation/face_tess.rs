@@ -291,7 +291,7 @@ fn tessellate_face_general(
             }
             unwrapped.push(loop_chain_offset(&loop_record.coedges, samples, &offsets)?);
         }
-        if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
             let outer_simple = unwrapped
                 .iter()
                 .max_by(|a, b| signed_area(a).abs().total_cmp(&signed_area(b).abs()))
@@ -412,7 +412,7 @@ fn tessellate_face_general(
     // the straddle-notch path; declines (None) unless the wall matches this shape
     // and a clear meridian exists, so a shallow round-bore straddle keeps its
     // existing notch path bit-for-bit. BREP_NO_RECUT restores that path.
-    let recut = if closed_u != closed_v && std::env::var("BREP_NO_RECUT").is_err() {
+    let recut = if closed_u != closed_v && brep_geometry::env_read::var("BREP_NO_RECUT").is_err() {
         let raw = face
             .loops
             .iter()
@@ -431,7 +431,7 @@ fn tessellate_face_general(
     };
     let seam_straddle = if recut.is_none()
         && closed_u != closed_v
-        && std::env::var("BREP_NO_STRADDLE").is_err()
+        && brep_geometry::env_read::var("BREP_NO_STRADDLE").is_err()
     {
         let raw = face
             .loops
@@ -457,7 +457,7 @@ fn tessellate_face_general(
     // out. Uses RAW in-domain chains (its net-winding/straddle classification and
     // seam split assume in-domain seam-hopping coordinates). Returns None (defer)
     // unless the wall matches this exact shape.
-    let biperiodic_straddle = if closed_u && closed_v && std::env::var("BREP_NO_BISTRADDLE").is_err()
+    let biperiodic_straddle = if closed_u && closed_v && brep_geometry::env_read::var("BREP_NO_BISTRADDLE").is_err()
     {
         let raw = face
             .loops
@@ -476,7 +476,7 @@ fn tessellate_face_general(
         None
     };
     let bridged = if let Some((outer, holes)) = recut {
-        if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
             eprintln!(
                 "[DISPATCH] face {face_id}: -> close_periodic_recut_wall (outer={}, holes={})",
                 outer.len(),
@@ -492,7 +492,7 @@ fn tessellate_face_general(
         tess_route(Route::RecutWall);
         Bridged::Pending(outer, holes)
     } else if let Some((outer, holes)) = seam_straddle {
-        if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
             eprintln!(
                 "[DISPATCH] face {face_id}: -> seam_straddle_wall_polygons (outer={}, holes={})",
                 outer.len(),
@@ -507,7 +507,7 @@ fn tessellate_face_general(
         tess_route(Route::SeamStraddle);
         Bridged::Pending(outer, holes)
     } else if let Some((outer, holes)) = biperiodic_straddle {
-        if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
             eprintln!(
                 "[DISPATCH] face {face_id}: -> close_biperiodic_straddle_band (outer={}, holes={})",
                 outer.len(),
@@ -589,7 +589,7 @@ fn tessellate_face_general(
         closed_v,
         chord_tolerance,
     )? {
-        if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
             eprintln!("[DISPATCH] face {face_id}: -> close_periodic_trim (wraps_cross_seam={wraps_cross_seam})");
         }
         // A band whose material side crosses the CROSS seam (a fillet torus)
@@ -610,7 +610,7 @@ fn tessellate_face_general(
         closed_v,
         chord_tolerance,
     )? {
-        if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
             eprintln!("[DISPATCH] face {face_id}: -> close_biperiodic_seam_band");
         }
         // A doubly-periodic (torus) band bounded by a constant-level seam rim and
@@ -627,7 +627,7 @@ fn tessellate_face_general(
         closed_v,
         chord_tolerance,
     )? {
-        if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
             eprintln!("[DISPATCH] face {face_id}: -> close_periodic_band");
         }
         // A full BAND around the wrap bounded by a constant rim and a
@@ -639,7 +639,7 @@ fn tessellate_face_general(
     } else if let Some(polygon) =
         close_periodic_spiral_annulus(face, &chains, [u0, u1, v0, v1], closed_u, closed_v)?
     {
-        if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
             eprintln!("[DISPATCH] face {face_id}: -> close_periodic_spiral_annulus");
         }
         // A rim plus a MULTI-period helical ribbon: the annulus is cut into a
@@ -657,7 +657,7 @@ fn tessellate_face_general(
         closed_v,
         chord_tolerance,
     )? {
-        if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
             eprintln!("[DISPATCH] face {face_id}: -> unwrap_seam_crossing_trim (needs_periodic={needs_periodic})");
         }
         if needs_periodic {
@@ -675,7 +675,7 @@ fn tessellate_face_general(
         closed_v,
         chord_tolerance,
     )? {
-        if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
             eprintln!("[DISPATCH] face {face_id}: -> close_periodic_wavy_band");
         }
         // A full-wrap castellated band (spoked / gear web): meshed like
@@ -691,7 +691,7 @@ fn tessellate_face_general(
         closed_v,
         chord_tolerance,
     )? {
-        if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
             eprintln!(
                 "[DISPATCH] face {face_id}: -> close_periodic_wrap_wall (outer={}, holes={})",
                 outer.len(),
@@ -709,7 +709,7 @@ fn tessellate_face_general(
         tess_route(Route::WrapWall);
         Bridged::Pending(outer, holes)
     } else {
-        if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
             eprintln!("[DISPATCH] face {face_id}: -> GENERIC bridge_holes (closed=(u:{closed_u},v:{closed_v}) loops={})", chains.len());
         }
         // Largest |area| loop is the outer boundary; orient CCW, holes CW.
@@ -842,13 +842,13 @@ fn tessellate_face_general(
     // constraint-preserving CDT is strictly safer than bridge_holes' spanning
     // bridges (which cause the domain-spraying double-cover on periodic faces).
     // BREP_NO_CDT is an escape hatch that restores the pure ear-clip path.
-    let cdt = if defer_cdt || std::env::var("BREP_NO_CDT").is_ok() {
+    let cdt = if defer_cdt || brep_geometry::env_read::var("BREP_NO_CDT").is_ok() {
         None
     } else {
         cdt_input.as_ref().and_then(|(o, h)| surface_cdt(o, h, scale))
     };
     let (mut vertices, mut triangles, boundary_pairs, used_cdt) = if let Some(m) = cdt {
-        if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
             eprintln!(
                 "[DISPATCH] face {face_id}: -> surface_cdt ({} tris, {} boundary verts)",
                 m.triangles.len(),
@@ -866,7 +866,7 @@ fn tessellate_face_general(
             let next = (index + 1) % vertices.len();
             boundary_pairs.insert((index.min(next), index.max(next)));
         }
-        if std::env::var("BREP_DEBUG_TESS_CHAIN").is_ok_and(|value| value == face.id.to_string()) {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_CHAIN").is_ok_and(|value| value == face.id.to_string()) {
             for (index, vertex) in vertices.iter().enumerate() {
                 eprintln!(
                     "chain[{index}] uv=({:.9},{:.9}) pos=({:.6},{:.6},{:.6})",
@@ -885,7 +885,7 @@ fn tessellate_face_general(
                     (minimum.min(vertex.uv[axis]), maximum.max(vertex.uv[axis]))
                 },
             );
-            if std::env::var("BREP_DEBUG_TESS").is_ok() && maximum - minimum > 1.5 * period {
+            if brep_geometry::env_read::var("BREP_DEBUG_TESS").is_ok() && maximum - minimum > 1.5 * period {
                 eprintln!(
                     "face {}: periodic cover span {:.3} turns",
                     face.id,
@@ -908,7 +908,7 @@ fn tessellate_face_general(
         let earclip_started = profile_started();
         let triangles = ear_clip(&vertices, &mut indices, &region_guard);
         tess_profile(|p| p.earclip_ms += elapsed_ms(earclip_started));
-        if std::env::var("BREP_DEBUG_TESS").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS").is_ok() {
             eprintln!(
                 "face {}: boundary={} ear_clip={} triangles",
                 face.id,
@@ -921,7 +921,7 @@ fn tessellate_face_general(
         // itself. Retry with the constraint-preserving triangulator before
         // seeding or splitting any interior edge.
         let recovered = if defer_cdt
-            && std::env::var("BREP_NO_CDT").is_err()
+            && brep_geometry::env_read::var("BREP_NO_CDT").is_err()
             && triangles.iter().any(|&[a, b, c]| {
                 triangle_area(vertices[a].uv, vertices[b].uv, vertices[c].uv) < 0.0
             })
@@ -1059,12 +1059,12 @@ fn tessellate_face_general(
         let _timer = stage_timer(Stage::Certify);
         if !certified_planar_trim(&vertices, &triangles, &outer, &holes) {
             if let Some(direct) = direct_planar_cdt(outer, holes) {
-                if std::env::var("BREP_DEBUG_PLANAR_CDT").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_PLANAR_CDT").is_ok() {
                     eprintln!("face {}: certified planar CDT fallback", face.id);
                 }
                 vertices = direct.vertices;
                 triangles = direct.triangles;
-            } else if std::env::var("BREP_DEBUG_PLANAR_CDT").is_ok() {
+            } else if brep_geometry::env_read::var("BREP_DEBUG_PLANAR_CDT").is_ok() {
                 eprintln!(
                     "face {}: legacy planar trim failed certification and CDT declined it",
                     face.id

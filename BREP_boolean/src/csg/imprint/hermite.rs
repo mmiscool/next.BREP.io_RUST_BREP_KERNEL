@@ -129,7 +129,7 @@ fn thin_stations_enabled() -> bool {
 }
 
 fn decline_3d(site: usize) {
-    if std::env::var("BREP_DEBUG_HERMITE_3D").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_HERMITE_3D").is_ok() {
         eprintln!("hermite 3-D decline at site {site}");
     }
 }

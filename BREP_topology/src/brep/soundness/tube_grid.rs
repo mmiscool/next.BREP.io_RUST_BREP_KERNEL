@@ -16,7 +16,7 @@ pub type Decline = &'static str;
 pub(super) fn enabled() -> bool {
     // On by default (promoted 2026-10-15); `BREP_SOUNDNESS_TUBE_GRID=0`
     // (any value but 1/on) is the escape hatch back to the full scan.
-    match std::env::var("BREP_SOUNDNESS_TUBE_GRID") {
+    match brep_geometry::env_read::var("BREP_SOUNDNESS_TUBE_GRID") {
         Ok(value) => value == "1" || value == "on",
         Err(std::env::VarError::NotPresent) => true,
         Err(_) => false,
@@ -27,7 +27,7 @@ pub(super) fn certifies(solid: &BrepSolid, options: SelfIntersectionOptions) -> 
     match verdict(solid, options) {
         Ok(_) => true,
         Err(reason) => {
-            if std::env::var_os("BREP_DEBUG_TUBE_GRID").is_some() {
+            if brep_geometry::env_read::var_os("BREP_DEBUG_TUBE_GRID").is_some() {
                 eprintln!("soundness.tube_grid decline: {reason}");
             }
             false
@@ -768,10 +768,10 @@ pub fn injective(grid: &[Vec<Cell>], cyclic: bool, tau: f64) -> Result<(), Decli
 
 fn injective_with_stride(grid: &[Vec<Cell>], cyclic: bool, tau: f64, stride: usize) -> Result<(), Decline> {
     let compact = compact_cells_enabled();
-    let extrema = std::env::var_os("BREP_TUBE_GRID_CONE_EXTREMA").is_none_or(|v| v != "0");
+    let extrema = brep_geometry::env_read::var_os("BREP_TUBE_GRID_CONE_EXTREMA").is_none_or(|v| v != "0");
     let started = crate::profile::profile_enabled().then(web_time::Instant::now);
     let (nu, nv) = (grid.len(), grid[0].len());
-    let cover = std::env::var_os("BREP_TUBE_GRID_BLOCK_COVER").is_none_or(|v| v != "0");
+    let cover = brep_geometry::env_read::var_os("BREP_TUBE_GRID_BLOCK_COVER").is_none_or(|v| v != "0");
     if stride == 8 { check_blocks(grid, cyclic, extrema, cover)?; }
     else { check_blocks_with_stride(grid, cyclic, extrema, cover, stride)?; }
     let blocks_elapsed = started.map(|t| t.elapsed());

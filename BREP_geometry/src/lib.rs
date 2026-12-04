@@ -50,8 +50,12 @@ use wasm_bindgen::prelude::*;
 #[macro_export]
 macro_rules! env_read {
     ($name:literal) => {{
-        static CELL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        $crate::env_read::read($name, &CELL)
+        if $crate::env_read::FROZEN {
+            None
+        } else {
+            static CELL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            $crate::env_read::read($name, &CELL)
+        }
     }};
 }
 /// One on/off switch (consolidation S1): `switch!("BREP_X", default)` reads
@@ -64,11 +68,15 @@ macro_rules! env_read {
 #[macro_export]
 macro_rules! switch {
     (live $name:expr, $default:expr) => {
-        $crate::env_read::switch_live($name, $default, $crate::env_read::Grammar::Switch)
+        if $crate::env_read::FROZEN { $default } else { $crate::env_read::switch_live($name, $default, $crate::env_read::Grammar::Switch) }
     };
     ($name:expr, $default:expr) => {{
-        static CELL: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-        $crate::env_read::switch($name, &CELL, $default, $crate::env_read::Grammar::Switch)
+        if $crate::env_read::FROZEN {
+            $default
+        } else {
+            static CELL: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+            $crate::env_read::switch($name, &CELL, $default, $crate::env_read::Grammar::Switch)
+        }
     }};
 }
 
@@ -78,11 +86,15 @@ macro_rules! switch {
 #[macro_export]
 macro_rules! debug_flag {
     (live $name:expr) => {
-        $crate::env_read::switch_live($name, false, $crate::env_read::Grammar::Flag)
+        if $crate::env_read::FROZEN { false } else { $crate::env_read::switch_live($name, false, $crate::env_read::Grammar::Flag) }
     };
     ($name:expr) => {{
-        static CELL: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-        $crate::env_read::switch($name, &CELL, false, $crate::env_read::Grammar::Flag)
+        if $crate::env_read::FROZEN {
+            false
+        } else {
+            static CELL: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+            $crate::env_read::switch($name, &CELL, false, $crate::env_read::Grammar::Flag)
+        }
     }};
 }
 
@@ -92,11 +104,15 @@ macro_rules! debug_flag {
 #[macro_export]
 macro_rules! mode_switch {
     (live $name:expr, $default_on:expr) => {
-        $crate::env_read::mode_live($name, $default_on)
+        if $crate::env_read::FROZEN { $crate::env_read::Mode::default_for($default_on) } else { $crate::env_read::mode_live($name, $default_on) }
     };
     ($name:expr, $default_on:expr) => {{
-        static CELL: std::sync::OnceLock<Option<$crate::env_read::Mode>> = std::sync::OnceLock::new();
-        $crate::env_read::mode($name, &CELL, $default_on)
+        if $crate::env_read::FROZEN {
+            $crate::env_read::Mode::default_for($default_on)
+        } else {
+            static CELL: std::sync::OnceLock<Option<$crate::env_read::Mode>> = std::sync::OnceLock::new();
+            $crate::env_read::mode($name, &CELL, $default_on)
+        }
     }};
 }
 
@@ -239,7 +255,7 @@ pub use analytic_surface::{
     revolution_structure, AnalyticSurface, RevolutionFrame, RevolutionStructure,
 };
 pub use analytic_surface::{
-    intersect_analytic_pair_with, ruled_gate,
+    intersect_analytic_pair_with, ruled_gate, ExactRevolutionFoot,
     ruled_gate_census, RuledGate,
 };
 #[path = "geometry/sphere_chart.rs"]

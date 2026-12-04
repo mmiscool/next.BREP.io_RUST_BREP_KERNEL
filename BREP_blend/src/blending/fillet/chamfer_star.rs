@@ -113,7 +113,7 @@ pub(super) fn chamfer_mixed_stars(
     if found.is_empty() {
         return None;
     }
-    let debug = std::env::var("BREP_DEBUG_NETWORK").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     let mut first_indices: Vec<usize> = found.iter().map(|star| star.concave).collect();
     first_indices.sort_unstable();
     first_indices.dedup();

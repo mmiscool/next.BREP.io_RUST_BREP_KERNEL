@@ -819,7 +819,7 @@ fn trace(
             }
         }
     }
-    let debug = std::env::var_os("BREP_DEBUG_SSI_TRACE").is_some();
+    let debug = crate::env_read::var_os("BREP_DEBUG_SSI_TRACE").is_some();
     let mut terminated = false;
     for _ in 0..maximum_steps {
         let mut accepted = None;

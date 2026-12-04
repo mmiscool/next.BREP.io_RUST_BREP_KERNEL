@@ -14,10 +14,26 @@ use crate::tools::{Annotations, ToolImage, ToolOutput, ToolSpec};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+tokio::task_local! {
+    // The admitted request's key scope, set by the transport around one
+    // tools/call (`with_key_scope`); never a shared last peer.
+    static KEY_SCOPE: String;
+}
+
+/// Run `future` (one tool call) with this key scope: `token:<name>` for an
+/// HTTP request, with `/session:<id>` for a legacy session.
+pub async fn with_key_scope<F: std::future::Future>(scope: String, future: F) -> F::Output {
+    KEY_SCOPE.scope(scope, future).await
+}
+
 /// Who an admitted MCP request is: the local user, whose token the HTTP
-/// transport checked (`http::Credential`) or whose process owns stdio.
+/// transport checked (`http::Credential`) or whose process owns stdio. Its
+/// retry keys are those of its credential ([`with_key_scope`]); stdio's and
+/// the app's are `local`.
 pub fn caller_of_transport() -> Caller {
-    Caller::local()
+    let mut caller = Caller::local();
+    if let Ok(scope) = KEY_SCOPE.try_with(Clone::clone) { caller.key_scope = scope; }
+    caller
 }
 
 /// The MCP's front door: the only tools a client lists and calls.
@@ -52,15 +68,24 @@ pub async fn call_service(service: &CadService, caller: &Caller, method: &str, r
     }
 }
 
-/// Retry keys `run` remembers; past this many the map starts again
-/// (an issued key expires within minutes anyway).
+/// Retry keys `run` remembers at once (ephemeral mode); lapsed keys are
+/// dropped to make room.
 const RETRY_KEYS: usize = 4096;
 
-fn retry_key(keys: &mut std::collections::HashMap<String, String>, caller: &Caller, key: &str) -> Result<String, String> {
-    if let Some(issued) = keys.get(key) { return Ok(issued.clone()); }
+/// The issued key a client's retry key stands for, within the caller's key
+/// scope. A key whose issued key has `lapsed` (its execution finished more
+/// than `RETRY_KEY_LIFETIME` ago) is free: it stands for a new one.
+fn retry_key(keys: &mut std::collections::HashMap<String, String>, caller: &Caller, key: &str, lapsed: &dyn Fn(&str) -> bool) -> Result<String, String> {
+    let slot = format!("{}\n{key}", caller.key_scope);
+    match keys.get(&slot) {
+        Some(issued) if !lapsed(issued) => return Ok(issued.clone()),
+        Some(_) => { keys.remove(&slot); }
+        None => {}
+    }
+    if keys.len() >= RETRY_KEYS { keys.retain(|_, issued| !lapsed(issued)); }
     if keys.len() >= RETRY_KEYS { return Err("retry key capacity reached; existing keys remain valid; reconcile work before restarting".into()); }
     let issued = super::keys::issue(&caller.scope, super::keys::Purpose::Execution).0;
-    keys.insert(key.into(), issued.clone());
+    keys.insert(slot, issued.clone());
     Ok(issued)
 }
 
@@ -178,6 +203,18 @@ pub fn front_door_tools(service: Arc<CadService>, slot: crate::tools::app::Sessi
                         let reply = settle_execution(&service, &caller, execution, Some(wait_ms.unwrap_or(0))).await;
                         return Ok(with_images(&service, &caller, reply));
                     }
+                    // A check runs nothing and starts no session: the
+                    // program is parsed and its sdk names are looked up in
+                    // what this caller may call.
+                    RunForm::Check => {
+                        let state = service.server_state();
+                        let empty = crate::tools::ToolSet::default();
+                        let guard = match &state { Some(state) => Some(state.tools.read().await), None => None };
+                        let surface = service.surface(guard.as_deref().unwrap_or(&empty), state.as_deref()).granted(|g| caller.grants.has(g));
+                        let code = args.get("code").and_then(Value::as_str).unwrap_or_default();
+                        let parse: &dyn Fn(&str) -> Option<String> = &brep_script_core::worker::parse_problem;
+                        return Ok(ToolOutput::json(json!({ "ok": true, "value": surface.check_program(code, Some(parse)) })));
+                    }
                     RunForm::Start => {}
                 }
                 // A client's retry key stands for one issued key, so a
@@ -186,7 +223,7 @@ pub fn front_door_tools(service: Arc<CadService>, slot: crate::tools::app::Sessi
                     Some(_) if service.code.persistent() => super::keys::issue(&caller.scope, super::keys::Purpose::Execution).0,
                     Some(k) => {
                         let mut keys = service.retry_keys.lock().unwrap();
-                        retry_key(&mut keys, &caller, k)?
+                        retry_key(&mut keys, &caller, k, &|issued| service.code.issued_key_lapsed(&caller, issued))?
                     }
                     None => super::keys::issue(&caller.scope, super::keys::Purpose::Execution).0,
                 };

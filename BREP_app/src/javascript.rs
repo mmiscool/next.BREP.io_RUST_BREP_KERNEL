@@ -1,4 +1,5 @@
 //! In-app scratch scripts. Source is saved only on request and never on a model.
+use crate::ui_kit::chrome_parts::FitScreen;
 use crate::{
     document::Documents,
     store::{ModelStore, JAVASCRIPT_DRAFT_KEY},
@@ -371,7 +372,7 @@ impl JavaScriptEditor {
             // Under the toolbar / Ribbon like Settings, Plugins and Info: without
             // a position egui put it over the menu bar (ui-polish-2026-10-28 row 5).
             .default_pos(crate::panels::below_chrome(ctx, 16.0, 0.0))
-            .default_size(egui::vec2(720.0, 620.0)).min_size(egui::vec2(420.0, 320.0)).resizable(true).show(ctx, |ui| {
+            .fit_default_size(ctx, egui::vec2(720.0, 620.0)).min_size(egui::vec2(420.0, 320.0).min(crate::ui_kit::chrome_parts::window_default_max(ctx))).resizable(true).show(ctx, |ui| {
             ui.label(format!("Run in: {}", docs.active().title()));
             if let Some(id) = self.pending {
                 if let Some(doc) = docs.iter().find(|doc| doc.id() == id) {

@@ -908,7 +908,7 @@ pub(super) fn walls_trim_the_same_region(
     second: &BrepSolid,
     tolerance: f64,
 ) -> Result<bool, KernelRefusal> {
-    let enabled = !std::env::var("BREP_OFFSET_LINE_WALL_CERT")
+    let enabled = !brep_geometry::env_read::var("BREP_OFFSET_LINE_WALL_CERT")
         .is_ok_and(|value| value == "0" || value == "off");
     walls_trim_the_same_region_with_certificate(first, second, tolerance, enabled)
 }

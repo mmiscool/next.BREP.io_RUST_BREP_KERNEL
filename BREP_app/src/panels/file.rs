@@ -81,6 +81,9 @@ pub enum FileAction {
 /// Which modal (if any) the dialog is currently showing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
+    /// File > Open named a part the session already holds and the file
+    /// differs: keep the session's part or take the file ([`open_held`]).
+    HeldPart,
     /// Confirm recovery of a missing component source from its embedded part.
     CreateComponentPart,
     /// Open a saved model through the common explorer.
@@ -263,6 +266,7 @@ impl Mode {
             Mode::Kicad => Some(Purpose::Kicad),
             Mode::SaveFile => Some(Purpose::Exports),
             Mode::ConfirmClose
+            | Mode::HeldPart
             | Mode::Export
             | Mode::FlatPattern
             | Mode::StepAssembly
@@ -872,6 +876,8 @@ pub(crate) fn import_document_name(file_name: &str) -> String {
 }
 
 mod component_part;
+mod open_held;
+mod save_chain;
 
 /// A Save's new PLM revisions, in flight ([`FileDialog::poll_owned_revisions`]).
 struct OwnedRevisions {
@@ -915,6 +921,14 @@ pub struct FileDialog {
     /// A cold component read belongs to the assembly tab that requested it.
     pending_insert: Option<(String, u64)>,
     component_part: Option<component_part::Recovery>,
+    /// File > Open's keep-or-take question ([`open_held`]).
+    held_prompt: Option<open_held::HeldPrompt>,
+    /// A part's Save that also saves the open assemblies using it ([`save_chain`]).
+    save_chain: Option<save_chain::SaveChain>,
+    /// The last such Save's report (automation).
+    chain_report: Option<serde_json::Value>,
+    /// The last open's part-file report ([`crate::document::part_files`]).
+    part_files_report: Option<serde_json::Value>,
     /// Reusable browser body shared by Open, Save As, and ACOMP selection.
     explorer: FileExplorer,
     /// In a PLM session the Open modal is the workspace browser instead (S14, D12). It
@@ -1057,6 +1071,10 @@ impl FileDialog {
             pending_open: None,
             pending_insert: None,
             component_part: None,
+            held_prompt: None,
+            save_chain: None,
+            chain_report: None,
+            part_files_report: None,
             explorer: FileExplorer::new(),
             workspace: crate::panels::plm_workspace::WorkspaceBrowser::new(),
             name_buf: String::new(),
@@ -1160,10 +1178,15 @@ impl FileDialog {
                 }
                 self.open_modal(Mode::Open);
             }
+            // A part that open assemblies use: save it and them
+            // (`save_chain`), the ones that can be written.
+            FileAction::Save if family_table::engine_family_source(docs.engine()).is_none() && self.begin_save_chain(docs, store) => {
+                self.pump_save_chain(docs, store);
+            }
             FileAction::Save => match docs.active().name().map(str::to_string) {
                 // A family member is not saved over by hand: the prompt says
                 // why and offers the two ways that are.
-                Some(name) if self.arm_member_prompt(docs, &name, true) => {}
+                Some(name) if !docs.work_part_in_place() && self.arm_member_prompt(docs, &name, true) => {}
                 // A PLM revision saves like any document: a checkout it
                 // needs is a row of the one Save dialog (see `top_checkout_row`).
                 // A named document saves straight to its name.
@@ -1354,6 +1377,7 @@ impl FileDialog {
         self.poll_owned_checkouts(ctx, docs, store);
         self.poll_owned_promotions(ctx, docs, store);
         self.poll_owned_loading(ctx, docs, store);
+        self.pump_save_chain(docs, store);
         if self.retarget.is_some() && !self.open {
             self.open_modal(Mode::Retarget);
         }
@@ -1456,6 +1480,7 @@ impl FileDialog {
 
         match self.mode {
             Mode::CreateComponentPart => self.show_create_component_part(ctx, docs, store),
+            Mode::HeldPart => self.show_held_part(ctx, docs, store),
             Mode::ConfirmClose => self.show_confirm_close(ctx, docs),
             Mode::SaveAs => self.show_save_as(ctx, docs, store),
             Mode::Open => self.show_open(ctx, docs, store),
@@ -2265,8 +2290,8 @@ impl FileDialog {
         let should_close = modal.should_close();
         let output = modal.inner;
         if let Some(name) = output.activated {
-            self.open_document(docs, store, &name);
             self.open = false;
+            self.open_from_file(docs, store, &name);
         } else if let Some(name) = output.remove {
             let _ = store.remove(&name);
             self.status = format!("removed {name}");
@@ -2355,8 +2380,8 @@ impl FileDialog {
         }
         if let Some(key) = outcome.open {
             let name = document_name(store, &key);
-            self.open_document(docs, store, &name);
             self.open = false;
+            self.open_from_file(docs, store, &name);
         } else if cancel || should_close {
             self.open = false;
         }
@@ -4201,7 +4226,16 @@ impl FileDialog {
     fn load_document(&mut self, docs: &mut Documents, name: &str, contents: &str, store: &dyn ModelStore) {
         let plm = store.plm_client().is_some();
         let mut engine = docs.spawn_engine();
-        match engine.load_model_and_fit(contents) {
+        // Every part is read from its file, and a part with none gets one
+        // (`document::part_files`), BEFORE the load: an edit made after it
+        // would be written over by the load's own run, which mirrors the
+        // library it ran with back into the document.
+        let (files, loaded) = match part_files_on_open(store, name, contents, plm) {
+            Some((files, Some(document))) => (Some(files), document),
+            Some((files, None)) => (Some(files), contents.to_string()),
+            None => (None, contents.to_string()),
+        };
+        match engine.load_model_and_fit(&loaded) {
             Ok(_) => {
                 // The extension names the class on the file system; the
                 // document field follows it, before `Document::new` takes the
@@ -4222,6 +4256,13 @@ impl FileDialog {
                 self.name_buf = model_display_name(name);
                 self.status = format!("opened {name}");
                 remember_document(store, name);
+                if let Some(files) = files {
+                    docs.engine_mut().push_notice_as(
+                        if files.warns() { brep_render::engine_state::NoticeSeverity::Warning } else { brep_render::engine_state::NoticeSeverity::Info },
+                        format!("{}: {}", model_display_name(name), files.summary()),
+                    );
+                    self.part_files_report = Some(files.to_json());
+                }
             }
             Err(e) => self.status = format!("open failed: {e}"),
         }
@@ -4614,6 +4655,13 @@ impl FileDialog {
     fn watch_member_edit(&mut self, docs: &Documents) {
         let doc = docs.active();
         if !doc.dirty_marker() || self.member_ack.contains(&doc.id()) {
+            return;
+        }
+        // A member edited in place in its assembly is the assembly's to save:
+        // its Save writes the change as a new part (`owned_save`'s save as
+        // new). The tab is the assembly's, so the prompt's Save As would act
+        // on the assembly.
+        if docs.work_part_in_place() {
             return;
         }
         if let Some(name) = doc.name().map(str::to_string) {
@@ -5023,7 +5071,7 @@ impl FileDialog {
     /// The published state for the headed verifier: current name, dirty flag,
     /// backend label, the stored-document list, and the modal's open/mode.
     pub fn file_state_json(&self, docs: &Documents, store: &dyn ModelStore) -> String {
-        serde_json::json!({
+        let mut state = serde_json::json!({
             "name": docs.active().name(),
             "nameBuf": self.name_buf,
             "selected": self.explorer.selected(),
@@ -5065,6 +5113,7 @@ impl FileDialog {
             "open": self.open,
             "mode": match self.mode {
                 Mode::CreateComponentPart => "createcomponentpart",
+                Mode::HeldPart => "heldpart",
                 Mode::Open => "open",
                 Mode::SaveAs => "saveas",
                 Mode::ConfirmClose => "confirmclose",
@@ -5166,8 +5215,12 @@ impl FileDialog {
                     "flatten": pending.flatten,
                 })
             }),
-        })
-        .to_string()
+        });
+        // Outside the macro: one more key there passes its recursion limit.
+        state["heldPart"] = self.held_state_json();
+        state["saveChain"] = self.save_chain_json();
+        state["partFiles"] = self.part_files_report.clone().unwrap_or(serde_json::Value::Null);
+        state.to_string()
     }
 
     /// The published widget hit-rects (egui points) for the headed verifier.
@@ -5254,6 +5307,134 @@ fn remember_document(store: &dyn ModelStore, name: &str) {
         RECENT_DOCUMENTS_KEY,
         &serde_json::to_string(&recent).unwrap(),
     );
+    refresh_recent_labels(store);
+}
+
+/// What a recent PLM document is called: its item's part number, the revision
+/// the entry opens, and the item's name, as the PLM's index says them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecentPlmLabel {
+    pub number: String,
+    pub revision: String,
+    pub name: String,
+}
+
+impl RecentPlmLabel {
+    fn of(entry: &crate::plm::client::IndexEntry) -> Self {
+        RecentPlmLabel { number: entry.part_number.clone(), revision: entry.revision_label.clone(), name: entry.part_name.clone() }
+    }
+
+    /// `PN-00042 / B   Bearing housing`: the ID and revision, then the name; a
+    /// part not numbered yet is its name alone.
+    pub fn text(&self) -> String {
+        let id = match (self.number.trim(), self.revision.trim()) {
+            ("", "") => String::new(),
+            (number, "") => number.to_string(),
+            ("", revision) => format!("rev {revision}"),
+            (number, revision) => format!("{number} / {revision}"),
+        };
+        match (id.is_empty(), self.name.trim()) {
+            (true, "") => String::new(),
+            (true, name) => name.to_string(),
+            (false, "") => id,
+            (false, name) => format!("{id}   {name}"),
+        }
+    }
+}
+
+/// The last known label of every recent PLM document (identity → label),
+/// kept on this machine: ONE map, pruned to the recent list, so a list read
+/// while the PLM server is out of reach still names its entries.
+fn remembered_recent_labels(store: &dyn ModelStore) -> std::collections::BTreeMap<String, RecentPlmLabel> {
+    store
+        .read(crate::store::RECENT_LABELS_KEY)
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// The session's index row of a recent entry: its identity is the revision key
+/// or the explorer's spelling of it (`/models/part/<p>/rev/<r>.nbrep`, which an
+/// open by part records); anything else is not a PLM revision.
+fn recent_plm_revision(store: &dyn ModelStore, identity: &str) -> Option<crate::plm::client::IndexEntry> {
+    crate::plm::uses::revision_key_in(identity).and_then(|key| store.plm_revision(&key))
+}
+
+/// Bring the remembered labels up to what the session's PLM index says now,
+/// and prune them to the recent list. Reads only the index the session already
+/// holds (no request); writes only when something changed.
+pub fn refresh_recent_labels(store: &dyn ModelStore) {
+    let recent = recent_documents(store);
+    let before = remembered_recent_labels(store);
+    let mut labels: std::collections::BTreeMap<String, RecentPlmLabel> =
+        before.iter().filter(|(identity, _)| recent.contains(identity)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    for identity in &recent {
+        if let Some(entry) = recent_plm_revision(store, identity) {
+            labels.insert(identity.clone(), RecentPlmLabel::of(&entry));
+        }
+    }
+    if labels != before {
+        let _ = store.write(crate::store::RECENT_LABELS_KEY, &serde_json::to_string(&labels).unwrap());
+    }
+}
+
+/// One row of the recent list as it is shown.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecentRow {
+    /// The identity the row opens (a path, or a PLM `part/…/rev/…` key).
+    pub identity: String,
+    /// The row's text.
+    pub label: String,
+    /// The row's hover text.
+    pub hover: String,
+    /// The PLM item, revision and name, where the row is a PLM document.
+    pub plm: Option<RecentPlmLabel>,
+    /// A PLM row named from what was last known, because the session's index
+    /// does not list it now (not connected, or the revision is gone).
+    pub remembered: bool,
+}
+
+/// The recent list as the File menu shows it. A PLM document reads as its
+/// part number / revision and name (from the session's index, else the label
+/// last known, marked as needing the server); a file keeps its file name.
+pub fn recent_rows(store: &dyn ModelStore) -> Vec<RecentRow> {
+    let remembered = remembered_recent_labels(store);
+    recent_documents(store)
+        .into_iter()
+        .map(|identity| {
+            let live = recent_plm_revision(store, &identity).map(|entry| RecentPlmLabel::of(&entry));
+            let (plm, stale) = match live {
+                Some(label) => (Some(label), false),
+                None => (remembered.get(&identity).cloned(), true),
+            };
+            match plm.filter(|label| !label.text().is_empty()) {
+                Some(label) if stale => RecentRow {
+                    label: format!("{}   (needs the PLM server)", label.text()),
+                    hover: format!("{}\nLast known on the PLM server; connect to it to open this revision.", label.text()),
+                    plm: Some(label),
+                    remembered: true,
+                    identity,
+                },
+                Some(label) => RecentRow {
+                    label: label.text(),
+                    hover: label.text(),
+                    plm: Some(label),
+                    remembered: false,
+                    identity,
+                },
+                None => RecentRow { label: model_display_name(&identity), hover: identity.clone(), plm: None, remembered: false, identity },
+            }
+        })
+        .collect()
+}
+
+/// `__brepRecent`: the File menu's recent rows {rows: [{identity, label,
+/// plm: {number, revision, name} | null, remembered}]}.
+pub fn recent_state_json(store: &dyn ModelStore) -> String {
+    let rows: Vec<serde_json::Value> = recent_rows(store)
+        .into_iter()
+        .map(|row| serde_json::json!({ "identity": row.identity, "label": row.label, "plm": row.plm, "remembered": row.remembered }))
+        .collect();
+    serde_json::json!({ "rows": rows }).to_string()
 }
 
 #[derive(Default)]
@@ -5392,8 +5573,9 @@ pub fn file_menu(
 
                 // BELOW BOTH: the recent documents, one column, a thumbnail each. The
                 // list scrolls under the 80% cap; the columns above it never do.
-                let recent = recent_documents(store);
+                let recent = recent_rows(store);
                 if !recent.is_empty() {
+                    refresh_recent_labels(store);
                     ui.separator();
                     let caption = ui.weak("Recent Documents");
                     hits.insert("file:recent".into(), caption.rect);
@@ -5409,7 +5591,8 @@ pub fn file_menu(
                         .auto_shrink([false, true])
                         .max_height(list_height)
                         .show(ui, |ui| {
-                            for name in &recent {
+                            for row in &recent {
+                                let name = &row.identity;
                                 let image = match thumbs.get(name) {
                                     Some((_, texture)) => egui::Image::from_texture((texture.id(), side)),
                                     None => egui::Image::new(egui::ImageSource::Bytes {
@@ -5418,8 +5601,8 @@ pub fn file_menu(
                                     }),
                                 }
                                 .fit_to_exact_size(side);
-                                let row = crate::ui_kit::surface::image_row(ui, image, &model_display_name(name), egui::vec2(width, row_height))
-                                    .on_hover_text(name);
+                                let row = crate::ui_kit::surface::image_row(ui, image, &row.label, egui::vec2(width, row_height))
+                                    .on_hover_text(&row.hover);
                                 hits.insert(format!("file:recent:{name}"), row.rect);
                                 let padding = ui.spacing().button_padding;
                                 let thumb = egui::Rect::from_min_size(
@@ -5451,4 +5634,21 @@ pub fn linked_tool_ids(engine: &EngineState) -> Vec<String> {
         .flatten()
         .map(|block| block.tools_list().into_iter().filter_map(|(tool, _)| tool.tool_id).collect())
         .unwrap_or_default()
+}
+
+/// The rules of [`crate::document::part_files`] for a document about to be
+/// opened from `contents`: what they did, and the document to load when they
+/// changed it (every part read from its file, files written for parts with
+/// none, linked). The tab opens clean on that document: the assembly's own
+/// file catches up at its next Save, and until then every open reads the
+/// parts from their files again (the stamp finds the files it wrote).
+fn part_files_on_open(store: &dyn ModelStore, name: &str, contents: &str, plm: bool) -> Option<(crate::document::part_files::OnOpen, Option<String>)> {
+    let mut document: serde_json::Value = serde_json::from_str(contents).ok()?;
+    document["partsLibrary"].as_object().filter(|library| !library.is_empty())?;
+    let files = crate::document::part_files::on_open(store, name, &mut document, true, plm);
+    if files.is_empty() {
+        return None;
+    }
+    let changed = files.changed().then(|| document.to_string());
+    Some((files, changed))
 }

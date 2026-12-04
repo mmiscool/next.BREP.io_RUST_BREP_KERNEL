@@ -60,9 +60,34 @@ impl Mul for I {
 }
 type P=[I;3];
 fn blend(a:P,b:P,t:I)->P { [0,1,2].map(|i| t*a[i]+(I::point(1.)-t)*b[i]) }
+/// `product(0.5,x)` where that is a point: zero for a zero, and `0.5*x` where
+/// halving is exact and clear of the band `product` widens (finite, at least
+/// `MIN_POSITIVE/EPSILON²` in size). `None` anywhere else.
+#[inline]
+fn halved(x:f64)->Option<f64> {
+    if x==0. {return Some(0.);}
+    let value=0.5*x;
+    (value.is_finite() && value.abs()>=f64::MIN_POSITIVE/f64::EPSILON/f64::EPSILON).then_some(value)
+}
+/// `I::point(0.5)*x`, the same bits: with both ends halved exactly the four
+/// products of the interval multiplication are the two points `0.5*lo` and
+/// `0.5*hi`. Otherwise the multiplication itself.
+#[inline]
+fn half(x:I)->I {
+    match (halved(x.lo),halved(x.hi)) {
+        (Some(lo),Some(hi)) if lo<=hi => I::range(lo,hi),
+        _ => I::point(0.5)*x,
+    }
+}
+/// `blend(a,b,I::point(0.5))`, the same bits with a tenth of the arithmetic:
+/// `1 - 0.5` is the point `0.5`, each product is [`half`], and the sum is the
+/// interval sum as it stands. Every subdivision of the search is this blend
+/// (`the_half_blend_is_the_general_blend_bit_for_bit` holds the two together).
+#[inline]
+fn half_blend(a:P,b:P)->P { [0,1,2].map(|i| half(a[i])+half(b[i])) }
 fn midpoint(controls:&[P])->P {
     let mut work=controls.to_vec();
-    while work.len()>1 { work=work.windows(2).map(|p|blend(p[0],p[1],I::point(0.5))).collect(); }
+    while work.len()>1 { work=work.windows(2).map(|p|half_blend(p[0],p[1])).collect(); }
     work[0]
 }
 
@@ -84,20 +109,20 @@ impl Span {
             let mut work=self.tangents;
             dl.push(work[0]);dr.push(*work.last()?);
             while work.len()>1 {
-                work=work.windows(2).map(|p|blend(p[0],p[1],I::point(0.5))).collect();
+                work=work.windows(2).map(|p|half_blend(p[0],p[1])).collect();
                 dl.push(work[0]);dr.push(*work.last()?);
             }
             dr.reverse();
             // Each child uses its own unit parameter, so its derivative is
             // half the parent's derivative restricted to that half interval.
             for point in dl.iter_mut().chain(&mut dr) {
-                for value in point { *value=*value*I::point(0.5); }
+                for value in point { *value=half(*value); }
             }
         }
         let mut work=self.controls;
         let mut left=vec![work[0]];let mut right=vec![*work.last()?];
         while work.len()>1 {
-            work=work.windows(2).map(|p|blend(p[0],p[1],I::point(0.5))).collect();
+            work=work.windows(2).map(|p|half_blend(p[0],p[1])).collect();
             left.push(work[0]);right.push(*work.last()?);
         }
         right.reverse();
@@ -435,10 +460,34 @@ fn intersections_impl_records(first:&NurbsCurve,second:&NurbsCurve,tolerance:f64
         }
         if depth>=80 {return None;}
         let size=|s:&Span|s.bounds().iter().map(|v|v.hi-v.lo).fold(0.0,f64::max);
-        if size(&a)>=size(&b) {let (x,y)=a.split()?;stack.push((x,b.clone(),depth+1,origin));stack.push((y,b,depth+1,origin));}
-        else {let (x,y)=b.split()?;stack.push((a.clone(),x,depth+1,origin));stack.push((a,y,depth+1,origin));}
+        // The two halves are searched nearer pair first (`BREP_CERTIFIED_PROFILE_NEAR_FIRST`,
+        // default on). The answer does not depend on the order: every way out of this loop
+        // but its end is `None`, a search that ends has read the same boxes whatever the
+        // order, and the roots are sorted. What the order decides is how soon a contact
+        // that cannot be certified (a tangency, a shared arc) is followed down to the depth
+        // limit: half-first it was reached only after every box beside it had been split
+        // apart, 19 000 to 43 000 boxes a pair on brep-bench's box screwed inside a rod.
+        let near_first=crate::switch!("BREP_CERTIFIED_PROFILE_NEAR_FIRST",true);
+        let apart=|a:&Span,b:&Span| {
+            let centre=|s:&Span,axis:usize| {let v=s.bounds()[axis];v.lo*0.5+v.hi*0.5};
+            let (dx,dy)=(centre(a,axes[0])-centre(b,axes[0]),centre(a,axes[1])-centre(b,axes[1]));
+            dx*dx+dy*dy
+        };
+        let (first_pair,second_pair)=if size(&a)>=size(&b) {let (x,y)=a.split()?;((x,b.clone()),(y,b))}
+            else {let (x,y)=b.split()?;((a.clone(),x),(a,y))};
+        // The pair pushed last is read next; as before that is the second half, unless
+        // the first half's boxes are strictly nearer each other.
+        let swap=near_first && apart(&first_pair.0,&first_pair.1)<apart(&second_pair.0,&second_pair.1);
+        let (later,sooner)=if swap {(second_pair,first_pair)} else {(first_pair,second_pair)};
+        stack.push((later.0,later.1,depth+1,origin));stack.push((sooner.0,sooner.1,depth+1,origin));
     }
-    roots.sort_by(|a,b|a.intersection.s.total_cmp(&b.intersection.s).then(a.intersection.t.total_cmp(&b.intersection.t)));
+    // Total: two roots that tie on both refined parameters are ordered by their
+    // enclosures, not by which box was read first.
+    roots.sort_by(|a,b|a.intersection.s.total_cmp(&b.intersection.s).then(a.intersection.t.total_cmp(&b.intersection.t))
+        .then_with(|| {
+            let key=|r:&CertifiedCrossing|[r.parameters[0][0],r.parameters[0][1],r.parameters[1][0],r.parameters[1][1]];
+            key(a).iter().zip(key(b)).map(|(x,y)|x.total_cmp(&y)).find(|o|o.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
+        }));
     Some(roots)
 }
 

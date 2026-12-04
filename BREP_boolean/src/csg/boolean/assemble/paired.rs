@@ -528,7 +528,7 @@ fn boundary(
 ) -> Option<Boundary> {
     if let Some((own, curve)) = simple_boundary(surface, other, old, start, end, bar) {
         let partner = companion(other, &curve, other_old, bar).or_else(|| {
-            if std::env::var("BREP_DEBUG_JOINTS").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_JOINTS").is_ok() {
                 eprintln!("paired: exact section companion unsupported");
             }
             None
@@ -551,7 +551,7 @@ fn boundary(
         (bar * 0.01).min(1e-8),
     )
     .map_err(|e| {
-        if std::env::var("BREP_DEBUG_JOINTS").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_JOINTS").is_ok() {
             eprintln!("paired: torus helper {e}");
         }
         e
@@ -1163,7 +1163,7 @@ fn circular_material_reference(face: &FaceRecord) -> Option<(f64, f64, f64, f64)
     if geometric_error[0] > 1e-11 * total[0].abs() || geometric_error[1] > 1e-11 * total[1].abs() {
         return None;
     }
-    if std::env::var("BREP_DEBUG_JOINTS").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_JOINTS").is_ok() {
         eprintln!("paired: circular reference profile deviation {:.3e}, area {:.12}, flux {:.12}, estimated errors {:.3e}/{:.3e}",profile.deviation,total[0].abs(),total[1]*total[0].signum()*if face.same_sense {1.0}else{-1.0},errors[0],errors[1]);
     }
     Some((
@@ -1427,7 +1427,7 @@ pub(super) fn reconstruct(solid: &mut BrepSolid, bar: f64, scope: Option<&HashSe
             serde_json::json!({"kind":"paired-before","solid":solid}),
         );
     }
-    let skip_empty = !matches!(std::env::var("BREP_PAIRED_EMPTY").as_deref(), Ok("0") | Ok("off"));
+    let skip_empty = !matches!(brep_geometry::env_read::var("BREP_PAIRED_EMPTY").as_deref(), Ok("0") | Ok("off"));
     let mut scans = 0;
     let result = reconstruct_impl(solid, bar, scope, skip_empty, &mut scans);
     if crate::imprint::profile_enabled() {
@@ -1448,7 +1448,7 @@ fn reconstruct_impl(
     skip_empty: bool,
     containment_scans: &mut usize,
 ) -> (Vec<ReplacedTrim>, HashSet<usize>) {
-    let debug = std::env::var("BREP_DEBUG_JOINTS").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_JOINTS").is_ok();
     let faces: Vec<_> = solid.shells.iter().flat_map(|s| &s.faces).collect();
     // Every clearance sweep below reads these faces' carrier regions once
     // (they cannot change while borrowed here).

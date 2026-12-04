@@ -41,7 +41,7 @@ impl<'a> SolidBuilder<'a> {
         pending: &mut Vec<PendingFace>,
     ) -> Result<usize, String> {
         let band = crate::tolerance::assembler_weld(crate::BooleanOptions::default().tolerance);
-        let debug = std::env::var("BREP_DEBUG_PLANAR_SPLIT").is_ok();
+        let debug = brep_geometry::env_read::var("BREP_DEBUG_PLANAR_SPLIT").is_ok();
         let mut split = 0usize;
         let mut faces = Vec::with_capacity(pending.len());
         for face in pending.drain(..) {

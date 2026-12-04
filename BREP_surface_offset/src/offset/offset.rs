@@ -516,7 +516,7 @@ pub fn offset_surface_measured_sided(
     band: f64,
 ) -> Result<MeasuredOffsetSurface, KernelRefusal> {
     offset_surface_measured_sided_mode(face, distance, extension, band,
-        std::env::var("BREP_OFFSET_SPHERE_READING").map_or(true, |v| v != "0" && v != "off"))
+        brep_geometry::env_read::var("BREP_OFFSET_SPHERE_READING").map_or(true, |v| v != "0" && v != "off"))
 }
 
 fn offset_surface_measured_sided_mode(
@@ -585,7 +585,7 @@ fn sphere_offset_surface(face: &FaceRecord, distance: f64, reading: &mut Option<
     // Escape hatch, the same shape as `BREP_NO_SPHERE_CHARTS`: it makes the
     // closed form and the collocation fit two cells of one binary, so a
     // measurement can separate this lane's effect from everything else.
-    if std::env::var_os("BREP_NO_ANALYTIC_OFFSET").is_some() {
+    if brep_geometry::env_read::var_os("BREP_NO_ANALYTIC_OFFSET").is_some() {
         return Ok(None);
     }
     let source = &face.surface;
@@ -708,7 +708,7 @@ fn revolved_arc_offset_surface(
     face: &FaceRecord,
     distance: f64,
 ) -> Result<Option<NurbsSurface>, KernelRefusal> {
-    if std::env::var_os("BREP_NO_ANALYTIC_OFFSET").is_some() {
+    if brep_geometry::env_read::var_os("BREP_NO_ANALYTIC_OFFSET").is_some() {
         return Ok(None);
     }
     let source = &face.surface;
@@ -876,7 +876,7 @@ pub fn cylinder_offset_factor(
     same_sense: bool,
     distance: f64,
 ) -> Result<Option<(Vec3, Vec3, f64, f64)>, KernelRefusal> {
-    if std::env::var_os("BREP_NO_ANALYTIC_OFFSET").is_some() {
+    if brep_geometry::env_read::var_os("BREP_NO_ANALYTIC_OFFSET").is_some() {
         return Ok(None);
     }
     let Some(crate::AnalyticSurface::RuledRevolution { frame, rho0, rho1, height }) = surface.analytic() else {
@@ -1186,9 +1186,9 @@ fn offset_surface_constructed_fitted(
     // Transposition reverses Su x Sv, so the face sense reverses with it.
     // The recognizer must prove a ruled revolution; arbitrary lofts keep
     // their existing evaluator and fit semantics.
-    let normalize_ruling = std::env::var("BREP_OFFSET_FIT_RESIDUAL").as_deref() != Ok("0")
+    let normalize_ruling = brep_geometry::env_read::var("BREP_OFFSET_FIT_RESIDUAL").as_deref() != Ok("0")
         && source.degree_u == 1 && source.control_points.len() == 2;
-    let normalize_sphere = std::env::var("BREP_OFFSET_FOLD_CHART").as_deref() != Ok("0")
+    let normalize_sphere = brep_geometry::env_read::var("BREP_OFFSET_FOLD_CHART").as_deref() != Ok("0")
         && source.degree_u == 2 && source.degree_v == 2 && source.analytic().is_none();
     if normalize_ruling || normalize_sphere {
         let transposed = transpose_offset_surface(source)?;
@@ -1632,7 +1632,7 @@ fn offset_surface_constructed_fitted(
                         })
                         .collect::<Result<Vec<_>, KernelRefusal>>()?
                 };
-                if let Ok(path) = std::env::var("BREP_OFFSET_FIT_TRACE") {
+                if let Ok(path) = brep_geometry::env_read::var("BREP_OFFSET_FIT_TRACE") {
                     use std::io::Write;
                     let line = format!(
                         "extension deg=({},{}) net=({},{}) d={distance:.6} back={back:.6} forward={forward:.6} \
@@ -2004,7 +2004,7 @@ pub fn offset_fit_deviation(
     let parameters_u = greville_parameters(&KnotVector::new(fitted.knots_u.clone(), fitted.degree_u).or_refuse(KernelStage::Refine, "new")?);
     let parameters_v = greville_parameters(&KnotVector::new(fitted.knots_v.clone(), fitted.degree_v).or_refuse(KernelStage::Refine, "new")?);
     let (middle_u, middle_v) = (greville_midpoints(&parameters_u), greville_midpoints(&parameters_v));
-    let residual_locus = std::env::var("BREP_OFFSET_FIT_RESIDUAL").as_deref() != Ok("0");
+    let residual_locus = brep_geometry::env_read::var("BREP_OFFSET_FIT_RESIDUAL").as_deref() != Ok("0");
     let gap = |u: f64, v: f64| -> Result<f64, KernelRefusal> {
         Ok(fitted.evaluate(u, v).or_refuse(KernelStage::Refine, "evaluate")?.sub(evaluator.at(u, v, -distance).or_refuse(KernelStage::Refine, "at")?.point).length())
     };
@@ -2235,9 +2235,9 @@ pub fn refine_offset_fit(
     );
     let bar = crate::KernelTolerances::for_scale(scale, 1e-7).intersection_fit;
     let bar = if IMPORT_OFFSET_PRECISION.with(std::cell::Cell::get) { bar.min(1e-9) } else { bar };
-    let trace = std::env::var("BREP_OFFSET_FIT_TRACE").ok();
+    let trace = brep_geometry::env_read::var("BREP_OFFSET_FIT_TRACE").ok();
     let started = web_time::Instant::now();
-    let enabled = std::env::var("BREP_OFFSET_FIT_REFINE").as_deref() != Ok("0");
+    let enabled = brep_geometry::env_read::var("BREP_OFFSET_FIT_REFINE").as_deref() != Ok("0");
     let Ok(initial) = offset_fit_deviation(&fitted, evaluator, distance) else {
         return Ok(fitted);
     };
@@ -2344,7 +2344,7 @@ pub fn refine_offset_fit(
                 // residual locus, starting again from the best accepted net.
                 // The rejected candidate never replaces that best fit.
                 if !residual_mode && best_deviation.worst() > offset_construction_band(scale)
-                    && std::env::var("BREP_OFFSET_FIT_RESIDUAL").as_deref() != Ok("0")
+                    && brep_geometry::env_read::var("BREP_OFFSET_FIT_RESIDUAL").as_deref() != Ok("0")
                 {
                     residual_mode = true;
                     continue;

@@ -1000,7 +1000,7 @@ fn fragment_face_stages(
         }
         if mode == LoopSplitMode::On {
             if let Ok(fragments) = outcome {
-                if std::env::var("BREP_DEBUG_FRAG_COUNT").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_FRAG_COUNT").is_ok() {
                     eprintln!("frag count: operand {operand} face {} pieces {:?} loop-split -> {} fragments", face.id, piece_ids, fragments.len());
                 }
                 *lap_start = profile.enabled.then(Instant::now);
@@ -1033,7 +1033,7 @@ fn fragment_face_stages(
         };
         loop_split_census(|| format!("operand {operand} face {} pieces {} loops {} {verdict}", face.id, piece_ids.len(), face.loops.len()));
     }
-    if std::env::var("BREP_DEBUG_FRAG_COUNT").is_ok() && !piece_ids.is_empty() {
+    if brep_geometry::env_read::var("BREP_DEBUG_FRAG_COUNT").is_ok() && !piece_ids.is_empty() {
         match (&split_result, &arranged) {
             (Some(Err(decline)), Ok(fragments)) => eprintln!("frag count: operand {operand} face {} pieces {:?} loop split declined ({decline}); arrangement -> {} fragments", face.id, piece_ids, fragments.len()),
             (_, Ok(fragments)) => eprintln!("frag count: operand {operand} face {} pieces {:?} arrangement -> {} fragments", face.id, piece_ids, fragments.len()),
@@ -1118,7 +1118,7 @@ fn fragment_face_arranged(
     let band_rebase: [Option<(f64, f64)>; 2] = {
         let mut rebase = [None, None];
         let closed = face.surface.closed_directions().or_refuse(KernelStage::Fragment, "closed_directions")?;
-        if (closed.0 || closed.1) && std::env::var("BREP_BAND_REBASE").as_deref() != Ok("0") {
+        if (closed.0 || closed.1) && brep_geometry::env_read::var("BREP_BAND_REBASE").as_deref() != Ok("0") {
             // Per-coedge hulls on each axis, plus whether any ISO-RIM
             // (a coedge whose pcurve is near-constant on the axis) sits at a
             // domain edge — the discriminator for the wrapped-band class.
@@ -1346,7 +1346,7 @@ fn fragment_face_arranged(
     // they are the SAME physical vertex (3D-coincident within the weld floor).
     // Hatch BREP_BOUNDARY_VERTEX_ANCHOR=0 restores the pre-fix behaviour.
     let boundary_vertex_anchor_off =
-        std::env::var("BREP_BOUNDARY_VERTEX_ANCHOR").as_deref() == Ok("0");
+        brep_geometry::env_read::var("BREP_BOUNDARY_VERTEX_ANCHOR").as_deref() == Ok("0");
     let boundary_side = |point: Vec2| {
         let distances = [
             (point.x - u_domain[0]).abs(),
@@ -1624,7 +1624,7 @@ fn fragment_face_arranged(
         // shifts still apply. Escape hatch: BREP_LOOP_UNWRAP=0.
         let closed = face.surface.closed_directions().or_refuse(KernelStage::Fragment, "closed_directions")?;
         let offsets = if (closed.0 || closed.1)
-            && std::env::var("BREP_LOOP_UNWRAP").as_deref() != Ok("0")
+            && brep_geometry::env_read::var("BREP_LOOP_UNWRAP").as_deref() != Ok("0")
         {
             crate::topology::loop_seam_offsets(
                 &loop_record.coedges,
@@ -1716,7 +1716,7 @@ fn fragment_face_arranged(
             if !closed.0
                 || face.loops.len() < 2
                 || span <= 0.0
-                || std::env::var("BREP_SEAM_IMAGE_LOOPS").as_deref() == Ok("0")
+                || brep_geometry::env_read::var("BREP_SEAM_IMAGE_LOOPS").as_deref() == Ok("0")
             {
                 None
             } else {
@@ -1837,7 +1837,7 @@ fn fragment_face_arranged(
         // INERT when the march-window lift landed — that test now passes with this
         // hatch off, so nothing tamper-verifies this mechanism any more. Not that it
         // is untested: no other test NAMES this hatch.
-        if (closed_u || closed_v) && std::env::var("BREP_FRAG_ENV_CLAMP").as_deref() != Ok("0") {
+        if (closed_u || closed_v) && brep_geometry::env_read::var("BREP_FRAG_ENV_CLAMP").as_deref() != Ok("0") {
             for loop_record in &face.loops {
                 for coedge in &loop_record.coedges {
                     for point in &coedge.pcurve.control_points {
@@ -2036,7 +2036,7 @@ fn fragment_face_arranged(
         // the face's seam edge unsplit, and the face refuses by name. Escape
         // hatch `BREP_CUT_PERIOD_LIFT=0`.
         let mut lift = Vec2 { x: 0.0, y: 0.0 };
-        if std::env::var("BREP_CUT_PERIOD_LIFT").as_deref() != Ok("0") {
+        if brep_geometry::env_read::var("BREP_CUT_PERIOD_LIFT").as_deref() != Ok("0") {
             let closed = face.surface.closed_directions().or_refuse(KernelStage::Fragment, "closed_directions")?;
             for axis in 0..2 {
                 let (is_closed, domain) = if axis == 0 { (closed.0, u_domain) } else { (closed.1, v_domain) };
@@ -2186,7 +2186,7 @@ fn fragment_face_arranged(
     // left alone (the safe direction). Escape hatch: BREP_POLE_GAP_BRIDGE=0.
     let pole_gap_closed = face.surface.closed_directions().or_refuse(KernelStage::Fragment, "closed_directions")?;
     if (pole_gap_closed.0 || pole_gap_closed.1)
-        && std::env::var("BREP_POLE_GAP_BRIDGE").as_deref() != Ok("0")
+        && brep_geometry::env_read::var("BREP_POLE_GAP_BRIDGE").as_deref() != Ok("0")
     {
         // A degenerate pole iso-line only exists on a surface closed in the
         // seam direction; a non-periodic face never reaches this block and is
@@ -2389,7 +2389,7 @@ fn fragment_face_arranged(
     // (box duplicate, cap-rim chord) has endpoints AT the matched chain's ends
     // (gap ~0), so the veto never triggers for it. Hatch restores the old drop.
     profile.cuts += profile.lap(lap_start);
-    let corner_veto_enabled = std::env::var("BREP_DUP_DROP_CORNER_VETO")
+    let corner_veto_enabled = brep_geometry::env_read::var("BREP_DUP_DROP_CORNER_VETO")
         .map(|value| value != "0")
         .unwrap_or(true);
     let node_tolerance = arrangement_tolerance;
@@ -2418,7 +2418,7 @@ fn fragment_face_arranged(
     // guard disqualifies a sub-tolerance BOUNDARY as a reference, that one spares
     // a corner-spanning CUT. Hatch `BREP_DUP_CUT_MICRO_BOUNDARY=0` restores the
     // old, length-agnostic reference test.
-    let micro_boundary_skip = std::env::var("BREP_DUP_CUT_MICRO_BOUNDARY").as_deref() != Ok("0");
+    let micro_boundary_skip = brep_geometry::env_read::var("BREP_DUP_CUT_MICRO_BOUNDARY").as_deref() != Ok("0");
     let boundary_extent = |boundary: &Chain| -> f64 {
         boundary
             .segments
@@ -2444,7 +2444,7 @@ fn fragment_face_arranged(
     // curve, within the coincidence tolerance carried along the boundary by
     // its own stretch (3D length over chart length). Escape hatch
     // `BREP_DUP_DROP_POLE=0`.
-    let pole_ends = std::env::var("BREP_DUP_DROP_POLE").as_deref() != Ok("0");
+    let pole_ends = brep_geometry::env_read::var("BREP_DUP_DROP_POLE").as_deref() != Ok("0");
     let degenerate_chains: Vec<usize> = chains
         .iter()
         .enumerate()
@@ -2622,7 +2622,7 @@ fn fragment_face_arranged(
                     || (chain.start.sub(boundary.end).length() <= node_tolerance
                         && chain.end.sub(boundary.start).length() <= node_tolerance));
             if !identical_segment
-                && std::env::var("BREP_DUP_CUT_GEOMETRY").as_deref() != Ok("0")
+                && brep_geometry::env_read::var("BREP_DUP_CUT_GEOMETRY").as_deref() != Ok("0")
                 && !coincident_in_space(chain, boundary, true)
             {
                 continue;
@@ -2865,7 +2865,7 @@ fn fragment_face_arranged(
         // the safe direction). Any probe evaluation failure falls back to the
         // old silent bridging (a diagnostic must not fail the operation).
         // Escape hatch: BREP_BRIDGE_3D_GATE=0 restores unconditional bridging.
-        let bridge_3d_gate = std::env::var("BREP_BRIDGE_3D_GATE").as_deref() != Ok("0");
+        let bridge_3d_gate = brep_geometry::env_read::var("BREP_BRIDGE_3D_GATE").as_deref() != Ok("0");
         let face_diameter3 = if bridge_3d_gate && !pairs.is_empty() {
             let mut samples: Vec<Vec3> = Vec::new();
             'grid: for i in 0..3 {
@@ -2990,7 +2990,7 @@ fn fragment_face_arranged(
     // that DIVERGE from a shared junction cannot be uncrossed by clipping — this
     // absorbs a multi-segment overshoot-and-return hook only. Escape hatch
     // BREP_GRAZE_HOOK_CLIP=0.
-    if std::env::var("BREP_GRAZE_HOOK_CLIP").as_deref() != Ok("0") {
+    if brep_geometry::env_read::var("BREP_GRAZE_HOOK_CLIP").as_deref() != Ok("0") {
         let raw_extent = if solid.vertices.is_empty() {
             0.0
         } else {
@@ -3011,7 +3011,7 @@ fn fragment_face_arranged(
         // near-tangent hook a shared-junction section can plausibly span.
         let band = 2.0 * 1e-5 * raw_extent.max(1.0);
         let sep_cap = (1.5e-3 * raw_extent).max(band);
-        let graze_debug = debug || std::env::var("BREP_DEBUG_GRAZE").as_deref() == Ok("1");
+        let graze_debug = debug || brep_geometry::env_read::var("BREP_DEBUG_GRAZE").as_deref() == Ok("1");
 
         let mut plans: Vec<(usize, Vec<(Vec2, Vec2)>, f64)> = Vec::new();
         for ci in 0..chains.len() {
@@ -3198,7 +3198,7 @@ fn fragment_face_arranged(
     // getting it wrong reverses that face's whole fragment. Falls back to the
     // old rule whenever the source winding cannot be read (see the helper).
     // Escape hatch for A/B against the old behaviour.
-    let source_winding = if std::env::var("BREP_FRAGMENT_SOURCE_WINDING").as_deref() == Ok("0") {
+    let source_winding = if brep_geometry::env_read::var("BREP_FRAGMENT_SOURCE_WINDING").as_deref() == Ok("0") {
         None
     } else {
         source_loop_winding_negative(face)?
@@ -3275,7 +3275,7 @@ fn fragment_face_arranged(
         if containment != PolygonClass::Inside
             && band_rebase == [None, None]
             && (arranged[0].x != test_uv.x || arranged[0].y != test_uv.y)
-            && std::env::var("BREP_REGION_TRIM_FRAME").as_deref() != Ok("0")
+            && brep_geometry::env_read::var("BREP_REGION_TRIM_FRAME").as_deref() != Ok("0")
         {
             containment = parameter_point_in_face(face, arranged[0], 1e-9).or_refuse(KernelStage::Fragment, "parameter_point_in_face")?;
             if debug {
@@ -3620,7 +3620,7 @@ pub fn face_separated(face: &FaceRecord, bounds: crate::Aabb, band: f64) -> bool
 /// empty answer as it was.
 fn trim_probe_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !matches!(std::env::var("BREP_FRAGMENT_TRIM_PROBE").as_deref(), Ok("0") | Ok("off")))
+    *ON.get_or_init(|| !matches!(brep_geometry::env_read::var("BREP_FRAGMENT_TRIM_PROBE").as_deref(), Ok("0") | Ok("off")))
 }
 
 /// The face itself as its one fragment, with the test point `uv`.
@@ -3774,7 +3774,7 @@ pub fn fragment_solid_profiled(
         if !far { profile.box_candidates += 1; }
         let has_pieces = index.by_face.get(&(operand, face.id)).is_some_and(|ids| !ids.is_empty());
         let cosurface = index.cosurface_pairs.iter().any(|(key, _)| key.operand == operand && key.face_id == face.id);
-        if far && !has_pieces && !cosurface && std::env::var("BREP_FRAGMENT_SCOPE").as_deref() != Ok("0") {
+        if far && !has_pieces && !cosurface && brep_geometry::env_read::var("BREP_FRAGMENT_SCOPE").as_deref() != Ok("0") {
             if let Some(fragment) = separated_fragment(face, operand) {
                 profile.separated_faces += 1;
                 profile.face_done(face.id, None);

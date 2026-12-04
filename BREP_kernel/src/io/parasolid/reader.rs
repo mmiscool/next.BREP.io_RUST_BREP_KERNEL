@@ -219,12 +219,34 @@ const NULL_INT: i64 = -32764;
 
 /// Read a text transmit file (`.x_t`, `.xmt_txt`).
 pub fn parse_xt_text(text: &str) -> Result<XtFile, String> {
+    // Text that was decoded lossily from bytes that were not UTF-8 (an
+    // accented part name in a one-byte code page) has one replacement
+    // character per such byte: count its strings by character.
+    parse_text(text, text.contains('\u{fffd}'))
+}
+
+/// A text transmit file's bytes as text. A string field is a count of bytes
+/// and then those bytes (§2.1.2.1), in whatever one-byte code page the
+/// writer's machine had: Onshape writes a part named "Écran" as the byte C9.
+/// Bytes that are not all ASCII are therefore read one character per byte
+/// (Latin-1), which keeps every count true, and [`Stream::chars`] turns a
+/// string whose bytes are in fact UTF-8 back into its text.
+fn decode_text(bytes: &[u8]) -> (std::borrow::Cow<'_, str>, bool) {
+    match std::str::from_utf8(bytes) {
+        Ok(text) if bytes.is_ascii() => (std::borrow::Cow::Borrowed(text), false),
+        _ => (std::borrow::Cow::Owned(bytes.iter().map(|&b| char::from(b)).collect()), true),
+    }
+}
+
+/// [`parse_xt_text`], with a string's length counting characters of `text`
+/// (`count_chars`) or its UTF-8 bytes.
+fn parse_text(text: &str, count_chars: bool) -> Result<XtFile, String> {
     let (header, body_start) = split_header(text);
     if text.as_bytes()[body_start..].starts_with(b"PS") {
         return Err("this is a binary Parasolid file (.x_b); read its bytes, not its text".into());
     }
     let data = join_records(&text[body_start..]);
-    let mut stream = Stream { data: &data, at: 0, encoding: Encoding::Text };
+    let mut stream = Stream { data: &data, at: 0, encoding: Encoding::Text, count_chars };
     stream.skip_blank();
     match stream.next_byte() {
         Some(b'T') => {}
@@ -257,9 +279,10 @@ pub fn parse_xt(bytes: &[u8]) -> Result<XtFile, String> {
     let data = &bytes[body_start..];
     let flag = data.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(data.len());
     if !data[flag..].starts_with(b"PS") && !data[flag..].starts_with(b"B") {
-        return parse_xt_text(&String::from_utf8_lossy(bytes));
+        let (text, by_byte) = decode_text(bytes);
+        return parse_text(&text, by_byte);
     }
-    let (header, _) = split_header(&String::from_utf8_lossy(&bytes[..body_start]));
+    let (header, _) = split_header(&decode_text(&bytes[..body_start]).0);
     let data = &data[flag..];
     let (little, at) = match data {
         [b'P', b'S', 0, 0, ..] => (false, 4),
@@ -391,7 +414,7 @@ pub(super) fn stored_layout(stored: &str, node_type: u16) -> Result<NodeLayout, 
         let name = schema::base(node_type).map_or_else(|| format!("node type {node_type}"), |(n, _)| format!("node type {node_type} ({n})"));
         format!("{name} has no known layout in schema {stored} and the file does not describe it")
     })?;
-    read_layout(&mut Stream { data: delta.as_bytes(), at: 0, encoding: Encoding::Text }, node_type)
+    read_layout(&mut Stream { data: delta.as_bytes(), at: 0, encoding: Encoding::Text, count_chars: false }, node_type)
         .map_err(|e| format!("the stored schema {stored} layout of node type {node_type}: {e}"))
 }
 
@@ -561,12 +584,15 @@ pub(super) struct Stream<'a> {
     data: &'a [u8],
     at: usize,
     encoding: Encoding,
+    /// Text only: a string's length counts characters of the text, not its
+    /// UTF-8 bytes ([`parse_text`]).
+    count_chars: bool,
 }
 
 impl<'a> Stream<'a> {
     /// A binary stream from its first byte.
     pub(super) fn binary(data: &'a [u8], little: bool) -> Self {
-        Stream { data, at: 0, encoding: Encoding::Binary { little } }
+        Stream { data, at: 0, encoding: Encoding::Binary { little }, count_chars: false }
     }
 
     fn skip_blank(&mut self) {
@@ -835,10 +861,19 @@ impl<'a> Stream<'a> {
             return Ok(String::from_utf8_lossy(bytes).into_owned());
         }
         let mut out = Vec::with_capacity(n);
-        while out.len() < n {
+        // Characters read so far: bytes, or (`count_chars`) characters of
+        // the text, whose bytes past the first follow it uncounted.
+        let mut count = 0;
+        while count < n {
             let b = self.next_byte().ok_or("the data ends inside a string")?;
             if b != b'\\' {
                 out.push(b);
+                count += 1;
+                if self.count_chars && b >= 0xc0 {
+                    while self.peek().is_some_and(|next| next & 0xc0 == 0x80) {
+                        out.push(self.next_byte().unwrap_or(0));
+                    }
+                }
                 continue;
             }
             match self.next_byte() {
@@ -846,16 +881,33 @@ impl<'a> Stream<'a> {
                 Some(b'n') => out.push(b'\n'),
                 Some(b'r') => out.push(b'\r'),
                 Some(b'\\') => out.push(b'\\'),
-                Some(d @ b'1'..=b'9') => out.extend(std::iter::repeat(b' ').take(usize::from(d - b'0'))),
+                Some(d @ b'1'..=b'9') => {
+                    let spaces = usize::from(d - b'0').min(n - count);
+                    out.extend(std::iter::repeat(b' ').take(spaces));
+                    count += spaces;
+                    continue;
+                }
                 Some(other) => {
                     out.push(b'\\');
                     out.push(other);
+                    count += 2;
+                    continue;
                 }
                 None => return Err("the data ends inside a string escape".into()),
             }
+            count += 1;
         }
-        out.truncate(n);
-        Ok(String::from_utf8_lossy(&out).into_owned())
+        if !self.count_chars {
+            out.truncate(n);
+        }
+        let text = String::from_utf8_lossy(&out).into_owned();
+        if !self.count_chars || text.is_ascii() {
+            return Ok(text);
+        }
+        // One character per byte of the file: where those bytes are UTF-8
+        // (a writer that wrote a name so), the string is that text.
+        let bytes: Option<Vec<u8>> = text.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect();
+        Ok(bytes.and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or(text))
     }
 
     /// A field description in a schema delta (§2.1.2.2): name, pointer class,

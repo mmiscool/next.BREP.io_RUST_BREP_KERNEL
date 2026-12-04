@@ -18,12 +18,38 @@
 //! interpolated as four cubics (each side, each end's fan), each piece on one
 //! parameter line shared by every slice, and the slices are lofted. The sweep's extreme heights, where a
 //! slice closes up onto a line, stand `GAP` inside the ring's own.
+use std::cell::Cell;
+
 use crate::{interpolate_curve, loft_profile_brep, BrepSolid, FrameCurve, KernelRefusal, KernelStage, OutlinePiece, SolidTool, Vec3};
 
 /// `BREP_SWEEP_PLANAR_RING`: on by default (`=0` off); on, [`crate::sweep_solid_along`]
 /// builds a ring on a planar curve from its slices.
 pub fn planar_ring_on() -> bool {
     crate::switch!("BREP_SWEEP_PLANAR_RING", true)
+}
+
+/// `BREP_PLANAR_RING_BOUND`: on by default (`=0` off); on, a tube read passes
+/// the samples and stops the refinement where the distance's speed bound
+/// shows the answer cannot change (`Bound`).
+fn ring_bound_on() -> bool {
+    crate::switch!("BREP_PLANAR_RING_BOUND", true)
+}
+
+/// `BREP_PLANAR_RING_READ_ORDER`: on by default (`=0` off); on, a ray's tube
+/// reads first try the sample the ray's last read found within the tube, and
+/// the bound passes the samples by halves of the window rather than in runs of
+/// eight. A tube read answers within as soon as any sample is within, and the
+/// bound passes only samples it shows above the least read (itself above the
+/// tube), so the least sample, the refinement and the answer are the same.
+fn ring_read_order_on() -> bool {
+    crate::switch!("BREP_PLANAR_RING_READ_ORDER", true)
+}
+
+/// `BREP_PLANAR_RING_WINDOWS_KEPT`: on by default (`=0` off); on, each
+/// station's window of times and frames is read once for every slice (a
+/// window depends on the station alone, not on the slice's height).
+fn ring_windows_kept_on() -> bool {
+    crate::switch!("BREP_PLANAR_RING_WINDOWS_KEPT", true)
 }
 
 /// Rays along each side, rays round each end, slices each side of the
@@ -87,14 +113,71 @@ impl Motion {
     /// `q` carried back from station `s` to the start pose (the frame turns
     /// about `up` through the curve's point).
     fn to_start(&self, q: Vec3, s: f64) -> Vec3 {
+        self.to_start_from(q, self.frame(s))
+    }
+    /// What [`Self::to_start`] reads of station `s` whatever the point: the
+    /// frame's turn from the start (cosine, sine) and the curve's point.
+    fn frame(&self, s: f64) -> (f64, f64, Vec3) {
         let t = self.tangent(s);
-        let (cos, sin) = (self.start_tangent.dot(t), self.up.dot(self.start_tangent.cross(t)));
-        let d = q.sub(self.point(s));
+        (self.start_tangent.dot(t), self.up.dot(self.start_tangent.cross(t)), self.point(s))
+    }
+    /// [`Self::to_start`] from a station's [`Self::frame`]: the same
+    /// arithmetic on the same values.
+    fn to_start_from(&self, q: Vec3, (cos, sin, point): (f64, f64, Vec3)) -> Vec3 {
+        let d = q.sub(point);
         // Turn by minus the frame's angle about `up`.
         let along = self.up.scale(d.dot(self.up));
         let flat = d.sub(along);
         let turned = flat.scale(cos).sub(self.up.cross(flat).scale(sin)).add(along);
         self.start.add(turned)
+    }
+}
+
+/// How fast a point's distance to the carried core circle can move in the
+/// curve's parameter. The point carried back to the start,
+/// `start + R(−θ(t))·(q − p(t))`, moves at most `|p'| + |θ'|·|q − p|`, and the
+/// distance to a circle moves no faster than the point. `|p'| <= speed` (the
+/// hodograph's control points), `|θ'| = |p' × p''|/|p'|² <= |p''|/|p'| <=
+/// bend/least`, `least` a lower bound on `|p'|` over [0, 1] (its least on the
+/// arc-length table's samples less `bend` times half their spacing).
+/// `scale`: the size the rounding of a distance read is taken against, that
+/// of the frame's turn (the tangent `p'/|p'|` read to eps·speed/least) included.
+/// A curve whose tangent all but stops (`least` under a thousandth of `speed`)
+/// takes no bound.
+struct Bound {
+    speed: f64,
+    turn: f64,
+    scale: f64,
+}
+
+impl Bound {
+    fn of(motion: &Motion, ring: &Ring) -> Option<Bound> {
+        let [p0, p1, p2, p3] = motion.control;
+        let speed = 3.0 * p1.sub(p0).length().max(p2.sub(p1).length()).max(p3.sub(p2).length());
+        let bend = 6.0 * p2.sub(p1.scale(2.0)).add(p0).length().max(p3.sub(p2.scale(2.0)).add(p1).length());
+        let n = motion.table.len().saturating_sub(1);
+        if n == 0 {
+            return None;
+        }
+        let sampled = motion.table.iter().map(|&(t, _)| motion.first(t).length()).fold(f64::INFINITY, f64::min);
+        let least = (sampled - bend / (2.0 * n as f64)) * (1.0 - 1e-9);
+        let size = [p0, p1, p2, p3].iter().map(|p| p.length()).fold(0.0, f64::max);
+        if !(least > 1e-3 * speed) {
+            return None;
+        }
+        let scale = (1.0 + size + motion.start.length() + ring.centre.length() + ring.core + ring.tube) * (speed / least);
+        let bound = Bound { speed: speed * (1.0 + 1e-9), turn: bend / least * (1.0 + 1e-9), scale };
+        [bound.speed, bound.turn, scale].iter().all(|x| x.is_finite()).then_some(bound)
+    }
+
+    /// The speed bound over a window of times starting at a station whose
+    /// curve point is `first`, `span` long in t; and the rounding of a
+    /// distance read of `q` there.
+    fn over(&self, q: Vec3, first: Vec3, span: f64) -> (f64, f64) {
+        let arm = q.sub(first).length() + self.speed * span;
+        let rate = (self.speed + self.turn * arm) * (1.0 + 1e-9);
+        let rounding = 1e-12 * self.scale * (1.0 + q.length() + arm);
+        (rate, rounding)
     }
 }
 
@@ -118,6 +201,13 @@ impl Ring {
 /// not a ring or the path is not a planar cubic square to `up`.
 pub fn planar_ring_sweep(tool: &SolidTool, path: &FrameCurve) -> Option<Result<BrepSolid, KernelRefusal>> {
     let (centre, axis, core, tube) = ring_of(tool)?;
+    let motion = motion_of(path)?;
+    Some(build(&motion, &Ring { centre, axis, core, tube }))
+}
+
+/// The frame's motion along `path`, `None` where the path is not a planar
+/// cubic square to `up` with a turning tangent everywhere.
+fn motion_of(path: &FrameCurve) -> Option<Motion> {
     let up = path.up.normalized().ok()?;
     let base = path.control[0];
     let size = path.control.iter().map(|p| p.sub(base).length()).fold(0.0, f64::max);
@@ -142,11 +232,163 @@ pub fn planar_ring_sweep(tool: &SolidTool, path: &FrameCurve) -> Option<Result<B
         previous = q;
         table.push((t, length));
     }
-    let motion = Motion { start_tangent: first.scale(1.0 / first.length()), table, ..probe };
-    Some(build(&motion, &Ring { centre, axis, core, tube }))
+    Some(Motion { start_tangent: first.scale(1.0 / first.length()), table, ..probe })
+}
+
+/// [`build`]'s tube read: whether `q` is within the ring's tube at some time
+/// of the window `ts` (with their `frames`); `bound`, the speed bound read
+/// by the on route; `hint`, where the ray's reads keep the sample last found
+/// within the tube (`BREP_PLANAR_RING_READ_ORDER`).
+fn in_tube(motion: &Motion, ring: &Ring, bound: Option<&Bound>, q: Vec3, ts: &[f64], frames: &[(f64, f64, Vec3)], hint: Option<&Cell<usize>>) -> bool {
+    tube_read(motion, ring, bound, q, ts, frames, hint, &mut 0)
+}
+
+/// [`in_tube`], counting in `passed` the reads the bound passed (samples, and
+/// one for a refinement stopped).
+#[allow(clippy::too_many_arguments)]
+fn tube_read(motion: &Motion, ring: &Ring, bound: Option<&Bound>, q: Vec3, ts: &[f64], frames: &[(f64, f64, Vec3)], hint: Option<&Cell<usize>>, passed: &mut usize) -> bool {
+    let steps = ts.len() - 1;
+    let read = |i: usize| ring.to_core(motion.to_start_from(q, frames[i]));
+    // The sample last found within: within again, the answer (every route
+    // below reads it, or passes it only above the tube).
+    let found = |i: usize| {
+        if let Some(hint) = hint {
+            hint.set(i);
+        }
+    };
+    if let Some(hint) = hint {
+        if read(hint.get().min(steps)) <= ring.tube {
+            return true;
+        }
+    }
+    // (A finite point reads finite distances: |p'| stays above the
+    // bound's `least` > 0, so every frame is a turn.)
+    let limit = bound.filter(|_| [q.x, q.y, q.z].iter().all(|x| x.is_finite())).map(|b| b.over(q, frames[0].2, (ts[steps] - ts[0]).abs()));
+    let mut values: Vec<f64> = Vec::with_capacity(ts.len());
+    match limit {
+        Some((rate, rounding)) if hint.is_some() => {
+            // By halves: a span whose ends show every distance between above
+            // the least read so far is passed; else its middle is read and
+            // each half taken in turn, the one with the lesser end first.
+            values.resize(ts.len(), f64::INFINITY);
+            for i in [0, steps] {
+                let value = read(i);
+                if value <= ring.tube {
+                    found(i);
+                    return true;
+                }
+                values[i] = value;
+            }
+            let mut least = values[0].min(values[steps]);
+            let mut spans = Vec::with_capacity(16);
+            spans.push((0, steps));
+            while let Some((a, b)) = spans.pop() {
+                if b - a <= 1 {
+                    continue;
+                }
+                let floor = 0.5 * (values[a] + values[b]) - 0.5 * rate * (ts[b] - ts[a]).abs() - 2.0 * rounding;
+                if floor > least {
+                    *passed += b - a - 1;
+                    continue;
+                }
+                let m = (a + b) / 2;
+                let value = read(m);
+                if value <= ring.tube {
+                    found(m);
+                    return true;
+                }
+                values[m] = value;
+                least = least.min(value);
+                if values[a] < values[b] {
+                    spans.push((m, b));
+                    spans.push((a, m));
+                } else {
+                    spans.push((a, m));
+                    spans.push((m, b));
+                }
+            }
+        }
+        Some((rate, rounding)) => {
+            const RUN: usize = 8;
+            values.resize(ts.len(), f64::INFINITY);
+            let fa = read(0);
+            if fa <= ring.tube {
+                return true;
+            }
+            values[0] = fa;
+            let mut least = fa;
+            let mut a = 0;
+            while a < steps {
+                let b = (a + RUN).min(steps);
+                let fb = read(b);
+                if fb <= ring.tube {
+                    return true;
+                }
+                values[b] = fb;
+                least = least.min(fb);
+                let floor = 0.5 * (values[a] + fb) - 0.5 * rate * (ts[b] - ts[a]).abs() - 2.0 * rounding;
+                if floor > least {
+                    *passed += b - a - 1;
+                } else {
+                    for i in a + 1..b {
+                        let value = read(i);
+                        if value <= ring.tube {
+                            return true;
+                        }
+                        values[i] = value;
+                        least = least.min(value);
+                    }
+                }
+                a = b;
+            }
+        }
+        None => {
+            for i in 0..=steps {
+                let value = read(i);
+                if value <= ring.tube {
+                    found(i);
+                    return true;
+                }
+                values.push(value);
+            }
+        }
+    }
+    let best = (0..=steps).min_by(|&i, &j| values[i].total_cmp(&values[j])).unwrap_or(0);
+    let (mut lo, mut hi) = (ts[best.saturating_sub(1)], ts[(best + 1).min(steps)]);
+    let g = 0.5 * (5f64.sqrt() - 1.0);
+    let at = |t: f64| ring.to_core(motion.to_start(q, t));
+    let (mut x1, mut x2) = (hi - g * (hi - lo), lo + g * (hi - lo));
+    let (mut f1, mut f2) = (at(x1), at(x2));
+    for _ in 0..48 {
+        if let Some((rate, rounding)) = limit {
+            if f1.min(f2) <= ring.tube {
+                *passed += 1;
+                return true;
+            }
+            if f1.max(f2) - rate * (hi - lo).abs() - 2.0 * rounding > ring.tube {
+                *passed += 1;
+                return false;
+            }
+        }
+        if f1 <= f2 {
+            hi = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = hi - g * (hi - lo);
+            f1 = at(x1);
+        } else {
+            lo = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = lo + g * (hi - lo);
+            f2 = at(x2);
+        }
+    }
+    values[best].min(f1).min(f2) <= ring.tube
 }
 
 fn build(motion: &Motion, ring: &Ring) -> Result<BrepSolid, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("planar_ring.build");
     let up = motion.up;
     let length = motion.length();
     // The ring's height above the curve's plane, its middle and half extent
@@ -161,55 +403,53 @@ fn build(motion: &Motion, ring: &Ring) -> Result<BrepSolid, KernelRefusal> {
     let window = 2.0 * reach;
     // The window's sample times about `near` (the same for every point of
     // one ray).
-    let times = |near: f64| -> Vec<f64> {
+    // Each with its frame: a ray reads its window's stations a hundred times
+    // over (once a point of the ray), and the frame does not depend on the point.
+    let times = |near: f64| -> (Vec<f64>, Vec<(f64, f64, Vec3)>) {
         let (a, b) = ((near - window).max(0.0), (near + window).min(length));
         let steps = 64;
-        (0..=steps).map(|k| motion.at_length(a + (b - a) * k as f64 / steps as f64)).collect()
+        let ts: Vec<f64> = (0..=steps).map(|k| motion.at_length(a + (b - a) * k as f64 / steps as f64)).collect();
+        let frames = ts.iter().map(|&t| motion.frame(t)).collect();
+        (ts, frames)
     };
+    // Each station's window, read once (`BREP_PLANAR_RING_WINDOWS_KEPT`): a
+    // side's station and an end's are the same at every height.
+    type Window = (Vec<f64>, Vec<(f64, f64, Vec3)>);
+    let kept: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<Window>>> = Default::default();
+    let windows_kept = ring_windows_kept_on();
+    let window_at = |near: f64| -> std::rc::Rc<Window> {
+        if !windows_kept {
+            return std::rc::Rc::new(times(near));
+        }
+        kept.borrow_mut().entry(near.to_bits()).or_insert_with(|| std::rc::Rc::new(times(near))).clone()
+    };
+    let read_order = ring_read_order_on();
     // Whether q is within the tube of the ring's core circle at some time of
     // the window: the least distance over the samples, refined about the
     // nearest by golden section. Only its comparison with the tube is read,
     // and the refined least is no larger than any sample: a sample within
     // the tube answers at once.
-    let in_tube = |q: Vec3, ts: &[f64]| -> bool {
-        let steps = ts.len() - 1;
-        let mut values: Vec<f64> = Vec::with_capacity(ts.len());
-        for &t in ts {
-            let value = ring.to_core(motion.to_start(q, t));
-            if value <= ring.tube {
-                return true;
-            }
-            values.push(value);
-        }
-        let best = (0..=steps).min_by(|&i, &j| values[i].total_cmp(&values[j])).unwrap_or(0);
-        let (mut lo, mut hi) = (ts[best.saturating_sub(1)], ts[(best + 1).min(steps)]);
-        let g = 0.5 * (5f64.sqrt() - 1.0);
-        let at = |t: f64| ring.to_core(motion.to_start(q, t));
-        let (mut x1, mut x2) = (hi - g * (hi - lo), lo + g * (hi - lo));
-        let (mut f1, mut f2) = (at(x1), at(x2));
-        for _ in 0..48 {
-            if f1 <= f2 {
-                hi = x2;
-                x2 = x1;
-                f2 = f1;
-                x1 = hi - g * (hi - lo);
-                f1 = at(x1);
-            } else {
-                lo = x1;
-                x1 = x2;
-                f1 = f2;
-                x2 = lo + g * (hi - lo);
-                f2 = at(x2);
-            }
-        }
-        values[best].min(f1).min(f2) <= ring.tube
-    };
+    //
+    // With the speed bound (`Bound`, rate L in t, rounding e of a read): the
+    // samples are read every `RUN`th first, and a run whose ends a, b show
+    // every distance between at least (fa + fb)/2 − L·Δt/2 − 2e, above the
+    // least read so far (itself above the tube), is passed: none of it is
+    // within the tube or the least. The refinement stops once its two reads
+    // are within the tube (each step keeps the lesser read, so the least of
+    // the two never grows), or once every distance in its bracket is shown
+    // above the tube: max(f1, f2) − L·(hi − lo) − 2e > tube. The answer is
+    // the same either way. With `BREP_PLANAR_RING_READ_ORDER` the samples are
+    // passed by halves of the window instead of runs, after the sample the
+    // ray last found within the tube.
+    let bound = Bound::of(motion, ring).filter(|_| ring_bound_on());
+    let in_tube = |q: Vec3, (ts, frames): &Window, hint: Option<&Cell<usize>>| in_tube(motion, ring, bound.as_ref(), q, ts, frames, hint);
     let far = reach + ring.tube;
     // Where a ray leaves the slice, to `steps` halvings; `checked`, that it
     // leaves exactly once.
     let leave = |from: Vec3, direction: Vec3, near: f64, steps: usize, checked: bool| -> Result<Vec3, KernelRefusal> {
-        let ts = times(near);
-        let inside = |r: f64| in_tube(from.add(direction.scale(r)), &ts);
+        let ts = window_at(near);
+        let hint = read_order.then(|| Cell::new(ts.0.len() / 2));
+        let inside = |r: f64| in_tube(from.add(direction.scale(r)), &ts, hint.as_ref());
         if !inside(0.0) || inside(far) {
             return Err(refuse("planar_ring_ray", "a slice does not hold the curve's point, or reaches past the ring"));
         }

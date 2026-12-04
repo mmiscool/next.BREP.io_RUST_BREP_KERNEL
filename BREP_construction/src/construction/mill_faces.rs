@@ -60,6 +60,121 @@ fn through(points: &[Vec3], parameters: &[f64]) -> Result<NurbsCurve, String> {
     }
 }
 
+/// `BREP_MILL_EDGE_REFINE` (default on; `0` keeps every edge at the caller's
+/// spacing), for [`block_from_plan`] alone: an edge's curve is the cubic through the boundary's points a
+/// spacing apart, and between them it leaves the boundary by the
+/// interpolant's error. Where two balls meet, or a ball and a tube, that
+/// error was 1.2e-7 to 2.0e-7 on 212 edges of the five-axis dome: just over
+/// the 1e-7 a boolean's edge reconstruction holds an edge to, so each was
+/// offered a rebuild there (about 13 ms an edge, 3.3 of the case's 14 s; 101
+/// rebuilt, the rest declined). Each edge is now read against the boundary's
+/// own points at half its spacing, and one that stands more than
+/// [`EDGE_REFINE_BAR`] off them takes those points instead (the error falls
+/// sixteenfold a halving), up to [`EDGE_REFINE_ROUNDS`] times. An edge the
+/// plan cannot sample finer keeps what it has.
+fn edge_refine_on() -> bool {
+    crate::switch!("BREP_MILL_EDGE_REFINE", true)
+}
+
+/// The distance from `point` to `curve` near the parameter `seed` (both
+/// curves here run 0 to 1 by chord length, so a boundary point's own
+/// parameter on a finer sampling is a close seed): a few Gauss-Newton steps
+/// of the nearest-point equation from it, the least distance passed. Every
+/// distance read is to a point of the curve, so it is never under the true
+/// one; infinite where the curve cannot be read.
+fn distance_near(curve: &NurbsCurve, point: Vec3, seed: f64) -> f64 {
+    let mut u = seed.clamp(0.0, 1.0);
+    let mut best = f64::INFINITY;
+    for _ in 0..4 {
+        let Ok(d) = curve.derivatives(u, 1) else { return best };
+        let (Some(c), Some(c1)) = (d.first(), d.get(1)) else { return best };
+        let offset = c.sub(point);
+        let distance = offset.length();
+        if !distance.is_finite() {
+            return best;
+        }
+        best = best.min(distance);
+        let speed = c1.dot(*c1);
+        if !(speed > 1e-300) {
+            break;
+        }
+        let next = (u - offset.dot(*c1) / speed).clamp(0.0, 1.0);
+        if next == u {
+            break;
+        }
+        u = next;
+    }
+    match curve.evaluate(u) {
+        Ok(c) => best.min(c.sub(point).length()),
+        Err(_) => best,
+    }
+}
+
+/// How far an edge's curve may stand off the boundary's points between its
+/// own: the 1e-7 an edge is later held to, read at mid-spans, where a cubic
+/// through even points peaks. Lower refines edges the next stage accepts as
+/// they are, for nothing: at 3e-8 and at 8e-8 the ball-end raster's edges,
+/// which meet no boolean and were never offered a rebuild, were resampled and
+/// that case ran a tenth slower (five alternating pairs).
+const EDGE_REFINE_BAR: f64 = 1e-7;
+const EDGE_REFINE_ROUNDS: usize = 3;
+
+/// `BREP_MILL_INVERT_POLISH` (default on; `0` keeps the projector's foot): a
+/// trim point's surface parameters are polished by Newton from the
+/// projector's foot. The projector stops once its foot is within the linear
+/// tolerance, so along the surface a foot may sit that far from the point's
+/// own: every trim of the five-axis dome then tracked its edge at 1.08e-7,
+/// over the 1e-7 floor whatever the edge's spacing, and the boolean's operand
+/// refit rebuilt 372 trims (12.5 of the case's 28 s) only for its gate to
+/// roll them all back.
+fn invert_polish_on() -> bool {
+    crate::switch!("BREP_MILL_INVERT_POLISH", true)
+}
+
+/// `at` moved by Gauss-Newton onto the foot of `point` on `surface`, each
+/// step held in the domain: the nearest of the points it passes, where one
+/// is no farther from the point than `distance` (the projector's reading);
+/// else `at` as it was.
+fn polished(surface: &NurbsSurface, point: Vec3, at: [f64; 2], distance: f64) -> [f64; 2] {
+    let (Ok([u0, u1]), Ok([v0, v1])) = (surface.domain_u(), surface.domain_v()) else { return at };
+    let mut uv = at;
+    let mut best = (distance, at);
+    for _ in 0..12 {
+        let Ok((s, su, sv)) = surface.deriv1(uv[0], uv[1]) else { break };
+        let r = point.sub(s);
+        let d = r.length();
+        if d.is_finite() && d <= best.0 {
+            best = (d, uv);
+        }
+        let (a, b, c) = (su.dot(su), su.dot(sv), sv.dot(sv));
+        let det = a * c - b * b;
+        if !(det.abs() > 1e-300) {
+            break;
+        }
+        let (e, f) = (r.dot(su), r.dot(sv));
+        let (du, dv) = ((e * c - f * b) / det, (f * a - e * b) / det);
+        if !(du.is_finite() && dv.is_finite()) {
+            break;
+        }
+        // a step past a side stops on it (a point of the side itself is
+        // stepped a rounding past it)
+        let next = [(uv[0] + du).clamp(u0, u1), (uv[1] + dv).clamp(v0, v1)];
+        let still = (next[0] - uv[0]).abs() <= 1e-15 * (1.0 + uv[0].abs()) && (next[1] - uv[1]).abs() <= 1e-15 * (1.0 + uv[1].abs());
+        uv = next;
+        if still {
+            break;
+        }
+    }
+    // the last step's point, read once more
+    if let Ok(s) = surface.evaluate(uv[0], uv[1]) {
+        let d = point.sub(s).length();
+        if d.is_finite() && d <= best.0 {
+            best = (d, uv);
+        }
+    }
+    best.1
+}
+
 /// The surfaces a plan's parts lie on: each part's surface, which way is out
 /// of the stock at a point of it, and a chart point (x, y, height) lifted
 /// into space.
@@ -152,18 +267,28 @@ pub fn milled_block(envelope: &BallEnvelope, plan: &Plan, bottom: f64) -> Result
         return Err(refuse("mill_floor", format!("the floor at {bottom} must lie below everything the mill reaches over the box (down to {reach})")));
     }
     let field = ball_field(envelope, plan.top);
-    block_from_plan(&field, &BallFaces { envelope, plan }, plan, Sides::Walls { bottom }, r / 32.0)
+    // The finished block of a program over level ground: nothing is cut from
+    // it here, so its edges keep the spacing (see `block_from_plan`).
+    block_from_plan_edges(&field, &BallFaces { envelope, plan }, plan, Sides::Walls { bottom }, r / 32.0, false)
 }
 
 /// The solid below `plan`'s top (each region a face on its part's surface,
 /// read through `faces`), closed by `sides`; each edge's points again about
-/// `spacing` apart in the chart.
+/// `spacing` apart in the chart. This is the entry for a block that further
+/// cuts are taken from (the five-axis dome's seats and holes): an edge that
+/// stands over the bar a boolean will hold it to is sampled finer
+/// (`BREP_MILL_EDGE_REFINE`). [`milled_block`], a program's finished block,
+/// keeps every edge at its spacing.
 pub fn block_from_plan(field: &dyn Field, faces: &dyn Faces, plan: &Plan, sides: Sides, spacing: f64) -> Result<BrepSolid, KernelRefusal> {
+    block_from_plan_edges(field, faces, plan, sides, spacing, edge_refine_on())
+}
+
+/// [`block_from_plan`], refining the edges over the bar or not.
+fn block_from_plan_edges(field: &dyn Field, faces: &dyn Faces, plan: &Plan, sides: Sides, spacing: f64, refine: bool) -> Result<BrepSolid, KernelRefusal> {
     let r = field.scale();
     let [x0, x1, y0, y1] = plan.bounds;
     // The edges' curves.
-    let mut curves = Vec::with_capacity(plan.edges.len());
-    for index in 0..plan.edges.len() {
+    let sampled = |index: usize, spacing: f64| -> Result<EdgeCurve, KernelRefusal> {
         let resampled = plan.edge_points_in(field, index, spacing).map_err(|e| refuse("mill_edge", e))?;
         // points one in space (1e-12 of the radius) kept once, the ends kept
         let (mut chart, mut points): (Vec<Vec3>, Vec<Vec3>) = (Vec::with_capacity(resampled.len()), Vec::with_capacity(resampled.len()));
@@ -197,7 +322,51 @@ pub fn block_from_plan(field: &dyn Field, faces: &dyn Faces, plan: &Plan, sides:
         }
         *parameters.last_mut().unwrap() = 1.0;
         let curve = through(&points, &parameters).map_err(|e| refuse("mill_edge", format!("the edge {index}: {e}")))?;
-        curves.push(EdgeCurve { chart, points, parameters, curve });
+        Ok(EdgeCurve { chart, points, parameters, curve })
+    };
+    let mut curves = Vec::with_capacity(plan.edges.len());
+    for index in 0..plan.edges.len() {
+        let mut edge = sampled(index, spacing)?;
+        // EDGE REFINE (`BREP_MILL_EDGE_REFINE`): the curve read against the
+        // boundary's own points at half its spacing; where they stand off it
+        // by more than the bar, the finer points are the edge, and so on.
+        let mut finer_spacing = 0.5 * spacing;
+        for round in 0..EDGE_REFINE_ROUNDS {
+            if !refine || edge.points.len() < 3 {
+                break;
+            }
+            // Most edges are far inside the bar, and sampling the plan again
+            // costs as much as the edge did: first the edge's own points say
+            // how far it could be. The cubic through every other point,
+            // read at the points it skips, errs sixteen times what the
+            // edge's own cubic does between its points; an edge that reads
+            // within half the bar on that estimate is not sampled again.
+            if round == 0 && edge.points.len() >= 7 && edge.points.len() % 2 == 1 {
+                let every_other = |values: &[Vec3]| -> Vec<Vec3> { values.iter().step_by(2).copied().collect() };
+                let halves: Vec<f64> = edge.parameters.iter().step_by(2).copied().collect();
+                if let Ok(coarse) = through(&every_other(&edge.points), &halves) {
+                    let mut coarse_off = 0.0f64;
+                    for k in (1..edge.points.len()).step_by(2) {
+                        coarse_off = coarse_off.max(distance_near(&coarse, edge.points[k], edge.parameters[k]));
+                    }
+                    if coarse_off / 16.0 <= 0.5 * EDGE_REFINE_BAR {
+                        break;
+                    }
+                }
+            }
+            // (a finer sampling the plan cannot place keeps the edge as it is)
+            let Ok(finer) = sampled(index, finer_spacing) else { break };
+            let mut off = 0.0f64;
+            for (point, &parameter) in finer.points.iter().zip(&finer.parameters) {
+                off = off.max(distance_near(&edge.curve, *point, parameter));
+            }
+            if off <= EDGE_REFINE_BAR {
+                break;
+            }
+            edge = finer;
+            finer_spacing *= 0.5;
+        }
+        curves.push(edge);
     }
     let leave = 1e-3 * r / field.length();
     // Every half-edge out of each vertex, by the angle it leaves at.
@@ -390,6 +559,7 @@ pub fn block_from_plan(field: &dyn Field, faces: &dyn Faces, plan: &Plan, sides:
                     if !(distance <= 1e-6 * r) {
                         return Err(refuse("mill_invert", format!("a point {p:?} of the edge {edge} ({:?}|{:?}) lies {distance:e} off its face's surface (at {at:?})", plan.edges.get(edge).map(|e| e.left), plan.edges.get(edge).map(|e| e.right))));
                     }
+                    let at = if invert_polish_on() { polished(&surface, *p, at, distance) } else { at };
                     uv.push(Vec3::new(at[0], at[1], 0.0));
                 }
                 if same_sense.is_none() {

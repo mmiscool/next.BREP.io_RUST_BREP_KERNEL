@@ -411,7 +411,7 @@ pub(super) fn collect_step_solids_with(text: &str, sheets: bool, readings: bool)
     if !text.contains("ISO-10303-21") {
         return Err("step_import: not an ISO-10303-21 Part 21 file".into());
     }
-    let debug_timing = std::env::var("BREP_DEBUG_STEP_LOOP").is_ok();
+    let debug_timing = brep_geometry::env_read::var("BREP_DEBUG_STEP_LOOP").is_ok();
     let parse_started = debug_timing.then(web_time::Instant::now);
     let entities = parse_data_section(text)?;
     if let Some(started) = parse_started {
@@ -446,7 +446,7 @@ pub(super) fn collect_step_solids_with(text: &str, sheets: bool, readings: bool)
             eprintln!("PHASE assembly: {:?}", started.elapsed());
         }
         if !occurrences.solids.is_empty() {
-            if std::env::var("BREP_DEBUG_STEP_ASM").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_STEP_ASM").is_ok() {
                 eprintln!(
                     "[step-asm] {} positioned occurrence(s) from {} structure edge(s):",
                     occurrences.solids.len(),
@@ -1584,7 +1584,7 @@ pub(super) fn resolve_assembly(
         build_distinct_bodies(part_bodies, |(body, _)| step_body_face_count(resolver, body), &build_part)
             .into_iter()
             .collect();
-    let debug_on = std::env::var("BREP_DEBUG_STEP_ASM").is_ok();
+    let debug_on = brep_geometry::env_read::var("BREP_DEBUG_STEP_ASM").is_ok();
     // Sheet part bodies already counted as skipped: once per part, like the
     // refusal lists below, not once per placement.
     let mut skipped_sheets: HashSet<StepBody> = HashSet::default();

@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) fn enabled(options: &BooleanOptions) -> bool {
-    match std::env::var("BREP_KEEP_CELLS").as_deref() {
+    match brep_geometry::env_read::var("BREP_KEEP_CELLS").as_deref() {
         Ok("1") => true, Ok("0") => false, _ => options.keep_cells,
     }
 }

@@ -258,7 +258,7 @@ pub(in crate::blend) fn build_ribbon_star_patch(
         cross_derivative_scale: ribbon_report.cross_derivative_scale,
         twist_discrepancy: ribbon_report.twist_discrepancy,
     };
-    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
         eprintln!(
             "ribbon star fill: cross-derivative residual {:.3e} against scale {:.3e}, twist \
              discrepancy {:.3e}, corner tangent gap {:.3e}, boundary residual {:.3e}",
@@ -438,7 +438,7 @@ pub(in crate::blend) fn build_n_sided_star_with(
         fields.push(crate::fit::interpolate_curve(&samples, 3, &parameters).or_refuse(KernelStage::Refine, "n_sided_field_fit")?);
         sides.push(side);
     }
-    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
         // At each corner P_k (side k's start, side k-1's end): the two blends'
         // normals there and how far each side's end tangent leaves the other
         // blend's tangent plane.
@@ -520,7 +520,7 @@ pub(in crate::blend) fn build_n_sided_star_with(
         )));
     }
     let tangent_angle = report.tangent_normal_angle.unwrap_or(f64::INFINITY);
-    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
         eprintln!(
             "n-sided star fill: {n} sides, spoke normal angle {:.3e}, tangent normal angle {:.3e}, boundary deviation {:.3e}, corner gap {:.3e}",
             report.spoke_normal_angle, tangent_angle, report.boundary_deviation, report.corner_gap

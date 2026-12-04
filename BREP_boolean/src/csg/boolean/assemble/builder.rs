@@ -1152,11 +1152,11 @@ impl Assembler {
         // Every downstream gate (identity refusal, seam match, 7-point
         // same-curve, orientation, same-sense refusal) still applies.
         let admit_any_closed =
-            std::env::var("BREP_CLOSED_WELD_ANY").as_deref() != Ok("0");
+            brep_geometry::env_read::var("BREP_CLOSED_WELD_ANY").as_deref() != Ok("0");
         let source_closed = (source_degenerate || admit_any_closed)
             && source.start.sub(source.end).length() <= identity_tolerance
             && interior_sweeps_away(&source.curve, source.t0, source.t1, source.start);
-        if source_closed && std::env::var("BREP_DEBUG_EDGE").as_deref() == Ok("weld") {
+        if source_closed && brep_geometry::env_read::var("BREP_DEBUG_EDGE").as_deref() == Ok("weld") {
             eprintln!(
                 "closed-weld scan: source start=({:.3},{:.3},{:.3}) key={:?} candidates={}",
                 source.start.x, source.start.y, source.start.z,
@@ -1250,7 +1250,7 @@ impl Assembler {
                     incoming_forward
                 };
                 if !self.cellular && self.edge_first_forward.get(&edge.id) == Some(&would_be_forward) {
-                    if std::env::var("BREP_DEBUG_EDGE").as_deref() == Ok("weld") {
+                    if brep_geometry::env_read::var("BREP_DEBUG_EDGE").as_deref() == Ok("weld") {
                         eprintln!(
                             "closed-weld REFUSED same-sense: edge {} first_forward={:?} incoming would_be={}",
                             edge.id,
@@ -1349,7 +1349,7 @@ impl Assembler {
             _ => identity_tolerance,
         };
         let id = self.next_edge_id;
-        if std::env::var("BREP_DEBUG_EDGE").is_ok_and(|v| v == id.to_string()) {
+        if brep_geometry::env_read::var("BREP_DEBUG_EDGE").is_ok_and(|v| v == id.to_string()) {
             let eval_start = curve.evaluate(edge_t0);
             let eval_end = curve.evaluate(edge_t1);
             eprintln!(

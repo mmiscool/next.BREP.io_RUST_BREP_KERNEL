@@ -240,7 +240,7 @@ fn missed_intervals(
     fractions: &[f64],
     tolerance: f64,
 ) -> Result<Vec<usize>, String> {
-    let debug = std::env::var("BREP_DEBUG_PCURVE").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_PCURVE").is_ok();
     let [u0, u1] = surface.domain_u()?;
     let [v0, v1] = surface.domain_v()?;
     let (slack_u, slack_v) = (1e-12 * (u1 - u0).abs(), 1e-12 * (v1 - v0).abs());

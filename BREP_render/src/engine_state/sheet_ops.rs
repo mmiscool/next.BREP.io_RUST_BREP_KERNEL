@@ -1302,12 +1302,14 @@ impl EngineState {
         };
         let mut state = self.sheet_state();
         let id = state.next_id("SD");
+        let mut dimension = SheetDimension::new(id.clone(), kind, alignment, anchors);
+        // A radius or a diameter is given a first placement that reads: clear
+        // of the view's lines and of the dimensions already on the sheet.
+        self.sheet_place_radial(&sheet_id, &mut dimension);
         let sheet = state
             .find_sheet_mut(&sheet_id)
             .ok_or_else(|| format!("no sheet '{sheet_id}'"))?;
-        sheet
-            .dimensions
-            .push(SheetDimension::new(id.clone(), kind, alignment, anchors));
+        sheet.dimensions.push(dimension);
         self.write_sheet_state(state, None);
         self.set_open_sheet(Some(sheet_id));
         self.open_sheet_object(id.clone());
@@ -1319,34 +1321,109 @@ impl EngineState {
         let params: Value = serde_json::from_str(params_json)
             .map_err(|error| format!("sheet dimension params: {error}"))?;
         let mut state = self.sheet_state();
+        let sheet_id = state.locate_dimension(id).map(|(sheet, _)| sheet);
         let dimension = state
             .find_dimension_mut(id)
             .ok_or_else(|| format!("no sheet dimension '{id}'"))?;
+        let unanchored = dimension.anchors.is_empty();
         dimension.apply(&params)?;
+        // The form's own lane for a new dimension is "add it, then pick its
+        // anchor": the first placement is chosen when the anchor arrives,
+        // unless this same edit says where the leader goes.
+        let says_where = params.get("angleDeg").is_some_and(Value::is_number);
+        if unanchored && !says_where && dimension.angle_deg.is_none() && !dimension.anchors.is_empty() {
+            let mut placed = dimension.clone();
+            if let Some(sheet_id) = sheet_id {
+                self.sheet_place_radial(&sheet_id, &mut placed);
+            }
+            if let Some(dimension) = state.find_dimension_mut(id) {
+                *dimension = placed;
+            }
+        }
         self.write_sheet_state(state, None);
         Ok(())
+    }
+
+    /// Give a radial or diametral `dimension` of sheet `sheet_id` its first
+    /// placement ([`crate::sheets::dimension::default_radial_placement`]):
+    /// the leader angle and the offset. Left as it is when it is another kind,
+    /// has no anchor yet, or its anchor does not resolve on the sheet as drawn.
+    fn sheet_place_radial(&mut self, sheet_id: &str, dimension: &mut SheetDimension) {
+        if !dimension.is_radial() || dimension.anchors.len() != 1 {
+            return;
+        }
+        let Some(drawing) = self.sheet_drawing(sheet_id) else { return };
+        let placed = crate::sheets::dimension::default_radial_placement(
+            dimension,
+            &drawing.views,
+            &drawing.dimensions,
+            [drawing.width_mm, drawing.height_mm],
+        );
+        if let Some((angle, offset)) = placed {
+            dimension.angle_deg = Some(angle);
+            dimension.offset_mm = offset;
+        }
     }
 
     /// Move a dimension's line: `offset_mm` from its anchors, signed. What
     /// dragging its value box in the sheet viewport does, so `coalesce` groups
     /// a drag into ONE undo step exactly as a placement drag does.
+    ///
+    /// `angle_deg` also turns a radial or diametral dimension's leader
+    /// (degrees counter-clockwise from the paper's +x); `None` leaves the
+    /// angle as it is, and it is refused on a kind that has no leader angle.
     pub fn sheet_move_dimension(
         &mut self,
         id: &str,
         offset_mm: f64,
+        angle_deg: Option<f64>,
         coalesce: bool,
     ) -> Result<(), String> {
         if !offset_mm.is_finite() {
             return Err(format!("offsetMm: {offset_mm} is not a length"));
         }
+        if angle_deg.is_some_and(|angle| !angle.is_finite()) {
+            return Err("angleDeg is not an angle".into());
+        }
         let mut state = self.sheet_state();
         let dimension = state
             .find_dimension_mut(id)
             .ok_or_else(|| format!("no sheet dimension '{id}'"))?;
+        if let Some(angle) = angle_deg {
+            if !dimension.is_radial() {
+                return Err(format!("a {} dimension has no leader angle; angleDeg is a radial or diametral dimension's", dimension.kind));
+            }
+            dimension.apply(&serde_json::json!({ "angleDeg": angle }))?;
+        }
         dimension.offset_mm = offset_mm;
         let key = format!("sheet:dim:{id}");
         self.write_sheet_state(state, coalesce.then_some(key.as_str()));
         Ok(())
+    }
+
+    /// Put dimension `id`'s VALUE at the paper point `at` — what dragging the
+    /// value in the sheet viewport does. A radial or diametral dimension turns
+    /// its leader to follow and takes the distance too; every other kind moves
+    /// its line along the one direction its offset has. Nothing moves when the
+    /// dimension has not resolved.
+    pub fn sheet_drag_dimension(&mut self, id: &str, at: [f64; 2], coalesce: bool) -> Result<(), String> {
+        let state = self.sheet_state();
+        let Some((sheet_id, _)) = state.locate_dimension(id) else {
+            return Err(format!("no sheet dimension '{id}'"));
+        };
+        let radial = state.find_dimension(id).filter(|dimension| dimension.is_radial()).cloned();
+        if let Some(dimension) = radial {
+            let Some(drawing) = self.sheet_drawing(&sheet_id) else { return Ok(()) };
+            let placed = crate::sheets::dimension::radial_placement_at(&dimension, &drawing.views, at);
+            return match placed {
+                Some((angle, offset)) => self.sheet_move_dimension(id, offset, Some(angle), coalesce),
+                None => Ok(()),
+            };
+        }
+        match self.sheet_dimension_offset_at(id, at) {
+            Some(offset) => self.sheet_move_dimension(id, offset, None, coalesce),
+            None => Ok(()),
+        }
     }
 
     /// End an offset drag: the next move starts a fresh undo entry.

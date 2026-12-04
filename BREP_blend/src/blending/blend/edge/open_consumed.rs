@@ -25,7 +25,7 @@ pub(crate) fn blend_consumed_open_strip(solid: &BrepSolid, edge_id: u64, radius:
     if !(radius > 0.0) || !radius.is_finite() {
         return Ok(None);
     }
-    let debug = std::env::var("BREP_DEBUG_NETWORK").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     let Some(edge) = solid.edges.iter().find(|candidate| candidate.id == edge_id) else {
         return Ok(None);
     };

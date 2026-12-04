@@ -21,7 +21,7 @@
 use super::debug_enabled;
 use crate::analytic_surface::AnalyticSurface;
 use crate::topology::{BrepSolid, FaceRecord};
-use crate::{boolean_operation, classify_point, make_arc, make_line, revolve_profile_brep, BooleanOperation, BooleanOptions, PointClass, Vec3};
+use crate::{boolean_operation, classify_point, make_arc, make_line, revolve_profile_brep_seamed, BooleanOperation, BooleanOptions, PointClass, Vec3};
 use std::f64::consts::PI;
 
 pub(super) fn bore_dimples_enabled() -> bool {
@@ -433,7 +433,7 @@ fn dimple(centre: Vec3, out: Vec3, r: f64, d: f64) -> Result<BrepSolid, String> 
     // The rim's torus in this half-plane: about (r, 0) from straight up to the axis.
     let end = PI - (r / d).min(1.0).acos();
     let arc = make_arc(at(r, 0.0), x, out, d, 0.5 * PI, end)?;
-    revolve_profile_brep(&[on_axis, lid, arc], centre, out, 2.0 * PI)
+    revolve_profile_brep_seamed(&[on_axis, lid, arc], centre, out, 2.0 * PI)
 }
 
 /// `grown` (`source` grown by `distance`) with the dimple at each end of every
@@ -546,7 +546,7 @@ fn cusp(rim: &WideRim, d: f64) -> Result<BrepSolid, String> {
     let lid = make_line(at(0.0, d), at(r, d))?;
     let arc = make_arc(at(r, 0.0), x, rim.out, d, 0.5 * PI, PI)?;
     let floor = make_line(at(r - d, 0.0), at(0.0, 0.0))?;
-    revolve_profile_brep(&[on_axis, lid, arc, floor], rim.centre, rim.out, 2.0 * PI)
+    revolve_profile_brep_seamed(&[on_axis, lid, arc, floor], rim.centre, rim.out, 2.0 * PI)
 }
 
 /// `body` (the growth with each wide rim left sharp) with each rim's cusp

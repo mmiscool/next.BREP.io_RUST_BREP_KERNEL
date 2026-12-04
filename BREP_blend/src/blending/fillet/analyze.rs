@@ -1206,7 +1206,7 @@ fn support_extent_pass(
     sided: bool,
 ) -> Result<SupportExtent, KernelRefusal> {
     // Diagnostic (lane F, 2026-10-15).
-    if std::env::var_os("BREP_NO_SUPPORT_EXTENT").is_some() {
+    if brep_geometry::env_read::var_os("BREP_NO_SUPPORT_EXTENT").is_some() {
         return Ok(SupportExtent::Fits);
     }
     let Ok(cross) = analyze_edge(solid, edge_id, size) else {
@@ -1254,7 +1254,7 @@ fn support_extent_pass(
     // BOTH supports, tangent to nothing (the 20-cube at r = 25 below), and a concave
     // edge at any unsupported station, whose pad overhangs the part unclipped
     // (lCount_413 +1.0 % volume).
-    let partial = std::env::var_os("BREP_SUPPORT_EXTENT_STRICT").is_none();
+    let partial = brep_geometry::env_read::var_os("BREP_SUPPORT_EXTENT_STRICT").is_none();
     let mut overrun = [0u8; SAMPLES + 1];
     let angular = crate::KernelTolerances::for_solid(solid, 1e-7).angular;
     // The boundary edge the overrun leaves its support across: the one
@@ -2507,14 +2507,14 @@ fn band_interference_certificate(
             }
             _ => {
                 let Some((region, interior)) = band_region(face, result) else {
-                    if std::env::var_os("BREP_DEBUG_NETWORK").is_some() {
+                    if brep_geometry::env_read::var_os("BREP_DEBUG_NETWORK").is_some() {
                         eprintln!("interference band certificate: grown face {} has no region ({})", face.id, face.surface.analytic().map_or("no analytic carrier", |a| a.kind_label()));
                     }
                     return None;
                 };
                 if let Some(extent) = extents.iter().find(|extent| !extent_clear_of_region(extent, &region, tol)) {
                     crate::blend::record_count("count.interference.band_not_cleared", 1);
-                    if std::env::var_os("BREP_DEBUG_NETWORK").is_some() {
+                    if brep_geometry::env_read::var_os("BREP_DEBUG_NETWORK").is_some() {
                         let kind = |e: &FaceExtent| match e { FaceExtent::Plane { .. } => "plane", FaceExtent::Sector { .. } => "sector", FaceExtent::Hull(_) => "hull" };
                         eprintln!("interference band certificate: grown face {} ({} region) not cleared of an original {} face", face.id, kind(&region), kind(extent));
                     }
@@ -3141,7 +3141,7 @@ impl<'a> NearestFaceSide<'a> {
                 // Why a sample went to the ray, under `BREP_DEBUG_NEAREST_SIDE`
                 // (2026-10-17 face-ring timing: every wall-interior sample of
                 // the interference scan was cast as two rays).
-                if std::env::var_os("BREP_DEBUG_NEAREST_SIDE").is_some() {
+                if brep_geometry::env_read::var_os("BREP_DEBUG_NEAREST_SIDE").is_some() {
                     eprintln!("nearest-face side: ray for ({:.6}, {:.6}, {:.6}): {reason}", point.x, point.y, point.z);
                 }
                 crate::blend::record_count(reason_counter(reason), 1);
@@ -3259,7 +3259,7 @@ impl<'a> NearestFaceSide<'a> {
                 return Ok(PointClass::On);
             }
             if !(boundary > distance) {
-                if std::env::var_os("BREP_DEBUG_NEAREST_SIDE").is_some() {
+                if brep_geometry::env_read::var_os("BREP_DEBUG_NEAREST_SIDE").is_some() {
                     eprintln!(
                         "nearest-face side: exterior face {} ({}) carrier {:.3e} boundary {:.3e} vs nearest face {} ({}) at {:.3e}",
                         face.id, face.name.as_deref().unwrap_or("-"), carrier_distance, boundary,
@@ -3335,7 +3335,7 @@ const CLEAN_LOOP_FACES_CAP: usize = 8192;
 /// scans, 8.4 s of the sprocket report's 68.5 s `F9` (2026-10-14).
 /// `BREP_BLEND_BOWTIE_FACE_MEMO=0` scans every face every time, as before.
 pub fn loop_self_crossings_reusing_clean_faces(result: &BrepSolid) -> crate::LoopCrossingReport {
-    if std::env::var("BREP_BLEND_BOWTIE_FACE_MEMO").as_deref() == Ok("0") {
+    if brep_geometry::env_read::var("BREP_BLEND_BOWTIE_FACE_MEMO").as_deref() == Ok("0") {
         return crate::loop_self_crossings(result);
     }
     let scale = crate::solid_tolerance::solid_scale(result).to_bits().to_le_bytes();
@@ -3461,6 +3461,218 @@ thread_local! {
 /// Bound on [`LOOP_FREE_FACES`]; the set is emptied when it would pass it.
 const LOOP_FREE_FACES_CAP: usize = 8192;
 
+/// `BREP_BLEND_CLOSURE_CHECK` (default on; =0 skips): a body the composite or
+/// the cutter road built closes on itself.
+///
+/// The trims of a closed shell enclose no vector area ([`crate::shell_vector_areas`]).
+/// Media-found item I, 2026-12-02 (nist-ctc-02's drafted tub, r 25): the four
+/// uprights and the bottom loop in one call, through its two reflex corners,
+/// came back with stepped blocks for corners (45 planes, residual 2.1e-3
+/// against a bar of 1.3e-3), and the uprights after the bottom loop with a
+/// residual of 3.8; validate, the loop scan and the crossing scan passed both
+/// and both were returned as good. A body whose input was already over its
+/// bar is not judged by it.
+pub fn check_closure(result: &BrepSolid, input: &BrepSolid, entry: &str) -> Result<(), KernelRefusal> {
+    if !switch!("BREP_BLEND_CLOSURE_CHECK", true) {
+        return Ok(());
+    }
+    let _timing = crate::blend::BlendTimer::start("timing.closure_check_ms");
+    let report = crate::shell_vector_areas(result);
+    let Some(shell) = report.shells.iter().find(|shell| shell.is_over_bar()) else { return Ok(()) };
+    if crate::shell_vector_areas(input).is_flagged() {
+        return Ok(());
+    }
+    let worst = shell.worst_faces(1).first().map(|face| format!(
+        "; face {}{} carries {:.3e} of it",
+        face.face,
+        face.face_name.as_ref().map(|name| format!(" '{name}'")).unwrap_or_default(),
+        face.residual(),
+    )).unwrap_or_default();
+    Err(KernelRefusal::internal(
+        KernelStage::Sew,
+        "shell_not_closed",
+        format!(
+            "{entry}: the result does not close on itself: its faces' trims enclose a vector area of {:.3e} where a \
+             closed shell encloses none{worst}. Its faces do not meet along their edges, so it is not the blended body.",
+            shell.residual(),
+        ),
+    ))
+}
+
+/// A face the blend left with no area: a round that ends where the body is
+/// already rounded flush at the same radius. The step between the sharp edge
+/// and the earlier round is a face bounded by two legs and that round's
+/// section; the new round replaces the two legs by its own section, which is
+/// the same arc, so the face's loop is two edges on one curve between the
+/// same two vertices (nist-ctc-02's tub, 2026-12-03: a chained round ending
+/// at a prism-cut round, the arcs 2.5e-7 apart, kept as a face no reader of
+/// the STEP could measure). The face goes, and the two edges become one: the
+/// round ends on the earlier round's edge with nothing between them.
+///
+/// Taken only where the two edges are one curve at matching parameters
+/// within the coincidence floor, the face was in `input` and one of the
+/// edges was not (this blend made the loop what it is).
+/// `BREP_BLEND_FLUSH_END_FACE` (default on; `0` keeps the face).
+pub fn drop_flush_end_faces(result: &mut BrepSolid, input: &BrepSolid) -> usize {
+    if !switch!("BREP_BLEND_FLUSH_END_FACE", true) {
+        return 0;
+    }
+    let bar = crate::tolerance::COINCIDENCE_DISTANCE_FLOOR;
+    let old_faces: std::collections::HashSet<u64> = input.shells.iter().flat_map(|shell| &shell.faces).map(|face| face.id).collect();
+    let old_edges: std::collections::HashSet<u64> = input.edges.iter().map(|edge| edge.id).collect();
+    // (face, kept edge, dropped edge, the dropped edge runs against the kept one)
+    let mut found: Vec<(u64, u64, u64, bool)> = Vec::new();
+    for face in result.shells.iter().flat_map(|shell| &shell.faces) {
+        let [ring] = face.loops.as_slice() else { continue };
+        let [first, second] = ring.coedges.as_slice() else { continue };
+        if !old_faces.contains(&face.id) || first.edge_id == second.edge_id {
+            continue;
+        }
+        let edge = |id: u64| result.edges.iter().find(|edge| edge.id == id);
+        let (Some(a), Some(b)) = (edge(first.edge_id), edge(second.edge_id)) else { continue };
+        if a.degenerate || b.degenerate || a.start_vertex_id == a.end_vertex_id || old_edges.contains(&a.id) == old_edges.contains(&b.id) {
+            continue;
+        }
+        let against = if (a.start_vertex_id, a.end_vertex_id) == (b.start_vertex_id, b.end_vertex_id) {
+            false
+        } else if (a.start_vertex_id, a.end_vertex_id) == (b.end_vertex_id, b.start_vertex_id) {
+            true
+        } else {
+            continue;
+        };
+        const SAMPLES: usize = 16;
+        let one_curve = (0..=SAMPLES).all(|k| {
+            let f = k as f64 / SAMPLES as f64;
+            let g = if against { 1.0 - f } else { f };
+            match (a.curve.evaluate(a.t0 + (a.t1 - a.t0) * f), b.curve.evaluate(b.t0 + (b.t1 - b.t0) * g)) {
+                (Ok(p), Ok(q)) => p.sub(q).length() <= bar,
+                _ => false,
+            }
+        });
+        // a coedge's pcurve keeps its own parameters, so the two edges must share theirs
+        let same_span = (a.t0 - b.t0).abs() <= 1e-12 * (1.0 + a.t0.abs()) && (a.t1 - b.t1).abs() <= 1e-12 * (1.0 + a.t1.abs());
+        if !one_curve || !same_span {
+            continue;
+        }
+        let (keep, drop) = if old_edges.contains(&a.id) { (a.id, b.id) } else { (b.id, a.id) };
+        found.push((face.id, keep, drop, against));
+    }
+    for &(face_id, keep, drop, against) in &found {
+        for shell in &mut result.shells {
+            shell.faces.retain(|face| face.id != face_id);
+            for coedge in shell.faces.iter_mut().flat_map(|face| &mut face.loops).flat_map(|ring| &mut ring.coedges) {
+                if coedge.edge_id == drop {
+                    coedge.edge_id = keep;
+                    coedge.forward ^= against;
+                }
+            }
+        }
+        result.edges.retain(|edge| edge.id != drop);
+        crate::blend::record_count("count.flush_end_face.dropped", 1);
+    }
+    found.len()
+}
+
+/// `BREP_BLEND_FACE_SENSE_CHECK` (default on; =0 skips): no face the blend
+/// built is inside out.
+///
+/// A face's loops wind counter-clockwise in its surface's parameters when the
+/// surface normal is the face's outward normal, clockwise when it is not: the
+/// signed parameter area the loops enclose is positive exactly when
+/// `same_sense`. The volume takes the sense as given, so a face whose sense
+/// disagrees with its own loops is counted backwards. Nothing else reads it:
+/// the closure check reads the boundaries alone, validate's winding warning
+/// leaves a pole row out of the wire and stops at "wire is open in parameter
+/// space", and the loop and crossing scans do not ask. Media-found item I,
+/// 2026-12-02: a still ball's corner whose sense was read at its pole came
+/// out inside out on one corner in four, 8366 mm³ of volume gone on a drafted
+/// tub, returned as good.
+///
+/// Read on the non-planar faces `input` does not have (the faces this blend
+/// built). A
+/// pole row is walked like any other trim (it has length in the parameters),
+/// in the loop or left out of it.
+/// A loop that does not close in the parameters (it rounds a period) and a
+/// face whose loops enclose next to nothing are not judged.
+pub fn check_face_senses(result: &BrepSolid, input: &BrepSolid, entry: &str) -> Result<(), KernelRefusal> {
+    if !switch!("BREP_BLEND_FACE_SENSE_CHECK", true) {
+        return Ok(());
+    }
+    let _timing = crate::blend::BlendTimer::start("timing.face_senses_ms");
+    let old: std::collections::HashSet<u64> = input.shells.iter().flat_map(|shell| &shell.faces).map(|face| face.id).collect();
+    'faces: for face in result.shells.iter().flat_map(|shell| &shell.faces) {
+        // A plane's volume and area are read from its loops alone
+        // (`face_volume_contribution`), so its sense cannot turn the body's
+        // volume; and one landed plane disagrees with its loops today (the
+        // open mixed corner's cliff, `corner/mixed_open.rs`: sense true, loops
+        // clockwise), which is a finding of its own and not this check's.
+        if old.contains(&face.id) || face.surface.is_affine().unwrap_or(true) {
+            continue;
+        }
+        let (Ok([u0, u1]), Ok([v0, v1])) = (face.surface.domain_u(), face.surface.domain_v()) else { continue };
+        let (u_span, v_span) = (u1 - u0, v1 - v0);
+        const SAMPLES: usize = 16;
+        let mut enclosed = 0.0;
+        for record in &face.loops {
+            let mut points: Vec<Vec2> = Vec::with_capacity(record.coedges.len() * SAMPLES + 1);
+            for coedge in &record.coedges {
+                let Ok([q0, q1]) = coedge.pcurve.domain() else { continue 'faces };
+                for k in 0..=SAMPLES {
+                    let Ok(uv) = coedge.pcurve.evaluate(q0 + (q1 - q0) * k as f64 / SAMPLES as f64) else { continue 'faces };
+                    points.push(Vec2 { x: uv.x, y: uv.y });
+                }
+            }
+            if points.len() < 3 {
+                continue 'faces;
+            }
+            // One coedge ends where the next begins, and the last where the
+            // first began. A jump between them is a POLE ROW the loop leaves
+            // out (a collapsed rail has no edge: the whole chord, its middle
+            // included, is one point of space), which the enclosed area's own
+            // closing chord walks; or a period rounded (the chord's middle is
+            // half the surface away), which this does not read.
+            let jump = |a: &Vec2, b: &Vec2| (a.x - b.x).abs() > 0.25 * u_span || (a.y - b.y).abs() > 0.25 * v_span;
+            let pole_bar = 1e-6 * (1.0 + crate::solid_scale(result));
+            for k in 0..points.len() {
+                let (a, b) = (points[k], points[(k + 1) % points.len()]);
+                if !jump(&a, &b) {
+                    continue;
+                }
+                let at = |uv: Vec2| face.surface.evaluate(uv.x, uv.y).ok();
+                let (Some(pa), Some(pb), Some(pm)) = (at(a), at(b), at(Vec2 { x: 0.5 * (a.x + b.x), y: 0.5 * (a.y + b.y) })) else { continue 'faces };
+                if !(pa.sub(pb).length() <= pole_bar && pa.sub(pm).length() <= pole_bar) {
+                    continue 'faces;
+                }
+            }
+            enclosed += 0.5 * (0..points.len()).map(|k| {
+                let (a, b) = (points[k], points[(k + 1) % points.len()]);
+                a.x * b.y - b.x * a.y
+            }).sum::<f64>();
+        }
+        crate::blend::record_count("count.face_senses.faces_read", 1);
+        if !(enclosed.abs() > 1e-6 * u_span * v_span) {
+            continue;
+        }
+        if (enclosed > 0.0) != face.same_sense {
+            return Err(KernelRefusal::internal(
+                KernelStage::Sew,
+                "face_inside_out",
+                format!(
+                    "{entry}: the result's face {}{} is inside out: its loops enclose {:.6} of its parameter domain \
+                     ({}) and its sense says the surface normal points {}. The body's volume would count this face \
+                     backwards.",
+                    face.id,
+                    face.name.as_ref().map(|name| format!(" '{name}'")).unwrap_or_default(),
+                    enclosed / (u_span * v_span),
+                    if enclosed > 0.0 { "counter-clockwise" } else { "clockwise" },
+                    if face.same_sense { "outward" } else { "inward" },
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Does any fitted face of `result` pass back through itself along an
 /// iso-line? (2026-10-17, `fillet-mouth-over-wall-bore-5p5-r2p2`: the F2
 /// wall's row at v = 0.156 runs x = 10.000 → 9.974 → 10.000 → 10.026 →
@@ -3484,7 +3696,7 @@ const LOOP_FREE_FACES_CAP: usize = 8192;
 /// verdicts are. `BREP_BLEND_WALL_LOOP_CHECK=0` is the hatch.
 pub fn check_blend_wall_loops(result: &BrepSolid, entry: &str) -> Result<(), KernelRefusal> {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ENABLED.get_or_init(|| std::env::var("BREP_BLEND_WALL_LOOP_CHECK").as_deref() != Ok("0")) {
+    if !*ENABLED.get_or_init(|| brep_geometry::env_read::var("BREP_BLEND_WALL_LOOP_CHECK").as_deref() != Ok("0")) {
         return Ok(());
     }
     let _timing = crate::blend::BlendTimer::start("timing.wall_loops_ms");

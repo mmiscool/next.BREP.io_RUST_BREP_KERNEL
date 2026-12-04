@@ -45,7 +45,7 @@ pub fn key(face: &FaceRecord, triangles: usize, points: &[(f64, Vec3)], options:
 }
 
 pub fn read(face: &FaceRecord, triangles: usize, points: &[(f64, Vec3)], options: SelfIntersectionOptions) -> Vec<FoldVerdict> {
-    let enabled = std::env::var("BREP_FOLD_MEMO").as_deref() != Ok("0") && !super::fold_trace_enabled();
+    let enabled = brep_geometry::env_read::var("BREP_FOLD_MEMO").as_deref() != Ok("0") && !super::fold_trace_enabled();
     let key = key(face, triangles, points, options);
     if enabled {
         if let Some(verdicts) = MEMO.with(|memo| memo.borrow().get(&key).cloned()) {

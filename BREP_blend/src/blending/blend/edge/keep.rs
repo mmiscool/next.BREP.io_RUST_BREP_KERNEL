@@ -374,7 +374,7 @@ pub fn blend_closed_edge_keep(
             let mut converged = false;
             for iteration in 0..NEWTON_ITERATIONS {
                 let residual = residual_at(&x)?;
-                if std::env::var("BREP_DEBUG_KEEP").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_KEEP").is_ok() {
                     eprintln!(
                         "keep anchor it{iteration}: x=({:.6},{:.6},{:.6}) r=({:.3e},{:.3e},{:.3e})",
                         x[0], x[1], x[2], residual[0], residual[1], residual[2]

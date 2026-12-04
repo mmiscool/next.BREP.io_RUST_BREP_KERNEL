@@ -89,7 +89,7 @@ pub fn horizon_cross_frame() -> bool {
 /// is set. Read on every call.
 fn sphere_chart_trim_enabled() -> bool {
     env_read!("BREP_NO_SPHERE_CHARTS").is_none()
-        && std::env::var(NO_SPHERE_CHART_TRIM_SWITCH).is_err()
+        && brep_geometry::env_read::var(NO_SPHERE_CHART_TRIM_SWITCH).is_err()
 }
 
 fn point_segment_distance(point: Vec2, start: Vec2, end: Vec2) -> f64 {
@@ -1444,7 +1444,7 @@ fn prepare_wrapped_horizon(face: &FaceRecord, prepared: &PreparedFace) -> Result
     if u_period <= 0.0 {
         return Ok(None);
     }
-    let debug = std::env::var("BREP_DEBUG_HORIZON").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_HORIZON").is_ok();
     let mut loops: Vec<Vec<Vec2>> = Vec::new();
     let mut straddling = false;
     for loop_index in 0..face.loops.len() {
@@ -1506,7 +1506,7 @@ fn wrapped_horizon_point_in_face(
 ) -> Option<PolygonClass> {
     let HorizonPrep { loops, u_period, index } = prepared;
     let u_period = *u_period;
-    let debug = std::env::var("BREP_DEBUG_HORIZON").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_HORIZON").is_ok();
     // Even-odd on the QUOTIENT cylinder: each unwrapped loop is tested at
     // every period image of the query and contributes its own parity. The old
     // combining ("any single image with an odd crossing count ⇒ Inside") is

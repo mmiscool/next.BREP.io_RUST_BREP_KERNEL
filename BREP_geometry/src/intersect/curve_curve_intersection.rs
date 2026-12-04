@@ -372,7 +372,7 @@ enum LineLineMode {
 
 fn line_line_mode() -> LineLineMode {
     static MODE: std::sync::OnceLock<LineLineMode> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("BREP_EXACT_LINE_LINE").as_deref() {
+    let mode = *MODE.get_or_init(|| match crate::env_read::var("BREP_EXACT_LINE_LINE").as_deref() {
         Ok("0") | Ok("off") => LineLineMode::Off,
         Ok("census") => LineLineMode::Census,
         _ => LineLineMode::On,
@@ -412,7 +412,7 @@ fn tangent_merge_mode() -> TangentMergeMode {
     static MODE: std::sync::OnceLock<TangentMergeMode> = std::sync::OnceLock::new();
     // On by default since 2026-11-03; `0`/`off` restores
     // today's |p|-scaled radius.
-    let mode = *MODE.get_or_init(|| match std::env::var("BREP_CURVE_TANGENT_MERGE_LOCAL").as_deref() {
+    let mode = *MODE.get_or_init(|| match crate::env_read::var("BREP_CURVE_TANGENT_MERGE_LOCAL").as_deref() {
         Ok("0") | Ok("off") => TangentMergeMode::Off,
         Ok("census") => TangentMergeMode::Census,
         _ => TangentMergeMode::On,
@@ -605,7 +605,7 @@ fn conic_conic_mode() -> LineLineMode {
     static MODE: std::sync::OnceLock<LineLineMode> = std::sync::OnceLock::new();
     // On by default since 2026-11-03; `0`/`off` restores
     // the general search for two planar conics.
-    let mode = *MODE.get_or_init(|| match std::env::var("BREP_EXACT_CONIC_CONIC").as_deref() {
+    let mode = *MODE.get_or_init(|| match crate::env_read::var("BREP_EXACT_CONIC_CONIC").as_deref() {
         Ok("0") | Ok("off") => LineLineMode::Off,
         Ok("census") => LineLineMode::Census,
         _ => LineLineMode::On,
@@ -724,7 +724,7 @@ fn exact_conic_conic_pairs(first: &NurbsCurve, second: &NurbsCurve, tolerance: f
 /// paired with its point's projection onto the segment.
 fn line_conic_mode() -> LineLineMode {
     static MODE: std::sync::OnceLock<LineLineMode> = std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(|| match std::env::var("BREP_EXACT_LINE_CONIC").as_deref() {
+    let mode = *MODE.get_or_init(|| match crate::env_read::var("BREP_EXACT_LINE_CONIC").as_deref() {
         Ok("0") | Ok("off") => LineLineMode::Off,
         Ok("census") => LineLineMode::Census,
         _ => LineLineMode::On,
@@ -780,7 +780,7 @@ fn general_rerun_census(
     tolerance: f64,
     general: &[CurveCurveIntersection],
 ) -> Result<(), String> {
-    let Ok(path) = std::env::var(variable) else {
+    let Ok(path) = crate::env_read::var(variable) else {
         return Ok(());
     };
     let rerun = intersect_curves_general(first, second, tolerance)?;
@@ -828,12 +828,12 @@ fn crossing_census(
     if same {
         return Ok(());
     }
-    let Ok(path) = std::env::var(variable) else {
+    let Ok(path) = crate::env_read::var(variable) else {
         return Ok(());
     };
     let mut line = format!(
         "{lane} census: label {} tolerance={:e} general {} exact {}",
-        std::env::var("BREP_CENSUS_LABEL").unwrap_or_default(),
+        crate::env_read::var("BREP_CENSUS_LABEL").unwrap_or_default(),
         tolerance,
         general.len(),
         exact.len()
@@ -1113,12 +1113,12 @@ fn intersect_curves_from_seeds(
                 let local_keeps = local_duplicate.is_none();
                 let would_replace = local_duplicate.is_some_and(|index| gap < results[index].gap);
                 if legacy_keeps != local_keeps || would_replace {
-                    if let Ok(path) = std::env::var("BREP_CURVE_TANGENT_MERGE_CENSUS") {
+                    if let Ok(path) = crate::env_read::var("BREP_CURVE_TANGENT_MERGE_CENSUS") {
                         let (local_radius, sin_theta, relative) = local.unwrap_or((spatial_tolerance, f64::NAN, f64::NAN));
                         let against = legacy_duplicate.or(local_duplicate).map(|index| &results[index]);
                         let mut line = format!(
                             "tangent-merge census: label {} tolerance={:e} p={:e} legacy_radius={:e} local_radius={:e} sin_theta={:e} relative_curvature={:e} gap={:e} tangential={} legacy_keeps={} local_keeps={} would_replace={}",
-                            std::env::var("BREP_CENSUS_LABEL").unwrap_or_default(),
+                            crate::env_read::var("BREP_CENSUS_LABEL").unwrap_or_default(),
                             tolerance,
                             point.length(),
                             spatial_tolerance,

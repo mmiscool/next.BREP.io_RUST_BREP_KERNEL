@@ -67,7 +67,7 @@ pub(crate) fn blend_consumed_ring(
     corner_name: &dyn Fn(&[usize]) -> Option<String>,
     wrap_concave: bool,
 ) -> Result<Option<BrepSolid>, KernelRefusal> {
-    let debug = std::env::var("BREP_DEBUG_NETWORK").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     let say = |what: &str| {
         if debug {
             eprintln!("consumed ring: {what}");

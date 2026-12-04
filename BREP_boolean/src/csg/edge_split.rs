@@ -75,7 +75,7 @@ fn claim_vertex(
     } else {
         0.0
     });
-    let debug = std::env::var("BREP_DEBUG_SPLIT_VERTEX").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_SPLIT_VERTEX").is_ok();
     if let Some(vertex) = vertices
         .iter()
         .find(|vertex| vertex.point.sub(point).length() <= tolerance)

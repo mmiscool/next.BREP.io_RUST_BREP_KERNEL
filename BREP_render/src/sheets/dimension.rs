@@ -119,11 +119,21 @@ pub const DEFAULT_OFFSET_MM: f64 = 12.0;
 /// default.
 pub const DEFAULT_PRECISION: u32 = 3;
 
-/// The direction a RADIAL or DIAMETRAL dimension's leader leaves the centre,
-/// on the paper: up and to the right at 45°. A radial dimension's offset is
-/// one number (the distance from the circle outward), so the direction is a
-/// convention rather than a stored value.
+/// The direction a RADIAL or DIAMETRAL dimension's leader leaves the centre
+/// when the dimension stores none ([`SheetDimension::angle_deg`]): up and to
+/// the right at 45°. Every dimension written before the angle was stored reads
+/// this way, so it stays where it was drawn.
 const RADIAL_DIR: [f64; 2] = [std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2];
+
+/// The legacy leader angle, degrees (`RADIAL_DIR`).
+pub const DEFAULT_ANGLE_DEG: f64 = 45.0;
+
+/// A text run's advance per character as a fraction of its cap height, as
+/// PLACEMENT reckons it. The kernel stroke font advances 0.75 (`pmi::font::
+/// ADVANCE`) but the sheet viewport and the SVG draw the run in a monospace face
+/// that runs wider (about 0.85), so placement takes the wider figure: a value
+/// judged clear must be clear however the sheet is shown.
+const TEXT_ADVANCE: f64 = 0.9;
 
 // ===========================================================================
 // The tolerance block
@@ -278,6 +288,15 @@ pub struct SheetDimension {
     /// Signed: the sign picks the side.
     #[serde(default = "default_offset", rename = "offsetMm")]
     pub offset_mm: f64,
+    /// A RADIAL or DIAMETRAL dimension's leader direction on the paper, degrees
+    /// counter-clockwise from the paper's +x (0 = right, 90 = up). `None` is a
+    /// dimension written before the angle was stored: it is drawn at 45° with
+    /// its value on the leader's end, exactly as it was, and the key is not
+    /// written back, so an older document re-serializes byte-identically.
+    /// With an angle, the value sits on a short horizontal shelf at the
+    /// leader's end. Unread by a linear or an angular dimension.
+    #[serde(default, rename = "angleDeg", skip_serializing_if = "Option::is_none")]
+    pub angle_deg: Option<f64>,
     /// Decimals in the value.
     #[serde(default = "default_precision")]
     pub precision: u32,
@@ -311,6 +330,7 @@ impl SheetDimension {
             alignment: alignment.to_string(),
             anchors,
             offset_mm: DEFAULT_OFFSET_MM,
+            angle_deg: None,
             precision: DEFAULT_PRECISION,
             tolerance: SheetTolerance::default(),
         }
@@ -330,10 +350,17 @@ impl SheetDimension {
             "alignment": self.alignment,
             "anchors": self.anchors,
             "offsetMm": self.offset_mm,
+            "angleDeg": self.angle_deg,
             "precision": self.precision,
         });
         self.tolerance.write_params(&mut params);
         params
+    }
+
+    /// Whether this is a radial or diametral dimension — the two kinds that
+    /// read [`Self::angle_deg`].
+    pub fn is_radial(&self) -> bool {
+        self.kind.eq_ignore_ascii_case(RADIAL) || self.kind.eq_ignore_ascii_case(DIAMETRAL)
     }
 
     /// Apply an edited **Sheet dimension** form. `id` is identity and is never
@@ -366,6 +393,14 @@ impl SheetDimension {
             self.anchors = list;
         }
         apply_offset_precision(params, &mut self.offset_mm, &mut self.precision)?;
+        // A number sets the leader's angle; `null` (what an older dimension's
+        // form carries until the field is typed in) leaves it as it is.
+        if let Some(angle) = params.get("angleDeg").and_then(Value::as_f64) {
+            if !angle.is_finite() {
+                return Err(format!("angleDeg: {angle} is not an angle"));
+            }
+            self.angle_deg = Some(normal_angle(angle));
+        }
         self.tolerance.apply(params)
     }
 }
@@ -411,6 +446,8 @@ pub fn sheet_dimension_schema() -> Value {
         "alignment": { "type": "options", "label": "Alignment", "options": ALIGNMENTS, "default_value": ALIGNED },
         "anchors": { "type": "reference_selection", "selectionFilter": ["sheetAnchor"], "multiple": true },
         "offsetMm": { "type": "number", "label": "Offset (mm)", "default_value": DEFAULT_OFFSET_MM },
+        "angleDeg": { "type": "number", "label": "Leader angle (\u{00B0})", "default_value": null, "step": 5.0,
+            "hint": "Radial and diametral: the leader's direction on the paper, counter-clockwise from the right (0 right, 90 up). Dragging the value sets it with the offset" },
         "precision": { "type": "number", "label": "Precision (decimals)", "default_value": DEFAULT_PRECISION },
     });
     SheetTolerance::schema_fields(fields.as_object_mut().expect("an object"));
@@ -984,8 +1021,108 @@ fn linear(
 // Radial and diametral
 // ---------------------------------------------------------------------------
 
+/// An angle in degrees brought into `(-180, 180]`.
+fn normal_angle(degrees: f64) -> f64 {
+    let wrapped = degrees.rem_euclid(360.0);
+    if wrapped > 180.0 { wrapped - 360.0 } else { wrapped }
+}
+
+/// The unit direction a radial dimension's leader leaves the centre in, in the
+/// layout's frame (x right, y UP): the stored angle, or the legacy 45°.
+fn leader_dir(dimension: &SheetDimension) -> [f64; 2] {
+    match dimension.angle_deg {
+        Some(angle) => {
+            let radians = angle.to_radians();
+            [radians.cos(), radians.sin()]
+        }
+        None => RADIAL_DIR,
+    }
+}
+
+/// A circle anchor's projected rim in the layout's frame (y UP): the ellipse
+/// `u cos t + v sin t` about the centre, and how much of it the edge covers.
+struct Rim {
+    u: [f64; 2],
+    v: [f64; 2],
+    /// `None` for a whole circle; else the edge is `t` in `0..=sweep`.
+    sweep: Option<f64>,
+}
+
+impl Rim {
+    fn of(anchor: &AnchorPoint) -> Option<Rim> {
+        let (u, v) = (anchor.u?, anchor.v?);
+        anchor.radius?;
+        Some(Rim { u: [u[0], -u[1]], v: [v[0], -v[1]], sweep: anchor.sweep })
+    }
+
+    fn at(&self, t: f64) -> [f64; 2] {
+        [self.u[0] * t.cos() + self.v[0] * t.sin(), self.u[1] * t.cos() + self.v[1] * t.sin()]
+    }
+
+    /// The parameter of the rim point that lies along `dir` from the centre.
+    fn along(&self, dir: [f64; 2]) -> f64 {
+        let theta = (-cross2(self.u, dir)).atan2(cross2(self.v, dir));
+        let point = self.at(theta);
+        if point[0] * dir[0] + point[1] * dir[1] < 0.0 { theta + std::f64::consts::PI } else { theta }
+    }
+
+    /// Whether the EDGE (not just its circle) has a point at parameter `t`.
+    fn covers(&self, t: f64) -> bool {
+        match self.sweep {
+            None => true,
+            Some(sweep) => {
+                let t = t.rem_euclid(std::f64::consts::TAU);
+                t <= sweep + 1e-9 || t >= std::f64::consts::TAU - 1e-9
+            }
+        }
+    }
+
+    /// The rim from the edge's nearer end round to parameter `t`, where the
+    /// edge itself does not reach: the thin extension a radius dimensioned off
+    /// the end of its arc is drawn to.
+    fn extension(&self, centre: [f64; 2], t: f64) -> Option<Vec<[f64; 3]>> {
+        let sweep = self.sweep?;
+        if self.covers(t) {
+            return None;
+        }
+        let tau = std::f64::consts::TAU;
+        let t = t.rem_euclid(tau);
+        // Past the far end going on round, or before the near end coming back.
+        let (from, to) = if t - sweep <= tau - t { (sweep, t) } else { (tau, t) };
+        let steps = (((to - from).abs().to_degrees() / 5.0).ceil() as usize).max(2);
+        Some(
+            (0..=steps)
+                .map(|k| {
+                    let p = self.at(from + (to - from) * k as f64 / steps as f64);
+                    [centre[0] + p[0], centre[1] + p[1], 0.0]
+                })
+                .collect(),
+        )
+    }
+
+    /// The parameter in the middle of the edge (any, on a whole circle).
+    fn middle(&self) -> f64 {
+        self.sweep.map(|sweep| sweep * 0.5).unwrap_or(0.0)
+    }
+}
+
+/// The width a value of `chars` characters takes at cap height `height`.
+fn text_width(chars: usize, height: f64) -> f64 {
+    chars as f64 * TEXT_ADVANCE * height
+}
+
+/// Where a radial dimension's value sits for a leader ending at `elbow`, and
+/// the end of its shelf: the value reads horizontally beside the leader's end,
+/// on the side the leader points to, joined to it by a short landing.
+fn shelf(elbow: [f64; 2], dir: [f64; 2], chars: usize, height: f64) -> ([f64; 2], [f64; 2]) {
+    let side = if dir[0] >= 0.0 { 1.0 } else { -1.0 };
+    let landing = height * 0.9;
+    let text = [elbow[0] + side * (landing + height * 0.35 + text_width(chars, height) * 0.5), elbow[1]];
+    ([elbow[0] + side * landing, elbow[1]], text)
+}
+
 fn radial(dimension: &SheetDimension, view: &ViewDrawing, anchor: &AnchorPoint) -> DimensionDrawing {
-    let (Some(radius), Some(u), Some(v)) = (anchor.radius, anchor.u, anchor.v) else {
+    let (Some(radius), Some(rim)) = (anchor.radius, Rim::of(anchor)) else {
         return DimensionDrawing::refused(
             dimension,
             anchor.at,
@@ -998,14 +1135,9 @@ fn radial(dimension: &SheetDimension, view: &ViewDrawing, anchor: &AnchorPoint) 
     // ellipse's extent along the leader's own direction. An ellipse is centrally
     // symmetric, so the diameter line through the centre reaches the same
     // distance on both sides, which is exactly what the shared layout draws.
-    let dir = RADIAL_DIR;
-    let (u, v) = ([u[0], -u[1]], [v[0], -v[1]]);
-    let theta = (-cross2(u, dir)).atan2(cross2(v, dir));
-    let at = |t: f64| [u[0] * t.cos() + v[0] * t.sin(), u[1] * t.cos() + v[1] * t.sin()];
-    let mut point = at(theta);
-    if point[0] * dir[0] + point[1] * dir[1] < 0.0 {
-        point = at(theta + std::f64::consts::PI);
-    }
+    let dir = leader_dir(dimension);
+    let theta = rim.along(dir);
+    let point = rim.at(theta);
     let paper_radius = length2(point);
     if !(paper_radius > 1e-9) {
         return DimensionDrawing::refused(
@@ -1016,7 +1148,7 @@ fn radial(dimension: &SheetDimension, view: &ViewDrawing, anchor: &AnchorPoint) 
     }
     let centre = lift(anchor.at);
     let reach = paper_radius + dimension.offset_mm;
-    let label = [centre[0] + dir[0] * reach, centre[1] + dir[1] * reach, 0.0];
+    let elbow = [centre[0] + dir[0] * reach, centre[1] + dir[1] * reach];
     let value = if diameter { radius * 2.0 } else { radius };
     // A PMI radial (or diametral) dimension of this circle — the same centre on
     // the paper and the same MODEL radius to the B-rep bar — hands its block on
@@ -1035,19 +1167,272 @@ fn radial(dimension: &SheetDimension, view: &ViewDrawing, anchor: &AnchorPoint) 
         },
     );
     let style = style(view);
-    let drawn = pmi_present(
-        &PmiGeometry::Radial {
-            center: centre,
-            axis: [0.0, 0.0, 1.0],
-            radius: paper_radius,
-            diameter,
-            sphere: false,
-        },
-        label,
-        &text.0,
-        &style,
-    );
+    let (near, far) = (rim.covers(theta), rim.covers(theta + std::f64::consts::PI));
+    // A dimension written before the angle was stored, on a rim its 45° leader
+    // really meets, is drawn by the shared layout exactly as it always was.
+    if dimension.angle_deg.is_none() && near && (far || !diameter) {
+        let drawn = pmi_present(
+            &PmiGeometry::Radial {
+                center: centre,
+                axis: [0.0, 0.0, 1.0],
+                radius: paper_radius,
+                diameter,
+                sphere: false,
+            },
+            [elbow[0], elbow[1], 0.0],
+            &text.0,
+            &style,
+        );
+        return finish(dimension, drawn, value, text, &[]);
+    }
+    // Otherwise the dimension is built here, so that its arrow lands on the
+    // EDGE: on the rim point the leader passes (the near one, or the far one
+    // through the centre when only that is on the edge), or else on a thin
+    // extension of the arc round to the leader. With a stored angle the value
+    // reads on a horizontal shelf at the leader's end.
+    let lift2 = |p: [f64; 2]| [p[0], p[1], 0.0];
+    let c2 = [centre[0], centre[1]];
+    let p = [c2[0] + point[0], c2[1] + point[1]];
+    let q = [c2[0] - point[0], c2[1] - point[1]];
+    let (shelf_end, text_at) = match dimension.angle_deg {
+        Some(_) => {
+            let (end, at) = shelf(elbow, dir, text.0.chars().count(), style.text_height);
+            (Some(end), at)
+        }
+        None => (None, elbow),
+    };
+    let mut drawn = pmi_present(&PmiGeometry::Note { position: lift2(text_at) }, lift2(text_at), &text.0, &style);
+    let mut lead = |drawn: &mut brep_kernel::PmiPresentation, from: [f64; 2], to: [f64; 2], line: bool| {
+        let piece = pmi_present(
+            &PmiGeometry::Leader { targets: vec![lift2(to)], dot: false, balloon: false, anchor: None },
+            lift2(from),
+            "",
+            &style,
+        );
+        if line {
+            drawn.polylines.extend(piece.polylines);
+        }
+        drawn.arrows.extend(piece.arrows);
+    };
+    let outside = reach > paper_radius;
+    if diameter {
+        // Across the circle with an arrow on each end, and on out to the value.
+        lead(&mut drawn, q, p, true);
+        lead(&mut drawn, p, q, false);
+        if outside {
+            drawn.polylines.push(vec![lift2(p), lift2(elbow)]);
+        }
+        for t in [theta, theta + std::f64::consts::PI] {
+            drawn.polylines.extend(rim.extension(c2, t));
+        }
+    } else if near || !far {
+        // The near rim point: from outside the arrow points in at it, from
+        // inside the leader runs out from the centre to it.
+        lead(&mut drawn, if outside { elbow } else { c2 }, p, true);
+        drawn.polylines.extend(rim.extension(c2, theta));
+    } else {
+        // Only the far side of the circle is edge: the leader runs through the
+        // centre and its arrow meets the arc from inside.
+        lead(&mut drawn, elbow, q, true);
+    }
+    if let Some(end) = shelf_end {
+        drawn.polylines.push(vec![lift2(elbow), lift2(end)]);
+    }
     finish(dimension, drawn, value, text, &[])
+}
+
+/// The leader angle (degrees) and offset (paper millimetres) that put a radial
+/// or diametral dimension's VALUE at the paper point `at` — what dragging the
+/// value in the sheet does. `None` when the dimension is not radial, or does
+/// not resolve to a circle.
+pub fn radial_placement_at(
+    dimension: &SheetDimension,
+    views: &[ViewDrawing],
+    at: [f64; 2],
+) -> Option<(f64, f64)> {
+    if !dimension.is_radial() || dimension.anchors.len() != 1 {
+        return None;
+    }
+    let (view, anchor) = resolve_anchor(&dimension.anchors[0], views).ok()?;
+    let rim = Rim::of(anchor)?;
+    let centre = lift(anchor.at);
+    let target = lift(at);
+    let height = text_height(view);
+    // The value is offset sideways from the leader's end by its shelf, on the
+    // side the leader points to; take that back off to find the end itself.
+    let chars = layout_one(dimension, views, anchor.at).text.chars().count().max(1);
+    let (_, text) = shelf([0.0, 0.0], [1.0, 0.0], chars, height);
+    let reach = text[0];
+    // The leader's end is one shelf back from the value, on the centre's side
+    // of it: to the left of a value dropped right of the centre and the other
+    // way round. A value dropped within a shelf of the centre line has no such
+    // end, and the leader stands straight up (or down) with the value beside it.
+    let elbow = if target[0] - reach >= centre[0] {
+        [target[0] - reach, target[1]]
+    } else if target[0] + reach < centre[0] {
+        [target[0] + reach, target[1]]
+    } else {
+        [centre[0], target[1]]
+    };
+    let rel = [elbow[0] - centre[0], elbow[1] - centre[1]];
+    let distance = length2(rel);
+    if !(distance > 1e-9) {
+        return None;
+    }
+    let dir = [rel[0] / distance, rel[1] / distance];
+    let paper_radius = length2(rim.at(rim.along(dir)));
+    Some((normal_angle(dir[1].atan2(dir[0]).to_degrees()), distance - paper_radius))
+}
+
+/// A first placement for a radial or diametral dimension that reads well: the
+/// leader angle and offset whose value box lies clear of the view's own lines
+/// and of the other dimensions on the sheet, crossing as few lines as it can
+/// on the way out and staying on the paper.
+///
+/// The leader starts where the arrow belongs — through the middle of an arc,
+/// or at one of the diagonals of a whole circle — and other angles are tried
+/// outward from there; the offsets step out from the rim. The first clear
+/// candidate in that order with the fewest crossings wins, so the common cases
+/// come out as a draughtsman would place them: a corner radius leaves along
+/// its own diagonal in every quadrant, a bore inside concentric circles is
+/// carried clear of them, and a second radius steers round the first.
+pub fn default_radial_placement(
+    dimension: &SheetDimension,
+    views: &[ViewDrawing],
+    others: &[DimensionDrawing],
+    sheet: [f64; 2],
+) -> Option<(f64, f64)> {
+    if !dimension.is_radial() || dimension.anchors.len() != 1 {
+        return None;
+    }
+    let (view, anchor) = resolve_anchor(&dimension.anchors[0], views).ok()?;
+    let rim = Rim::of(anchor)?;
+    let centre = lift(anchor.at);
+    let c2 = [centre[0], centre[1]];
+    let height = text_height(view);
+    let chars = layout_one(dimension, views, anchor.at).text.chars().count().max(4);
+    // Everything already drawn, in the layout's frame, as segments: the view's
+    // own lines, and apart from them the other dimensions' lines, which a new
+    // leader should not cross at all if it can help it.
+    let flip = |line: &[[f64; 2]]| -> Vec<([f64; 2], [f64; 2])> {
+        line.windows(2).map(|pair| ([pair[0][0], -pair[0][1]], [pair[1][0], -pair[1][1]])).collect()
+    };
+    let mut segments: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    for placed in views {
+        for line in &placed.edges {
+            segments.extend(flip(line));
+        }
+    }
+    let mut foreign: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    let mut boxes: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    for other in others.iter().filter(|other| other.id != dimension.id && other.error.is_empty()) {
+        for line in &other.lines {
+            foreign.extend(flip(line));
+        }
+        for run in &other.texts {
+            let half = [text_width(run.text.chars().count(), run.height) * 0.5 + run.height * 0.4, run.height * 0.9];
+            boxes.push(([run.anchor[0], -run.anchor[1]], half));
+        }
+    }
+    // The angles to try, in order of preference. A short arc is dimensioned
+    // through its own middle; a whole circle (or an arc of half a turn or more,
+    // which is what a circle split at its seam is) tries its diagonals first,
+    // then the axes and between. A leader must meet the edge: a radius on the
+    // near side, a diameter on either side of the centre.
+    let half_turn = std::f64::consts::PI - 1e-3;
+    let short_arc = rim.sweep.is_some_and(|sweep| sweep < half_turn);
+    let mut angles: Vec<f64> = Vec::new();
+    let base = if short_arc {
+        let mid = rim.at(rim.middle());
+        mid[1].atan2(mid[0]).to_degrees()
+    } else {
+        DEFAULT_ANGLE_DEG
+    };
+    let step_out: &[f64] = if short_arc {
+        &[0.0, 15.0, -15.0, 30.0, -30.0]
+    } else {
+        &[0.0, 90.0, -90.0, 180.0, 45.0, -45.0, 135.0, -135.0, 22.5, -22.5, 67.5, -67.5, 112.5, -112.5, 157.5, -157.5]
+    };
+    let diameter = dimension.kind.eq_ignore_ascii_case(DIAMETRAL);
+    for delta in step_out {
+        let angle = normal_angle(base + delta);
+        let dir = [angle.to_radians().cos(), angle.to_radians().sin()];
+        let theta = rim.along(dir);
+        let meets = rim.covers(theta) || (diameter && rim.covers(theta + std::f64::consts::PI));
+        if !meets {
+            continue;
+        }
+        angles.push(angle);
+    }
+    let mut best: Option<(f64, f64, f64)> = None;
+    for (rank, angle) in angles.iter().enumerate() {
+        let dir = [angle.to_radians().cos(), angle.to_radians().sin()];
+        let paper_radius = length2(rim.at(rim.along(dir)));
+        // Just outside the rim: the drawn rim is a polyline whose chords run a
+        // hair inside the circle, and the leader's own foot is not a crossing.
+        let foot = paper_radius + height * 0.25;
+        let rim_point = [c2[0] + dir[0] * foot, c2[1] + dir[1] * foot];
+        let mut offset = height * 2.0;
+        while offset <= 120.0 {
+            let elbow = [c2[0] + dir[0] * (paper_radius + offset), c2[1] + dir[1] * (paper_radius + offset)];
+            let (end, text) = shelf(elbow, dir, chars, height);
+            let half = [text_width(chars, height) * 0.5 + height * 0.4, height * 0.9];
+            let on_paper = text[0] - half[0] >= 6.0
+                && text[0] + half[0] <= sheet[0] - 6.0
+                && -text[1] - half[1] >= 6.0
+                && -text[1] + half[1] <= sheet[1] - 6.0;
+            // A gap of one cap height between this value and any other.
+            let gap = height;
+            let clear = on_paper
+                && !segments.iter().chain(foreign.iter()).any(|(a, b)| segment_hits_box(*a, *b, text, half))
+                && !boxes.iter().any(|(at, other)| {
+                    (at[0] - text[0]).abs() < half[0] + other[0] + gap && (at[1] - text[1]).abs() < half[1] + other[1] + gap * 0.5
+                })
+                && !segments.iter().chain(foreign.iter()).any(|(a, b)| segments_cross(*a, *b, elbow, end));
+            if clear {
+                // Crossing a line of the view on the way out is often unavoidable
+                // (a bore inside concentric circles); crossing another dimension
+                // is what a draughtsman never does when there is another way.
+                let crossings = segments.iter().filter(|(a, b)| segments_cross(*a, *b, rim_point, elbow)).count() as f64;
+                // A dimension line is broken round its own value, so a leader can
+                // slip through the gap: passing through another value counts the same.
+                let through = (foreign.iter().filter(|(a, b)| segments_cross(*a, *b, rim_point, elbow)).count()
+                    + boxes.iter().filter(|(at, other)| segment_hits_box(rim_point, elbow, *at, *other)).count()) as f64;
+                let cost = crossings * 6.0 + through * 40.0 + offset * 0.15 + rank as f64 * 1.5;
+                if best.map_or(true, |(_, _, least)| cost < least - 1e-9) {
+                    best = Some((*angle, offset, cost));
+                }
+                break;
+            }
+            offset += height;
+        }
+    }
+    // The display rim is sampled in single precision: keep the angle to a
+    // thousandth of a degree so a diagonal reads 45 and not 45.00001.
+    best.map(|(angle, offset, _)| ((angle * 1000.0).round() / 1000.0, offset))
+}
+
+/// Whether segments `a`–`b` and `c`–`d` properly cross.
+fn segments_cross(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let side = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| cross2([q[0] - p[0], q[1] - p[1]], [r[0] - p[0], r[1] - p[1]]);
+    let (d1, d2, d3, d4) = (side(c, d, a), side(c, d, b), side(a, b, c), side(a, b, d));
+    (d1 > 0.0) != (d2 > 0.0) && (d3 > 0.0) != (d4 > 0.0) && d1 != 0.0 && d2 != 0.0 && d3 != 0.0 && d4 != 0.0
+}
+
+/// Whether segment `a`–`b` touches the axis-aligned box at `centre` with the
+/// half extents `half`.
+fn segment_hits_box(a: [f64; 2], b: [f64; 2], centre: [f64; 2], half: [f64; 2]) -> bool {
+    let inside = |p: [f64; 2]| (p[0] - centre[0]).abs() <= half[0] && (p[1] - centre[1]).abs() <= half[1];
+    if inside(a) || inside(b) {
+        return true;
+    }
+    let corners = [
+        [centre[0] - half[0], centre[1] - half[1]],
+        [centre[0] + half[0], centre[1] - half[1]],
+        [centre[0] + half[0], centre[1] + half[1]],
+        [centre[0] - half[0], centre[1] + half[1]],
+    ];
+    (0..4).any(|k| segments_cross(a, b, corners[k], corners[(k + 1) % 4]))
 }
 
 

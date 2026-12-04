@@ -746,7 +746,7 @@ fn ring_sectors(face: &FaceRecord, along: f64, tolerance: f64, arc_along_u: bool
             rim,
             make_line(scaled(p1), f0).or_refuse(stage, "thickenFaces.sector_side")?,
         ];
-        crate::revolve_profile_brep(&section, middle, axis, turn).or_refuse(KernelStage::Fragment, "thickenFaces.sector")
+        crate::revolve_profile_brep_seamed(&section, middle, axis, turn).or_refuse(KernelStage::Fragment, "thickenFaces.sector")
     };
     let mut sectors = vec![sector(1.0)?];
     if over > tolerance {

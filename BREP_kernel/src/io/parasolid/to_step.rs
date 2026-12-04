@@ -163,6 +163,8 @@ struct Translator<'a> {
     edge_ends: Option<(Vec3, Vec3)>,
     /// ...and each vertex's position with its tolerance (mm, 0 when exact).
     edge_end_tolerances: Vec<(Vec3, f64)>,
+    /// Whether the edge being written is one of a two-edge loop's edges.
+    edge_in_digon: bool,
     anchor: Option<(Vec3, Vec3)>,
     /// Where each ring edge written so far closes (mm): the vertex STEP
     /// gives it.
@@ -194,6 +196,7 @@ pub fn body_to_step(file: &XtFile, body: &Node, tag: usize) -> Result<BodyStep, 
         unverified_curves: 0,
         edge_ends: None,
         edge_end_tolerances: Vec::new(),
+        edge_in_digon: false,
         anchor: None,
         ring_points: HashMap::default(),
         spines: HashMap::default(),
@@ -220,7 +223,7 @@ pub fn body_to_step(file: &XtFile, body: &Node, tag: usize) -> Result<BodyStep, 
         ));
     }
     let document =format!("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n{}ENDSEC;\nEND-ISO-10303-21;\n", t.text);
-    if let Ok(path) = std::env::var("BREP_DEBUG_XT_STEP") {
+    if let Ok(path) = brep_geometry::env_read::var("BREP_DEBUG_XT_STEP") {
         // A debugging aid must not be able to fail the import.
         let _ = std::fs::write(format!("{path}.{tag}"), &document);
     }
@@ -415,15 +418,30 @@ impl<'a> Translator<'a> {
             // a whole closed surface less points: bound it by the surface.
             let edgeless = chain(self.file, face.ptr("loop"), "next").all(|lp| self.fins(lp).iter().all(|fin| fin.ptr("edge") == 0));
             if edgeless {
-                let surface = self.file.follow(face, "surface").and_then(|s| geometry::surface(self.file, s, 0).ok());
+                let mut surface = self.file.follow(face, "surface").and_then(|s| geometry::surface(self.file, s, 0).ok());
+                // A spun circle is the torus or sphere it sweeps.
+                if let Some(Surface::Spun { profile, axis_point, axis }) = &surface {
+                    if let Ok(Some((analytic, _))) = spun_analytic(profile, *axis_point, *axis) {
+                        surface = Some(analytic);
+                    }
+                }
+                // Along each axis a torus reaches its tube's radius past the
+                // shadow of its centre circle, which lies square to its own
+                // axis: no further than the tube's radius along that. (A cube
+                // of the outer radius made a bearing's ball track, a void,
+                // taller than the ring it is cut in, and so its outer shell:
+                // ABC 00001459.)
                 let reach = match surface {
-                    Some(Surface::Sphere { frame, radius }) => Some((frame.origin, radius)),
-                    Some(Surface::Torus { frame, major, minor }) => Some((frame.origin, major + minor)),
+                    Some(Surface::Sphere { frame, radius }) => Some((frame.origin, [radius; 3])),
+                    Some(Surface::Torus { frame, major, minor }) => {
+                        let shadow = |along: f64| major.max(0.0) * (1.0 - along * along).max(0.0).sqrt() + minor;
+                        Some((frame.origin, [shadow(frame.z.x), shadow(frame.z.y), shadow(frame.z.z)]))
+                    }
                     _ => None,
                 };
-                if let Some((centre, r)) = reach {
-                    include(centre.sub(Vec3::new(r, r, r)));
-                    include(centre.add(Vec3::new(r, r, r)));
+                if let Some((centre, [x, y, z])) = reach {
+                    include(centre.sub(Vec3::new(x, y, z)));
+                    include(centre.add(Vec3::new(x, y, z)));
                 }
             }
             for lp in chain(self.file, face.ptr("loop"), "next") {
@@ -569,7 +587,14 @@ impl<'a> Translator<'a> {
             // A face with no loop is the whole closed surface (§5.3.6). STEP
             // bounds even that, so say it as the kernel's own writer does: a
             // sphere by its seam meridian, a torus by its two seam circles.
-            let surface = geometry::surface(self.file, surface_node, 0).map_err(|e| format!("face {face_id}: {e}"))?;
+            let mut surface = geometry::surface(self.file, surface_node, 0).map_err(|e| format!("face {face_id}: {e}"))?;
+            // A circle spun about an axis in its plane (an O-ring, a ball) was
+            // written as the torus or sphere it is: bound that.
+            if let Surface::Spun { profile, axis_point, axis } = &surface {
+                if let Some((analytic, _)) = spun_analytic(profile, *axis_point, *axis).map_err(|e| format!("face {face_id}: spun profile: {e}"))? {
+                    surface = analytic;
+                }
+            }
             let loop_id = self.whole_surface_loop(&surface, same_sense).map_err(|e| format!("face {face_id}: {e}"))?;
             bounds.push(format!("#{}", self.add(format!("FACE_OUTER_BOUND('',#{loop_id},.T.)"))));
         }
@@ -598,7 +623,7 @@ impl<'a> Translator<'a> {
             return None;
         }
         let Ok(Surface::Torus { frame, major, minor }) = geometry::surface(self.file, surface_node, 0) else { return None };
-        if !(major < 0.0) {
+        if !geometry::meets_its_axis(major, minor) {
             return None;
         }
         let points: Vec<Vec3> = chain(self.file, face.ptr("loop"), "next")
@@ -1402,8 +1427,8 @@ impl<'a> Translator<'a> {
                 let seam = self.add(format!("EDGE_CURVE('',#{south},#{north},#{curve},.T.)"));
                 vec![(seam, true), (seam, false)]
             }
-            Surface::Torus { major, .. } if *major < 0.0 => {
-                return Err("a whole lemon torus face (no edges) is not read yet".into());
+            Surface::Torus { major, minor, .. } if geometry::meets_its_axis(*major, *minor) => {
+                return Err("a whole lemon or apple torus face (no edges) is not read yet".into());
             }
             Surface::Torus { frame, major, minor } => {
                 let corner = self.point_id(frame.origin.add(frame.x.scale(major + minor)));
@@ -1521,7 +1546,14 @@ impl<'a> Translator<'a> {
         let mut ends = Vec::new();
         let mut followers = Vec::new();
         let mut paths = Vec::new();
-        let debug = std::env::var("BREP_DEBUG_XT_RESEAT").is_ok();
+        let debug = brep_geometry::env_read::var("BREP_DEBUG_XT_RESEAT").is_ok();
+        // Why the vertex keeps the file's point, under the same trace.
+        let kept = |why: String| -> Option<Vec3> {
+            if debug {
+                eprintln!("xt-reseat: vertex {index} (tolerance {tolerance:.6}) kept: {why}");
+            }
+            None
+        };
         for &(edge, other) in &incident {
             // Each vertex moves within its own tolerance: an edge to a vertex
             // further than twice both tolerances keeps its length, a shorter
@@ -1529,12 +1561,14 @@ impl<'a> Translator<'a> {
             let there = self.file_vertex_location(other).ok()?;
             let other_tolerance = file.node(other).and_then(|n| n.real("tolerance")).filter(|t| t.is_finite()).map_or(0.0, |t| t * MM_PER_METRE);
             if there.sub(at).length() <= 2.0 * (tolerance + other_tolerance) {
-                return None;
+                return kept(format!("edge {} is {:.4} mm long against tolerances {tolerance:.4} + {other_tolerance:.4}", edge.index, there.sub(at).length()));
             }
-            let curve = self.edge_written_curve(edge)?;
+            let Some(curve) = self.edge_written_curve(edge) else { return kept(format!("edge {} has no curve", edge.index)) };
             match self.fixed_curve_ends(curve) {
                 Some((pair, path)) => {
-                    let end = paired_end(pair, at, there)?;
+                    let Some(end) = paired_end(pair, at, there) else {
+                        return kept(format!("edge {}'s SP-curve ends {:.4} / {:.4} mm from it pair with neither vertex", edge.index, pair[0].sub(at).length(), pair[1].sub(at).length()));
+                    };
                     let place = if end.sub(pair[0]).length() == 0.0 { 0.0 } else { (path.len() - 1) as f64 };
                     ends.push(end);
                     paths.push((path, place));
@@ -1542,9 +1576,11 @@ impl<'a> Translator<'a> {
                 // The cut must happen at the other end too: that vertex as
                 // near the chart as a seat may be (cross review).
                 None => {
-                    let chart = self.follower(curve)?;
+                    let Some(chart) = self.follower(curve) else {
+                        return kept(format!("edge {}'s curve is a {} (neither an open fitted SP-curve nor an open intersection)", edge.index, curve_chain(file, curve)));
+                    };
                     if chart_distance(&chart, there) > FOLLOW_CHART_MM {
-                        return None;
+                        return kept(format!("edge {}'s intersection passes {:.4} mm from its other vertex", edge.index, chart_distance(&chart, there)));
                     }
                     followers.push(chart);
                 }
@@ -1565,6 +1601,9 @@ impl<'a> Translator<'a> {
             }) && paths.iter().all(|(path, end)| chart_length_between(path, *end, place_on_chart(path, seat).1) <= 2.0 * tolerance)
         };
         let seat = reseat(at, tolerance, &ends, follows);
+        if seat.is_none() {
+            return kept(format!("no seat: ends {:?} mm off", ends.iter().map(|end| end.sub(at).length()).collect::<Vec<_>>()));
+        }
         if debug && ends.iter().any(|end| end.sub(at).length() > SNAP_ENDS_MM) {
             eprintln!(
                 "xt-reseat: vertex {index} (tolerance {tolerance:.6}) ends {:?}: {}",
@@ -1655,7 +1694,17 @@ impl<'a> Translator<'a> {
         }
         let location = self.vertex_location(index)?;
         let point = self.point_id(location);
-        let id = self.add(format!("VERTEX_POINT('',#{point})"));
+        // A tolerant vertex says its tolerance in its name, the one place STEP
+        // leaves for it: the STEP lane closes a loop's gap at this vertex
+        // within it (`crate::step_import::VERTEX_TOLERANCE_NAME`).
+        let tolerance = self.node(index, "vertex")?.real("tolerance").filter(|t| t.is_finite() && *t > 0.0);
+        let name = match tolerance {
+            Some(t) if crate::switch!("BREP_XT_VERTEX_TOLERANCE_NAMED", true) => {
+                format!("{}{}", crate::step_import::VERTEX_TOLERANCE_NAME, real(t * MM_PER_METRE))
+            }
+            _ => String::new(),
+        };
+        let id = self.add(format!("VERTEX_POINT('{name}',#{point})"));
         self.vertices.insert(index, id);
         Ok(id)
     }
@@ -1678,7 +1727,14 @@ impl<'a> Translator<'a> {
                 Some((at, tolerance * MM_PER_METRE))
             })
             .collect();
+        // A fin in a two-edge loop is its forward's forward.
+        let in_digon = |fin: &Node| {
+            let forward = fin.ptr("forward");
+            forward != 0 && forward != fin.index && self.file.node(forward).is_some_and(|f| f.ptr("forward") == fin.index)
+        };
+        self.edge_in_digon = in_digon(positive) || in_digon(negative);
         let written = self.edge_curve(edge, positive);
+        self.edge_in_digon = false;
         (self.edge_ends, self.anchor) = (None, None);
         self.edge_end_tolerances.clear();
         let (curve, same_sense, closed_point) = written.map_err(|e| format!("edge {edge_id}: {e}"))?;
@@ -1756,6 +1812,49 @@ impl<'a> Translator<'a> {
         let arc = snap_ends(arc, (from, to));
         // The STEP edge runs with the arc, which starts at `from`.
         Ok(Some(if sense { arc } else { arc.reversed()? }))
+    }
+
+    /// The arc of conic `conic` from `from` to `to` that passes `through` (a
+    /// point of the edge inside it), as an exact rational B-curve running
+    /// from `from` with its ends moved onto them, where they are tolerant
+    /// vertices standing off the conic within their tolerances as
+    /// [`Self::tolerant_conic`] asks; `None` otherwise.
+    fn tolerant_arc(&self, conic: &Curve, from: Vec3, to: Vec3, through: Vec3) -> Result<Option<NurbsCurve>, String> {
+        let (frame, major, minor) = match conic {
+            Curve::Circle { frame, radius } => (frame, *radius, *radius),
+            Curve::Ellipse { frame, major, minor } => (frame, *major, *minor),
+            _ => return Ok(None),
+        };
+        let y = frame.y();
+        let angle = |p: Vec3| {
+            let d = p.sub(frame.origin);
+            (d.dot(y) / minor).atan2(d.dot(frame.x) / major)
+        };
+        let on = |t: f64| frame.origin.add(frame.x.scale(major * t.cos())).add(y.scale(minor * t.sin()));
+        let tolerance_of = |p: Vec3| self.edge_end_tolerances.iter().find(|(at, _)| at.sub(p).length() <= 1e-9).map_or(0.0, |(_, t)| *t);
+        let gaps = [from, to].map(|p| (p.sub(on(angle(p))).length(), tolerance_of(p)));
+        let snap = 10.0 * RESOLUTION_MM;
+        if gaps.iter().all(|(gap, _)| *gap <= snap)
+            || gaps.iter().any(|(gap, tolerance)| *gap > snap && (*gap > tolerance + RESOLUTION_MM || *gap > SNAP_ENDS_MM))
+        {
+            return Ok(None);
+        }
+        // The conic's own sense, from `from` round to `to`, when that way
+        // passes `through`; else the other way round, reversed.
+        let tau = std::f64::consts::TAU;
+        let sweep = |a: f64, b: f64| (b - a).rem_euclid(tau);
+        let (a0, a1) = (angle(from), angle(to));
+        let forward = sweep(a0, angle(through)) < sweep(a0, a1);
+        let (lo, hi) = if forward { (a0, a0 + sweep(a0, a1)) } else { (a1, a1 + sweep(a1, a0)) };
+        if hi - lo <= 1e-12 {
+            return Ok(None);
+        }
+        let mut arc = crate::make_arc(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), 1.0, lo, hi)?;
+        for q in &mut arc.control_points {
+            let p = frame.origin.add(frame.x.scale(major * q.x / q.w)).add(y.scale(minor * q.y / q.w));
+            *q = crate::Vec4 { x: p.x * q.w, y: p.y * q.w, z: p.z * q.w, w: q.w };
+        }
+        Ok(Some(if forward { snap_ends(arc, (from, to)) } else { snap_ends(arc, (to, from)).reversed()? }))
     }
 
     /// (STEP curve, whether the edge runs along it, a point to close a ring
@@ -1907,8 +2006,18 @@ impl<'a> Translator<'a> {
         }
         match node.type_name() {
             "LINE" | "CIRCLE" | "ELLIPSE" | "B_CURVE" => {
-                let curve = geometry::curve(self.file, node)?;
+                let mut curve = geometry::curve(self.file, node)?;
                 let closing = curve.natural_range().map(|r| curve.point(r[0])).transpose()?;
+                // A closed B-curve, written open at its first knot, under an
+                // edge that runs on through that point: restarted in the
+                // stretch the edge leaves, as a closed intersection chart is.
+                if let (Curve::Nurbs(nurbs), Some((begin, finish))) = (&curve, self.anchor) {
+                    if crate::switch!("BREP_XT_CLOSED_BCURVE_RESTARTS", true) {
+                        if let Some(restarted) = restart_closed_bcurve(nurbs, begin, finish) {
+                            curve = Curve::Nurbs(restarted);
+                        }
+                    }
+                }
                 Ok((self.emit_curve(&curve)?, closing))
             }
             "TRIMMED_CURVE" => {
@@ -2080,6 +2189,22 @@ impl<'a> Translator<'a> {
                 let trimmed = range != [t0, t1];
                 if let Some(exact) = exact_sp_curve(&surface, &uv) {
                     let closing = sp_curve_points(&surface, &uv, 1, uv.domain()?)?.first().copied();
+                    // TOLERANT SP-CONIC (`BREP_XT_TOLERANT_SP_CONIC`, default
+                    // on, =0 restores): an SP-curve that is exactly a circle or
+                    // ellipse, on an edge whose tolerant vertices stand off it,
+                    // is the arc between them with its ends on them, as an edge
+                    // curve's conic is ([`Self::tolerant_conic`]). ABC 00006483
+                    // SEDILE_SX_14 (692): a tolerant edge's fin circle passes
+                    // 0.0056 mm from vertices of tolerance 0.0057 and 0.0055.
+                    if matches!(exact, Curve::Circle { .. } | Curve::Ellipse { .. }) && crate::switch!("BREP_XT_TOLERANT_SP_CONIC", true) {
+                        if let Some((from, to)) = self.anchor {
+                            let middle = uv.evaluate(0.5 * (range[0] + range[1]))?;
+                            let through = surface.point(middle.x, middle.y)?;
+                            if let Some(arc) = self.tolerant_arc(&exact, from, to, through)? {
+                                return Ok((self.emit_curve(&Curve::Nurbs(arc))?, closing));
+                            }
+                        }
+                    }
                     // A B-curve on a plane is cut at the trim exactly.
                     let exact = match (exact, self.edge_ends) {
                         (Curve::Nurbs(nurbs), Some(ends)) if trimmed => {
@@ -2103,8 +2228,41 @@ impl<'a> Translator<'a> {
                 // tolerant edge's vertices stand off by up to their
                 // tolerance: move its ends onto them, so the edge runs
                 // exactly vertex to vertex and nothing is left to trim.
+                // Taken whole, an open SP-curve's ends are where the file's
+                // fin ends it, which a tolerant vertex stands off by up to its
+                // tolerance just the same (`BREP_XT_WHOLE_SP_CURVE_SNAPS`,
+                // default on, =0 restores). Only past the STEP lane's identity
+                // band: an end nearer than that already meets its vertex, and
+                // moving it bends the curve's end span by as much, which on a
+                // sliver face as wide as the tolerance is a share of its area
+                // (ABC 00003086 `SM23165x - Surface 1`, 0.002 mm wide: −12.5%).
+                let whole_open = open && !trimmed && crate::switch!("BREP_XT_WHOLE_SP_CURVE_SNAPS", true);
                 let fitted = match self.edge_ends {
                     Some(ends) if trimmed || extended => snap_ends(fitted, ends),
+                    // Snapped within a short reach of each end
+                    // (`BREP_XT_WHOLE_SNAP_LOCAL`, default on, =0 restores
+                    // the floor): the sliver keeps its area and an end
+                    // inside the band still meets its vertex.
+                    // Not in a two-edge loop: its two edges run between
+                    // the same two vertices, and snapping both pinches the
+                    // face shut at each, which on a sliver as narrow as the
+                    // gap is a share of its area (ABC 00003086 `SM23165x -
+                    // Surface 1`, 0.002 mm wide, two 54.6 mm edges whose ends
+                    // stand 0.0011 mm off each vertex: −0.2% even locally,
+                    // −12.5% bending whole spans). Its ends are within the
+                    // vertices' tolerance, where the STEP lane closes it.
+                    // Past the band the loop is open and the snap must close
+                    // it (ABC 00000044, a two-edge loop 0.019 mm open).
+                    Some(ends)
+                        if whole_open
+                            && self.edge_in_digon
+                            && end_gap(&fitted, ends) <= WHOLE_SNAP_FLOOR_MM
+                            && crate::switch!("BREP_XT_WHOLE_SNAP_LOCAL", true) =>
+                    {
+                        fitted
+                    }
+                    Some(ends) if whole_open && crate::switch!("BREP_XT_WHOLE_SNAP_LOCAL", true) => snap_ends_locally(fitted, ends, (tolerance_of(ends.0), tolerance_of(ends.1))),
+                    Some(ends) if whole_open && end_gap(&fitted, ends) > WHOLE_SNAP_FLOOR_MM => snap_ends(fitted, ends),
                     _ => fitted,
                 };
                 self.fitted_curves += 1;
@@ -2435,8 +2593,8 @@ impl<'a> Translator<'a> {
                 let a = self.placement_id(frame.origin, frame.z, frame.x);
                 (self.add(format!("SPHERICAL_SURFACE('',#{a},{})", real(*radius))), false)
             }
-            Surface::Torus { frame, major, minor } if *major < 0.0 => {
-                // A lemon has no STEP surface: write the exact rational
+            Surface::Torus { frame, major, minor } if geometry::meets_its_axis(*major, *minor) => {
+                // A lemon (or an apple's outer sheet) has no STEP surface: write the exact rational
                 // B-surface of its spun arc, oriented as the torus.
                 let Surface::Spun { profile: Curve::Nurbs(arc), axis_point, axis } = geometry::lemon(*frame, *major, *minor)? else {
                     return Err("a lemon torus's arc is not a B-curve".into());
@@ -3003,6 +3161,47 @@ fn cut_chart(chart: Vec<Vec3>, begin: Vec3, finish: Vec3) -> Vec<Vec3> {
     }
     out.push(last);
     out
+}
+
+/// A closed B-curve (its ends meet) restarted halfway along the stretch an
+/// edge from `begin` to `finish` (in the curve's direction) does not cover,
+/// when the edge runs on through the curve's ends: a STEP reader trims an
+/// open B-curve between its vertices' parameters and would take the other
+/// stretch (ABC 00006099, a frame plate's slot wall: 87.8 mm² for 58.9).
+/// `None` when the edge does not pass the ends, is the whole curve, or a
+/// vertex is not on the curve. A vertex within [`SNAP_ENDS_MM`] of the ends
+/// is taken to be at them, as the conics' ends are snapped: ABC 00001315, a
+/// handle whose profile edge stops 0.014 mm short of its curve's start; read
+/// as passing it, the seam crossing that close to the vertex left the
+/// extrusion's loop open and the part was refused.
+pub(super) fn restart_closed_bcurve(curve: &NurbsCurve, begin: Vec3, finish: Vec3) -> Option<NurbsCurve> {
+    let [a, b] = curve.domain().ok()?;
+    let (head, tail) = (curve.evaluate(a).ok()?, curve.evaluate(b).ok()?);
+    if head.sub(tail).length() > 1e-6 || begin.sub(finish).length() <= 1e-6 {
+        return None;
+    }
+    let span = b - a;
+    let foot = |p: Vec3| crate::project_point_to_curve(curve, p).ok().filter(|f| f.point.sub(p).length() <= 1e-3).map(|f| f.u);
+    // A vertex at the curve's ends starts the edge at its start and ends it at its end.
+    let at_ends = |p: Vec3| p.sub(head).length() <= SNAP_ENDS_MM;
+    let t0 = if at_ends(begin) { a } else { foot(begin)? };
+    let t1 = if at_ends(finish) { b } else { foot(finish)? };
+    if t1 > t0 + 1e-9 * span.max(1.0) {
+        return None;
+    }
+    let middle = 0.5 * (t1 + t0);
+    if middle - a <= 1e-6 * span || b - middle <= 1e-6 * span {
+        return None;
+    }
+    let (left, right) = curve.split(middle).ok()?;
+    // `right` then `left` moved on by a period, joined where the ends meet.
+    let degree = curve.degree;
+    let weight = right.control_points.last()?.w / left.control_points.first()?.w;
+    let mut knots = right.knots[..right.knots.len() - 1].to_vec();
+    knots.extend(left.knots[degree + 1..].iter().map(|k| k + span));
+    let mut points = right.control_points.clone();
+    points.extend(left.control_points[1..].iter().map(|c| crate::Vec4 { x: c.x * weight, y: c.y * weight, z: c.z * weight, w: c.w * weight }));
+    NurbsCurve::new(degree, knots, points).ok()
 }
 
 /// A closed chart (its last point its first) restarted in the gap an edge on
@@ -3955,8 +4154,132 @@ pub(super) fn least_ball(points: &[Vec3]) -> Option<(Vec3, f64)> {
 /// the ends they replace; otherwise unchanged. A clamped B-spline's ends
 /// are its end control points, so only the spans at its ends move, by the
 /// gap.
+/// A curve node's kind through its TRIMMED_CURVEs (`TRIMMED_CURVE>LINE`),
+/// for traces.
+fn curve_chain(file: &XtFile, curve: &Node) -> String {
+    let mut out = vec![curve.type_name().to_string()];
+    let mut node = curve;
+    for _ in 0..8 {
+        if node.type_name() != "TRIMMED_CURVE" {
+            break;
+        }
+        let Some(basis) = file.follow(node, "basis_curve") else { break };
+        out.push(basis.type_name().to_string());
+        node = basis;
+    }
+    out.join(">")
+}
+
 /// The furthest [`snap_ends`] moves a curve's end onto its vertex (mm).
 const SNAP_ENDS_MM: f64 = 0.1;
+
+/// The end gap past which a whole open SP-curve is snapped onto its vertices:
+/// the STEP lane's identity band (`coincidence_band`, ~0.005 mm).
+const WHOLE_SNAP_FLOOR_MM: f64 = 0.005;
+
+/// How far the farther of a curve's two ends stands from its vertex, paired
+/// as [`snap_ends`] pairs them.
+fn end_gap(curve: &NurbsCurve, (start, end): (Vec3, Vec3)) -> f64 {
+    let (Some(first), Some(last)) = (curve.control_points.first(), curve.control_points.last()) else { return 0.0 };
+    let point = |c: &crate::Vec4| Vec3::new(c.x / c.w, c.y / c.w, c.z / c.w);
+    let (first, last) = (point(first), point(last));
+    let straight = first.sub(start).length().max(last.sub(end).length());
+    let crossed = first.sub(end).length().max(last.sub(start).length());
+    if first.sub(start).length() + last.sub(end).length() <= first.sub(end).length() + last.sub(start).length() { straight } else { crossed }
+}
+
+/// How far along a curve, in multiples of its end's gap, a local snap bends
+/// it: the bend turns its tangent by about 1/`SNAP_REACH_PER_GAP` radians.
+const SNAP_REACH_PER_GAP: f64 = 100.0;
+
+/// [`snap_ends`], with each end's move confined to a short reach: a knot is
+/// put where the curve has run `SNAP_REACH_PER_GAP` times that end's gap from
+/// it, so moving the end control point bends only the span up to that knot,
+/// not a fitted curve's whole first span. Moving it bends the curve by up to
+/// the gap over the span, which is a share of a face as narrow as the gap
+/// when the span is long (ABC 00003086's 0.002 mm sliver lost 12.5% of its
+/// area from the whole span bent by about 0.001 mm).
+fn snap_ends_locally(curve: NurbsCurve, ends: (Vec3, Vec3), tolerances: (f64, f64)) -> NurbsCurve {
+    let n = curve.control_points.len();
+    if n < 2 || end_gap(&curve, ends) > SNAP_ENDS_MM {
+        return curve;
+    }
+    let point = |c: &crate::Vec4| Vec3::new(c.x / c.w, c.y / c.w, c.z / c.w);
+    let (first, last) = (point(&curve.control_points[0]), point(&curve.control_points[n - 1]));
+    let (start, end) = ends;
+    let (a, b) = if first.sub(start).length() + last.sub(end).length() <= first.sub(end).length() + last.sub(start).length() {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let gaps = [first.sub(a).length(), last.sub(b).length()];
+    if brep_geometry::env_read::var("BREP_DEBUG_XT_SNAP").is_ok() {
+        let length: f64 = (1..=64)
+            .filter_map(|k| {
+                let [t0, t1] = curve.domain().ok()?;
+                let at = |k: usize| curve.evaluate(t0 + (t1 - t0) * k as f64 / 64.0).ok();
+                Some(at(k)?.sub(at(k - 1)?).length())
+            })
+            .sum();
+        eprintln!("SNAP tol {:.3e} {:.3e} gaps {:.3e} {:.3e} length {length:.4e} cps {} degree {} ends {a:?} {b:?}", tolerances.0, tolerances.1, gaps[0], gaps[1], n, curve.degree);
+    }
+    let Ok([t0, t1]) = curve.domain() else { return snap_ends(curve, ends) };
+    // The ends' first and last spans: the interior knots nearest each end.
+    let inner = |from_start: bool| {
+        let knots = &curve.knots;
+        if from_start {
+            knots.iter().copied().find(|k| *k > t0 + 1e-12 * (t1 - t0)).unwrap_or(t1)
+        } else {
+            knots.iter().rev().copied().find(|k| *k < t1 - 1e-12 * (t1 - t0)).unwrap_or(t0)
+        }
+    };
+    // Where the curve has run `reach` from an end, by its polyline over the
+    // end span; None when the span is shorter than that.
+    let reach_parameter = |from_start: bool, reach: f64| -> Option<f64> {
+        let (from, to) = if from_start { (t0, inner(true)) } else { (t1, inner(false)) };
+        const STEPS: usize = 64;
+        let mut run = 0.0;
+        let mut previous = curve.evaluate(from).ok()?;
+        for k in 1..=STEPS {
+            let t = from + (to - from) * k as f64 / STEPS as f64;
+            let here = curve.evaluate(t).ok()?;
+            run += here.sub(previous).length();
+            if run >= reach {
+                return (k < STEPS).then_some(t);
+            }
+            previous = here;
+        }
+        None
+    };
+    let mut local = curve.clone();
+    // An end within the resolution already meets its vertex: moving it
+    // would put a knot a hundred resolutions from the end, for nothing
+    // (ABC 00003040, a tee nut whose ends stand ~1e-9 mm off read 0.7% more
+    // volume so). Each end is moved or not on its own.
+    let kept_ends: [bool; 2] = gaps.map(|gap| gap <= RESOLUTION_MM);
+    if kept_ends.iter().all(|kept| *kept) {
+        return curve;
+    }
+    for (from_start, gap) in [(true, gaps[0]), (false, gaps[1])] {
+        if gap <= RESOLUTION_MM {
+            continue;
+        }
+        if let Some(t) = reach_parameter(from_start, SNAP_REACH_PER_GAP * gap) {
+            match local.insert_knot(t, 1) {
+                Ok(refined) => local = refined,
+                Err(_) => return snap_ends(curve, ends),
+            }
+        }
+    }
+    let last = local.control_points.len() - 1;
+    for ((k, p), kept) in [(0, a), (last, b)].into_iter().zip(kept_ends) {
+        if !kept {
+            let w = local.control_points[k].w;
+            local.control_points[k] = crate::Vec4 { x: p.x * w, y: p.y * w, z: p.z * w, w };
+        }
+    }
+    local
+}
 
 fn snap_ends(mut curve: NurbsCurve, (start, end): (Vec3, Vec3)) -> NurbsCurve {
     let n = curve.control_points.len();

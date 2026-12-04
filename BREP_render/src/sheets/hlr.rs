@@ -216,7 +216,39 @@ pub struct HlrResult {
     /// How many view rays the pass intersected with a curved face's carrier
     /// (`intersect_curve_surface`).
     pub ray_queries: usize,
+    /// Chord pairs the split compared.
+    pub split_pairs: usize,
+    /// Why the pass stopped short of a drawing, when it did: its input was over
+    /// [`SAMPLE_BUDGET`] or the split over [`PAIR_BUDGET`]. `runs` and `hidden`
+    /// are then empty and the caller draws the view another way.
+    pub gave_up: Option<String>,
 }
+
+/// The most candidate samples the pass splits. The parts it draws have tens of
+/// thousands (the bearing housing's front view: about 60 000); an input of many
+/// curves lying on top of one another (once, the "silhouettes"
+/// traced over an edge-on flat face: 1.3 million) has the split compare pairs
+/// without bound — 350 GB before the process was killed.
+pub const SAMPLE_BUDGET: usize = 400_000;
+
+/// The most chord pairs the split compares: well past any part drawn so far, and
+/// short of the memory a pair set of that size holds (about a gigabyte).
+pub const PAIR_BUDGET: usize = 40_000_000;
+
+/// Whether a surface of revolution's silhouette is taken in closed form
+/// (always, outside the tests, which can turn it off to compare with the trace).
+#[cfg(not(test))]
+fn meridians_on() -> bool {
+    true
+}
+
+
+/// The budgets in force: the constants, or a test's own smaller ones.
+#[cfg(not(test))]
+fn budgets() -> (usize, usize) {
+    (SAMPLE_BUDGET, PAIR_BUDGET)
+}
+
 
 thread_local! {
     /// The kernel questions of the pass running on this thread, for
@@ -248,6 +280,47 @@ enum Carrier<'a> {
     /// A marched section polyline (`intersect_surfaces`): `s` indexes the
     /// points, which the marcher already put on both carriers.
     Polyline(Vec<Vec3>),
+    /// One branch of a SURFACE OF REVOLUTION's silhouette, in closed form: `s`
+    /// is the generatrix's own parameter, and the point is the generatrix point
+    /// turned about the axis to the azimuth where the normal is square to the
+    /// view ([`meridian_silhouette`]). Exact, symmetric, and never lost the way
+    /// a trace can be (item J, 2026-12-02: a fillet's traced silhouette stopped
+    /// after 1.2 mm on one side of a symmetric part).
+    Meridian { origin: Vec3, axis: Vec3, generatrix: &'a NurbsCurve, dir: Vec3, branch: f64 },
+}
+
+/// The silhouette point of a surface of revolution for generatrix parameter
+/// `s`: with the generatrix point P at radius ρ and the meridian normal
+/// m = (m_r, m_a) in its (radial, axial) plane, the normal turned by φ about
+/// the axis is n = m_r·(cos φ r₀ + sin φ y₀) + m_a·a, and n·d = 0 is
+/// m_r·R·cos(φ − φ₀) = −m_a·(a·d) with R cos φ₀ = r₀·d, R sin φ₀ = y₀·d.
+/// `branch` (±1) picks the solution. `None` where there is none (|cos| > 1)
+/// or the meridian normal is axial (a flat ring, which has no silhouette).
+fn meridian_silhouette(origin: Vec3, axis: Vec3, generatrix: &NurbsCurve, dir: Vec3, branch: f64, s: f64) -> Option<Vec3> {
+    let d = generatrix.derivatives(s, 1).ok()?;
+    let (point, tangent) = (d[0], d[1]);
+    let rel = point.sub(origin);
+    let h = rel.dot(axis);
+    let radial = rel.sub(axis.scale(h));
+    let rho = radial.length();
+    if !(rho > 1e-12) {
+        return None;
+    }
+    let r0 = radial.scale(1.0 / rho);
+    let y0 = axis.cross(r0);
+    let (t_r, t_a) = (tangent.dot(r0), tangent.dot(axis));
+    let (m_r, m_a) = (t_a, -t_r);
+    let big_r = (r0.dot(dir).powi(2) + y0.dot(dir).powi(2)).sqrt();
+    let scale = (m_r * m_r + m_a * m_a).sqrt();
+    if !(scale > 0.0) || m_r.abs() * big_r <= 1e-12 * scale {
+        return None;
+    }
+    let c = -m_a * axis.dot(dir) / (m_r * big_r);
+    if c.abs() > 1.0 {
+        return None;
+    }
+    let phi = y0.dot(dir).atan2(r0.dot(dir)) + branch * c.acos();
+    Some(origin.add(axis.scale(h)).add(r0.scale(rho * phi.cos())).add(y0.scale(rho * phi.sin())))
 }
 
 impl Carrier<'_> {
@@ -261,6 +334,7 @@ impl Carrier<'_> {
                 let (point, _) = traced_at(surface, uv, *dir, s)?;
                 Some(point)
             }
+            Carrier::Meridian { origin, axis, generatrix, dir, branch } => meridian_silhouette(*origin, *axis, generatrix, *dir, *branch, s),
             Carrier::Polyline(points) => {
                 let last = points.len().checked_sub(1)?;
                 let i = (s.floor().max(0.0) as usize).min(last.saturating_sub(1));
@@ -424,6 +498,7 @@ fn sample(
         let knots = match carrier {
             Carrier::Edge(curve) => Some(&curve.knots),
             Carrier::Curve(curve) => Some(&curve.knots),
+            Carrier::Meridian { generatrix, .. } => Some(&generatrix.knots),
             _ => None,
         };
         if let Some(knots) = knots {
@@ -679,7 +754,57 @@ fn edge_candidates<'a>(
 
 /// Whether a face is flat: a recognized plane, or an affine bilinear patch.
 fn planar(surface: &NurbsSurface) -> bool {
-    matches!(surface.analytic(), Some(AnalyticSurface::Plane { .. })) || surface.is_affine().unwrap_or(false)
+    matches!(surface.analytic(), Some(AnalyticSurface::Plane { .. })) || surface.is_affine().unwrap_or(false) || (flat_net_on() && flat_net(surface))
+}
+
+/// Whether [`flat_net`] counts: always, outside the tests, which can turn it off
+/// to draw a view as the pass drew it before the rule (item J, 2026-12-02).
+#[cfg(not(test))]
+fn flat_net_on() -> bool {
+    true
+}
+
+
+/// Whether a surface's whole control net lies in one plane — then so does the
+/// surface, which stays in its net's hull. A flat ring or a disk made by
+/// revolving a line square to the axis (a counterbore's shoulder, a turned
+/// part's end face) is such a surface without being a recognised plane; drawn
+/// edge-on, its normal is square to the view everywhere and the silhouette
+/// tracer would follow that "silhouette" over the whole face (item D,
+/// 2026-12-02: 85 to 160 pieces and three seconds a face). The bar is a
+/// billionth of the net's extent: a net bent by more than that is not flat.
+fn flat_net(surface: &NurbsSurface) -> bool {
+    let points: Vec<Vec3> = surface
+        .control_points
+        .iter()
+        .flatten()
+        .map(|cp| {
+            let w = if cp.w != 0.0 { cp.w } else { 1.0 };
+            Vec3::new(cp.x / w, cp.y / w, cp.z / w)
+        })
+        .collect();
+    let Some(&first) = points.first() else { return false };
+    // The two points that span the net best: the farthest from the first, then
+    // the farthest from the line through those two.
+    let far = points.iter().copied().fold(first, |best, p| if p.sub(first).length() > best.sub(first).length() { p } else { best });
+    let extent = far.sub(first).length();
+    if !(extent > 0.0) || !extent.is_finite() {
+        return false;
+    }
+    let axis = far.sub(first).scale(1.0 / extent);
+    let off = |p: Vec3| {
+        let d = p.sub(first);
+        d.sub(axis.scale(d.dot(axis)))
+    };
+    let third = points.iter().copied().fold(first, |best, p| if off(p).length() > off(best).length() { p } else { best });
+    let normal = axis.cross(off(third));
+    let length = normal.length();
+    if !(length > 1e-12 * extent) {
+        return false; // a line, not a surface
+    }
+    let normal = normal.scale(1.0 / length);
+    let bar = 1e-9 * extent;
+    points.iter().all(|p| p.sub(first).dot(normal).abs() <= bar)
 }
 
 /// The uv box of a face's trim: the control points of every loop's pcurves,
@@ -1271,6 +1396,90 @@ fn silhouette_candidates<'a>(
                 16,
             ));
         }
+        Some(AnalyticSurface::Revolution { frame: rev, generatrix, .. }) if meridians_on() => {
+            let Ok([t0, t1]) = generatrix.domain() else { return Vec::new() };
+            const STEPS: usize = 64;
+            let along = rev.axis.dot(dir);
+            let across = dir.sub(rev.axis.scale(along)).length();
+            if across <= 1e-9 {
+                // Looking down the axis: the silhouette is the whole parallel
+                // circle at each generatrix point whose tangent runs along the
+                // axis (the meridian normal is radial there): a torus's
+                // equator, a bulge's widest girth.
+                let radial_rate = |t: f64| -> Option<f64> {
+                    let d = generatrix.derivatives(t, 1).ok()?;
+                    let rel = d[0].sub(rev.origin);
+                    let radial = rel.sub(rev.axis.scale(rel.dot(rev.axis)));
+                    let rho = radial.length();
+                    (rho > 1e-12).then(|| d[1].dot(radial.scale(1.0 / rho)))
+                };
+                let ts: Vec<f64> = (0..=STEPS).map(|k| t0 + (t1 - t0) * k as f64 / STEPS as f64).collect();
+                for w in ts.windows(2) {
+                    let (Some(fa), Some(fb)) = (radial_rate(w[0]), radial_rate(w[1])) else { continue };
+                    // A root exactly on a station is this window's (at its
+                    // end) and not the next one's (`fa == 0` there): a bulge
+                    // symmetric in its parameter has its girth at the middle
+                    // station.
+                    let root = if fb == 0.0 {
+                        w[1]
+                    } else if fa == 0.0 || (fa < 0.0) == (fb < 0.0) {
+                        continue;
+                    } else {
+                        let (mut lo, mut hi) = (w[0], w[1]);
+                        for _ in 0..BISECTION_STEPS {
+                            let mid = 0.5 * (lo + hi);
+                            match radial_rate(mid) {
+                                Some(f) if (f < 0.0) == (fa < 0.0) => lo = mid,
+                                Some(_) => hi = mid,
+                                None => break,
+                            }
+                        }
+                        0.5 * (lo + hi)
+                    };
+                    let Ok(point) = generatrix.evaluate(root) else { continue };
+                    let rel = point.sub(rev.origin);
+                    let h = rel.dot(rev.axis);
+                    let radial = rel.sub(rev.axis.scale(h));
+                    let rho = radial.length();
+                    if !(rho > 1e-12) {
+                        continue;
+                    }
+                    let e1 = radial;
+                    let e2 = rev.axis.cross(radial.scale(1.0 / rho)).scale(rho);
+                    carriers.push((Carrier::Circle { centre: rev.origin.add(rev.axis.scale(h)), e1, e2 }, 0.0, std::f64::consts::TAU, 16));
+                }
+                return finish_silhouettes(face, tests, frame, placed, floors, carriers);
+            }
+            // Each branch over the stretches of the generatrix where it has a
+            // solution, their ends pinned by bisection.
+            for branch in [1.0, -1.0] {
+                let has = |t: f64| meridian_silhouette(rev.origin, rev.axis, generatrix, dir, branch, t).is_some();
+                let ts: Vec<f64> = (0..=STEPS).map(|k| t0 + (t1 - t0) * k as f64 / STEPS as f64).collect();
+                let flags: Vec<bool> = ts.iter().map(|t| has(*t)).collect();
+                let edge = |lo: f64, hi: f64, lo_flag: bool| {
+                    let (mut lo, mut hi) = (lo, hi);
+                    for _ in 0..BISECTION_STEPS {
+                        let mid = 0.5 * (lo + hi);
+                        if has(mid) == lo_flag { lo = mid } else { hi = mid }
+                    }
+                    if lo_flag { lo } else { hi }
+                };
+                let mut start: Option<f64> = flags[0].then_some(ts[0]);
+                for k in 1..ts.len() {
+                    if flags[k] != flags[k - 1] {
+                        let cut = edge(ts[k - 1], ts[k], flags[k - 1]);
+                        if flags[k] {
+                            start = Some(cut);
+                        } else if let Some(a) = start.take() {
+                            carriers.push((Carrier::Meridian { origin: rev.origin, axis: rev.axis, generatrix, dir, branch }, a, cut, 8));
+                        }
+                    }
+                }
+                if let Some(a) = start {
+                    carriers.push((Carrier::Meridian { origin: rev.origin, axis: rev.axis, generatrix, dir, branch }, a, t1, 8));
+                }
+            }
+        }
         _ => {
             let traced = trace_silhouette(face, dir);
             for uv in traced {
@@ -1282,6 +1491,19 @@ fn silhouette_candidates<'a>(
             }
         }
     }
+    finish_silhouettes(face, tests, frame, placed, floors, carriers)
+}
+
+/// The silhouette carriers of one face sampled, trimmed to the face and kept as
+/// candidates where they are long enough to draw.
+fn finish_silhouettes<'a>(
+    face: &'a FaceRecord,
+    tests: &TrimTests,
+    frame: &ViewFrame,
+    placed: &PlacedView,
+    floors: &Floors,
+    carriers: Vec<(Carrier<'a>, f64, f64, usize)>,
+) -> Vec<Candidate<'a>> {
     let mut out = Vec::new();
     for (carrier, s0, s1, initial) in carriers {
         let samples = sample(&carrier, s0, s1, initial, frame, placed);
@@ -2053,13 +2275,14 @@ fn edges_pass(
             }
         }
     }
-    decide(candidates, occluders, extent, near, frame, placed, clip, exact_cuts)
+    decide(true, candidates, occluders, extent, near, frame, placed, clip, exact_cuts)
 }
 
 /// The shared back half of both passes: split every candidate where the
 /// projection can change what is in front of it, decide each piece against
 /// `occluders`, and join the visible pieces into runs.
 fn decide(
+    budgeted: bool,
     candidates: Vec<Candidate>,
     occluders: Vec<Occluder>,
     extent: [f64; 4],
@@ -2089,7 +2312,22 @@ fn decide(
         exact_cuts,
     };
 
-    let stations = split_parameters(&candidates, &scene);
+    let samples: usize = candidates.iter().map(|c| c.samples.len()).sum();
+    let (sample_budget, pair_budget) = if budgeted { budgets() } else { (usize::MAX, usize::MAX) };
+    if samples > sample_budget {
+        result.gave_up = Some(format!("{samples} curve samples, over the pass's budget of {sample_budget}"));
+        return result;
+    }
+    let stations = match split_parameters(&candidates, &scene, pair_budget) {
+        Ok((stations, pairs)) => {
+            result.split_pairs = pairs;
+            stations
+        }
+        Err(reason) => {
+            result.gave_up = Some(reason);
+            return result;
+        }
+    };
     result.inked = candidates.iter().filter(|c| c.inked).count();
     result.silhouettes = candidates.iter().filter(|c| c.silhouette).count();
 
@@ -2210,7 +2448,10 @@ pub fn visible_mesh_lines(meshes: &[MeshSolid], frame: &ViewFrame, placed: &Plac
             occluders.push(Occluder { cover: Cover::Triangle { corners, normal }, bounds, whole: clip.whole(solid_index) });
         }
     }
-    decide(candidates, occluders, extent, near, frame, placed, clip, false)
+    // The mesh approximation is what a placement falls back to when the exact
+    // pass gives up, and its input is the display's own bounded polylines: it
+    // runs without the budget.
+    decide(false, candidates, occluders, extent, near, frame, placed, clip, false)
 }
 
 /// An inked candidate on a model polyline (a display edge, a mesh silhouette
@@ -2339,7 +2580,9 @@ impl WeldedMesh {
 
 /// Every place a candidate must be split, as sorted curve parameters: where
 /// another candidate crosses it or ends on it, and where it leaves the clip.
-fn split_parameters(candidates: &[Candidate], scene: &Scene) -> Vec<Vec<f64>> {
+/// The stations every candidate is split at, and how many chord pairs that
+/// compared; refused past [`PAIR_BUDGET`] pairs.
+fn split_parameters(candidates: &[Candidate], scene: &Scene, pair_budget: usize) -> Result<(Vec<Vec<f64>>, usize), String> {
     let floors = scene.floors;
     let mut splits: Vec<Vec<f64>> = vec![Vec::new(); candidates.len()];
     // The segment grid.
@@ -2350,7 +2593,7 @@ fn split_parameters(candidates: &[Candidate], scene: &Scene) -> Vec<Vec<f64>> {
         count += c.samples.len();
     }
     if !(extent[0] <= extent[2]) {
-        return splits;
+        return Ok((splits, 0));
     }
     let mut grid = Grid::new(extent, count.max(1));
     let mut segments: Vec<(usize, usize)> = Vec::new();
@@ -2389,6 +2632,9 @@ fn split_parameters(candidates: &[Candidate], scene: &Scene) -> Vec<Vec<f64>> {
                 }
                 if !seen.insert((lo, hi)) {
                     continue;
+                }
+                if seen.len() > pair_budget {
+                    return Err(format!("over {pair_budget} chord pairs to compare (curves lying on one another)"));
                 }
                 let pa = &candidates[ca].samples.paper;
                 let pb = &candidates[cb].samples.paper;
@@ -2482,7 +2728,8 @@ fn split_parameters(candidates: &[Candidate], scene: &Scene) -> Vec<Vec<f64>> {
     for list in &mut splits {
         list.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     }
-    splits
+    let pairs = seen.len();
+    Ok((splits, pairs))
 }
 
 /// The parameter in `[lo, hi]` (widened by its own length each way, inside
@@ -2933,4 +3180,5 @@ fn nearest_parameter(carrier: &Carrier, samples: &Samples, p: Vec3) -> Option<f6
     }
     best.map(|(_, s)| s)
 }
+
 

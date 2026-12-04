@@ -51,7 +51,7 @@ use super::{copper_and_nets, cutout_rings, mm, oriented_outline, xy, BOARD_SOLID
 use brep_ecad_core::board::{self, Board, CopperRef, Shape};
 use brep_ecad_core::Netlist;
 use brep_kernel::{
-    boolean_operation, extrude_profile_brep, make_arc, make_cylinder_brep, make_line, revolve_profile_brep,
+    boolean_operation, extrude_profile_brep, make_arc, make_cylinder_brep, make_line, revolve_profile_brep_seamed,
     BooleanOperation, BooleanOptions, BrepSolid, NurbsCurve, Vec3,
 };
 
@@ -252,7 +252,7 @@ fn ring(centre: [f64; 2], r_in: f64, r_out: f64, lo: f64, hi: f64) -> Result<Bre
         make_line(at(r_out, hi), at(r_in, hi))?,
         make_line(at(r_in, hi), at(r_in, lo))?,
     ];
-    revolve_profile_brep(&profile, point(centre, lo), Vec3::new(0., 0., 1.), std::f64::consts::TAU)
+    revolve_profile_brep_seamed(&profile, point(centre, lo), Vec3::new(0., 0., 1.), std::f64::consts::TAU)
 }
 
 /// A drilled copper primitive: a round pad or via ring as an exact [`ring`],

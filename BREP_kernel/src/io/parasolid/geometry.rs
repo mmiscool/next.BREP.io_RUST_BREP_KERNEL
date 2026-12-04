@@ -510,12 +510,91 @@ pub fn closed_range(curve: &Curve) -> Option<[f64; 2]> {
 /// its period, a bounded B-curve over its range and as far again past each
 /// end `extend` names, a line over ±1 km about its point.
 pub fn nearest_parameter(curve: &Curve, extend: [bool; 2], distance: impl Fn(Vec3) -> f64) -> Option<f64> {
-    nearest_parameter_by(curve, extend, |t| extended_point(curve, t).ok().map_or(f64::INFINITY, &distance))
+    // The samples, and the curve's points at them, do not depend on the
+    // point they are measured from: a blend fit asks for the foot of
+    // thousands of points on one spine, and building the samples and
+    // evaluating the spine at each of them for every one was the whole of an
+    // import that ran past five minutes (ABC 00000066).
+    let search = sampled_search(curve, extend)?;
+    let values: Vec<f64> = search.points.iter().map(|point| point.map_or(f64::INFINITY, &distance)).collect();
+    search.samples.finish(&values, |t| extended_point(curve, t).ok().map_or(f64::INFINITY, &distance))
 }
 
 /// [`nearest_parameter`] with the distance given as a function of the
 /// curve's parameter, searched over the same samples and bounds.
 pub fn nearest_parameter_by(curve: &Curve, extend: [bool; 2], f: impl Fn(f64) -> f64) -> Option<f64> {
+    let search = search_samples(curve, extend)?;
+    let values: Vec<f64> = search.samples.iter().map(|&t| f(t)).collect();
+    search.finish(&values, f)
+}
+
+/// The parameters a nearest-point search of a curve starts from, and the
+/// bounds it may not pass.
+struct SearchSamples {
+    samples: Vec<f64>,
+    floor: f64,
+    ceiling: f64,
+    closed: Option<[f64; 2]>,
+}
+
+/// A curve's search samples with its points (extended, [`extended_point`])
+/// at them.
+struct SampledSearch {
+    samples: SearchSamples,
+    points: Vec<Option<Vec3>>,
+}
+
+thread_local! {
+    /// B-curves' sampled searches, by the curve's content ([`sampled_search`]).
+    static SAMPLED_SEARCHES: std::cell::RefCell<std::collections::HashMap<[u64; 2], std::rc::Rc<SampledSearch>>> = Default::default();
+}
+
+/// `curve`'s search samples for `extend` and its points at them. A B-curve's
+/// are kept by its content (degree, knots, control points and `extend`,
+/// folded into 128 bits), so a second search of the same curve builds and
+/// evaluates nothing; the store is emptied when it holds 256 curves.
+fn sampled_search(curve: &Curve, extend: [bool; 2]) -> Option<std::rc::Rc<SampledSearch>> {
+    let build = || {
+        let samples = search_samples(curve, extend)?;
+        let points = samples.samples.iter().map(|&t| extended_point(curve, t).ok()).collect();
+        Some(std::rc::Rc::new(SampledSearch { samples, points }))
+    };
+    let Curve::Nurbs(nurbs) = curve else { return build() };
+    // Two multiply-and-fold sums with different odd multipliers: a word a
+    // cycle, where hashing every control point with the map's own hasher
+    // cost more than the search it saved.
+    let mut key = [0x9e37_79b9_7f4a_7c15u64, 0xc2b2_ae3d_27d4_eb4f];
+    let mut fold = |word: u64| {
+        key[0] = (key[0].rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        key[1] = (key[1].rotate_left(7) ^ word).wrapping_mul(0x2545_f491_4f6c_dd1d);
+    };
+    fold(nurbs.degree as u64);
+    fold(u64::from(extend[0]) | u64::from(extend[1]) << 1);
+    fold(nurbs.knots.len() as u64);
+    for knot in &nurbs.knots {
+        fold(knot.to_bits());
+    }
+    for point in &nurbs.control_points {
+        fold(point.x.to_bits());
+        fold(point.y.to_bits());
+        fold(point.z.to_bits());
+        fold(point.w.to_bits());
+    }
+    SAMPLED_SEARCHES.with(|store| {
+        if let Some(search) = store.borrow().get(&key) {
+            return Some(search.clone());
+        }
+        let search = build()?;
+        let mut store = store.borrow_mut();
+        if store.len() >= 256 {
+            store.clear();
+        }
+        store.insert(key, search.clone());
+        Some(search)
+    })
+}
+
+fn search_samples(curve: &Curve, extend: [bool; 2]) -> Option<SearchSamples> {
     // The samples, and the bounds the search may not pass: a B-curve's ends
     // it is not extended past. A closed curve's search is unbounded (its
     // foot just below the seam lies before the first sample) and wraps.
@@ -560,22 +639,31 @@ pub fn nearest_parameter_by(curve: &Curve, extend: [bool; 2], f: impl Fn(f64) ->
             (0..=32).map(|k| a + (b - a) * k as f64 / 32.0).collect()
         }
     };
-    let best = (0..samples.len()).min_by(|&i, &j| f(samples[i]).total_cmp(&f(samples[j])))?;
-    // The neighbouring samples bracket the minimum; at the first or last
-    // sample, the bracket runs as far again outwards (a closed curve's foot
-    // just below its seam, a B-curve's foot past its last sample on its
-    // extension), within the bounds.
-    let t = samples[best];
-    let below = if best > 0 { samples[best - 1] } else { t - (samples[1.min(samples.len() - 1)] - t) };
-    let above = if best + 1 < samples.len() { samples[best + 1] } else { t + (t - samples[best.saturating_sub(1)]) };
-    let (lo, hi) = (below.max(floor), above.min(ceiling));
-    let tolerance = 1e-12 * (samples[samples.len() - 1] - samples[0]).abs().max(1e-300);
-    let t = brent_minimum(&f, lo, hi, tolerance);
-    let t = match closed {
-        Some([a, b]) => a + (t - a).rem_euclid(b - a),
-        None => t,
-    };
-    f(t).is_finite().then_some(t)
+    Some(SearchSamples { samples, floor, ceiling, closed })
+}
+
+impl SearchSamples {
+    /// The search from the samples' `values` (the distance at each): the
+    /// best sample, refined by Brent's method on `f` between its neighbours.
+    fn finish(&self, values: &[f64], f: impl Fn(f64) -> f64) -> Option<f64> {
+        let (samples, floor, ceiling, closed) = (&self.samples, self.floor, self.ceiling, self.closed);
+        let best = (0..samples.len()).min_by(|&i, &j| values[i].total_cmp(&values[j]))?;
+        // The neighbouring samples bracket the minimum; at the first or last
+        // sample, the bracket runs as far again outwards (a closed curve's foot
+        // just below its seam, a B-curve's foot past its last sample on its
+        // extension), within the bounds.
+        let t = samples[best];
+        let below = if best > 0 { samples[best - 1] } else { t - (samples[1.min(samples.len() - 1)] - t) };
+        let above = if best + 1 < samples.len() { samples[best + 1] } else { t + (t - samples[best.saturating_sub(1)]) };
+        let (lo, hi) = (below.max(floor), above.min(ceiling));
+        let tolerance = 1e-12 * (samples[samples.len() - 1] - samples[0]).abs().max(1e-300);
+        let t = brent_minimum(&f, lo, hi, tolerance);
+        let t = match closed {
+            Some([a, b]) => a + (t - a).rem_euclid(b - a),
+            None => t,
+        };
+        f(t).is_finite().then_some(t)
+    }
 }
 
 /// Brent's minimisation of `f` over [lo, hi] (golden sections and
@@ -662,8 +750,9 @@ pub fn curve_tangent(curve: &Curve, t: f64) -> Option<Vec3> {
     }
 }
 
-/// A lemon torus (major radius `major` < 0, `|major|` < `minor`, mm) as the
-/// surface the writer gives it: the arc of its generating circle (centre
+/// A lemon torus (major radius `major` < 0, `|major|` < `minor`, mm), or an
+/// apple (0 < `major` < `minor`: ABC 00005818, a coach bolt's domed head, came
+/// in without the dome as a STEP torus), as the surface the writer gives it: the arc of its generating circle (centre
 /// `major` along the frame's x, radius `minor`, in the x-z half-plane) where
 /// the torus's radial factor `major + minor·cos v` is positive, spun about
 /// the axis. The arc runs pole to pole, `v` from `θ0` down to `-θ0` with
@@ -675,19 +764,46 @@ pub fn curve_tangent(curve: &Curve, t: f64) -> Option<Vec3> {
 /// the circle's centre, as `(cos v)·radial + (sin v)·axis` is (decided, not
 /// sampled: a thin lemon has no length to difference across, re-review).
 pub fn lemon(frame: Frame, major: f64, minor: f64) -> Result<Surface, String> {
-    if !(minor > -major && major < 0.0) {
-        return Err(format!("major radius {major} mm and minor radius {minor} mm are not a lemon"));
+    if !(minor > -major && major < minor && major != 0.0) {
+        return Err(format!("major radius {major} mm and minor radius {minor} mm are not a lemon or an apple"));
     }
     let centre = frame.origin.add(frame.x.scale(major));
     let top = (-major / minor).acos();
     let direction = |v: f64| frame.x.scale(v.cos()).add(frame.z.scale(v.sin()));
     let on = |v: f64| centre.add(direction(v).scale(minor));
-    let half = top / 2.0;
-    let apex = |mid: f64| (centre.add(direction(mid).scale(minor / half.cos())), half.cos());
-    let points = [(on(top), 1.0), apex(top / 2.0), (on(0.0), 1.0), apex(-top / 2.0), (on(-top), 1.0)];
+    // A lemon's arc is under π: two quadratics. An apple's (major > 0) runs
+    // past the widest circle on both sides, up to 2π: four, each under π/2.
+    let pieces: usize = if major < 0.0 { 2 } else { 4 };
+    let sweep = 2.0 * top / pieces as f64;
+    let half = sweep / 2.0;
+    let mut points = vec![(on(top), 1.0)];
+    let mut knots = vec![0.0; 3];
+    for piece in 0..pieces {
+        let from = top - sweep * piece as f64;
+        points.push((centre.add(direction(from - half).scale(minor / half.cos())), half.cos()));
+        points.push((on(if piece + 1 == pieces { -top } else { from - sweep }), 1.0));
+        let knot = (piece + 1) as f64 / pieces as f64;
+        knots.extend(if piece + 1 == pieces { [knot; 3].to_vec() } else { [knot; 2].to_vec() });
+    }
     let net = points.iter().map(|&(p, w)| Vec4 { x: p.x * w, y: p.y * w, z: p.z * w, w }).collect();
-    let arc = NurbsCurve::new(2, vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0], net)?;
+    let arc = NurbsCurve::new(2, knots, net)?;
     Ok(Surface::Spun { profile: Curve::Nurbs(arc), axis_point: frame.origin, axis: frame.z })
+}
+
+/// Whether a torus of these radii meets its axis and is written as its spun
+/// arc ([`lemon`]): a lemon (`major` < 0), or an apple (0 < `major` <
+/// `minor`), whose outer sheet closes on the axis at two points. The format
+/// keeps only the part of either where `major + minor·cos v` is positive.
+/// An apple whose two points are one at the format's resolution (they stand
+/// `√(minor² − major²)` either side of the centre) is a horn torus and stays
+/// a torus: ABC 00001325, a hook's bend of major 1.26999999999925 mm and
+/// minor 1.27 mm, whose faces end on whole circles through that point.
+/// `BREP_XT_APPLE_TORUS_SPUN_ARC=0` writes an apple as a STEP torus again.
+pub fn meets_its_axis(major: f64, minor: f64) -> bool {
+    /// Parasolid's linear resolution (1e-8 m), in mm.
+    const RESOLUTION_MM: f64 = 1e-5;
+    major < 0.0
+        || (major < minor && (minor * minor - major * major).sqrt() > RESOLUTION_MM && crate::switch!("BREP_XT_APPLE_TORUS_SPUN_ARC", true))
 }
 
 /// Read the surface node `node`.

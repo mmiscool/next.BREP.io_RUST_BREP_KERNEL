@@ -256,7 +256,7 @@ pub fn ear_clip(
         }
         if !clipped {
             guard += 1;
-            if std::env::var("BREP_DEBUG_TESS").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_TESS").is_ok() {
                 eprintln!(
                     "ear_clip stall #{guard}: {} vertices remain: {:?}",
                     indices.len(),
@@ -462,19 +462,23 @@ impl FaceMemo {
 /// interior edge, one for a boundary edge, more only for repeated corners of
 /// degenerate triangles. Inline up to three so the owner table allocates
 /// nothing per edge; the spill holds the rest in the same order.
+///
+/// Triangle indices are held as `u32` and the spill behind one pointer, so a
+/// table entry is 32 bytes with its packed key ([`edge_key`]) where it was 72:
+/// the flipper's time on a dense face is this table's cache misses. The
+/// caller bounds the indices ([`lawson_flips_incremental`]).
 #[derive(Default)]
 struct Owners {
-    count: usize,
-    inline: [usize; 3],
-    spill: Vec<usize>,
+    count: u32,
+    inline: [u32; 3],
+    spill: Option<Box<Vec<u32>>>,
 }
 
 impl Owners {
-    fn as_slice(&self) -> &[usize] {
-        if self.spill.is_empty() {
-            &self.inline[..self.count]
-        } else {
-            &self.spill
+    fn as_slice(&self) -> &[u32] {
+        match &self.spill {
+            Some(spill) => spill,
+            None => &self.inline[..self.count as usize],
         }
     }
 
@@ -486,46 +490,55 @@ impl Owners {
         self.len() == 0
     }
 
-    fn spill_out(&mut self) {
-        if self.spill.is_empty() {
-            self.spill = self.inline[..self.count].to_vec();
-        }
+    fn spilled(&mut self) -> &mut Vec<u32> {
+        let (inline, count) = (self.inline, self.count as usize);
+        self.spill.get_or_insert_with(|| Box::new(inline[..count].to_vec()))
     }
 
     fn push(&mut self, index: usize) {
-        if !self.spill.is_empty() {
-            self.spill.push(index);
-        } else if self.count < self.inline.len() {
-            self.inline[self.count] = index;
+        let index = index as u32;
+        if self.spill.is_none() && (self.count as usize) < self.inline.len() {
+            self.inline[self.count as usize] = index;
             self.count += 1;
         } else {
-            self.spill_out();
-            self.spill.push(index);
+            self.spilled().push(index);
         }
     }
 
     fn insert(&mut self, offset: usize, index: usize) {
-        if self.spill.is_empty() && self.count < self.inline.len() {
-            self.inline.copy_within(offset..self.count, offset + 1);
+        let index = index as u32;
+        if self.spill.is_none() && (self.count as usize) < self.inline.len() {
+            self.inline.copy_within(offset..self.count as usize, offset + 1);
             self.inline[offset] = index;
             self.count += 1;
         } else {
-            self.spill_out();
-            self.spill.insert(offset, index);
+            self.spilled().insert(offset, index);
         }
     }
 
     fn remove(&mut self, offset: usize) {
-        if self.spill.is_empty() {
-            self.inline.copy_within(offset + 1..self.count, offset);
-            self.count -= 1;
-        } else {
-            self.spill.remove(offset);
-            if self.spill.is_empty() {
-                self.count = 0;
+        match &mut self.spill {
+            None => {
+                self.inline.copy_within(offset + 1..self.count as usize, offset);
+                self.count -= 1;
+            }
+            Some(spill) => {
+                spill.remove(offset);
+                if spill.is_empty() {
+                    self.spill = None;
+                    self.count = 0;
+                }
             }
         }
     }
+}
+
+/// An undirected edge as one word: the smaller vertex index in the high half.
+/// The numeric order of the keys is the order of the `(min, max)` pairs, which
+/// is the order the flipper walks its agenda in. Both indices are below
+/// `2^32` (asserted once per call).
+pub(super) fn edge_key(a: usize, b: usize) -> u64 {
+    ((a.min(b) as u64) << 32) | a.max(b) as u64
 }
 
 // One accepted flip removes (a,b), inserts (c,d), and transfers the owners
@@ -533,16 +546,17 @@ impl Owners {
 // deltas after the scan yields exactly the rebuilt sorted owner multiset,
 // including repeated corners and any pre-existing coincident edge owners.
 fn apply_flip_patch(
-    edge_owners: &mut FxHashMap<(usize, usize), Owners>,
+    edge_owners: &mut FxHashMap<u64, Owners>,
     first: usize,
     second: usize,
     [a, b, c, d]: [usize; 4],
 ) {
-    let key = |a: usize, b: usize| (a.min(b), a.max(b));
+    let key = edge_key;
+    let (first32, second32) = (first as u32, second as u32);
     let old = key(a, b);
     let empty = {
         let owners = edge_owners.get_mut(&old).expect("old diagonal owners");
-        for index in [first, second] {
+        for index in [first32, second32] {
             let offset = owners.as_slice().binary_search(&index).expect("old diagonal owner index");
             owners.remove(offset);
         }
@@ -550,16 +564,16 @@ fn apply_flip_patch(
     };
     if empty { edge_owners.remove(&old); }
     let owners = edge_owners.entry(key(c, d)).or_default();
-    for index in [first, second] {
+    for index in [first32, second32] {
         let offset = owners.as_slice().binary_search(&index).unwrap_or_else(|i| i);
-        owners.insert(offset, index);
+        owners.insert(offset, index as usize);
     }
-    for (edge, from, to) in [(key(b, c), first, second), (key(a, d), second, first)] {
+    for (edge, from, to) in [(key(b, c), first32, second32), (key(a, d), second32, first32)] {
         let owners = edge_owners.get_mut(&edge).expect("transferred edge owners");
         let offset = owners.as_slice().binary_search(&from).expect("transferred owner index");
         owners.remove(offset);
         let offset = owners.as_slice().binary_search(&to).unwrap_or_else(|i| i);
-        owners.insert(offset, to);
+        owners.insert(offset, to as usize);
     }
 }
 
@@ -613,6 +627,18 @@ fn lawson_flips_incremental(
         (u[0] * v[1] - u[1] * v[0])
             .abs()
             .atan2(u[0] * v[0] + u[1] * v[1])
+    };
+    // The same two operands `corner_angle` hands to `atan2`, read for the
+    // corner's side of a right angle only.
+    let at_most_right = |apex: usize, first: usize, second: usize| -> bool {
+        let p = scaled(apex);
+        let a = scaled(first);
+        let b = scaled(second);
+        let u = [a[0] - p[0], a[1] - p[1]];
+        let v = [b[0] - p[0], b[1] - p[1]];
+        let cross = (u[0] * v[1] - u[1] * v[0]).abs();
+        let dot = u[0] * v[0] + u[1] * v[1];
+        (dot > 0.0 && !cross.is_nan()) || (dot == 0.0 && cross > 0.0)
     };
     let uv_area = |a: usize, b: usize, c: usize| -> f64 {
         triangle_area(vertices[a].uv, vertices[b].uv, vertices[c].uv)
@@ -669,16 +695,21 @@ fn lawson_flips_incremental(
     // within a round, and the round count are the ones the full walk made
     // (the trace tests below compare them against the rebuilt reference);
     // on a bore wall the walk visited 20 000 edges for 486 flips.
-    let mut edge_owners: FxHashMap<(usize, usize), Owners> = FxHashMap::default();
+    //
+    // Keys are packed words and owners `u32` ([`edge_key`], [`Owners`]): a
+    // face cannot hold 2^32 vertices or triangles (`MAX_FACE_TRIANGLES`), and
+    // the assertion keeps a caller that somehow did from reading a wrong edge.
+    assert!(vertices.len() <= u32::MAX as usize && triangles.len() <= u32::MAX as usize);
+    let mut edge_owners: FxHashMap<u64, Owners> = FxHashMap::default();
     edge_owners.reserve(triangles.len() * 3 / 2 + 1);
     for (index, triangle) in triangles.iter().enumerate() {
         for corner in 0..3 {
             let a = triangle[corner];
             let b = triangle[(corner + 1) % 3];
-            edge_owners.entry((a.min(b), a.max(b))).or_default().push(index);
+            edge_owners.entry(edge_key(a, b)).or_default().push(index);
         }
     }
-    let mut agenda: Vec<(usize, usize)> = edge_owners.keys().copied().collect();
+    let mut agenda: Vec<u64> = edge_owners.keys().copied().collect();
     agenda.sort_unstable();
     let mut patches: Vec<(usize, usize, [usize; 4])> = Vec::new();
     let mut touched: Vec<bool> = Vec::with_capacity(triangles.len());
@@ -704,18 +735,19 @@ fn lawson_flips_incremental(
         // ambiguous ones resolve identically every run — the serial==parallel
         // fingerprint holds even where the curvature-adaptive refinement makes a
         // face dense enough to be cocircular.
-        for &(a, b) in &agenda {
+        for &edge in &agenda {
+            let (a, b) = ((edge >> 32) as usize, (edge & u32::MAX as u64) as usize);
             tess_profile(|p| p.flip_edges_visited += 1);
             // An agenda edge may have left the mesh in the round that put it
             // there (the flipped diagonal itself); the snapshot never held it.
-            let Some(owners) = edge_owners.get(&(a, b)) else {
+            let Some(owners) = edge_owners.get(&edge) else {
                 continue;
             };
             let owners = owners.as_slice();
-            if owners.len() != 2 || boundary_pairs.contains(&(a, b)) {
+            if owners.len() != 2 {
                 continue;
             }
-            let (first, second) = (owners[0], owners[1]);
+            let (first, second) = (owners[0] as usize, owners[1] as usize);
             if touched[first] || touched[second] {
                 continue;
             }
@@ -730,9 +762,25 @@ fn lawson_flips_incremental(
             if c == d {
                 continue;
             }
+            // Two corners that are each at most a right angle cannot sum past
+            // π: the test below would decline, so decline before paying for
+            // either arctangent. `atan2(|cross|, dot)` is at most π/2 (to the
+            // last place, far inside the 1e-9 of the test) when `dot > 0`, or
+            // when `dot == 0` with a nonzero cross; a NaN operand, and the
+            // `atan2(0, -0) = π` corner, take the full test.
+            if at_most_right(c, a, b) && at_most_right(d, a, b) {
+                continue;
+            }
             let first_angle = corner_angles[first].angle(triangles[first], c, || corner_angle(c, a, b));
             let second_angle = corner_angles[second].angle(triangles[second], d, || corner_angle(d, a, b));
             if first_angle + second_angle <= std::f64::consts::PI + 1e-9 {
+                continue;
+            }
+            // A boundary segment never flips. Asked here, after the angle
+            // test most edges stop at, rather than of every edge: each test
+            // up to this point only reads, so the edges that pass them all
+            // are the same ones in either order.
+            if boundary_pairs.contains(&(a, b)) {
                 continue;
             }
             if let Some((face, chord_tolerance, periodic)) = chord_guard {
@@ -808,9 +856,7 @@ fn lawson_flips_incremental(
             for index in [first, second] {
                 let triangle = triangles[index];
                 for corner in 0..3 {
-                    let a = triangle[corner];
-                    let b = triangle[(corner + 1) % 3];
-                    agenda.push((a.min(b), a.max(b)));
+                    agenda.push(edge_key(triangle[corner], triangle[(corner + 1) % 3]));
                 }
             }
         }
@@ -822,7 +868,7 @@ fn lawson_flips_incremental(
             break;
         }
     }
-    if std::env::var("BREP_DEBUG_TESS").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_TESS").is_ok() {
         eprintln!(
             "  lawson: {total_flips} flips over {} triangles",
             triangles.len()

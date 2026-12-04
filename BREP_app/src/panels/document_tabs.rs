@@ -48,6 +48,9 @@ pub fn state_json(docs: &Documents) -> String {
                 "title": doc.title(),
                 "name": doc.name(),
                 "dirty": doc.dirty_marker(),
+                // Solids of an assembly drawn around the document (a Work
+                // part's context); 0 for a part opened alone.
+                "contextSolids": doc.engine.context_scene.solids().len(),
             })
         })
         .collect();

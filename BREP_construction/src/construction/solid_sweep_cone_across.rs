@@ -196,7 +196,7 @@ pub(super) fn cone_across_axis(screw: &Screw, origin: Vec3, axis: Vec3, meridian
         let opening = (rim.sub(o).dot(top.sub(o)) / (big * big)).clamp(-1.0, 1.0).acos();
         let turn_normal = rim.sub(o).cross(top.sub(o)).normalized().map_err(|_| refuse("cone_across", "the base's rim lies on the cone's axis".into()))?;
         let profile = [line(tip, rim)?, arc(o, rim, turn_normal, opening)?, line(top, tip)?];
-        frag(crate::revolve_profile_brep(&profile, o, axis, TAU), "cone_across")
+        frag(crate::revolve_profile_brep_seamed(&profile, o, axis, TAU), "cone_across")
     };
     let start = filled(w0)?;
     let w1 = w0.rotate_about(e, screw.omega * (screw.t1 - screw.t0));
@@ -287,7 +287,7 @@ pub(super) fn cone_across_axis(screw: &Screw, origin: Vec3, axis: Vec3, meridian
     let halves = [path(hits[0], hits[1])?, path(hits[1], hits[0])?];
     let mut revolved = Vec::with_capacity(2);
     for half in &halves {
-        revolved.push(frag(crate::revolve_profile_brep(half, o, turn_axis, theta), "cone_across")?);
+        revolved.push(frag(crate::revolve_profile_brep_seamed(half, o, turn_axis, theta), "cone_across")?);
     }
     // The revolved halves first (the n-ary union refuses the same four given a cone first).
     let parts = [revolved.swap_remove(0), revolved.swap_remove(0), end, start];

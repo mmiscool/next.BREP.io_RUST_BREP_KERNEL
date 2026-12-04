@@ -3766,7 +3766,7 @@ fn record_repair(
 /// the file does. Diagnostics only: the lane still repairs or refuses exactly
 /// as it would have.
 fn dump_flagged(solid: &BrepSolid, entry: &str) {
-    let Ok(directory) = std::env::var("BREP_HEAL_DUMP") else {
+    let Ok(directory) = brep_geometry::env_read::var("BREP_HEAL_DUMP") else {
         return;
     };
     if directory.is_empty() {
@@ -3803,12 +3803,12 @@ fn trace_on() -> bool {
 /// built, so every lane and budget can be read off ONE binary against the
 /// shipped one (`crossing_repair_probe body` with `BREP_DEBUG_POLYLINE_FIT=1`).
 fn measured_fit_request(request: &mut crate::imprint::ImprintOptions) {
-    match std::env::var("BREP_HEAL_FIT_LANE").as_deref() {
+    match brep_geometry::env_read::var("BREP_HEAL_FIT_LANE").as_deref() {
         Ok("local") => request.local_fit = true,
         Ok("global") => request.local_fit = false,
         _ => {}
     }
-    if let Some(points) = std::env::var("BREP_HEAL_FIT_POINTS")
+    if let Some(points) = brep_geometry::env_read::var("BREP_HEAL_FIT_POINTS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|points| *points >= 2)

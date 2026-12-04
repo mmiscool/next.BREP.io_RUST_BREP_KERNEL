@@ -225,7 +225,7 @@ const SIGN_READING_MARGIN: f64 = 1e-6;
 /// for an on/off census. Read once.
 pub fn signed_volume_against(solid: &BrepSolid, bar: f64) -> Result<f64, String> {
     static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *EXACT.get_or_init(|| std::env::var("BREP_SIGN_READERS_EXACT").as_deref() == Ok("1")) {
+    if *EXACT.get_or_init(|| brep_geometry::env_read::var("BREP_SIGN_READERS_EXACT").as_deref() == Ok("1")) {
         return solid_signed_volume(solid);
     }
     solid_signed_volume_for_sign(solid, bar)
@@ -252,7 +252,7 @@ pub fn signed_volume_against(solid: &BrepSolid, bar: f64) -> Result<f64, String>
 /// `SIGN_READING_MARGIN` of the magnitudes of the bar, the exact value is
 /// returned instead, bit for bit. Callers compare the result with `bar`.
 pub fn solid_signed_volume_for_sign(solid: &BrepSolid, bar: f64) -> Result<f64, String> {
-    let enabled = match std::env::var("BREP_SPHERE_SIGN_BOUND") {
+    let enabled = match brep_geometry::env_read::var("BREP_SPHERE_SIGN_BOUND") {
         Ok(value) => value == "1" || value == "on",
         Err(std::env::VarError::NotPresent) => true,
         Err(_) => false,

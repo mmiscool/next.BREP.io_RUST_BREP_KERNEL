@@ -35,6 +35,7 @@
 //! entry so it can be cleared, and clearing writes `""`, which the engine reads
 //! as REMOVE.
 
+use crate::ui_kit::chrome_parts::FitScreen;
 use crate::automation::hit_keys::HitKeyDoc;
 use crate::column_tree;
 use crate::panels::bom_columns;
@@ -93,7 +94,7 @@ impl PartPropertiesPanel {
             // A bounded default size + the filling ScrollArea in `body`: without
             // a filling child egui hugs the window to its content and the user
             // cannot drag it larger (the Settings window's rule).
-            .default_size([340.0, 420.0])
+            .fit_default_size(ctx, [340.0, 420.0])
             // Offset from the Settings window's own default rest position, so
             // opening both does not stack them pixel-for-pixel.
             .default_pos(super::below_chrome(ctx, 660.0, 40.0))

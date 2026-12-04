@@ -729,7 +729,7 @@ impl Drop for CheckCache {
 
 fn analytic_check_reuse_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BREP_TRACK_ANALYTIC_CHECK_REUSE").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| brep_geometry::env_read::var("BREP_TRACK_ANALYTIC_CHECK_REUSE").ok().as_deref() != Some("0"))
 }
 
 /// The carrier point of the curve's own foot at `fraction`, sought from
@@ -937,7 +937,7 @@ fn measure_rung(
     tolerance: f64,
 ) -> Result<TrackFit, KernelRefusal> {
     let last = track.fractions.len() - 1;
-    let debug = std::env::var_os("BREP_DEBUG_TRACK_FIT").is_some();
+    let debug = brep_geometry::env_read::var_os("BREP_DEBUG_TRACK_FIT").is_some();
     let (curve, samples) = if track.breaks.is_empty() {
         let indices = &pieces[0];
         let points: Vec<Vec4> = indices
@@ -972,7 +972,7 @@ fn measure_rung(
              (dense interval {} of {}: [{:.9}, {:.9}]; {} breaks)",
             at_worst.fraction, at_worst.interval, last, at_worst.bracket[0], at_worst.bracket[1], track.breaks.len()
         );
-        if std::env::var_os("BREP_DEBUG_TRACK_WINDOW").is_some() {
+        if brep_geometry::env_read::var_os("BREP_DEBUG_TRACK_WINDOW").is_some() {
             debug_rung_window(surface, track, at, &curve, &kept, at_worst.interval);
         }
     }
@@ -1477,6 +1477,78 @@ pub fn read_shipped_pcurve_memo(
     d1: f64,
     memo: &mut FootMemo,
 ) -> Result<(f64, f64, usize, f64), KernelRefusal> {
+    read_shipped_pcurve_bounded(surface, rail, pcurve, d0, d1, memo, None).map(|(read, _)| read)
+}
+
+/// `BREP_SHIPPED_READ_CERTIFICATE` (default on; `0` restores; `check` reads every
+/// sample beside it, lets the read decide and prints one
+/// `track.shipped_read_certificate_check` line per read: AGREES, DISAGREES or
+/// UNDECIDED): a shipped support pcurve read only for its VERDICT against the
+/// floor ([`read_shipped_pcurve_verdict`]) seeks no foot at a sample the
+/// stencil certificate's bound ([`FootBound`]) proves within half the floor.
+///
+/// Cause: a closed edge's support refit reads its shipped curve at every
+/// knot, 15 points of every knot span and 513 uniform points, a seeded foot
+/// each, and keeps only "is the largest residual within the floor" (the
+/// largest and where it sits when it is not, which a sample under half the
+/// floor cannot be).
+fn shipped_read_certificate_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_SHIPPED_READ_CERTIFICATE", true)
+}
+
+
+/// [`read_shipped_pcurve_memo`] for a caller that keeps only the VERDICT of
+/// the read against `floor`: whether the miss is within it and, when it is
+/// not, the miss, its sample count and where it sits. Under
+/// `BREP_SHIPPED_READ_CERTIFICATE` a sample proved within half the floor is
+/// not read: it counts as a sample of residual zero, so the miss returned is
+/// the largest among the samples read (the true largest whenever that is over
+/// half the floor), and the standoff returned covers only the samples read.
+/// Such a caller must not keep the standoff or the memo's feet.
+pub(in crate::blend) fn read_shipped_pcurve_verdict(
+    surface: &NurbsSurface,
+    rail: &dyn Fn(f64) -> Result<Vec3, String>,
+    pcurve: &crate::NurbsCurve,
+    d0: f64,
+    d1: f64,
+    floor: f64,
+    memo: &mut FootMemo,
+) -> Result<(f64, f64, usize, f64), KernelRefusal> {
+    let mode = shipped_read_certificate_mode();
+    let bound = if mode == crate::env_read::Mode::Off || !(floor > 0.0) { None } else { FootBound::of(surface) };
+    let Some(bound) = bound else {
+        return read_shipped_pcurve_memo(surface, rail, pcurve, d0, d1, memo);
+    };
+    let skip = mode == crate::env_read::Mode::On;
+    let read = read_shipped_pcurve_bounded(surface, rail, pcurve, d0, d1, memo, Some((&bound, floor, skip)));
+    if mode == crate::env_read::Mode::Check {
+        match &read {
+            Ok(((_, _, samples, _), (certified, worst))) => eprintln!(
+                "track.shipped_read_certificate_check certified={certified} of {samples} read={worst:.3e} floor={floor:e} {}",
+                if *certified == 0 { "UNDECIDED" } else if *worst <= floor { "AGREES" } else { "DISAGREES" }
+            ),
+            Err(_) => eprintln!("track.shipped_read_certificate_check unreadable floor={floor:e} UNDECIDED"),
+        }
+    }
+    read.map(|(read, _)| read)
+}
+
+
+/// [`read_shipped_pcurve_memo`]'s read. With `bound = (certificate, floor,
+/// skip)` each sample is first put to the certificate; one it proves is
+/// counted, and with `skip` is not read (residual zero, no standoff).
+/// Returns the read and `(samples certified, largest residual READ at a
+/// certified sample)`: zero with `skip`, infinite where a certified sample
+/// was unreadable.
+fn read_shipped_pcurve_bounded(
+    surface: &NurbsSurface,
+    rail: &dyn Fn(f64) -> Result<Vec3, String>,
+    pcurve: &crate::NurbsCurve,
+    d0: f64,
+    d1: f64,
+    memo: &mut FootMemo,
+    bound: Option<(&FootBound, f64, bool)>,
+) -> Result<((f64, f64, usize, f64), (usize, f64)), KernelRefusal> {
     let _timer = crate::blend::BlendTimer::start("timing.track.shipped_read_ms");
     let mut parameters: Vec<f64> = pcurve.knots.iter().copied().filter(|knot| *knot >= d0 && *knot <= d1).collect();
     parameters.push(d0);
@@ -1488,7 +1560,19 @@ pub fn read_shipped_pcurve_memo(
     parameters.extend((0..=512).map(|k| d0 + (d1 - d0) * k as f64 / 512.0));
     let mut residuals = Vec::with_capacity(parameters.len());
     let mut offset = 0.0_f64;
+    let mut certified = (0usize, 0.0_f64);
     for &t in &parameters {
+        let known = bound.is_some_and(|(bound, floor, _)| match (rail(t), pcurve.evaluate(t)) {
+            (Ok(point), Ok(uv)) => bound.within(point, uv.x, uv.y, floor),
+            _ => false,
+        });
+        if known {
+            certified.0 += 1;
+            if bound.is_some_and(|(_, _, skip)| skip) {
+                residuals.push(0.0);
+                continue;
+            }
+        }
         let read = (|| -> Result<(f64, f64), KernelRefusal> {
             let FootRead { uv, point, on_carrier } = memo.at(surface, rail, pcurve, t)?;
             let image = carrier_point(surface, uv[0], uv[1]).or_refuse(KernelStage::Refine, "evaluate_extended")?;
@@ -1500,14 +1584,22 @@ pub fn read_shipped_pcurve_memo(
             Ok((residual, standoff)) if residual.is_finite() && standoff.is_finite() => {
                 residuals.push(residual);
                 offset = offset.max(standoff);
+                if known {
+                    certified.1 = certified.1.max(residual);
+                }
             }
-            _ => residuals.push(f64::NAN),
+            _ => {
+                residuals.push(f64::NAN);
+                if known {
+                    certified.1 = f64::INFINITY;
+                }
+            }
         }
     }
     crate::blend::record_count("count.track.shipped_samples", parameters.len() as u64);
     let (miss, _) = classify_checks(&residuals, f64::INFINITY)?;
     let worst = residuals.iter().zip(&parameters).fold((0.0_f64, d0), |best, (&residual, &t)| if residual > best.0 { (residual, t) } else { best }).1;
-    Ok((miss, offset, residuals.len(), worst))
+    Ok(((miss, offset, residuals.len(), worst), certified))
 }
 
 
@@ -1588,7 +1680,147 @@ pub fn standoff_over_nearest_memo(
 const LOCAL_STENCIL: usize = 16;
 
 
-/// `stencil_verdict` reading its carrier points through `cache`.
+/// `BREP_TRACK_STENCIL_CERTIFICATE` (default on; `0` restores; `check` reads the
+/// whole stencil beside it, lets the stencil decide and prints one
+/// `track.stencil_certificate_check` line per verdict: AGREES, DISAGREES or
+/// UNDECIDED): [`stencil_certified`] answers "no stencil point of this
+/// interval is over the floor" for the first verdict on a fit already on the
+/// floor by its midpoints, without seeking the points' feet.
+///
+/// Cause (brep-bench fillet/elliptic-cylinder-rim, elliptic-boss-root,
+/// elliptic-hole-rim, spline-boss-rim and the chamfer twins: 40-50 % of the
+/// whole case): on a carrier with no closed-form foot every stencil point is
+/// two seeded Newton projections and two polishes (a rail stands 1e-8 or so
+/// off its carrier, so the first seed's foot never ends the search), and a rim
+/// fitted at 2048 sections reads 33 750 of them to learn that none is over.
+fn stencil_certificate_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_TRACK_STENCIL_CERTIFICATE", true)
+}
+
+
+/// The share of the floor a certified stencil point's bound may reach: the
+/// bound is first order with its own second-order term added, and half the
+/// floor is left for what neither reads.
+const STENCIL_CERTIFICATE_SHARE: f64 = 0.5;
+
+/// Per track interval: whether every stencil point of it is PROVED within
+/// `tolerance` to first order, with no foot sought.
+///
+/// The stencil reads `|S(c(f)) - S(foot of at(f))|`. From `q = S(c(f))` one
+/// exact Newton step of the foot's own equations (`polish`'s, with the
+/// residual's curvature terms) lands at the foot up to second order in the
+/// step, so the reading is `|S_u du + S_v dv|` up to `M (|du| + |dv|)^2`, `M`
+/// the largest second derivative at `q`. A point is certified when that sum
+/// is within [`STENCIL_CERTIFICATE_SHARE`] of `tolerance`, and only where the
+/// step can be trusted: `c(f)` inside the carrier's domain (after the closed
+/// wrap the stencil's own image takes), the step's matrix well conditioned
+/// (positive diagonal, determinant over 1e-8 of their product), the step
+/// under 1e-6 of each domain side and under a quarter of the distance to the
+/// nearest knot line of the carrier in each direction (a knot line is where
+/// the derivatives the bound rests on may jump). Anything else -- an analytic
+/// carrier (its foot is closed form already), a point that cannot be read, a
+/// non-finite number -- leaves the interval to the stencil.
+///
+/// Stated limit: the stencil's foot is sought from the interval's two end
+/// feet and a stalled projection reads far from `q`; a certified point is
+/// near its true foot whatever a stalled search would have returned, so the
+/// certificate can pass an interval the stencil would have sent to repair.
+/// Check mode prints DISAGREES for it.
+fn stencil_certified(
+    surface: &NurbsSurface,
+    track: &Track,
+    at: &dyn Fn(f64) -> Result<Vec3, String>,
+    curve: &NurbsCurve,
+    tolerance: f64,
+) -> Vec<bool> {
+    let intervals = track.fractions.len().saturating_sub(1);
+    let Some(bound) = FootBound::of(surface).filter(|_| tolerance > 0.0) else {
+        return vec![false; intervals];
+    };
+    let point_certified = |fraction: f64| -> bool {
+        let (Ok(point), Ok(uv)) = (at(fraction), curve.evaluate(fraction)) else { return false };
+        bound.within(point, uv.x, uv.y, tolerance)
+    };
+    (0..intervals)
+        .map(|index| {
+            let (low, high) = (track.fractions[index], track.fractions[index + 1]);
+            (1..LOCAL_STENCIL).all(|j| point_certified(low + (high - low) * j as f64 / LOCAL_STENCIL as f64))
+        })
+        .collect()
+}
+
+/// The first-order foot bound of [`stencil_certified`] on one carrier: its
+/// domain, closed directions and knot lines read once.
+struct FootBound<'a> {
+    surface: &'a NurbsSurface,
+    u: [f64; 2],
+    v: [f64; 2],
+    closed: (bool, bool),
+}
+
+impl<'a> FootBound<'a> {
+    /// `None` on an analytic carrier (its foot is closed form already) and on
+    /// one whose domain cannot be read.
+    fn of(surface: &'a NurbsSurface) -> Option<Self> {
+        if surface.analytic().is_some() {
+            return None;
+        }
+        let (Ok(u), Ok(v), Ok(closed)) = (surface.domain_u(), surface.domain_v(), surface.closed_directions()) else {
+            return None;
+        };
+        (u[1] > u[0] && v[1] > v[0]).then_some(FootBound { surface, u, v, closed })
+    }
+
+    /// Whether the carrier's point at `(u, v)` is PROVED within
+    /// [`STENCIL_CERTIFICATE_SHARE`] of `tolerance` of `point`'s foot near it
+    /// (see [`stencil_certified`] for the bound and where it is trusted).
+    fn within(&self, point: Vec3, u: f64, v: f64, tolerance: f64) -> bool {
+        let ([u0, u1], [v0, v1], (closed_u, closed_v), surface) = (self.u, self.v, self.closed, self.surface);
+        let wrap = |value: f64, closed: bool, low: f64, high: f64| {
+            if closed && (value < low || value > high) { low + (value - low).rem_euclid(high - low) } else { value }
+        };
+        // The distance from `value` to the nearest knot of `knots` (a knot it
+        // sits on reads zero, so a point on a knot line is never certified).
+        let knot_room = |knots: &[f64], value: f64| -> f64 {
+            let after = knots.partition_point(|knot| *knot <= value);
+            let below = if after > 0 { value - knots[after - 1] } else { 0.0 };
+            let above = if after < knots.len() { knots[after] - value } else { 0.0 };
+            below.min(above)
+        };
+        let (u, v) = (wrap(u, closed_u, u0, u1), wrap(v, closed_v, v0, v1));
+        if !(u >= u0 && u <= u1 && v >= v0 && v <= v1) {
+            return false;
+        }
+        let Ok(d) = surface.derivatives_small(u, v, 2) else { return false };
+        let residual = d[0][0].sub(point);
+        let (su, sv) = (d[1][0], d[0][1]);
+        let (f, g) = (su.dot(residual), sv.dot(residual));
+        let j00 = d[2][0].dot(residual) + su.length_squared();
+        let j01 = d[1][1].dot(residual) + su.dot(sv);
+        let j11 = d[0][2].dot(residual) + sv.length_squared();
+        let determinant = j00 * j11 - j01 * j01;
+        if !(j00 > 0.0 && j11 > 0.0 && determinant > 1e-8 * j00 * j11) {
+            return false;
+        }
+        let du = (-f * j11 + g * j01) / determinant;
+        let dv = (-g * j00 + f * j01) / determinant;
+        if !(du.abs() <= 1e-6 * (u1 - u0) && dv.abs() <= 1e-6 * (v1 - v0)) {
+            return false;
+        }
+        if !(4.0 * du.abs() < knot_room(&surface.knots_u, u) && 4.0 * dv.abs() < knot_room(&surface.knots_v, v)) {
+            return false;
+        }
+        let first_order = su.scale(du).add(sv.scale(dv)).length();
+        let second = d[2][0].length().max(d[1][1].length()).max(d[0][2].length());
+        let bound = first_order + second * (du.abs() + dv.abs()).powi(2);
+        bound <= STENCIL_CERTIFICATE_SHARE * tolerance
+    }
+}
+
+/// `stencil_verdict` reading its carrier points through `cache`. An interval
+/// `skip` marks is not read at all: it reports a zero miss and stores no
+/// stencil (only the certificate's caller passes one, and it reads `over`
+/// alone from the verdict).
 fn stencil_verdict_cached(
     surface: &NurbsSurface,
     track: &Track,
@@ -1596,6 +1828,7 @@ fn stencil_verdict_cached(
     curve: &NurbsCurve,
     tolerance: f64,
     mut cache: Option<&mut CheckCache>,
+    skip: Option<&[bool]>,
 ) -> Result<(f64, Vec<usize>, Option<WorstCheck>, Vec<(f64, f64, f64, f64)>), KernelRefusal> {
     let timer = crate::blend::BlendTimer::start("timing.track.stencil_ms");
     let interval_cache = cache.is_some();
@@ -1606,7 +1839,7 @@ fn stencil_verdict_cached(
     let mut next_stencils = if interval_cache { Vec::with_capacity(track.fractions.len().saturating_sub(1)) } else { Vec::new() };
     // Opt-in attribution only: clock reads are excluded from normal profiling.
     let profile_image = crate::blend::timing::enabled()
-        && std::env::var("BREP_PROFILE_TRACK_IMAGE").ok().as_deref() == Some("1");
+        && brep_geometry::env_read::var("BREP_PROFILE_TRACK_IMAGE").ok().as_deref() == Some("1");
     let mut image_elapsed = std::time::Duration::ZERO;
     let mut image_count = 0u64;
     flush_foot_projections("count.track.feet_elsewhere");
@@ -1617,6 +1850,11 @@ fn stencil_verdict_cached(
     let mut worst: Option<(f64, WorstCheck)> = None;
     for index in 0..track.fractions.len() - 1 {
         let (low, high) = (track.fractions[index], track.fractions[index + 1]);
+        if skip.is_some_and(|skip| skip.get(index).copied().unwrap_or(false)) {
+            per_interval.push(0.0);
+            located.push((0.0, 0.5 * (low + high), low, high));
+            continue;
+        }
         let seeds = [track.feet[index], track.feet[index + 1]];
         let key = [low.to_bits(), high.to_bits(), seeds[0][0].to_bits(), seeds[0][1].to_bits(), seeds[1][0].to_bits(), seeds[1][1].to_bits()];
         // Track fractions are strictly increasing. Their nonnegative IEEE
@@ -1672,7 +1910,7 @@ fn stencil_verdict_cached(
         crate::blend::record_count("count.track.stencil.image", image_count);
     }
     flush_foot_projections("count.track.stencil_feet");
-    if std::env::var_os("BREP_DEBUG_TRACK_FIT").is_some() {
+    if brep_geometry::env_read::var_os("BREP_DEBUG_TRACK_FIT").is_some() {
         eprintln!(
             "TRACK_FIT stencil: {} intervals x {} points on a {} carrier ({} x {} net) in {:.1} ms",
             track.fractions.len() - 1,
@@ -1718,12 +1956,34 @@ pub fn fit_track_locally(
         if trust_midpoints {
             return Ok((fit, 0));
         }
-        let (_, over, _, _) = stencil_verdict_cached(surface, track, at, &fit.curve, tolerance, Some(&mut cache))?;
+        // Only `over` is read from this verdict, and a verdict with anything
+        // over is read again, whole, by the loop below (its `judged` is
+        // empty), so intervals the certificate proves under the floor need
+        // no stencil here.
+        let mode = stencil_certificate_mode();
+        let certified = (mode != crate::env_read::Mode::Off)
+            .then(|| stencil_certified(surface, track, at, &fit.curve, tolerance));
+        let skip = if mode == crate::env_read::Mode::On { certified.as_deref() } else { None };
+        let verdict = stencil_verdict_cached(surface, track, at, &fit.curve, tolerance, Some(&mut cache), skip);
+        if let (crate::env_read::Mode::Check, Some(certified)) = (mode, &certified) {
+            let count = certified.iter().filter(|known| **known).count();
+            let worst = match &verdict {
+                Ok((_, _, _, located)) => located.iter().zip(certified).filter(|(_, known)| **known)
+                    .map(|(read, _)| read.0).fold(0.0_f64, f64::max),
+                Err(_) => f64::INFINITY,
+            };
+            eprintln!(
+                "track.stencil_certificate_check certified={count} of {} stencil={worst:.3e} floor={tolerance:e} {}",
+                certified.len(),
+                if count == 0 { "UNDECIDED" } else if worst <= tolerance { "AGREES" } else { "DISAGREES" }
+            );
+        }
+        let (_, over, _, _) = verdict?;
         if over.is_empty() {
             return Ok((fit, 0));
         }
     }
-    let debug = std::env::var_os("BREP_DEBUG_TRACK_FIT").is_some();
+    let debug = brep_geometry::env_read::var_os("BREP_DEBUG_TRACK_FIT").is_some();
     let mut inserted = 0;
     let mut round = 0;
     // The coarsest rung every later fit may use: raised when a rung passed
@@ -1745,7 +2005,7 @@ pub fn fit_track_locally(
         } else {
             let (miss, over, worst, located) = match judged.take() {
                 Some(verdict) => verdict,
-                None => stencil_verdict_cached(surface, track, at, &fit.curve, tolerance, Some(&mut cache))?,
+                None => stencil_verdict_cached(surface, track, at, &fit.curve, tolerance, Some(&mut cache), None)?,
             };
             over_located = over.iter().filter_map(|&index| located.get(index).copied()).collect();
             // The reported miss is the stencil's, so is where it sits
@@ -1795,7 +2055,7 @@ pub fn fit_track_locally(
                 Err(KernelRefusal::internal(KernelStage::Refine, "climb_control", "blend: control: the climbed rung cannot be read"))
             } else {
                 fit_track_from_cached(surface, track, at, tolerance, climb, &mut cache).and_then(|climbed| {
-                    stencil_verdict_cached(surface, track, at, &climbed.curve, tolerance, Some(&mut cache)).map(|verdict| (climbed, verdict))
+                    stencil_verdict_cached(surface, track, at, &climbed.curve, tolerance, Some(&mut cache), None).map(|verdict| (climbed, verdict))
                 })
             };
             match challenger {
@@ -1912,7 +2172,7 @@ pub fn fit_track_locally(
             fit = ladder;
             continue;
         }
-        let ladder_verdict = stencil_verdict_cached(surface, track, at, &ladder.curve, tolerance, Some(&mut cache))?;
+        let ladder_verdict = stencil_verdict_cached(surface, track, at, &ladder.curve, tolerance, Some(&mut cache), None)?;
         let mut kept = fit.kept.clone();
         kept.extend(track.fractions.iter().copied().filter(|fraction| !before.contains(&fraction.to_bits())));
         #[cfg(not(test))]
@@ -1930,7 +2190,7 @@ pub fn fit_track_locally(
                     measure_rung(surface, track, at, &checks, &pieces, sections, tolerance)
                 };
                 let nested = measured.ok()?;
-                let verdict = stencil_verdict_cached(surface, track, at, &nested.curve, tolerance, Some(&mut cache)).ok()?;
+                let verdict = stencil_verdict_cached(surface, track, at, &nested.curve, tolerance, Some(&mut cache), None).ok()?;
                 Some((nested, verdict))
             })
         };

@@ -27,8 +27,8 @@ pub(super) fn replace_operands(
     operation: BooleanOperation,
     options: &super::BooleanOptions,
 ) -> Option<(BrepSolid, BrepSolid)> {
-    let spec = std::env::var("BREP_DEBUG_OPERAND_STATE").ok().filter(|value| !value.is_empty())?;
-    if let Ok(only) = std::env::var("BREP_DEBUG_OPERAND_STATE_OP") {
+    let spec = brep_geometry::env_read::var("BREP_DEBUG_OPERAND_STATE").ok().filter(|value| !value.is_empty())?;
+    if let Ok(only) = brep_geometry::env_read::var("BREP_DEBUG_OPERAND_STATE_OP") {
         let name = match operation {
             BooleanOperation::Union => "union",
             BooleanOperation::Intersect => "intersect",
@@ -42,7 +42,7 @@ pub(super) fn replace_operands(
     for (label, solid) in [("first", first), ("second", second)] {
         eprintln!("operand-state {operation:?} {label}: {}", census(solid));
     }
-    if let Ok(directory) = std::env::var("BREP_DEBUG_OPERAND_STATE_DUMP") {
+    if let Ok(directory) = brep_geometry::env_read::var("BREP_DEBUG_OPERAND_STATE_DUMP") {
         static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for (label, solid) in [("first", first), ("second", second)] {

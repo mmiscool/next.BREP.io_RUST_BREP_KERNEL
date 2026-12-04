@@ -38,7 +38,7 @@
 
 pub use crate::topology::{BrepSolid, EdgeRecord, FaceRecord};
 pub use crate::{
-    boolean_operation, extrude_profile_brep, make_arc, make_line, revolve_profile_brep,
+    boolean_operation, extrude_profile_brep, make_arc, make_line, revolve_profile_brep, revolve_profile_brep_seamed,
     BooleanOperation, BooleanOptions, NurbsCurve, Vec3,
 };
 pub use crate::{KernelRefusal, KernelStage, OrRefuse, RefusalClass};
@@ -98,6 +98,7 @@ pub use edges::{
 pub use analyze::into_face_direction;
 pub use analyze::{face_grid_classes, NearestFaceSide};
 pub use analyze::{face_plane_normal, neighbour_carries_ball_sided};
+pub use analyze::check_face_senses;
 
 use analyze::{
     analyze_edge, check_blend_interference, check_blend_wall_loops, check_loop_self_crossings, check_mixed_concavity,
@@ -110,3 +111,4 @@ use tool::{
     scaffold_tag, settle_cutter_scaffold, tool_ends_to_original_extent, Lane, ToolEnds,
     CUTTER_SCAFFOLD_NAME,
 };
+pub use edges::fillet_edges_variable_stops;

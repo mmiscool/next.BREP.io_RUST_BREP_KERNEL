@@ -177,6 +177,154 @@ pub(super) enum MiterClosure {
     },
 }
 
+/// Whether a symmetric seam between two exact cylinder walls is written as
+/// the plane conic it is ([`exact_plane_seam`]) instead of fitted: inside the
+/// mitre corner style ([`super::network::with_mitre_sharp_corners`]), or with
+/// `BREP_MITER_EXACT_PLANE_SEAM` `1`/`on` (default off: every other miter
+/// keeps the fitted seam it has always had, byte for byte).
+fn exact_plane_seam_on() -> bool {
+    super::network::mitre_sharp_corners_on() || switch!(live "BREP_MITER_EXACT_PLANE_SEAM", false)
+}
+
+/// The seam of two equal-radius cylinder walls whose axes cross, exactly.
+///
+/// Two straight stripes between planes are exact extrusions of one rational
+/// quadratic section along their edges (`FittedRows::exact_extrusion`):
+/// `S(u, z) = c(z) + u d`. At equal radii with crossing axes they meet in the
+/// plane through the crossing that bisects the axes, and the seam is the
+/// section carried along `d` onto that plane: `u(z) = −n·(c(z) − X) / n·d`,
+/// an affine reading of the section. So the seam is the section's affine
+/// image, a rational quadratic with the section's own weights (an ellipse
+/// arc), and its image on the wall is `(u(z), z)`, a rational cubic over the
+/// same weights. By the mirror symmetry in that plane the two walls read the
+/// seam at the same section fraction, so one parameter, the fraction from
+/// the shared rail (0, the ball's tangency point P) to the other rails (1,
+/// on the sharp edge), serves the curve and both images.
+///
+/// `None` (the fitted seam stands) unless every reading of that description
+/// holds: the result is evaluated on both walls and against the marched ends.
+fn exact_plane_seam(first: &MiterStripe<'_>, second: &MiterStripe<'_>, seam: &MarchedCurve, chamfer: bool, scale: f64) -> Option<MarchedFit> {
+    use crate::Vec4;
+    if chamfer || !exact_plane_seam_on() {
+        return None;
+    }
+    let stripes = [first, second];
+    if stripes.iter().any(|stripe| stripe.tapered || !stripe.rows.exact_extrusion)
+        || (first.radius - second.radius).abs() > 1e-12 * (1.0 + first.radius)
+    {
+        return None;
+    }
+    let bar = 1e-11 * (1.0 + scale);
+    // Each wall: its section's control points in fraction order (Cartesian,
+    // with weights) and the travel `d` of one unit of the row parameter.
+    let mut sections: Vec<([Vec3; 3], [f64; 3], Vec3)> = Vec::with_capacity(2);
+    for stripe in stripes {
+        let surface = &stripe.rows.surface;
+        if surface.degree_u != 1 || surface.degree_v != 2 || surface.control_points.len() != 2 || surface.control_points.iter().any(|row| row.len() != 3) {
+            return None;
+        }
+        if surface.knots_u != [0.0, 0.0, 1.0, 1.0] || surface.knots_v != [0.0, 0.0, 0.0, 1.0, 1.0, 1.0] {
+            return None;
+        }
+        let cartesian = |pole: &Vec4| Vec3::new(pole.x / pole.w, pole.y / pole.w, pole.z / pole.w);
+        let (start, end) = (&surface.control_points[0], &surface.control_points[1]);
+        let travel = cartesian(&end[0]).sub(cartesian(&start[0]));
+        for column in 0..3 {
+            if (start[column].w - end[column].w).abs() > 1e-14
+                || cartesian(&end[column]).sub(cartesian(&start[column])).sub(travel).length() > bar
+            {
+                return None;
+            }
+        }
+        let order = if stripe.shared_first { [0, 1, 2] } else { [2, 1, 0] };
+        sections.push((order.map(|column| cartesian(&start[column])), order.map(|column| start[column].w), travel));
+    }
+    // The axes' crossing X and the bisecting plane through it that holds the
+    // marched seam.
+    let axis = |stripe: &MiterStripe<'_>| -> Option<(Vec3, Vec3)> {
+        let center = stripe.rows.center.as_ref()?;
+        let [t0, t1] = center.domain().ok()?;
+        let (a, b) = (center.evaluate(t0).ok()?, center.evaluate(t1).ok()?);
+        Some((a, b.sub(a).normalized().ok()?))
+    };
+    let ((a1, d1), (a2, d2)) = (axis(first)?, axis(second)?);
+    let across = d1.cross(d2);
+    if across.length() < 1e-6 {
+        return None;
+    }
+    // Closest points of the two lines.
+    let gap = a2.sub(a1);
+    let denominator = across.dot(across);
+    let on_first = a1.add(d1.scale(gap.cross(d2).dot(across) / denominator));
+    let on_second = a2.add(d2.scale(gap.cross(d1).dot(across) / denominator));
+    if on_first.sub(on_second).length() > bar {
+        return None;
+    }
+    let crossing = on_first.add(on_second).scale(0.5);
+    let middle = seam.points[seam.points.len() / 2];
+    let normal = [d1.add(d2), d1.sub(d2)]
+        .into_iter()
+        .filter_map(|normal| normal.normalized().ok())
+        .min_by(|a, b| a.dot(middle.sub(crossing)).abs().total_cmp(&b.dot(middle.sub(crossing)).abs()))?;
+    if seam.points.iter().any(|point| normal.dot(point.sub(crossing)).abs() > 1e-8 * (1.0 + scale)) {
+        return None;
+    }
+    // Quadratic Bernstein coefficients raised to cubic ones.
+    let raise = |a: [f64; 3]| [a[0], (a[0] + 2.0 * a[1]) / 3.0, (2.0 * a[1] + a[2]) / 3.0, a[2]];
+    let mut images = Vec::with_capacity(2);
+    let mut curve = None;
+    for (stripe, (points, weights, travel)) in stripes.iter().zip(&sections) {
+        let slope = normal.dot(*travel);
+        if slope.abs() < 1e-9 * travel.length() {
+            return None;
+        }
+        // The row parameter that carries each section pole onto the plane.
+        let rows: [f64; 3] = std::array::from_fn(|j| -normal.dot(points[j].sub(crossing)) / slope);
+        if curve.is_none() {
+            let poles = (0..3)
+                .map(|j| {
+                    let pole = points[j].add(travel.scale(rows[j]));
+                    Vec4 { x: pole.x * weights[j], y: pole.y * weights[j], z: pole.z * weights[j], w: weights[j] }
+                })
+                .collect();
+            curve = Some(crate::NurbsCurve::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], poles).ok()?);
+        }
+        let weight = raise(*weights);
+        let row = raise(std::array::from_fn(|j| weights[j] * rows[j]));
+        // t·W(t) in the cubic basis: t·B²ⱼ = (j + 1)/3 · B³ⱼ₊₁.
+        let fraction = [0.0, weights[0] / 3.0, 2.0 * weights[1] / 3.0, weights[2]];
+        let poles = (0..4)
+            .map(|k| Vec4 {
+                x: row[k],
+                y: if stripe.shared_first { fraction[k] } else { weight[k] - fraction[k] },
+                z: 0.0,
+                w: weight[k],
+            })
+            .collect();
+        images.push(crate::NurbsCurve::new(3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], poles).ok()?);
+    }
+    let curve = curve?;
+    // Read back: the curve on both walls through its images, and its ends at
+    // the marched seam's.
+    for step in 0..=8 {
+        let t = step as f64 / 8.0;
+        let point = curve.evaluate(t).ok()?;
+        for (stripe, image) in stripes.iter().zip(&images) {
+            let uv = image.evaluate(t).ok()?;
+            if stripe.rows.surface.evaluate_extended(uv.x, uv.y).ok()?.sub(point).length() > bar {
+                return None;
+            }
+        }
+    }
+    let ends = [(0.0, seam.points.first()?), (1.0, seam.points.last()?)];
+    if ends.iter().any(|(t, marched)| curve.evaluate(*t).map_or(true, |point| point.sub(**marched).length() > 1e-8 * (1.0 + scale))) {
+        return None;
+    }
+    let second_image = images.pop()?;
+    let first_image = images.pop()?;
+    Some((curve, first_image, second_image))
+}
+
 /// The refusal slug of a seam that folds in the leader's sections at the
 /// follower's far rail ([`solve_miter`]); the network re-marches it on the
 /// other stripe.
@@ -511,7 +659,7 @@ pub(super) fn solve_miter(
                     Ok(closure)
                 }
                 Err(second) => {
-                    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                         eprintln!("shallow miter re-march refused: {}", second.message);
                     }
                     Err(refusal)
@@ -534,7 +682,7 @@ pub(super) fn solve_miter(
         Err(refusal) if is_marched_fit_off_carriers(&refusal) && miter_curved_crossings_on() => {
             match solve(true) {
                 Ok(closure) => {
-                    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                         eprintln!("miter: {refusal}; re-marched with the two-crossing ordering and built");
                     }
                     super::record_count("count.miter.curved_crossings", 1);
@@ -550,13 +698,13 @@ pub(super) fn solve_miter(
                 // 2026-11-16: the first refusal kept the corner from that
                 // swap and the chain did not build).
                 Err(second) if is_miter_seam_fold(&second) => {
-                    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                         eprintln!("miter: {refusal}; the two-crossing re-march reads a fold: {second}");
                     }
                     Err(second)
                 }
                 Err(second) => {
-                    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                         eprintln!("miter: the two-crossing re-march refused too: {second}");
                     }
                     Err(refusal)
@@ -809,7 +957,7 @@ fn solve_miter_ordered(
         }
         let (leaves, f_exit, u_exit) = exit.unwrap_or((0, 1.0, previous.1));
         let exit_point = first.point(u_exit, f_exit)?;
-        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             let to_sharp = crate::project_point_to_curve(&sharp.curve, exit_point).map_or(f64::NAN, |foot| foot.distance);
             eprintln!("shallow miter: seam across the strips from u {u_start:.9} to {u_exit:.9}, leaves stripe {leaves} at fraction {f_exit:.6}; exit {exit_point:?} {to_sharp:.3e} off the sharp edge");
         }
@@ -854,7 +1002,7 @@ fn solve_miter_ordered(
             let station_here = station(u)?;
             let left_first = station_here.is_none();
             let left_second = past_second(seam_point(u)?)? >= 0.0;
-            if std::env::var("BREP_DEBUG_MITER_MARCH").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_MITER_MARCH").is_ok() {
                 eprintln!("miter march: step {step} u {u:.6} station {:?} left_first {left_first} left_second {left_second}", station_here.map(|(f, _)| f));
             }
             if let (false, false, Some((fraction, point))) = (left_first, left_second, station_here) {
@@ -919,7 +1067,7 @@ fn solve_miter_ordered(
         // the resamples below: at a first-step exit the coarse march's last foot
         // is still the starting tangency, where a direct Newton projection to
         // the exit can stall on the shared rail instead of reaching the far rail.
-        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             let near = level(u_exit, 0.0).map_or(f64::NAN, |value| value);
             let far = level(u_exit, 1.0).map_or(f64::NAN, |value| value);
             let past = first.point(u_exit, 1.0).and_then(|point| past_second(point)).map_or(f64::NAN, |value| value);
@@ -1020,6 +1168,10 @@ fn solve_miter_ordered(
     let on_sharp = crate::project_point_to_curve(&sharp.curve, exit_point).or_refuse(KernelStage::Refine, "project_point_to_curve")?;
     let symmetric_bar = symmetric_bar_override.unwrap_or(1e-6 * (1.0 + radius));
     if on_sharp.distance <= symmetric_bar {
+        let seam_fit = match exact_plane_seam(first, second, &seam, chamfer, scale) {
+            Some(exact) => exact,
+            None => seam_fit,
+        };
         return Ok(MiterClosure::Symmetric {
             seam,
             seam_fit,
@@ -1282,7 +1434,7 @@ fn march_connector(
             }
         };
         let point = follower.point(u, fraction)?;
-        if seeded && std::env::var("BREP_DEBUG_MITER_MARCH").is_ok() {
+        if seeded && brep_geometry::env_read::var("BREP_DEBUG_MITER_MARCH").is_ok() {
             let global = off_surface(&face.surface, point).unwrap_or(f64::NAN);
             eprintln!("connector step {step}: fraction {fraction:.6} u {u:.9} found {} level {:.3e} global off {global:.3e} point {point:?}", found.is_some(), g(u).unwrap_or(f64::NAN));
         }
@@ -1497,7 +1649,7 @@ pub fn fit_marched(
             )
         })
         .collect();
-    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
         eprintln!(
             "marched curve: {count} samples, off its own chord 3d {:.3e} / first {:.3e} / \
              second {:.3e} (bars {:.3e} / {:.3e} / {:.3e})",
@@ -1534,7 +1686,7 @@ pub fn fit_marched(
         }
     }
     // The samples' own reading is for the refusal and the debug line only.
-    let debug = std::env::var("BREP_DEBUG_NETWORK").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     let mut at_samples = f64::NAN;
     if debug || !(worst <= tolerance) {
         at_samples = 0.0;

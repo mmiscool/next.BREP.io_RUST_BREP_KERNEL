@@ -149,6 +149,48 @@ impl BrepSolid {
         tolerances: &KernelTolerances,
         geometry_faces: Option<&HashSet<u64>>,
     ) -> ValidationReport {
+        // `BREP_VALIDATE_REPEAT_MEMO` (on by default, `=0` reads every time): a body that read clean
+        // is not read again under the same tolerances and the same scope
+        // (`repeat_memo`). The debug counts read every coedge themselves.
+        if !repeat_memo::enabled() || pcurve_census_enabled() || pcurve_strict_count_enabled() || repeat_memo::switches_forced() {
+            return self.validate_detailed_scoped_read(tolerances, geometry_faces);
+        }
+        let Some(key) = repeat_memo::Key::of(self, tolerances, geometry_faces) else {
+            return self.validate_detailed_scoped_read(tolerances, geometry_faces);
+        };
+        if let Some(kept) = repeat_memo::lookup(&key) {
+            if repeat_memo::check_mode() {
+                let read = self.validate_detailed_scoped_read(tolerances, geometry_faces);
+                let same = read.issues.is_empty()
+                    && read.max_pcurve_error.to_bits() == kept.max_pcurve_error.to_bits()
+                    && read.wire_warnings.len() == kept.wire_warnings.len()
+                    && read.wire_warnings.iter().zip(&kept.wire_warnings).all(|(a, b)| a.message == b.message && a.severity == b.severity);
+                let faces = self.shells.iter().map(|shell| shell.faces.len()).sum::<usize>();
+                if same {
+                    eprintln!("validate.repeat_memo AGREES faces={faces}");
+                } else {
+                    eprintln!(
+                        "validate.repeat_memo DISAGREES faces={faces}: read again, the body has {} issue(s), {} wire warning(s), max pcurve error {:e}; the memo held 0, {}, {:e}",
+                        read.issues.len(), read.wire_warnings.len(), read.max_pcurve_error, kept.wire_warnings.len(), kept.max_pcurve_error,
+                    );
+                }
+                return read;
+            }
+            return kept;
+        }
+        let report = self.validate_detailed_scoped_read(tolerances, geometry_faces);
+        if report.issues.is_empty() {
+            repeat_memo::store(key, &report);
+        }
+        report
+    }
+
+    /// The validation itself, every check read ([`Self::validate_detailed_scoped`]).
+    fn validate_detailed_scoped_read(
+        &self,
+        tolerances: &KernelTolerances,
+        geometry_faces: Option<&HashSet<u64>>,
+    ) -> ValidationReport {
         let mut issues = Vec::new();
         let mut wire_warnings = Vec::new();
         let mut max_pcurve_error = 0.0f64;
@@ -1973,6 +2015,103 @@ fn validate_uv_wire(
     }
     None
 }
+
+/// `BREP_VALIDATE_REPEAT_MEMO`: the clean reports of the bodies validated
+/// last, each under the whole of what the validation read: the body's content
+/// ([`BrepSolid::validate_memo_key`], bit-exact on every float), the eight
+/// tolerances bit for bit, and the scope's face ids, each compared exactly.
+/// A boolean validates its assembled body, validates it again unchanged
+/// after a face merge that merged nothing, and a third time at its exit; an
+/// export validates the body its operation just returned. The validation is a
+/// function of those three inputs (its surfaces and curves are rebuilt from
+/// the records, so no cache of the body is trusted), so the kept report is the
+/// report a second read returns: its wire warnings and its largest pcurve
+/// error are kept with it. A body with issues is never kept.
+/// `BREP_VALIDATE_REPEAT_CHECK=1` reads again beside every hit, prints
+/// whether the two agree and returns the fresh read.
+mod repeat_memo {
+    use super::*;
+
+    pub(super) fn enabled() -> bool {
+        crate::switch!("BREP_VALIDATE_REPEAT_MEMO", true)
+    }
+
+    pub(super) fn check_mode() -> bool {
+        crate::switch!("BREP_VALIDATE_REPEAT_CHECK", false)
+    }
+
+    /// Whether a test has forced a switch on this thread. A process reads
+    /// each switch once, so the kept reports were read under the switches a
+    /// second read would see; a test that forces one between two reads of a
+    /// body breaks that, and reads every time. (Only the memo's own two
+    /// switches may be forced.)
+    pub(super) fn switches_forced() -> bool {
+        false
+    }
+
+    #[derive(PartialEq)]
+    pub(super) struct Key {
+        content: (u64, u64),
+        tolerances: [u64; 8],
+        /// The scope's face ids in ascending order; `None` reads every face.
+        scope: Option<Vec<u64>>,
+    }
+
+    impl Key {
+        pub(super) fn of(solid: &BrepSolid, tolerances: &KernelTolerances, scope: Option<&HashSet<u64>>) -> Option<Key> {
+            let KernelTolerances { convergence, model, intersection_fit, pcurve_consistency, export_knit, sew_search, sliver, angular } = *tolerances;
+            Some(Key {
+                content: solid.validate_memo_key()?,
+                tolerances: [convergence, model, intersection_fit, pcurve_consistency, export_knit, sew_search, sliver, angular].map(f64::to_bits),
+                scope: scope.map(|faces| {
+                    let mut ids: Vec<u64> = faces.iter().copied().collect();
+                    ids.sort_unstable();
+                    ids
+                }),
+            })
+        }
+    }
+
+    struct Kept {
+        key: Key,
+        wire_warnings: Vec<ValidationIssue>,
+        max_pcurve_error: f64,
+    }
+
+    /// How many reports are kept; the oldest gives way.
+    const KEPT: usize = 16;
+
+    thread_local! {
+        static REPORTS: std::cell::RefCell<std::collections::VecDeque<Kept>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+        static HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn lookup(key: &Key) -> Option<ValidationReport> {
+        let report = REPORTS.with(|reports| {
+            reports.borrow().iter().find(|kept| kept.key == *key).map(|kept| ValidationReport {
+                issues: Vec::new(),
+                wire_warnings: kept.wire_warnings.clone(),
+                max_pcurve_error: kept.max_pcurve_error,
+            })
+        });
+        if report.is_some() {
+            HITS.with(|hits| hits.set(hits.get() + 1));
+        }
+        report
+    }
+
+    pub(super) fn store(key: Key, report: &ValidationReport) {
+        REPORTS.with(|reports| {
+            let mut reports = reports.borrow_mut();
+            if reports.len() >= KEPT {
+                reports.pop_front();
+            }
+            reports.push_back(Kept { key, wire_warnings: report.wire_warnings.clone(), max_pcurve_error: report.max_pcurve_error });
+        });
+    }
+
+}
+
 
 /// Bound on the clean-verdict memo; the set is emptied when it would pass it.
 const VALIDATED_CLEAN_CAP: usize = 4096;

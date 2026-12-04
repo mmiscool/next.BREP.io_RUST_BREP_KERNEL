@@ -30,18 +30,30 @@ impl<'a> ConvexSweep<'a> {
     /// The ring's point at (ψ, v), in its own frame.
     #[doc(hidden)]
     pub fn ring_at(&self, psi: f64, v: f64) -> Vec3 {
-        let torus = self.ring();
-        let (e1, e2) = self.ring_frame();
-        let radial = e1.scale(psi.cos()).add(e2.scale(psi.sin()));
-        torus.centre.add(radial.scale(torus.major + torus.minor * v.cos())).add(torus.axis.scale(torus.minor * v.sin()))
+        self.ring_at_radial(self.ring_radial(psi), v.cos(), v.sin())
     }
 
     /// The ring's outward normal at (ψ, v), in its own frame.
     #[doc(hidden)]
     pub fn ring_normal(&self, psi: f64, v: f64) -> Vec3 {
+        self.ring_normal_radial(self.ring_radial(psi), v.cos(), v.sin())
+    }
+
+    /// e(ψ), the ring's radial direction at ψ.
+    fn ring_radial(&self, psi: f64) -> Vec3 {
         let (e1, e2) = self.ring_frame();
-        let radial = e1.scale(psi.cos()).add(e2.scale(psi.sin()));
-        radial.scale(v.cos()).add(self.ring().axis.scale(v.sin()))
+        e1.scale(psi.cos()).add(e2.scale(psi.sin()))
+    }
+
+    /// [`ConvexSweep::ring_at`] from e(ψ) and v's cosine and sine.
+    fn ring_at_radial(&self, radial: Vec3, cos: f64, sin: f64) -> Vec3 {
+        let torus = self.ring();
+        torus.centre.add(radial.scale(torus.major + torus.minor * cos)).add(torus.axis.scale(torus.minor * sin))
+    }
+
+    /// [`ConvexSweep::ring_normal`] from e(ψ) and v's cosine and sine.
+    fn ring_normal_radial(&self, radial: Vec3, cos: f64, sin: f64) -> Vec3 {
+        radial.scale(cos).add(self.ring().axis.scale(sin))
     }
 
     /// (ψ, v) of a tool-frame point (ψ in [0, 2π), v in (−π, π]).
@@ -78,9 +90,31 @@ impl<'a> ConvexSweep<'a> {
     /// b sin v + c: (a, b, c).
     #[doc(hidden)]
     pub fn ring_harmonic(&self, t: f64, psi: f64) -> (f64, f64, f64) {
-        let pose = self.motion.pose(t);
-        let g = |v: f64| pose.rotate(self.ring_normal(psi, v)).dot(self.motion.velocity(t, pose.apply(self.ring_at(psi, v))));
-        let (g0, g1, g2, g3) = (g(0.0), g(0.5 * PI), g(PI), g(1.5 * PI));
+        let (pose, second) = self.motion.pose_and_second(t);
+        self.ring_harmonic_with(&pose, &second, psi)
+    }
+
+    /// [`ConvexSweep::ring_harmonic`] with the pose at t and its second turn
+    /// read once (`velocity` reads the same turn at each of the four).
+    fn ring_harmonic_with(&self, pose: &Rigid, second: &Rigid, psi: f64) -> (f64, f64, f64) {
+        if !ring_radial_on() {
+            let g = |v: f64| pose.rotate(self.ring_normal(psi, v)).dot(self.motion.velocity_with(second, pose.apply(self.ring_at(psi, v))));
+            let (g0, g1, g2, g3) = (g(0.0), g(0.5 * PI), g(PI), g(1.5 * PI));
+            return (0.5 * (g0 - g2), 0.5 * (g1 - g3), 0.25 * (g0 + g1 + g2 + g3));
+        }
+        self.ring_harmonic_radial(pose, second, self.ring_radial(psi))
+    }
+
+    /// [`ConvexSweep::ring_harmonic_with`] at e(ψ) given (`BREP_SWEEP_RING_RADIAL`):
+    /// e(ψ) and the four quarter angles' cosines and sines read once, the
+    /// same bits as reading them at each of the eight points.
+    fn ring_harmonic_radial(&self, pose: &Rigid, second: &Rigid, radial: Vec3) -> (f64, f64, f64) {
+        let quarter = quarter_trig();
+        let g = |k: usize| {
+            let (cos, sin) = quarter[k];
+            pose.rotate(self.ring_normal_radial(radial, cos, sin)).dot(self.motion.velocity_with(second, pose.apply(self.ring_at_radial(radial, cos, sin))))
+        };
+        let (g0, g1, g2, g3) = (g(0), g(1), g(2), g(3));
         (0.5 * (g0 - g2), 0.5 * (g1 - g3), 0.25 * (g0 + g1 + g2 + g3))
     }
 
@@ -176,6 +210,40 @@ impl<'a> ConvexSweep<'a> {
             }
             _ => None,
         }
+    }
+
+    /// [`ConvexSweep::ring_point`]'s world point alone. On an envelope its
+    /// pose at t is read once for the harmonic and the point, and the fold
+    /// measure (`local`, two more poses and depths) is not read: the same
+    /// world point. Other ring sheets read `ring_point`.
+    pub(super) fn ring_world(&self, sheet: SheetId, p: [f64; 2]) -> Option<Vec3> {
+        self.ring_world_memo(sheet, p, None)
+    }
+
+    /// [`ConvexSweep::ring_world`], an envelope's pose and second turn taken
+    /// from `memo` where read there at the same time (the same bits).
+    pub(super) fn ring_world_memo(&self, sheet: SheetId, p: [f64; 2], memo: Option<&mut PoseMemo>) -> Option<Vec3> {
+        if let SheetId::Envelope(branch, half) = sheet {
+            let p = self.warp.as_ref().map_or(p, |w| w.chart(half, p));
+            let t = self.t_of(p[1]);
+            let psi = self.half_psi(half, p[0]);
+            if self.collar_holding(t, psi).is_some() {
+                return None;
+            }
+            let (pose, second) = match memo {
+                Some(memo) => memo.read(self.motion, t),
+                None => self.motion.pose_and_second(t),
+            };
+            if ring_radial_on() {
+                let radial = self.ring_radial(psi);
+                let (lower, upper) = Self::branches_of(self.ring_harmonic_radial(&pose, &second, radial))?;
+                let v = if branch == 0 { lower } else { upper };
+                return Some(pose.apply(self.ring_at_radial(radial, v.cos(), v.sin())));
+            }
+            let (lower, upper) = Self::branches_of(self.ring_harmonic_with(&pose, &second, psi))?;
+            return Some(pose.apply(self.ring_at(psi, if branch == 0 { lower } else { upper })));
+        }
+        self.ring_point(sheet, p).map(|q| q.world)
     }
 
     /// The envelope's point at time t, ψ and the grazing tube angle v.
@@ -857,6 +925,52 @@ impl<'a> ConvexSweep<'a> {
 /// value's largest swing, its trim route takes on.
 pub const RING_BRANCH_MARGIN: f64 = 0.015;
 
+/// `BREP_SWEEP_RING_RADIAL` (default on; `=0` reads them at each point): the
+/// grazing harmonic reads e(ψ) and the quarter angles' cosines and sines once.
+pub fn ring_radial_on() -> bool {
+    crate::switch!("BREP_SWEEP_RING_RADIAL", true)
+}
+
+/// `BREP_SWEEP_RING_POSE_MEMO` (default on; `=0` reads each pose afresh): the
+/// trims' flux keeps, per scanline, the few poses its world reads share.
+pub fn ring_pose_memo_on() -> bool {
+    crate::switch!("BREP_SWEEP_RING_POSE_MEMO", true)
+}
+
+/// A motion's pose and second turn at the last few times read, kept by the
+/// time's bits: a read at a time kept returns what `pose_and_second` returned
+/// there.
+#[derive(Default)]
+pub(super) struct PoseMemo {
+    slots: [Option<(u64, Rigid, Rigid)>; 4],
+    next: usize,
+}
+
+impl PoseMemo {
+    pub(super) fn read(&mut self, motion: &TwoTurnMotion, t: f64) -> (Rigid, Rigid) {
+        let key = t.to_bits();
+        if let Some((_, pose, second)) = self.slots.iter().flatten().find(|s| s.0 == key) {
+            return (*pose, *second);
+        }
+        let (pose, second) = motion.pose_and_second(t);
+        self.slots[self.next] = Some((key, pose, second));
+        self.next = (self.next + 1) % self.slots.len();
+        (pose, second)
+    }
+}
+
+/// cos and sin of 0, π/2, π and 3π/2, each read as `ring_at` reads them.
+fn quarter_trig() -> &'static [(f64, f64); 4] {
+    static QUARTER: std::sync::OnceLock<[(f64, f64); 4]> = std::sync::OnceLock::new();
+    QUARTER.get_or_init(|| [0.0, 0.5 * PI, PI, 1.5 * PI].map(|v: f64| (v.cos(), v.sin())))
+}
+
+/// `BREP_SWEEP_RING_WORLD` (default on; `=0` reads the whole point): the
+/// trims' flux reads a ring envelope's world point alone (`ring_world`).
+pub fn ring_world_on() -> bool {
+    crate::switch!("BREP_SWEEP_RING_WORLD", true)
+}
+
 /// `BREP_SWEEP_RING_TRIM` (on unless =0): a ring tumbled by two turns that the
 /// lofted walls refuse is swept by the trim engine.
 pub fn ring_trim_on() -> bool {
@@ -870,6 +984,7 @@ pub fn ring_trim_on() -> bool {
 /// unmated), refined onto the exact sheets and built; its volume must agree
 /// with the trims' flux.
 pub fn sweep_ring_tumbled(centre: Vec3, axis: Vec3, major: f64, minor: f64, motion: &TwoTurnMotion, from: f64, to: f64) -> Result<BrepSolid, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("ringtrim.other");
     if !(from.is_finite() && to.is_finite() && to > from) {
         return Err(refuse("trim_range", "the motion's range must run forward".into()));
     }

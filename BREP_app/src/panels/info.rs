@@ -29,6 +29,7 @@
 //! per-ENTITY inspectors opened from the context bar. This window is about the
 //! application; those are about a face, an edge or a solid.
 
+use crate::ui_kit::chrome_parts::FitScreen;
 use crate::automation::hit_keys::HitKeyDoc;
 use crate::diagnostics::Diagnostics;
 use eframe::egui;
@@ -166,7 +167,7 @@ impl InfoPanel {
             // A bounded default plus the filling ScrollArea in `body`: without a
             // filling child egui hugs the window to its content and the user
             // cannot drag it larger.
-            .default_size([560.0, 520.0])
+            .fit_default_size(ctx, [560.0, 520.0])
             // Clear of the Settings (x 720) and Part Properties (x 660)
             // rest positions, so opening all three does not stack them.
             .default_pos(super::below_chrome(ctx, 120.0, 0.0))
@@ -328,18 +329,23 @@ impl InfoPanel {
                 .small(),
         );
         ui.add_space(4.0);
-        egui::Grid::new("brep-info-diagnostics")
-            .num_columns(2)
-            .spacing([12.0, 4.0])
-            .striped(true)
-            .show(ui, |ui| {
-                crate::theme::data_rows(ui);
-                for (label, value) in diagnostics.rows() {
-                    ui.label(egui::RichText::new(label).strong());
-                    ui.label(egui::RichText::new(value).monospace());
-                    ui.end_row();
-                }
-            });
+        // Its values (the adapter, paths) are long unbroken monospace runs: on
+        // a narrow screen the table scrolls sideways inside the window rather
+        // than widening the window past the screen.
+        egui::ScrollArea::horizontal().id_salt("brep-info-diagnostics-scroll").auto_shrink([false, true]).show(ui, |ui| {
+            egui::Grid::new("brep-info-diagnostics")
+                .num_columns(2)
+                .spacing([12.0, 4.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    crate::theme::data_rows(ui);
+                    for (label, value) in diagnostics.rows() {
+                        ui.label(egui::RichText::new(label).strong());
+                        ui.label(egui::RichText::new(value).monospace());
+                        ui.end_row();
+                    }
+                });
+        });
         ui.add_space(6.0);
         let copy = ui.add(crate::ui_kit::Button::new("Copy diagnostics"));
         self.hit("copy", &copy);

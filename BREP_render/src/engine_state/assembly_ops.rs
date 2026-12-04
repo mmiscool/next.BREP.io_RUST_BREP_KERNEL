@@ -616,7 +616,10 @@ impl EngineState {
         if !self.ensure_assembly_session() {
             return Err(ASSEMBLY_SESSION_PENDING.into());
         }
-        if open {
+        // At most one dialog is open, and closing it leaves none: a state with
+        // several open (an older document, a script) must not hand the next one
+        // to the tree after each "Return to tree".
+        {
             let others: Vec<String> =
                 serde_json::from_str::<Value>(&brep_kernel::assembly_state_json())
                     .ok()

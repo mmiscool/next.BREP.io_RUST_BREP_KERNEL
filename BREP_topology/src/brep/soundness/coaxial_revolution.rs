@@ -94,7 +94,7 @@ pub(super) fn certifies(solid: &BrepSolid, options: SelfIntersectionOptions) -> 
     match verdict_within(solid, options.straddle_band) {
         Ok(()) => true,
         Err(reason) => {
-            if std::env::var_os("BREP_DEBUG_COAXIAL_REVOLUTION").is_some() {
+            if brep_geometry::env_read::var_os("BREP_DEBUG_COAXIAL_REVOLUTION").is_some() {
                 eprintln!("soundness.coaxial_revolution decline: {reason}");
             }
             false

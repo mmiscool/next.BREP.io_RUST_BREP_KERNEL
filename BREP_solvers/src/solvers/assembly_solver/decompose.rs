@@ -353,7 +353,7 @@ pub fn solve_assembly(
     // The sparse/dense A/B over the test corpus: a test run with
     // BREP_ASSEMBLY_AB set re-solves every sparse solve densely and compares.
     // Compiled out of every non-test build (`cfg!(test)` is a constant).
-    if cfg!(test) && options.linear_algebra == LinearAlgebra::Sparse && std::env::var_os("BREP_ASSEMBLY_AB").is_some() {
+    if cfg!(test) && options.linear_algebra == LinearAlgebra::Sparse && brep_geometry::env_read::var_os("BREP_ASSEMBLY_AB").is_some() {
         let dense = solve_with(bodies, mates, &AssemblySolveOptions { linear_algebra: LinearAlgebra::Dense, ..*options });
         if let Err(difference) = compare_solutions(&result, &dense) {
             panic!("sparse/dense A/B: {difference}");

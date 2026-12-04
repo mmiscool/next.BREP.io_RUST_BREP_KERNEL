@@ -486,7 +486,7 @@ fn refine_contact_reading(
     });
     let pinned = pinned_on_open_edge(first, best.ua, best.va, first_domain, [held[0], held[1]])?
         || pinned_on_open_edge(second, best.ub, best.vb, second_domain, [held[2], held[3]])?;
-    if std::env::var("BREP_DEBUG_PAIRS").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_PAIRS").is_ok() {
         eprintln!(
             "  refine_contact: best gap/tangency {best_residual:.3e} tangency {best_tangency:.3e} pinned {pinned}"
         );

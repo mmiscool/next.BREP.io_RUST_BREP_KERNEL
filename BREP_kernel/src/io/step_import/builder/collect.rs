@@ -44,7 +44,7 @@ impl<'a> SolidBuilder<'a> {
         // location (across sub-shells and reused curves). Weld them: loops
         // chain by kernel vertex identity, so coordinate-equal duplicates
         // tear otherwise-closed loops apart at validation.
-        let weld_tolerance = if std::env::var("BREP_STEP_NO_WELD").is_ok() {
+        let weld_tolerance = if brep_geometry::env_read::var("BREP_STEP_NO_WELD").is_ok() {
             -1.0
         } else {
             IMPORT_IDENTITY_TOLERANCE
@@ -280,6 +280,24 @@ impl<'a> SolidBuilder<'a> {
             .get(&vertex_id)
             .expect("vertex id must exist");
         self.vertices[index].point
+    }
+
+    /// The tolerance (mm) the file gives vertex `vertex_id`, by the name the
+    /// Parasolid translator writes on a tolerant vertex
+    /// ([`crate::step_import::VERTEX_TOLERANCE_NAME`]); the loosest of the
+    /// VERTEX_POINTs welded into it. `None` for any other vertex. Read only on
+    /// a loop's refusal path, so the scan stays off every ordinary import.
+    pub(super) fn stated_vertex_tolerance(&self, vertex_id: u64) -> Option<f64> {
+        self.vertex_of_ref
+            .iter()
+            .filter(|(_, id)| **id == vertex_id)
+            .filter_map(|(vertex_ref, _)| {
+                let name = self.resolver.get(*vertex_ref).ok()?.find("VERTEX_POINT")?.first()?;
+                let Value::Str(text) = name else { return None };
+                text.strip_prefix(crate::step_import::VERTEX_TOLERANCE_NAME)?.trim().parse::<f64>().ok()
+            })
+            .filter(|tolerance| tolerance.is_finite() && *tolerance > 0.0)
+            .reduce(f64::max)
     }
 
     /// A FACETED_BREP vertex reference (an entry of a POLY_LOOP): either a
@@ -672,7 +690,7 @@ impl<'a> SolidBuilder<'a> {
         bounds: &[(Vec<(u64, bool)>, bool)],
         face_same_sense: bool,
     ) -> Result<Option<Vec3>, String> {
-        if std::env::var("BREP_STEP_SPHERE_POLE_REFRAME").as_deref() == Ok("0") {
+        if brep_geometry::env_read::var("BREP_STEP_SPHERE_POLE_REFRAME").as_deref() == Ok("0") {
             return Ok(None);
         }
         let entity = self.resolver.get(surface_ref)?;
@@ -728,6 +746,11 @@ impl<'a> SolidBuilder<'a> {
             loops,
             name: None,
         };
+        if face.loops.len() == 1 && switch!("BREP_STEP_SEAM_LUNE_FOLLOWS_SENSE", true) {
+            if let Some(turned) = self.seam_lune_turned(&face)? {
+                face.loops[0] = turned;
+            }
+        }
         if let Some(outer) = face.loops.first() {
             let mut uses: HashMap<u64, usize> = HashMap::default();
             for coedge in &outer.coedges {
@@ -764,6 +787,91 @@ impl<'a> SolidBuilder<'a> {
             }
         }
         Ok(face)
+    }
+
+    /// A lune between two meridians of a surface closed in one direction, one
+    /// meridian on the seam, closes at both poles by bridges of half a period:
+    /// the seam meridian's two copies (both domain ends) each close the loop,
+    /// once round each half. The copy is then the one whose loop winds with
+    /// the face (positive parameter area for a face along its surface), as a
+    /// pole-only loop is oriented below. ABC 00006536 and 00006537, Ragnarok:
+    /// half a spheroid on a spun surface, taken as the lower half (a pocket)
+    /// where the part has the upper (a bump); 00006537 read 770,703 mm3 for
+    /// the twin's 775,174, and both meshed the pocket.
+    /// `None` unless the loop is exactly that and turning it fixes the winding.
+    fn seam_lune_turned(&self, face: &FaceRecord) -> Result<Option<LoopRecord>, String> {
+        let surface = &face.surface;
+        let (closed_u, closed_v) = surface.closed_directions()?;
+        if closed_u == closed_v {
+            return Ok(None);
+        }
+        let axis = usize::from(closed_v);
+        let [low, high] = if axis == 0 { surface.domain_u()? } else { surface.domain_v()? };
+        let span = high - low;
+        if span <= 1e-12 {
+            return Ok(None);
+        }
+        let tol = 1e-6 * span;
+        let along = |p: Vec3| if axis == 0 { p.x } else { p.y };
+        let across = |p: Vec3| if axis == 0 { p.y } else { p.x };
+        let lp = &face.loops[0];
+        let mut uses: HashMap<u64, usize> = HashMap::default();
+        for coedge in &lp.coedges {
+            *uses.entry(coedge.edge_id).or_default() += 1;
+        }
+        let mut seam = None;
+        let mut bridges = Vec::new();
+        for (i, coedge) in lp.coedges.iter().enumerate() {
+            let [t0, t1] = coedge.pcurve.domain()?;
+            let (a, b) = (coedge.pcurve.evaluate(t0)?, coedge.pcurve.evaluate(t1)?);
+            if self.edge_record(coedge.edge_id).degenerate {
+                // A pole bridge along the closed direction, half a period long.
+                if (across(a) - across(b)).abs() > tol || ((along(b) - along(a)).abs() - 0.5 * span).abs() > tol {
+                    return Ok(None);
+                }
+                bridges.push(i);
+                continue;
+            }
+            let (u_lo, u_hi, v_lo, v_hi) = pcurve_extent(&coedge.pcurve)?;
+            let (lo, hi) = if axis == 0 { (u_lo, u_hi) } else { (v_lo, v_hi) };
+            if uses[&coedge.edge_id] == 1 && hi - lo <= tol && ((lo - low).abs() <= tol || (hi - high).abs() <= tol) {
+                if seam.is_some() {
+                    return Ok(None);
+                }
+                seam = Some((i, if (lo - low).abs() <= tol { span } else { -span }));
+            }
+        }
+        let Some((index, shift)) = seam else {
+            return Ok(None);
+        };
+        if bridges.is_empty() {
+            return Ok(None);
+        }
+        let area_of = |lp: &LoopRecord| -> Result<f64, String> {
+            let mut one = face.clone();
+            one.loops = vec![lp.clone()];
+            crate::parameter_space_area(&one)
+        };
+        let area = area_of(lp)?;
+        if area == 0.0 || (area > 0.0) == face.same_sense {
+            return Ok(None);
+        }
+        let mut turned = lp.clone();
+        let (du, dv) = if axis == 0 { (shift, 0.0) } else { (0.0, shift) };
+        turned.coedges[index].pcurve = shift_pcurve(&turned.coedges[index].pcurve, du, dv)?;
+        let n = turned.coedges.len();
+        for &i in &bridges {
+            let before = &turned.coedges[(i + n - 1) % n].pcurve;
+            let after = &turned.coedges[(i + 1) % n].pcurve;
+            let from = before.evaluate(before.domain()?[1])?;
+            let to = after.evaluate(after.domain()?[0])?;
+            if (across(from) - across(to)).abs() > tol {
+                return Ok(None);
+            }
+            turned.coedges[i].pcurve = make_line(Vec3::new(from.x, from.y, 0.0), Vec3::new(to.x, to.y, 0.0))?;
+        }
+        let turned_area = area_of(&turned)?;
+        Ok((turned_area != 0.0 && (turned_area > 0.0) == face.same_sense).then_some(turned))
     }
 }
 

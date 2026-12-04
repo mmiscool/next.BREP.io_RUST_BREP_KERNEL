@@ -355,7 +355,7 @@ fn integrate_trimmed_route(
 /// direction's straddle counted) for an A/B census.
 fn runs_past_domain(face: &FaceRecord, polygons: &[TrimPolygon], [u0, u1, v0, v1]: [f64; 4]) -> Result<bool, String> {
     static OPEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let open = *OPEN.get_or_init(|| std::env::var("BREP_MASS_OPEN_EXTENSION").as_deref() != Ok("0"));
+    let open = *OPEN.get_or_init(|| brep_geometry::env_read::var("BREP_MASS_OPEN_EXTENSION").as_deref() != Ok("0"));
     let (closed_u, closed_v) = face.surface.closed_directions()?;
     if switch!("BREP_MASS_EXACT_DOMAIN_COVER", true) {
         // Sampled chord vertices cannot certify that the arcs stay inside:

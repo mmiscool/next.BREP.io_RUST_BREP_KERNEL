@@ -346,9 +346,11 @@ pub(super) fn text_hash(text: &str) -> u64 {
 
 /// What a document IS, for telling two states of one source apart: its
 /// stable hash without the fields a save stamps from the window it was saved
-/// in (`thumbnail`, `workbench`) and without the mate solver's run record
-/// ([`super::without_run_record`]). A part's own tab and its copy in an
-/// assembly differ in exactly those, and are still the same part.
+/// in (`thumbnail`, `workbench`), without the mate solver's run record
+/// ([`super::without_run_record`]) and without which constraint dialog is
+/// open (the saved form leaves it out, the live document carries it). A
+/// part's own tab and its copy in an assembly differ in exactly those, and are
+/// still the same part.
 pub(crate) fn source_hash(document: &Value) -> u64 {
     let Some(object) = document.as_object() else {
         return stable_json_hash(document);
@@ -359,6 +361,7 @@ pub(crate) fn source_hash(document: &Value) -> u64 {
     bare.remove(INSERTED_COPIES_BLOCK);
     let mut bare = Value::Object(bare);
     super::without_run_record(&mut bare);
+    brep_render::engine_state::strip_constraint_open_flags(&mut bare);
     stable_json_hash(&bare)
 }
 
@@ -1286,6 +1289,7 @@ impl Documents {
                         }
                         Err(error) => {
                             engine.push_notice(format!("Could not save '{new_key}': {error} — '{part}' is kept in the assembly"));
+                            marks |= mark_unsaved(&mut document, &key, &format!("write failed: {error}"));
                             report.skipped.push((key, format!("write failed: {error}")));
                         }
                     }
@@ -1310,7 +1314,12 @@ impl Documents {
                 ),
             };
             match outcome {
-                WriteOutcome::Refused(why) => report.skipped.push((key, why)),
+                // Recorded in the assembly, so a reopen that reads every part
+                // from its file keeps this edit (`part_files`, rule 4).
+                WriteOutcome::Refused(why) => {
+                    marks |= mark_unsaved(&mut document, &key, &why);
+                    report.skipped.push((key, why));
+                }
                 outcome => {
                     // The FILE's signature: what the file holds may differ from
                     // the copy in its thumbnail alone (saved from its own tab).

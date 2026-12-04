@@ -290,7 +290,7 @@ pub fn build_general_corner_patch(
             PATCH_TRACK_SAMPLES,
             PATCH_TRACK_SAMPLES_LIMIT,
         )?;
-        if std::env::var("BREP_DEBUG_TRACK_FIT").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TRACK_FIT").is_ok() {
             eprintln!(
                 "TRACK_FIT corner patch arc {}: miss {:.3e} at {} samples",
                 edge.id, fit.miss, fit.samples

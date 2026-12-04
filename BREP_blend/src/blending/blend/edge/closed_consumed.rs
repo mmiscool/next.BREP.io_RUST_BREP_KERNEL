@@ -28,7 +28,7 @@ pub(super) fn blend_consumed_strip(
     wall_check: Option<crate::blend::stations::ClosedWallCheck>,
     name: Option<&str>,
 ) -> Result<Option<BrepSolid>, KernelRefusal> {
-    let debug = std::env::var("BREP_DEBUG_NETWORK").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     let Some((strip_side, far_loop)) = (0..2).find_map(|side| strip_shape(solid, edge, mates[side]).map(|far| (side, far))) else {
         return Ok(None);
     };

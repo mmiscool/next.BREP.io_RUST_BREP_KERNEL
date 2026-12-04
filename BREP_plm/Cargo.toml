@@ -1,6 +1,6 @@
 [package]
 name = "BREP_plm"
-version = "0.28.0"
+version = "0.29.0"
 edition = "2021"
 # The floor the rest of the family builds on, and the compiler
 # rust-toolchain.toml pins. Nothing here needs more.
@@ -31,6 +31,9 @@ include = [
     "/web/markdown-editor.js",
     "/web/file-documents.js",
     "/web/open-pages.js",
+    "/web/cad-session.html",
+    "/web/cad-session.js",
+    "/web/cad-session.css",
     "/web/style.css",
     "/web/vendor/toastui-editor.js",
     "/web/vendor/toastui-editor.css",
@@ -100,11 +103,11 @@ boa_engine = { version = "0.22", default-features = false }
 # The interpreter core (call / describe / console), split out so the CAD app
 # builds the same one. host.rs still names Boa's types through the line above;
 # both resolve to the one boa_engine in this lockfile.
-brep-script-core = { package = "BREP_script_core", version = "0.2.0", path = "../BREP_script_core" }
+brep-script-core = { package = "BREP_script_core", version = "0.2.1", path = "../BREP_script_core" }
 # Scripts' synchronous `http.request`. Sync on purpose: a Boa host function
 # cannot await, and every call carries its own timeout.
 ureq = "2"
-brep-kernel = { package = "BREP_kernel", version = "0.35.0", path = "../BREP_kernel" }
+brep-kernel = { package = "BREP_kernel", version = "0.36.0", path = "../BREP_kernel" }
 brep-ecad-core = { package = "BREP_ecad_core", version = "0.9.1", path = "../BREP_ecad_core" }
 brep-instructions = { package = "BREP_instructions", version = "0.4.1", path = "../BREP_instructions" }
 # Optional native TLS (`--tls-cert` / `--tls-key`). rustls and ring are
@@ -112,7 +115,9 @@ brep-instructions = { package = "BREP_instructions", version = "0.4.1", path = "
 # HTTP/1.1 over the TLS stream, through hyper directly, because axum 0.7's
 # `serve` only takes a TCP listener.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
-hyper = { version = "1", features = ["server", "http1"] }
+# `client`: the CAD session proxy (src/api/cad_sessions.rs) speaks HTTP/1.1
+# to the session's loopback port, upgrades included. No new crate.
+hyper = { version = "1", features = ["server", "http1", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "service"] }
 # embedded SQLite). `bundled` compiles SQLite itself — no system library, the
 # same SQLite on every machine, and FTS5 with the trigram tokenizer the part
@@ -127,6 +132,9 @@ flate2 = "1"
 # `ServiceExt::map_request` in the TLS loop, and the in-process router in
 # tests/http.rs.
 tower = { version = "0.5", features = ["util"] }
+# Server-side CAD sessions (src/cad_sessions.rs): the child's nice level and,
+# on Linux, its parent-death signal. Already in the tree through tokio.
+libc = "0.2"
 
 # PBKDF2 is deliberately expensive, and in an unoptimized debug build it is
 # ten times more so: every sign-in in the test suites paid for it. The hashing

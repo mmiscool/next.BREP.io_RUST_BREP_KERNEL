@@ -245,7 +245,7 @@ pub fn clean_tracking_cached(face: &crate::FaceRecord, edge: &crate::topology::E
 /// Reuse the fragmentation proof, with the other operand's full certified
 /// box. Unknown provenance, extended trims and uncertified tools stay near.
 pub fn separated_faces(solid: &BrepSolid, solids: &HashMap<u8, &BrepSolid>, origins: &[(u64, u8, bool)], tolerance: f64) -> HashSet<u64> {
-    if solids.len() != 2 || std::env::var("BREP_INHERITED_SCOPE_MEMO").as_deref() == Ok("0") { return HashSet::default(); }
+    if solids.len() != 2 || brep_geometry::env_read::var("BREP_INHERITED_SCOPE_MEMO").as_deref() == Ok("0") { return HashSet::default(); }
     let boxes: HashMap<_, _> = solids.iter().filter(|(_, s)| crate::fragment::bounded_carriers(s))
         .map(|(id, s)| (*id, crate::boolean::operand_bounds(s))).collect();
     let owners: HashMap<_, _> = origins.iter().map(|(face, operand, _)| (*face, *operand)).collect();
@@ -661,7 +661,7 @@ pub fn challenge_inherited_trims_scoped(
     }
     let policy = KernelTolerances::for_solid(solid, 1e-7);
     let bar = policy.model.min(tolerance.max(1e-12));
-    let debug = std::env::var("BREP_DEBUG_BOOL").is_ok() || std::env::var("BREP_DEBUG_JOINTS").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() || brep_geometry::env_read::var("BREP_DEBUG_JOINTS").is_ok();
     let faces: Vec<&crate::FaceRecord> = solid.shells.iter().flat_map(|shell| &shell.faces).collect();
     let mut uses: HashMap<u64, Vec<(usize, usize, usize)>> = HashMap::default();
     for (face_index, face) in faces.iter().enumerate() {

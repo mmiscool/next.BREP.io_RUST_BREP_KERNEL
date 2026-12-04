@@ -838,6 +838,8 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     if !from_face {
         common::consume_sketch(ctx, &profile_name, &mut result);
     }
+    // The path sketch goes with it (a resident edge or a helix used as the path stays).
+    common::consume_path_sketches(ctx, &path_names, &mut result);
     Ok(result)
 }
 
@@ -932,7 +934,7 @@ pub fn schema() -> serde_json::Value {
         "consumeProfileSketch": {
             "type": "boolean",
             "default_value": true,
-            "hint": "Remove the referenced sketch after creating the sweep. Turn off to keep it in the scene."
+            "hint": "Remove the profile and path sketches from the scene after creating the sweep. Turn off to keep them."
         },
         "path": {
             "type": "reference_selection",

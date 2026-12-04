@@ -214,6 +214,9 @@ pub struct Bvh {
     nodes: Vec<Node>,
     order: Vec<u32>,
     boxes: Vec<Aabb>,
+    /// Per node, the largest item index under it; built by the first
+    /// [`Bvh::overlapping_after`].
+    largest: std::sync::OnceLock<Vec<u32>>,
 }
 
 impl Bvh {
@@ -228,6 +231,68 @@ impl Bvh {
             nodes,
             order,
             boxes: boxes.to_vec(),
+            largest: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// [`Self::overlapping`] of the indices above `after` only: the same
+    /// indices in the same order, less those at or below `after`. A sweep
+    /// over every pair once (`second > first`) asks this, so a subtree
+    /// holding nothing above `after` is passed over without its boxes read.
+    pub fn overlapping_after(&self, query: Aabb, tolerance: f64, after: usize, out: &mut Vec<usize>) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let largest = self.largest.get_or_init(|| {
+            // a child is always built after its parent, so its entry is
+            // ready when the parent's is taken
+            let mut largest = vec![0u32; self.nodes.len()];
+            for index in (0..self.nodes.len()).rev() {
+                let node = &self.nodes[index];
+                largest[index] = if node.leaf {
+                    self.order[node.left as usize..node.right as usize].iter().copied().max().unwrap_or(0)
+                } else {
+                    largest[node.left as usize].max(largest[node.right as usize])
+                };
+            }
+            largest
+        });
+        // the walk of `visit`, node for node
+        let mut stack = [0u32; 64];
+        let mut depth = 1usize;
+        let mut spill: Vec<u32> = Vec::new();
+        loop {
+            let index = if let Some(index) = spill.pop() {
+                index
+            } else if depth > 0 {
+                depth -= 1;
+                stack[depth]
+            } else {
+                break;
+            };
+            if largest[index as usize] as usize <= after {
+                continue;
+            }
+            let node = &self.nodes[index as usize];
+            if !node.bounds.intersects(query, tolerance) {
+                continue;
+            }
+            if node.leaf {
+                for &item in &self.order[node.left as usize..node.right as usize] {
+                    if item as usize > after && self.boxes[item as usize].intersects(query, tolerance) {
+                        out.push(item as usize);
+                    }
+                }
+            } else {
+                for child in [node.left, node.right] {
+                    if spill.is_empty() && depth < stack.len() {
+                        stack[depth] = child;
+                        depth += 1;
+                    } else {
+                        spill.push(child);
+                    }
+                }
+            }
         }
     }
 

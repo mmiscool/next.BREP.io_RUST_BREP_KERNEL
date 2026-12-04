@@ -199,7 +199,7 @@ fn build_bend_wedge(
         Some(format!("{}:END:L", bend.id)),
         Some(format!("{}:B", bend.id)), // inner bend face
     ];
-    revolve_profile_brep_named(
+    revolve_profile_brep_named_seamed(
         &profile,
         Vec3::new(0.0, 0.0, 0.0),
         Vec3::new(0.0, 1.0, 0.0),

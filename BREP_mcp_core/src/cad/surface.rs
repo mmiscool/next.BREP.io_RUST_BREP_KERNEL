@@ -370,8 +370,21 @@ impl CadService {
     /// one. Never waits on the runtime: callable from a worker's host thread
     /// and from a task alike.
     pub fn script_names(&self, caller: &Caller) -> Vec<String> {
+        self.with_granted(caller, |surface| surface.names())
+    }
+
+    /// Each granted function's one-line summary, by `<namespace>.<action>`:
+    /// what a worker matches a misspelt or guessed name against, so its
+    /// "did you mean" can name a function by what it does (MCP-048).
+    pub fn script_about(&self, caller: &Caller) -> Value {
+        self.with_granted(caller, |surface| surface.about())
+    }
+
+    /// `f` of the surface `caller` may call. Never waits on the runtime:
+    /// callable from a worker's host thread and from a task alike.
+    fn with_granted<T>(&self, caller: &Caller, f: impl Fn(&Surface) -> T) -> T {
         let state = self.server_state();
-        let granted = |tools: &ToolSet| self.surface(tools, state.as_deref()).granted(|g| caller.grants.has(g)).names();
+        let granted = |tools: &ToolSet| f(&self.surface(tools, state.as_deref()).granted(|g| caller.grants.has(g)));
         let Some(state) = &state else { return granted(&ToolSet::default()) };
         if let Ok(set) = state.tools.try_read() { return granted(&set); }
         // A writer holds the set for one assignment (a session started or

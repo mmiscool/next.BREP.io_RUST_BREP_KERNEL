@@ -47,7 +47,7 @@ fn fit_region(data: &MeshData, tri_ids: &[u32], options: &SegmentOptions) -> Reg
     ];
     for candidate in candidates {
         if let Some(fit) = candidate {
-            if std::env::var("BREP_DEBUG_SEG").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_SEG").is_ok() {
                 eprintln!(
                     "[seg] region tris={} candidate={} max_dev={:.3e} tol_abs={:.3e} max_ang={:.3}",
                     tri_ids.len(),
@@ -464,7 +464,7 @@ fn peel_carriers(
     tri_ids: &[u32],
     options: &SegmentOptions,
 ) -> (Vec<(Vec<u32>, RegionOutcome)>, Vec<u32>) {
-    let debug = std::env::var("BREP_DEBUG_SEG").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_SEG").is_ok();
     let started = debug.then(web_time::Instant::now);
     let local: HashMap<u32, usize> = tri_ids
         .iter()
@@ -1243,7 +1243,7 @@ pub(super) fn segment_prepared(data: &MeshData, options: &SegmentOptions) -> Mes
 pub(super) fn noisy_polyhedron_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        match std::env::var("BREP_MESH_NOISY_POLYHEDRON").as_deref().map(str::to_ascii_lowercase).as_deref() {
+        match brep_geometry::env_read::var("BREP_MESH_NOISY_POLYHEDRON").as_deref().map(str::to_ascii_lowercase).as_deref() {
             Ok("1" | "on" | "true") => true,
             Ok("0" | "off" | "false") => false,
             _ => true,
@@ -1338,7 +1338,7 @@ pub fn segment_prepared_with(
     } else {
         None
     };
-    if std::env::var("BREP_DEBUG_SEG").is_ok() && noisy.is_some() {
+    if brep_geometry::env_read::var("BREP_DEBUG_SEG").is_ok() && noisy.is_some() {
         eprintln!("[seg] noisy polyhedron: {} regions taken as planes", raw_regions.len());
     }
     // A noisy polyhedron skips the cascade: its regions are all planes.

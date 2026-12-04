@@ -264,6 +264,27 @@ fn vertex_endpoint_error(vertices: &[VertexRecord], edges: &[EdgeRecord], id: u6
     worst
 }
 
+/// `BREP_OPEN_CORNER_CLOSED_WELD` (default on, `=0` off): the open-corner
+/// weld also shuts a corner that is NOT section-to-section when both its
+/// edges are already used twice (closed everywhere else, so no conformance
+/// lane, which reads one-use edges only, has anything to do there) and its
+/// two vertices lie within ten identity tolerances
+/// ([`CLOSED_CORNER_IDENTITIES`]). nist-ctc-02's tub less its cavity (reflex
+/// stops placed exactly, 2026-12-02): at the corner where the tub's prism
+/// plane meets its reflex fillet tangentially, the tub's own edges end
+/// 3.3e-5 mm apart (1.3e-7 in the arrangement's frame, past the 1e-7 vertex
+/// weld), so the arrangement made two vertices of the operand's one, both of
+/// its faces' loops open there, and the subtract refused as invalid topology.
+/// The tangency band is not used for such a corner: an operand's own short
+/// edges (8e-6 there) must stay, and the live-edge check keeps any pair an
+/// edge joins apart.
+pub fn open_corner_closed_weld_enabled() -> bool {
+    crate::switch!("BREP_OPEN_CORNER_CLOSED_WELD", true)
+}
+
+/// The reach, in identity tolerances, of the closed-corner weld.
+const CLOSED_CORNER_IDENTITIES: f64 = 10.0;
+
 /// OPEN-CORNER WELD (repair-not-refuse): a loop whose consecutive SECTION
 /// coedges end on two DIFFERENT vertices within the tangency band is welded
 /// shut there.
@@ -306,7 +327,9 @@ pub(super) fn weld_open_loop_corners(
     tolerance: f64,
 ) -> Vec<u64> {
     let band = tangency_weld_band(vertices, tolerance);
-    let debug = std::env::var("BREP_DEBUG_BOOL").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok();
+    let closed_corners = open_corner_closed_weld_enabled();
+    let closed_reach = CLOSED_CORNER_IDENTITIES * tolerance.max(1e-7);
     let mut survivors = Vec::new();
     // Welds chain (a corner's loser may be another corner's survivor), so
     // the scan repeats until a pass welds nothing.
@@ -316,13 +339,26 @@ pub(super) fn weld_open_loop_corners(
             .map(|edge| (edge.id, (edge.start_vertex_id, edge.end_vertex_id)))
             .collect();
         let point = |id: u64| vertices.iter().find(|v| v.id == id).map(|v| v.point);
-        let mut pairs: Vec<(f64, u64, u64)> = Vec::new();
+        let mut pairs: Vec<(f64, u64, u64, bool)> = Vec::new();
+        // Uses of every edge, for the closed corners below.
+        let mut uses: HashMap<u64, usize> = HashMap::default();
+        if closed_corners {
+            for coedge in faces.iter().flat_map(|face| &face.loops).flat_map(|lp| &lp.coedges) {
+                *uses.entry(coedge.edge_id).or_default() += 1;
+            }
+        }
         for loop_record in faces.iter().flat_map(|face| &face.loops) {
             let count = loop_record.coedges.len();
             for index in 0..count {
                 let current = &loop_record.coedges[index];
                 let next = &loop_record.coedges[(index + 1) % count];
-                if !section_edges.contains(&current.edge_id) || !section_edges.contains(&next.edge_id) {
+                let (current_section, next_section) =
+                    (section_edges.contains(&current.edge_id), section_edges.contains(&next.edge_id));
+                let closed = closed_corners
+                    && !(current_section && next_section)
+                    && uses.get(&current.edge_id) == Some(&2)
+                    && uses.get(&next.edge_id) == Some(&2);
+                if !(current_section && next_section) && !closed {
                     continue;
                 }
                 let (Some(&(s0, e0)), Some(&(s1, e1))) =
@@ -336,15 +372,15 @@ pub(super) fn weld_open_loop_corners(
                     continue;
                 }
                 let key = (leaving.min(arriving), leaving.max(arriving));
-                if pairs.iter().any(|(_, a, b)| (*a, *b) == key) {
+                if pairs.iter().any(|(_, a, b, _)| (*a, *b) == key) {
                     continue;
                 }
                 let (Some(a), Some(b)) = (point(leaving), point(arriving)) else {
                     continue;
                 };
                 let distance = a.sub(b).length();
-                if distance <= band {
-                    pairs.push((distance, key.0, key.1));
+                if distance <= if closed { closed_reach } else { band } {
+                    pairs.push((distance, key.0, key.1, closed));
                 }
             }
         }
@@ -353,7 +389,7 @@ pub(super) fn weld_open_loop_corners(
         }
         pairs.sort_by(|x, y| x.0.partial_cmp(&y.0).expect("finite distances"));
         let mut welded = 0usize;
-        for (distance, a, b) in pairs {
+        for (distance, a, b, closed) in pairs {
             if !vertices.iter().any(|v| v.id == a) || !vertices.iter().any(|v| v.id == b) {
                 continue; // consumed by an earlier weld of this pass
             }
@@ -379,6 +415,9 @@ pub(super) fn weld_open_loop_corners(
             } else {
                 (b, a)
             };
+            if closed && brep_geometry::env_read::var("BREP_DEBUG_CLOSED_CORNER").is_ok() {
+                eprintln!("closed-corner weld: vertices {loser} onto {survivor}, {distance:.3e} apart");
+            }
             weld_vertex_onto(vertices, edges, loser, survivor, band);
             survivors.push(survivor);
             welded += 1;
@@ -674,7 +713,7 @@ pub fn conform_unmatched_one_use_edges(
     let band = (tolerance.max(1e-12).sqrt() * scale).max(tolerance * 10.0);
     let fit_tolerance = tolerance.max(band / 10.0);
     let pcurve_limit = KernelTolerances::for_scale(scale, tolerance).pcurve_consistency;
-    let debug = std::env::var("BREP_DEBUG_BOOL").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok();
 
     // edge id -> every (shell, face, loop, coedge, forward) use.
     fn collect_uses(

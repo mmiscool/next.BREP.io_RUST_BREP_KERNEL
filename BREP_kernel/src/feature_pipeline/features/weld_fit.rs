@@ -352,7 +352,7 @@ pub(super) fn sweep_outline(seam: &Seam, sides: &[Side], trim: &Trim) -> Result<
                 return Err("an arc is never mitred".into());
             }
             let profile = sides.iter().map(|side| side.curve()).collect::<Result<Vec<_>, _>>()?;
-            crate::revolve_profile_brep(&profile, centre, axis, angle)
+            crate::revolve_profile_brep_seamed(&profile, centre, axis, angle)
         }
     }
 }

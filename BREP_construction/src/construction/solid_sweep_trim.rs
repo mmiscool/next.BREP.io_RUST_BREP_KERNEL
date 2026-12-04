@@ -100,6 +100,7 @@ fn refuse(what: &'static str, message: String) -> KernelRefusal {
 /// resolve the arrangement. The result must validate and its volume must
 /// agree with the arrangement's own flux integral.
 pub fn sweep_convex_tumbled(vertices: &[Vec3], faces: &[Vec<usize>], motion: &TwoTurnMotion, from: f64, to: f64) -> Result<BrepSolid, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("trim.other");
     if !(from.is_finite() && to.is_finite() && to > from) {
         return Err(refuse("trim_range", "the motion's range must run forward".into()));
     }
@@ -225,6 +226,19 @@ impl TwoTurnMotion {
     /// The world velocity, at t, of the material point at world position `y`.
     pub fn velocity(&self, t: f64, y: Vec3) -> Vec3 {
         let second = Rigid::turn(self.points[1], self.directions[1], self.rates[1] * t);
+        self.velocity_with(&second, y)
+    }
+
+    /// The pose at t and its second turn, each read as [`Self::pose`] and
+    /// [`Self::velocity`] read them.
+    pub fn pose_and_second(&self, t: f64) -> (Rigid, Rigid) {
+        let first = Rigid::turn(self.points[0], self.directions[0], self.rates[0] * t);
+        let second = Rigid::turn(self.points[1], self.directions[1], self.rates[1] * t);
+        (first.then(&second), second)
+    }
+
+    /// [`Self::velocity`] with the second turn at t already read.
+    pub fn velocity_with(&self, second: &Rigid, y: Vec3) -> Vec3 {
         let z = second.invert(y);
         let inner = self.directions[0].cross(z.sub(self.points[0])).scale(self.rates[0]);
         self.directions[1].cross(y.sub(self.points[1])).scale(self.rates[1]).add(second.rotate(inner))
@@ -417,6 +431,8 @@ pub struct PoseGrid {
     /// (a, p, b): the motion's speed at a world point y is at most
     /// a·|y − p| + b at every time.
     speed_bound: Option<(f64, Vec3, f64)>,
+    /// The longest step between two neighbouring times.
+    gap: f64,
     /// The tool's faces (n, d) the table was made from, and each pose's faces
     /// turned into the world, (N, e) with e = d − n·c (c the tool's centre),
     /// so the depth of y is min(e − N·(y − C)) with C the pose's centre: no
@@ -432,6 +448,7 @@ struct PoseTable {
 
 impl PoseGrid {
     pub fn new<T: Depth>(motion: &TwoTurnMotion, tool: &T, t0: f64, t1: f64, count: usize) -> PoseGrid {
+        let _stage = brep_geometry::profile::Stage::open("trim.sampling.poses");
         let count = count.max(2);
         let times: Vec<f64> = (0..count).map(|i| t0 + (t1 - t0) * i as f64 / (count - 1) as f64).collect();
         Self::with_times(motion, tool, times, true)
@@ -473,7 +490,8 @@ impl PoseGrid {
         });
         let seconds = if trim_reuse_on() { times.iter().map(|&t| Rigid::turn(motion.points[1], motion.directions[1], motion.rates[1] * t)).collect() } else { Vec::new() };
         let farthest = centres.iter().map(|c: &Vec3| c.length()).fold(0.0, f64::max);
-        PoseGrid { motion: *motion, seconds, farthest, times, uniform, poses, centres, reach, speed_bound, planes }
+        let gap = times.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+        PoseGrid { motion: *motion, seconds, farthest, times, uniform, poses, centres, reach, speed_bound, gap, planes }
     }
 
     pub fn times(&self) -> &[f64] {
@@ -601,6 +619,34 @@ impl PoseGrid {
     pub fn competitor<T: Depth>(&self, tool: &T, y: Vec3, own: usize, side: i32) -> Competitor {
         let table = self.table_for(tool);
         let n = self.times.len();
+        let (lo, hi, fold) = self.basin(table, tool, y, own, side, None);
+        if let Some(speed) = self.speed_bound.filter(|_| pose_bound_on()) {
+            let (best, at) = self.deepest_with(table, tool, y, speed, own, [(0, lo), (hi + 1, n)]);
+            return Competitor { clearance: (-best).min(1.0), fold, at, basin: (lo, hi) };
+        }
+        let mut best = f64::NEG_INFINITY;
+        let mut at = own;
+        for i in (0..lo).chain(hi + 1..n) {
+            // A pose whose bounding ball misses y holds it no deeper than this.
+            if self.reach - y.sub(self.centres[i]).length() <= best {
+                continue;
+            }
+            let value = self.depth_with(table, tool, i, y);
+            if value > best {
+                best = value;
+                at = i;
+            }
+        }
+        Competitor { clearance: (-best).min(1.0), fold, at, basin: (lo, hi) }
+    }
+
+    /// The own-time basin of `y` (its first and last pose, excluded from the
+    /// competitor's scan) and whether the poses beside its own hold it (a
+    /// fold): each side walked from the own pose while the depth falls. With
+    /// `floor`, a side's walk also ends at the first pose read no deeper than
+    /// it (a pose still inside the basin).
+    fn basin<T: Depth>(&self, table: Option<&PoseTable>, tool: &T, y: Vec3, own: usize, side: i32, floor: Option<f64>) -> (usize, usize, bool) {
+        let n = self.times.len();
         // The basin on each side: [lo, hi] excluded.
         let mut lo = own;
         let mut hi = own;
@@ -630,6 +676,10 @@ impl PoseGrid {
             let mut run = BASIN_RUN;
             // Walk while the depth keeps falling.
             loop {
+                if floor.is_some_and(|f| previous <= f) {
+                    last = i;
+                    break;
+                }
                 // A run of poses the depth is shown to fall through, step by
                 // step beyond rounding, is passed at once (`basin_jump`).
                 if let Some(t) = jump {
@@ -670,24 +720,81 @@ impl PoseGrid {
                 lo = last;
             }
         }
-        if let Some(speed) = self.speed_bound.filter(|_| pose_bound_on()) {
-            let (best, at) = self.deepest_with(table, tool, y, speed, own, [(0, lo), (hi + 1, n)]);
-            return Competitor { clearance: (-best).min(1.0), fold, at, basin: (lo, hi) };
+        (lo, hi, fold)
+    }
+
+    /// Whether every pose outside `y`'s own-time basin is shown to hold it
+    /// shallower than the depth the competitor's search near a trim can add,
+    /// and no fold: then its clearance, and the search's, are positive.
+    ///
+    /// The basin is walked as [`PoseGrid::competitor`] walks it, each side
+    /// ending early at a pose no deeper than −m (`basin` with a floor): the
+    /// poses passed are inside the basin, so the poses beyond hold every
+    /// pose outside it. Each of those is read no deeper than −m, or passed
+    /// in a run whose bound (the competitor scan's, [`PoseGrid::deepest`])
+    /// is no more. The search reads times between neighbouring poses outside
+    /// the basin, within one step `gap` of one of them, where the depth is
+    /// at most rate·gap more (the speed bound) plus rounding: m covers both.
+    pub(crate) fn shown_clear<T: Depth>(&self, tool: &T, y: Vec3, own: usize, side: i32) -> bool {
+        let Some(speed) = self.speed_bound.filter(|_| pose_bound_on()) else {
+            return false;
+        };
+        let table = self.table_for(tool);
+        let n = self.times.len();
+        let (rate, slack) = self.scan_slack(y, speed);
+        let margin = (rate * self.gap + 4.0 * slack) * (1.0 + 1e-9);
+        if !(margin.is_finite() && margin > 0.0) {
+            return false;
         }
-        let mut best = f64::NEG_INFINITY;
-        let mut at = own;
-        for i in (0..lo).chain(hi + 1..n) {
-            // A pose whose bounding ball misses y holds it no deeper than this.
-            if self.reach - y.sub(self.centres[i]).length() <= best {
+        let floor = -margin;
+        let (lo, hi, fold) = self.basin(table, tool, y, own, side, Some(floor));
+        if fold {
+            return false;
+        }
+        for (start, end) in [(0, lo), (hi + 1, n)] {
+            if start >= end {
                 continue;
             }
-            let value = self.depth_with(table, tool, i, y);
-            if value > best {
-                best = value;
-                at = i;
+            let mut a = start;
+            let mut da = self.depth_with(table, tool, a, y);
+            if da > floor {
+                return false;
+            }
+            let mut run = 16usize;
+            while a + 1 < end {
+                let b = (a + run).min(end - 1);
+                let db = self.depth_with(table, tool, b, y);
+                if db > floor {
+                    return false;
+                }
+                let bound = 0.5 * (da + db) + 0.5 * rate * (self.times[b] - self.times[a]).abs() + slack;
+                if bound <= floor || b == a + 1 {
+                    // Passed (neighbours: nothing between): a run twice as long next.
+                    (a, da) = (b, db);
+                    run = (2 * run).min(1024);
+                } else {
+                    run = ((b - a) / 2).max(1);
+                }
             }
         }
-        Competitor { clearance: (-best).min(1.0), fold, at, basin: (lo, hi) }
+        true
+    }
+
+    /// The competitor scan's speed at `y` (`speed`: the grid's bound) and the
+    /// rounding its bounds allow.
+    fn scan_slack(&self, y: Vec3, speed: (f64, Vec3, f64)) -> (f64, f64) {
+        let rate = speed.0 * y.sub(speed.1).length() + speed.2;
+        // Rounding in a depth (a few ulps of the tool's and the point's size),
+        // and of the absolute coordinates the poses' centres are placed at and
+        // of their angles (rate·t rounded, times the arm), which far from the
+        // origin or at large times exceed it.
+        let [r0, r1] = self.motion.rates;
+        let (t_first, t_last) = (self.times[0], self.times[self.times.len() - 1]);
+        let absolute = y.length() + self.farthest + self.motion.points[0].length() + self.motion.points[1].length();
+        let arm = self.reach + y.sub(self.centres[0]).length() + y.sub(self.motion.points[1]).length() + self.motion.points[1].sub(self.motion.points[0]).length();
+        let angles = (r0.abs() + r1.abs()) * (t_first.abs().max(t_last.abs())) * arm;
+        let slack = 1e-12 * (self.reach + y.sub(self.centres[0]).length() + rate) + 64.0 * f64::EPSILON * (absolute + angles);
+        (rate, slack)
     }
 
     /// The competitor scan over the poses of `ranges` (each [start, end)) in
@@ -706,17 +813,7 @@ impl PoseGrid {
 
     fn deepest_with<T: Depth>(&self, table: Option<&PoseTable>, tool: &T, y: Vec3, speed: (f64, Vec3, f64), own: usize, ranges: [(usize, usize); 2]) -> (f64, usize) {
         const RUN: usize = 16;
-        let rate = speed.0 * y.sub(speed.1).length() + speed.2;
-        // Rounding in a depth (a few ulps of the tool's and the point's size),
-        // and of the absolute coordinates the poses' centres are placed at and
-        // of their angles (rate·t rounded, times the arm), which far from the
-        // origin or at large times exceed it.
-        let [r0, r1] = self.motion.rates;
-        let (t_first, t_last) = (self.times[0], self.times[self.times.len() - 1]);
-        let absolute = y.length() + self.farthest + self.motion.points[0].length() + self.motion.points[1].length();
-        let arm = self.reach + y.sub(self.centres[0]).length() + y.sub(self.motion.points[1]).length() + self.motion.points[1].sub(self.motion.points[0]).length();
-        let angles = (r0.abs() + r1.abs()) * (t_first.abs().max(t_last.abs())) * arm;
-        let slack = 1e-12 * (self.reach + y.sub(self.centres[0]).length() + rate) + 64.0 * f64::EPSILON * (absolute + angles);
+        let (rate, slack) = self.scan_slack(y, speed);
         let mut best = f64::NEG_INFINITY;
         let mut at = own;
         // The pose-by-pose rule, `value` the pose's depth when already known.
@@ -806,6 +903,24 @@ pub fn trim_edge_floor_on() -> bool {
 /// on, `=0` reads every value; the same contour).
 fn grid_lazy_on() -> bool {
     crate::switch!("BREP_SWEEP_GRID_LAZY", true)
+}
+
+/// Whether the trim grid reads a node's sign alone where one depth read shows
+/// another pose holds it (`ConvexSweep::hidden_by`: a neighbouring pose, or
+/// the pose that hid the node before it in its row), its full value only
+/// where a crossing needs it (default on, `=0` reads every such value; the
+/// same contour).
+fn grid_hidden_on() -> bool {
+    crate::switch!("BREP_SWEEP_GRID_HIDDEN", true)
+}
+
+/// Whether the trim grid reads a node's sign alone where it is shown kept
+/// (`ConvexSweep::shown_kept`: no fold, and every pose outside its own-time
+/// basin holds it shallower than the search near a trim can add), its full
+/// value only where a crossing needs it (default on, `=0` reads every such
+/// value; the same contour).
+fn grid_kept_on() -> bool {
+    crate::switch!("BREP_SWEEP_GRID_KEPT", true)
 }
 
 /// Whether the trim engine reuses what it has read: each pose's second turn
@@ -1308,6 +1423,16 @@ impl<'a> ConvexSweep<'a> {
         FaceFrame { origin, u, w, coords }
     }
 
+    /// [`ConvexSweep::point`]'s world point alone: on a ring's envelope read
+    /// without the point's fold measure (`ring_world`, under
+    /// `BREP_SWEEP_RING_WORLD`), the same bits.
+    pub fn point_world(&self, sheet: SheetId, p: [f64; 2]) -> Option<Vec3> {
+        if sheet.is_ring() && ring::ring_world_on() {
+            return self.ring_world(sheet, p);
+        }
+        self.point(sheet, p).map(|q| q.world)
+    }
+
     /// The sheet's point at parameters `p` (None outside the sheet).
     pub fn point(&self, sheet: SheetId, p: [f64; 2]) -> Option<SheetPoint> {
         if sheet.is_ring() {
@@ -1443,6 +1568,67 @@ impl<'a> ConvexSweep<'a> {
             (point.local, Active::Local)
         } else {
             (c.clearance, Active::Competitor(c.at))
+        }
+    }
+
+    /// Whether pose `pose` alone shows `value` negative at the sheet point,
+    /// by one depth read (the same read the competitor's walk and scan make).
+    ///
+    /// A pose beside the point's own (on a side its sheet reads) holding it
+    /// deeper than 1e-12 is the walk's fold test itself. Any other pose on
+    /// such a side holding it deeper than a margin is either inside the
+    /// own-time basin, where the walk's depths rise toward the own pose (each
+    /// step falls, to 1e-15), so the pose beside the own holds it deeper
+    /// than 1e-12 (a fold again); or outside, where the scan's best is no
+    /// less (a pose is passed only under a bound on its depth that is at most
+    /// the best, sound to rounding for depths above zero), so the clearance
+    /// is negative. A fold returns the lesser of the local value and -1e-12,
+    /// the fold probe minus a positive depth, and otherwise the value is at
+    /// most the clearance, which the search near a trim only lowers.
+    fn hidden_by(&self, sheet: SheetId, point: &SheetPoint, pose: usize) -> bool {
+        let side = match sheet {
+            SheetId::Cap(0, _) | SheetId::Band(0, _) => 1i64,
+            SheetId::Cap(_, _) | SheetId::Band(_, _) => -1,
+            _ => 0,
+        };
+        let (own, n) = (point.own, self.grid.times.len());
+        if pose >= n || pose == own || (side > 0 && pose < own) || (side < 0 && pose > own) {
+            return false;
+        }
+        let depth = match self.tool {
+            Tool::Convex(tool) => self.grid.depth(tool, pose, point.world),
+            Tool::Ring(torus) => self.grid.depth(torus, pose, point.world),
+        };
+        if pose.abs_diff(own) == 1 {
+            return depth > 1e-12;
+        }
+        // The walk's creep over every pose, and rounding of the scan's
+        // bounds at the size of the coordinates, are far under this.
+        let margin = 1e-9 + 1e-6 * self.size + 1e-9 * (point.world.length() + self.grid.farthest);
+        depth > margin
+    }
+
+    /// Whether `value` is shown positive at the sheet point without reading
+    /// it. `value` returns the local value (here at least 0.05, so no fold
+    /// probe), or the clearance when that is less, or less than zero at a
+    /// fold; [`PoseGrid::shown_clear`] shows no fold and every pose outside
+    /// the basin, and the search near a trim between them, shallower than
+    /// zero, so the clearance is positive. Not when the tool is larger than
+    /// 100: a basin holding every pose leaves the clearance at its clamp of
+    /// 1, under the 1e-2·size at which that search reads beside the point's
+    /// own pose.
+    fn shown_kept(&self, sheet: SheetId, point: &SheetPoint) -> bool {
+        if !(point.local >= 0.05) || 1.0 < 1e-2 * self.size {
+            return false;
+        }
+        let side = match sheet {
+            SheetId::Cap(0, _) | SheetId::Band(0, _) => 1,
+            SheetId::Cap(_, _) | SheetId::Band(_, _) => -1,
+            _ => 0,
+        };
+        match self.tool {
+            Tool::Convex(tool) => self.grid.shown_clear(tool, point.world, point.own, side),
+            Tool::Ring(torus) => self.grid.shown_clear(torus, point.world, point.own, side),
         }
     }
 
@@ -1621,19 +1807,44 @@ impl<'a> ConvexSweep<'a> {
         // Each node's value and whether only its sign was read; the rows are
         // independent (read on the shared pool under the `parallel` feature,
         // the same values in the same places).
-        let node = |i: usize, j: usize| -> (f64, bool) {
+        // Likewise a node one depth read shows another pose holds
+        // (`BREP_SWEEP_GRID_HIDDEN`): the poses beside its own, then the pose
+        // that hid the last node of its row read in full (`seed`, kept per
+        // row, so the reads do not depend on how the rows are shared out).
+        let hidden = lazy && grid_hidden_on();
+        // And a node shown kept (`BREP_SWEEP_GRID_KEPT`); it leaves its row's
+        // seed as it was, which only changes which nodes are read by sign.
+        let kept = lazy && grid_kept_on();
+        let node = |i: usize, j: usize, seed: &mut Option<usize>| -> (f64, bool) {
             if lazy {
                 if let Some(point) = self.point(sheet, param(i, j)) {
                     if point.local < 0.0 {
                         return (-1.0, true);
                     }
-                    return (self.value(sheet, &point).0, false);
+                    if hidden {
+                        let own = point.own;
+                        if seed.is_some_and(|s| self.hidden_by(sheet, &point, s)) || self.hidden_by(sheet, &point, own + 1) || (own > 0 && self.hidden_by(sheet, &point, own - 1)) {
+                            return (-1.0, true);
+                        }
+                    }
+                    if kept && self.shown_kept(sheet, &point) {
+                        return (1.0, true);
+                    }
+                    let (value, active) = self.value(sheet, &point);
+                    if let Active::Competitor(at) = active {
+                        *seed = Some(at);
+                    }
+                    return (value, false);
                 }
                 return (-1.0, false);
             }
             (self.eval(sheet, param(i, j)), false)
         };
-        let row = |i: usize| -> Vec<(f64, bool)> { (0..nc).map(|j| node(i, j)).collect() };
+        let row = |i: usize| -> Vec<(f64, bool)> {
+            let mut seed = None;
+            (0..nc).map(|j| node(i, j, &mut seed)).collect()
+        };
+        let nodes_stage = brep_geometry::profile::Stage::open("trim.arrangement.nodes");
         #[cfg(feature = "parallel")]
         let nodes: Vec<Vec<(f64, bool)>> = {
             use rayon::prelude::*;
@@ -1642,6 +1853,12 @@ impl<'a> ConvexSweep<'a> {
         };
         #[cfg(not(feature = "parallel"))]
         let nodes: Vec<Vec<(f64, bool)>> = (0..nr).map(row).collect();
+        drop(nodes_stage);
+        if brep_geometry::profile::profile_enabled() {
+            let (signs, all) = (nodes.iter().flatten().filter(|x| x.1).count(), nr * nc);
+            let positive = nodes.iter().flatten().filter(|x| x.0 > 0.0).count();
+            brep_geometry::profile_line!("trim.grid sheet={sheet:?} nodes={all} sign_only={signs} scanned={} kept={positive}", all - signs);
+        }
         let unread: std::cell::RefCell<Vec<Vec<bool>>> = std::cell::RefCell::new(nodes.iter().map(|r| r.iter().map(|x| x.1).collect()).collect());
         let values: Vec<Vec<f64>> = nodes.iter().map(|r| r.iter().map(|x| x.0).collect()).collect();
         let values = std::cell::RefCell::new(values);
@@ -1671,6 +1888,7 @@ impl<'a> ConvexSweep<'a> {
             if let Some(hit) = cache.get(&(a, b)) {
                 return *hit;
             }
+            let _stage = brep_geometry::profile::Stage::open("trim.arrangement.crossings");
             let (p, q, vp) = (param(a.0, a.1), param(b.0, b.1), full(a));
             let at = |s: f64| [p[0] + (q[0] - p[0]) * s, p[1] + (q[1] - p[1]) * s];
             let (lo, hi) = if trim_secant_on() {
@@ -1931,6 +2149,7 @@ impl<'a> ConvexSweep<'a> {
     /// face's orientation; the overall sign makes the volume positive. Also
     /// returns each face's part and the count of samples off the sheet.
     pub fn flux_volume(&self, arrangement: &Arrangement, closure: &Closure, scanlines: usize) -> (f64, Vec<(SheetId, f64)>, usize) {
+        let _stage = brep_geometry::profile::Stage::open("trim.checks.flux");
         let (total, mut parts, misses) = self.flux_raw(arrangement, closure, scanlines);
         let sign = if total < 0.0 { -1.0 } else { 1.0 };
         for p in &mut parts {
@@ -1983,8 +2202,14 @@ impl<'a> ConvexSweep<'a> {
             }
             let winding = if lp.area < 0.0 { -1.0 } else { 1.0 };
             let holes: Vec<Vec<[f64; 2]>> = Vec::new();
-            let world = |p: [f64; 2]| self.point(sheet, [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0)]).map(|q| q.world);
-            let integrand = |p: [f64; 2]| -> Option<f64> {
+            // A ring envelope's world reads on one scanline share their few
+            // poses (`BREP_SWEEP_RING_POSE_MEMO`): one memo per scanline.
+            let memo_on = sheet.is_ring() && ring::ring_world_on() && ring::ring_pose_memo_on();
+            let integrand = |p: [f64; 2], memo: &std::cell::RefCell<ring::PoseMemo>| -> Option<f64> {
+                let world = |p: [f64; 2]| {
+                    let q = [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0)];
+                    if memo_on { self.ring_world_memo(sheet, q, Some(&mut memo.borrow_mut())) } else { self.point_world(sheet, q) }
+                };
                 let h = 1e-6;
                 let du = |q: [f64; 2]| -> Option<Vec3> {
                     let (a, b) = ((q[0] - h).max(0.0), (q[0] + h).min(1.0));
@@ -2004,6 +2229,7 @@ impl<'a> ConvexSweep<'a> {
             // in order after; without it, one sum as before).
             let line = |k: usize, part: &mut dyn FnMut(f64), misses: &mut usize| {
                 let v = v0 + (k as f64 + 0.5) * dv;
+                let memo = std::cell::RefCell::new(ring::PoseMemo::default());
                 let mut xs: Vec<f64> = Vec::new();
                 for ring in std::iter::once(&poly).chain(holes.iter()) {
                     for i in 0..ring.len() {
@@ -2025,7 +2251,7 @@ impl<'a> ConvexSweep<'a> {
                         let (ua, ub) = (at(k), at(k + 1));
                         for (g, w) in GAUSS {
                             let u = 0.5 * (ua + ub) + 0.5 * (ub - ua) * g;
-                            match integrand([u, v]) {
+                            match integrand([u, v], &memo) {
                                 Some(f) => part(f * w * 0.5 * (ub - ua) * dv),
                                 None => *misses += 1,
                             }
@@ -2407,6 +2633,7 @@ impl<'a> ConvexSweep<'a> {
     /// worst remaining gap and parameter shift. Vertex-track arcs (a domain
     /// side, exact) are kept as they are.
     pub fn refine_arcs(&self, arrangement: &Arrangement, closure: &Closure) -> Vec<RefinedArc> {
+        let _stage = brep_geometry::profile::Stage::open("trim.refine");
         let mut out = Vec::new();
         for (k, arc) in arrangement.arcs.iter().enumerate() {
             if arc.points.is_empty() {
@@ -2575,6 +2802,7 @@ impl<'a> ConvexSweep<'a> {
     /// sign zero. Starts from the refined arcs' end samples. Returns per
     /// vertex class: the point, the corners' spread, the move.
     pub fn solve_vertices(&self, arrangement: &Arrangement, closure: &Closure, refined: &[RefinedArc]) -> Vec<SolvedVertex> {
+        let _stage = brep_geometry::profile::Stage::open("trim.refine");
         let mut corners: std::collections::BTreeMap<usize, Vec<(SheetId, [f64; 2], [bool; 2], bool)>> = Default::default();
         let side_of = |params: &[[f64; 2]], c: usize| -> bool {
             let v = params[0][c];
@@ -2876,6 +3104,7 @@ impl<'a> ConvexSweep<'a> {
     /// (the sign of a flux reading the caller has taken, as `flux_raw` gives
     /// it), or read here at 200 scanlines when `None`.
     pub fn build_with_sign(&self, arrangement: &Arrangement, closure: &Closure, refined: &[RefinedArc], vertices: &[SolvedVertex], sign: Option<f64>) -> Result<BrepSolid, KernelRefusal> {
+        let _stage = brep_geometry::profile::Stage::open("trim.build");
         // A polyhedron's sweep is a sphere; a ring's may be of any genus and
         // meet itself at its double curves' tips.
         let closed = match self.tool {
@@ -3203,6 +3432,7 @@ impl<'a> ConvexSweep<'a> {
     /// The whole arrangement: every sheet's kept region chained into loops,
     /// the loops cut into arcs where their partner changes.
     pub fn arrangement(&self, rows: usize, columns: usize) -> Arrangement {
+        let _stage = brep_geometry::profile::Stage::open("trim.arrangement");
         let key = |p: [f64; 2]| ((p[0] * 1e11).round() as i64, (p[1] * 1e11).round() as i64);
         let mut arcs = Vec::new();
         let mut loops = Vec::new();
@@ -3954,6 +4184,7 @@ impl Arrangement {
     /// vertex's link (one ring of faces per vertex, else pinched), and the
     /// orientation (a sign per face, opposite across every edge).
     pub fn close(&mut self, below: f64, tolerance: f64) -> Closure {
+        let _stage = brep_geometry::profile::Stage::open("trim.close");
         let contracted = self.contract_fold_corners(below);
         self.split_returning_self_arcs(tolerance);
         let imprinted = self.imprint(tolerance);

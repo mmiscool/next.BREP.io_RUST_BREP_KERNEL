@@ -104,7 +104,11 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         .iter()
         .map(|edge_name| common::blend_face_name(&ctx.id, edge_name))
         .collect();
-    let build_blend = || crate::with_registered_solid_typed(target.handle, |solid| match taper {
+    // "Corners": MITRE meets two fillets over an unselected sharp edge in a
+    // seam; the build runs inside the blend's mitre scope, which wins over
+    // "Wrap sharp corners" and never returns a rolled corner instead.
+    let mitre = mitre_corners(ctx);
+    let build_plain = || crate::with_registered_solid_typed(target.handle, |solid| match taper {
         Some(radius_end) => crate::fillet_edges_variable(
             solid,
             &target.edge_points,
@@ -122,7 +126,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
             &target.edge_points,
             Some(&blend_names),
             radius,
-            crate::FilletOptions { follow_tangent_chains: false, refuse_pinch: false },
+            crate::FilletOptions { follow_tangent_chains: false, refuse_pinch: false, ..Default::default() },
             Some(&blend_base),
         ),
     })
@@ -134,7 +138,8 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
     // it took up could not be closed (a refusal, or a body the acceptance
     // rejected, which sends the ladder on to another composition), or the
     // build failed, the selection is built again without it and a note says so.
-    let blended = if wrap_corners(ctx) {
+    let build_blend = || if mitre { brep_blend::blend::with_mitre_sharp_corners(&build_plain) } else { build_plain() };
+    let blended = if wrap_corners(ctx) && !mitre {
         let (wrapped, outcome) = brep_blend::blend::with_wrap_sharp_corners(build_blend);
         // A closure built on a body some later stage threw away counts in
         // `outcome.wrapped`; the returned body must carry one itself.
@@ -172,7 +177,14 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
             // A constant-radius selection that ends inside a tangent chain
             // and refused is rerun ONCE along the open chain; the plain
             // refusal stands unless that rerun builds.
-            let rerun = if taper.is_none() { along_tangent_chain(ctx, &target, radius, &blend_base) } else { None };
+            let along = || along_tangent_chain(ctx, &target, radius, &blend_base);
+            let rerun = if taper.is_some() {
+                None
+            } else if mitre {
+                brep_blend::blend::with_mitre_sharp_corners(along)
+            } else {
+                along()
+            };
             let Some((blended, extended)) = rerun else { return Err(refusal.into()) };
             let requested = common::reference_names(ctx.param("edges"));
             let fulfilment = result.fulfilment.get_or_insert_with(|| crate::feature_pipeline::Fulfilment {
@@ -195,11 +207,18 @@ fn wrap_corners(ctx: &FeatureContext) -> bool {
     ctx.param("wrapCorners").and_then(|value| value.as_bool()).unwrap_or(false)
 }
 
+/// The `cornerStyle` input: only an explicit `MITRE` asks for mitres; absent
+/// (a document saved before the option) or `ROLLED` is the rolled corner.
+fn mitre_corners(ctx: &FeatureContext) -> bool {
+    ctx.param("cornerStyle").and_then(|value| value.as_str()).is_some_and(|style| style.eq_ignore_ascii_case("MITRE"))
+}
+
 /// A fillet descriptor with "Wrap sharp corners" on: the history walk hands
 /// it the later references to its own blend faces and edges.
 pub(crate) fn wraps_corners(descriptor: &crate::feature_pipeline::FeatureDescriptor) -> bool {
     matches!(descriptor.feature_type.as_str(), "F" | "FILLET")
         && descriptor.input_params.get("wrapCorners").and_then(|value| value.as_bool()).unwrap_or(false)
+        && !descriptor.input_params.get("cornerStyle").and_then(|value| value.as_str()).is_some_and(|style| style.eq_ignore_ascii_case("MITRE"))
 }
 
 /// The later references (`ctx.later_inputs`) that name the seam between two
@@ -406,6 +425,16 @@ pub fn schema() -> serde_json::Value {
             "default_value": false,
             "label": "Wrap sharp corners",
             "hint": "Where two selected inside (concave) fillets meet over an unselected sharp outside edge on a curved face (a round boss standing across a block's edge), roll the fillet round that edge instead of meeting in a sharp seam: the corner is closed by the surface the rolling ball sweeps while it stays on the curved face and pivots on the sharp edge. Off by default, which keeps the sharp seam. When a corner cannot be wrapped the fillet is built without the option and a note says so."
+        },
+        "cornerStyle": {
+            "type": "options",
+            "options": [
+                "ROLLED",
+                "MITRE"
+            ],
+            "default_value": "ROLLED",
+            "label": "Corners",
+            "hint": "How two selected fillets close where they meet over an unselected sharp edge of the other kind: the foot of a boss with corners, the rim of a pocket with corners. ROLLED (the default) rolls the ball round that edge, a smooth corner tangent to both fillets (on a curved face only with Wrap sharp corners on). MITRE runs the two fillets on until they meet in a sharp seam down to the edge, as most CAD systems do; it overrides Wrap sharp corners, and a corner that cannot be mitred fails the fillet rather than being rolled. The two differ only inside the corner."
         }
     }
 })

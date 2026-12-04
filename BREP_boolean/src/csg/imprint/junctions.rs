@@ -67,7 +67,7 @@ fn rebuild_pcurve_preserving_branch(
     // INERT when the march-window lift landed — that test now passes with this
     // hatch off, so nothing tamper-verifies this mechanism any more. Not that it
     // is untested: no other test NAMES this hatch.
-    if std::env::var("BREP_PCURVE_BRANCH_ALIGN").as_deref() == Ok("0") {
+    if brep_geometry::env_read::var("BREP_PCURVE_BRANCH_ALIGN").as_deref() == Ok("0") {
         return Ok(rebuilt);
     }
     let (closed_u, closed_v) = surface.closed_directions().or_refuse(KernelStage::Intersect, "closed_directions")?;
@@ -154,10 +154,10 @@ const STRICT_FACTOR: f64 = 5.0;
 /// `BREP_JUNCTION_CENSUS=<file>`: one line per junction vertex in check and
 /// on mode, labelled by `BREP_CENSUS_LABEL`.
 fn junction_census_line(line: impl FnOnce() -> String) {
-    if let Ok(path) = std::env::var("BREP_JUNCTION_CENSUS") {
+    if let Ok(path) = brep_geometry::env_read::var("BREP_JUNCTION_CENSUS") {
         use std::io::Write;
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let label = std::env::var("BREP_CENSUS_LABEL").unwrap_or_default();
+            let label = brep_geometry::env_read::var("BREP_CENSUS_LABEL").unwrap_or_default();
             let _ = writeln!(file, "junction census: label {label} {}", line());
         }
     }
@@ -345,7 +345,7 @@ fn two_radius_combine(
                 anchor.insert(rep, found);
             }
         }
-        if std::env::var("BREP_DEBUG_JUNCTION").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_JUNCTION").is_ok() {
             eprintln!(
                 "[two-radius] v{rep} <- v{absorbed} sep={distance:.3e} strict={strict:.3e} sources {source_a:?}/{source_b:?} to=({:.7},{:.7},{:.7})",
                 point.x, point.y, point.z
@@ -380,7 +380,7 @@ fn two_radius_combine(
                     .unwrap_or(true)
             });
         }
-        if std::env::var("BREP_DEBUG_JUNCTION").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_JUNCTION").is_ok() {
             eprintln!(
                 "[two-radius] v{id} anchored to operand {operand} vertex {vertex_id} at ({:.7},{:.7},{:.7})",
                 point.x, point.y, point.z
@@ -422,6 +422,10 @@ pub fn canonicalize_imprint_junctions(
     feature_scale: &crate::feature_scale::FeatureScale,
     residual_merge: bool,
 ) -> Result<(), KernelRefusal> {
+    // The junctions read exact feet on general revolutions too: with only the
+    // section circle's own imprint under them, the round cut by a coaxial
+    // cylinder still had its circle settled 2.2e-8 off the cylinder here.
+    let _exact_foot = crate::ExactRevolutionFoot::open(crate::switch!("BREP_BOOLEAN_EXACT_REVOLUTION_FOOT", true));
     let face_map = faces(solid_a, 0)
         .into_iter()
         .chain(faces(solid_b, 1))
@@ -452,7 +456,7 @@ pub fn canonicalize_imprint_junctions(
     // `BREP_IMPRINT_RESIDUAL_MERGE=0` restores the pre-merge behaviour.
     let raw_extent = raw_solid_extent(solid_a).max(raw_solid_extent(solid_b));
     if residual_merge
-        && std::env::var("BREP_IMPRINT_RESIDUAL_MERGE").as_deref() != Ok("0")
+        && brep_geometry::env_read::var("BREP_IMPRINT_RESIDUAL_MERGE").as_deref() != Ok("0")
         && merge_residual_coincident_vertices(
             result,
             &face_map,
@@ -491,7 +495,7 @@ pub fn canonicalize_imprint_junctions(
     }
     // A piece end the builder minted within its vertex's evidence radius but
     // off the vertex ends there now (see `consolidate_fuzzy_piece_ends`).
-    if std::env::var("BREP_RESIDUAL_MERGE_EDGE_PLACEMENT").as_deref() != Ok("0")
+    if brep_geometry::env_read::var("BREP_RESIDUAL_MERGE_EDGE_PLACEMENT").as_deref() != Ok("0")
         && consolidate_fuzzy_piece_ends(result, &face_map, &edge_curves, charts, tolerance, evidence, emitted_pcurves)?
     {
         (incident_faces, incident_points) = junction_incidence(result)?;
@@ -500,7 +504,7 @@ pub fn canonicalize_imprint_junctions(
     // origin gives identical junctions different acceptance budgets after a
     // rigid placement. Relative coordinates also avoid summing large offsets.
     let reference = junction_reference(result.vertices.iter().map(|vertex| vertex.point));
-    if std::env::var("BREP_DEBUG_CANONICAL_JUNCTIONS").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_CANONICAL_JUNCTIONS").is_ok() {
         eprintln!("JUNCTION-REFERENCE point={reference:?} vertices={}", result.vertices.len());
     }
     let canonical_vertices = result
@@ -517,7 +521,7 @@ pub fn canonicalize_imprint_junctions(
         .map(|vertex| vertex.id)
         .collect::<HashSet<_>>();
     
-    if std::env::var("BREP_DEBUG_CANONICAL_JUNCTIONS").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_CANONICAL_JUNCTIONS").is_ok() {
         for vertex in &result.vertices {
             let limit = tolerance * 10.0 * (1.0 + vertex.point.sub(reference).length());
             let gap = incident_points.get(&vertex.id).map(|points| points.iter()
@@ -584,7 +588,7 @@ pub fn canonicalize_imprint_junctions(
         // Do not degrade an already-exact analytic intersection just to make
         // an over-constrained average marginally different.
         let maximum_move = tolerance * 100.0 * (1.0 + vertex.point.sub(reference).length());
-        if std::env::var("BREP_DEBUG_CANONICAL_JUNCTIONS").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_CANONICAL_JUNCTIONS").is_ok() {
             eprintln!("JUNCTION-POLISH vertex={} point={:?} candidate={best:?} tolerance={tolerance:.17e} movement={:.17e} maximum_move={maximum_move:.17e} before_residual={:.17e} best_residual={best_residual:.17e} inside_movement={}", vertex.id, vertex.point, best.sub(vertex.point).length(), residual(vertex.point)?, best.sub(vertex.point).length() <= maximum_move);
             let old_maximum = tolerance * 100.0 * (1.0 + vertex.point.length());
             let movement = best.sub(vertex.point).length();
@@ -856,7 +860,7 @@ pub(super) fn merge_residual_coincident_vertices(
             .min_by(|a, b| a.1.sub(point).length().total_cmp(&b.1.sub(point).length()))
             .copied()
     };
-    let operand_guard = std::env::var("BREP_RESIDUAL_MERGE_OPERAND_GUARD").as_deref() != Ok("0");
+    let operand_guard = brep_geometry::env_read::var("BREP_RESIDUAL_MERGE_OPERAND_GUARD").as_deref() != Ok("0");
     // OPERAND-EDGE GUARD (`BREP_RESIDUAL_MERGE_EDGE_GUARD`, default on, `=0`
     // off): the operand edges each junction lies on (within its evidence
     // radius, inside the edge's span). Two junctions on edges of one operand,
@@ -986,7 +990,7 @@ pub(super) fn merge_residual_coincident_vertices(
     // The piece's own existence is the structural evidence: never merge
     // across it. Escape hatch: BREP_RESIDUAL_MERGE_PIECE_GUARD=0.
     let piece_connected: HashSet<(u64, u64)> =
-        if std::env::var("BREP_RESIDUAL_MERGE_PIECE_GUARD").as_deref() != Ok("0") {
+        if brep_geometry::env_read::var("BREP_RESIDUAL_MERGE_PIECE_GUARD").as_deref() != Ok("0") {
             result
                 .pieces
                 .iter()
@@ -1011,7 +1015,7 @@ pub(super) fn merge_residual_coincident_vertices(
             if piece_connected.contains(&(id_a.min(id_b), id_a.max(id_b))) {
                 continue;
             }
-            let debug_junction = std::env::var("BREP_DEBUG_JUNCTION").is_ok();
+            let debug_junction = brep_geometry::env_read::var("BREP_DEBUG_JUNCTION").is_ok();
             if operand_guard {
                 if let (Some((operand_a, vertex_a)), Some((operand_b, vertex_b))) =
                     (operand_vertex_at(p_a, radius_of(id_a)), operand_vertex_at(p_b, radius_of(id_b)))
@@ -1135,7 +1139,7 @@ pub(super) fn merge_residual_coincident_vertices(
                     continue;
                 }
             }
-            if std::env::var("BREP_DEBUG_JUNCTION").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_JUNCTION").is_ok() {
                 eprintln!(
                     "[merge] v{id_a} <- v{id_b} sep={sep:.3e} band={band:.3e} sep_cap={sep_cap:.3e} best_res={best_res:.3e} to=({:.7},{:.7},{:.7})",
                     best.x, best.y, best.z,
@@ -1153,7 +1157,7 @@ pub(super) fn merge_residual_coincident_vertices(
     }
     // Escape hatch for the 2026-11-02 repair (POSITION above): the joint
     // point, unsnapped representatives and untouched splits of before.
-    if std::env::var("BREP_RESIDUAL_MERGE_EDGE_PLACEMENT").as_deref() == Ok("0") {
+    if brep_geometry::env_read::var("BREP_RESIDUAL_MERGE_EDGE_PLACEMENT").as_deref() == Ok("0") {
         relocate_junctions(result, &mut parent, &merged_point, face_map, charts, emitted_pcurves, tolerance, (4.0 * sep_cap).max(1e-3), false)?;
         return Ok(true);
     }
@@ -1172,7 +1176,7 @@ pub(super) fn merge_residual_coincident_vertices(
         .map(|(rep, point)| (*rep, *point))
         .collect();
     relocate_junctions(result, &mut parent, &moved, face_map, charts, emitted_pcurves, tolerance, (4.0 * sep_cap).max(1e-3), true)?;
-    if retracted > 0 && std::env::var("BREP_DEBUG_JUNCTION").is_ok() {
+    if retracted > 0 && brep_geometry::env_read::var("BREP_DEBUG_JUNCTION").is_ok() {
         eprintln!("[merge] retracted {retracted} edge split(s) of absorbed junctions");
     }
     Ok(true)
@@ -1214,7 +1218,7 @@ fn absorb_junctions_enclosed_by_merged_groups(
     sep_cap: f64,
     on_different_edges: &dyn Fn(u64, Vec3, u64, Vec3) -> bool,
 ) -> Result<(), KernelRefusal> {
-    let debug = std::env::var("BREP_DEBUG_JUNCTION").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_JUNCTION").is_ok();
     let empty = HashSet::default();
     for _ in 0..verts.len() {
         let mut absorbed_any = false;
@@ -1337,7 +1341,7 @@ fn consolidate_fuzzy_piece_ends(
     if stale.is_empty() {
         return Ok(false);
     }
-    if std::env::var("BREP_DEBUG_JUNCTION").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_JUNCTION").is_ok() {
         let mut ids: Vec<u64> = stale.keys().copied().collect();
         ids.sort_unstable();
         eprintln!("[consolidate] piece ends within their vertex's evidence radius snapped onto it: {ids:?}");
@@ -1382,7 +1386,7 @@ fn consolidate_fuzzy_piece_ends(
             retracted += before - record.parameters.len();
         }
     }
-    if retracted > 0 && std::env::var("BREP_DEBUG_JUNCTION").is_ok() {
+    if retracted > 0 && brep_geometry::env_read::var("BREP_DEBUG_JUNCTION").is_ok() {
         eprintln!("[consolidate] retracted {retracted} duplicate edge split(s) within the vertex radius");
     }
     Ok(true)
@@ -1531,7 +1535,7 @@ fn place_merged_groups_on_operand_edges(
     }
     let mut groups: Vec<(u64, Vec<(u64, Vec3)>)> = groups.into_iter().collect();
     groups.sort_by_key(|(rep, _)| *rep);
-    let debug = std::env::var("BREP_DEBUG_JUNCTION").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_JUNCTION").is_ok();
     // (edge, absorbed point, its radius): the splits to retract.
     let mut retract: Vec<((u8, u64), Vec3, f64)> = Vec::new();
     for (rep, members) in &groups {
@@ -1727,7 +1731,7 @@ fn relocate_junctions(
                 continue;
             }
             piece.curve = snap_curve_ends(&piece.curve, start, end)?;
-            if std::env::var("BREP_DEBUG_JUNCTION").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_JUNCTION").is_ok() {
                 let [t0, t1] = piece.curve.domain().or_refuse(KernelStage::Intersect, "domain")?;
                 let left_start = piece.curve.evaluate(t0).or_refuse(KernelStage::Intersect, "evaluate")?.sub(start).length();
                 let left_end = piece.curve.evaluate(t1).or_refuse(KernelStage::Intersect, "evaluate")?.sub(end).length();

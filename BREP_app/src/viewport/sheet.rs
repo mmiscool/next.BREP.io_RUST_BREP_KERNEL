@@ -607,9 +607,7 @@ impl Viewport {
                     state.sheet_select_object(Some(&id));
                 }
                 SheetIntent::MoveDimension(id, at) => {
-                    if let Some(offset) = state.sheet_dimension_offset_at(&id, at) {
-                        let _ = state.sheet_move_dimension(&id, offset, true);
-                    }
+                    let _ = state.sheet_drag_dimension(&id, at, true);
                 }
                 SheetIntent::MoveDimensionEnd => state.sheet_move_dimension_end(),
                 SheetIntent::MoveOrdinate(id, at) => {

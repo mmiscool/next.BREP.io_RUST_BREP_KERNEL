@@ -630,7 +630,7 @@ fn merge_curve_continuation_edges_impl(
                     // provenance itself: both pieces EXACT conics.
                     // Escape hatch BREP_CLOSE_EXACT_CONICS_ONLY=0.
                     if closes
-                        && std::env::var("BREP_CLOSE_EXACT_CONICS_ONLY").as_deref() != Ok("0")
+                        && brep_geometry::env_read::var("BREP_CLOSE_EXACT_CONICS_ONLY").as_deref() != Ok("0")
                         && !(is_exact_conic(&first_edge.curve) && is_exact_conic(&second_edge.curve))
                     {
                         continue;

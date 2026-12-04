@@ -12,7 +12,7 @@ pub type Decline = &'static str;
 pub(super) fn enabled() -> bool {
     // On by default (promoted 2026-10-15); `BREP_SOUNDNESS_ANALYTIC_BODY=0`
     // (any value but 1/on) is the escape hatch back to the full scan.
-    match std::env::var("BREP_SOUNDNESS_ANALYTIC_BODY") {
+    match brep_geometry::env_read::var("BREP_SOUNDNESS_ANALYTIC_BODY") {
         Ok(value) => value == "1" || value == "on",
         Err(std::env::VarError::NotPresent) => true,
         Err(_) => false,
@@ -23,7 +23,7 @@ pub(super) fn certifies(solid: &BrepSolid, options: SelfIntersectionOptions) -> 
     match verdict(solid, options) {
         Ok(_) => true,
         Err(reason) => {
-            if std::env::var_os("BREP_DEBUG_ANALYTIC_BODY").is_some() {
+            if brep_geometry::env_read::var_os("BREP_DEBUG_ANALYTIC_BODY").is_some() {
                 eprintln!("soundness.analytic_body decline: {reason}");
             }
             false
@@ -596,7 +596,101 @@ fn cells_apart(a: &Item, box_a: (Vec3, Vec3), b: &Item, box_b: (Vec3, Vec3), tau
     }
 }
 
+/// `BREP_SOUNDNESS_CARRIERS_APART` (on by default, `=0` restores the decline): two native faces that share
+/// no edge and whose boxes overlap are apart when their CARRIERS are
+/// ([`carriers_apart`]): a bore beside a bore, a bore inside the bar it
+/// drills, a bore beside a flat it runs along.
+pub fn carriers_apart_enabled() -> bool {
+    crate::switch!("BREP_SOUNDNESS_CARRIERS_APART", true)
+}
+
+/// `BREP_SOUNDNESS_CARRIERS_APART_CHECK=1`: a body this proof passed with at
+/// least one pair proved by [`carriers_apart`] is given to the full scan too,
+/// which prints whether it agrees and whose report is returned.
+fn carriers_apart_check() -> bool {
+    crate::switch!("BREP_SOUNDNESS_CARRIERS_APART_CHECK", false)
+}
+
+thread_local! {
+    /// Whether the last verdict on this thread used [`carriers_apart`].
+    static USED_CARRIERS_APART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the body just certified is owed the full scan beside it
+/// ([`carriers_apart_check`]); reads and clears the last verdict's mark.
+pub(super) fn carriers_apart_check_due() -> bool {
+    USED_CARRIERS_APART.with(|used| used.replace(false)) && carriers_apart_check()
+}
+
+/// Two carriers with no point of one within the band of the other, in closed
+/// form; a face is a part of its carrier, so the two faces are apart by more
+/// than the band wherever their trims run.
+///
+/// - Planes with parallel normals: the distance between them.
+/// - Cylinders with parallel axes, radii `r1`, `r2`, axes `D` apart: outside
+///   each other when `D > r1 + r2`, one inside the other when
+///   `D + min(r1, r2) < max(r1, r2)`. Circles in a plane square to the axis.
+/// - A plane and a cylinder whose axis lies along the plane: the axis's
+///   distance to the plane over the radius.
+/// - A plane square to a cylinder's axis: the plane's level outside the axial
+///   range of the cylinder face's trim hull (the face lies between its hull's
+///   two rims).
+///
+/// Every other pair of kinds, and every pair not parallel or square to
+/// `DELTA`, is not answered here. The gap must exceed `8 tau` (the scan
+/// confirms nothing under `tau`) plus `1e-10` of the lengths involved: the
+/// carriers are recognised to `DELTA` = 1e-12 of their size and the
+/// directions agree to `DELTA`, which over those lengths moves a point by a
+/// hundredth of that allowance.
+fn carriers_apart(a: &Face, b: &Face, tau: f64) -> bool {
+    let band = |lengths: f64| 8. * tau + 1e-10 * lengths;
+    match (&a.carrier, &b.carrier) {
+        (Carrier::Plane(p), Carrier::Plane(q)) => {
+            if !(p.normal.cross(q.normal).length() <= DELTA) {
+                return false;
+            }
+            let offset = q.origin.sub(p.origin);
+            let gap = p.normal.dot(offset).abs();
+            gap.is_finite() && gap > band(p.size + q.size + offset.length())
+        }
+        (Carrier::Cylinder(c), Carrier::Cylinder(d)) => {
+            if !(c.axis.cross(d.axis).length() <= DELTA) {
+                return false;
+            }
+            let offset = d.base.sub(c.base);
+            let along = c.axis.dot(offset);
+            let between = offset.sub(c.axis.scale(along)).length();
+            let lengths = c.radius + d.radius + c.height + d.height + offset.length();
+            let outside = between - (c.radius + d.radius);
+            let nested = (c.radius - d.radius).abs() - between;
+            between.is_finite() && lengths.is_finite() && (outside > band(lengths) || nested > band(lengths))
+        }
+        (Carrier::Plane(p), Carrier::Cylinder(c)) | (Carrier::Cylinder(c), Carrier::Plane(p)) => {
+            let offset = c.base.sub(p.origin);
+            let lengths = p.size + c.radius + c.height + offset.length();
+            if !lengths.is_finite() {
+                return false;
+            }
+            if p.normal.dot(c.axis).abs() <= DELTA {
+                // the axis runs along the plane, at one distance from it
+                return p.normal.dot(offset).abs() - c.radius > band(lengths);
+            }
+            if p.normal.cross(c.axis).length() <= DELTA {
+                // the plane is square to the axis, at one level along it
+                let wall = if matches!(a.carrier, Carrier::Cylinder(_)) { a } else { b };
+                let z = |v: f64| (v - c.v[0]) / (c.v[1] - c.v[0]) * c.height;
+                let (low, high) = (z(wall.hull[2]).min(z(wall.hull[3])), z(wall.hull[2]).max(z(wall.hull[3])));
+                let level = c.axis.dot(p.origin.sub(c.base));
+                return level.is_finite() && (level < low - band(lengths) || level > high + band(lengths));
+            }
+            false
+        }
+    }
+}
+
+
 fn verdict_with(solid: &BrepSolid, options: SelfIntersectionOptions, patches: bool) -> Result<usize, Decline> {
+    USED_CARRIERS_APART.with(|used| used.set(false));
     let tau = options.weld;
     if !(tau > 0.) || !tau.is_finite() {
         return Err("no weld radius to bound the proof");
@@ -724,6 +818,12 @@ fn verdict_with(solid: &BrepSolid, options: SelfIntersectionOptions, patches: bo
             let Some(edges) = shared.get(&(i, j)) else {
                 if separated(boxes[i], boxes[j], tau) || (curved && cells_apart(&faces[i], boxes[i], &faces[j], boxes[j], tau)) {
                     continue;
+                }
+                if let (Item::Native(a), Item::Native(b)) = (&faces[i], &faces[j]) {
+                    if carriers_apart_enabled() && carriers_apart(a, b, tau) {
+                        USED_CARRIERS_APART.with(|used| used.set(true));
+                        continue;
+                    }
                 }
                 return Err("two faces that share no edge are not separated");
             };

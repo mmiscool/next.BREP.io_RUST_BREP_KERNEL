@@ -14,7 +14,7 @@ fn face_normal(face: &FaceRecord, u: f64, v: f64) -> Result<Vec3, String> {
             // shares the same limit normal, so the offset direction does not
             // matter). Escape hatch: BREP_POLE_NORMAL_RESCUE=0.
             if !error.contains("zero-length")
-                || std::env::var("BREP_POLE_NORMAL_RESCUE").as_deref() == Ok("0")
+                || brep_geometry::env_read::var("BREP_POLE_NORMAL_RESCUE").as_deref() == Ok("0")
             {
                 return Err(error);
             }
@@ -728,7 +728,7 @@ impl<'a> SolidClassifier<'a> {
         // AGREE before trusting the parity; on disagreement keep sampling
         // directions and return the first verdict confirmed twice. Escape
         // hatch: BREP_CLASSIFY_RAY_AGREE=0 restores first-clean-ray.
-        let require_agreement = std::env::var("BREP_CLASSIFY_RAY_AGREE").as_deref() != Ok("0");
+        let require_agreement = brep_geometry::env_read::var("BREP_CLASSIFY_RAY_AGREE").as_deref() != Ok("0");
         let mut verdicts: Vec<PointClass> = Vec::new();
         'directions: for direction in directions {
             classify_profile(|p| p.rays += 1);
@@ -806,7 +806,7 @@ impl<'a> SolidClassifier<'a> {
                         p.ray_trim_tests += 1;
                         p.ray_trim_ms += classify_elapsed_ms(trim_started);
                     });
-                    if std::env::var("BREP_DEBUG_CLASSIFY").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_CLASSIFY").is_ok() {
                         eprintln!(
                             "classify ray dir=({:.3},{:.3},{:.3}) face={} hit=({:.4},{:.4},{:.4}) t3d={:.4} uv=({:.6},{:.6}) trim={:?}",
                             direction.x, direction.y, direction.z,
@@ -829,7 +829,7 @@ impl<'a> SolidClassifier<'a> {
             } else {
                 PointClass::Out
             };
-            if std::env::var("BREP_DEBUG_CLASSIFY").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_CLASSIFY").is_ok() {
                 eprintln!(
                     "classify verdict dir=({:.3},{:.3},{:.3}) crossings={crossings} -> {verdict:?}",
                     direction.x, direction.y, direction.z

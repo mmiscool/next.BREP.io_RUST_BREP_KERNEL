@@ -1,4 +1,5 @@
 //! Explicit installation and host-only acquisition. Document opening never installs code.
+use crate::ui_kit::chrome_parts::FitScreen;
 use crate::ui_kit;
 use crate::store::{ModelStore, PLUGINS_KEY};
 use brep_render::engine_state::EngineState;
@@ -431,13 +432,15 @@ impl PluginsPanel {
 
     pub fn show(&mut self, ctx: &egui::Context, engine: &mut EngineState, store: &dyn ModelStore) {
         let mut open = self.open;
-        egui::Window::new("Plugins").open(&mut open).default_width(560.0).default_pos(crate::panels::below_chrome(ctx, 400.0, 0.0)).show(ctx, |ui| {
+        egui::Window::new("Plugins").open(&mut open).fit_default_width(ctx, 560.0).default_pos(crate::panels::below_chrome(ctx, 400.0, 0.0)).show(ctx, |ui| {
             ui.label("Install trusted JavaScript package bundles. Code runs with the CAD host API; installation is separate from opening a document.");
             if let Some(error) = &self.error { ui.colored_label(egui::Color32::LIGHT_RED, error); }
             if let Some(message) = &self.message { ui.label(message); }
             if engine.plugin_installation_status()["state"] == "pending" { ui.spinner(); ui.label("Validating package registrations…"); }
             for error in engine.plugin_catalogue()["errors"].as_array().into_iter().flatten() { if let Some(error) = error.as_str() { ui.colored_label(egui::Color32::LIGHT_RED, error); } }
-            ui.horizontal(|ui| {
+            // Wrapped rows: on a phone the field and its button go to the next
+            // line instead of pushing the window past the screen.
+            ui.horizontal_wrapped(|ui| {
                 // Labelled like the local path row below it; the field said nothing (lane U item 15).
                 ui.label("Package URL");
                 ui.add(egui::TextEdit::singleline(&mut self.url).hint_text("https://… or a github.com repository"));
@@ -454,7 +457,7 @@ impl PluginsPanel {
                 match store.begin_import_filtered(("Plugin bundle", &["json"])) { Ok(()) => self.importing = true, Err(e) => self.error = Some(e) }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            ui.horizontal(|ui| { ui.label("Local bundle path"); ui.text_edit_singleline(&mut self.local_path); if ui.add(ui_kit::Button::new("Import")).clicked() { let result = std::fs::read(&self.local_path).map_err(|e| e.to_string()).and_then(|bytes| self.install(engine, store, &bytes, None)); if let Err(e) = result { self.error = Some(e); } } });
+            ui.horizontal_wrapped(|ui| { ui.label("Local bundle path"); ui.text_edit_singleline(&mut self.local_path); if ui.add(ui_kit::Button::new("Import")).clicked() { let result = std::fs::read(&self.local_path).map_err(|e| e.to_string()).and_then(|bytes| self.install(engine, store, &bytes, None)); if let Err(e) = result { self.error = Some(e); } } });
             ui.collapsing("Paste portable bundle JSON", |ui| { ui.add(egui::TextEdit::multiline(&mut self.pasted).code_editor().desired_rows(6)); if ui.add(ui_kit::Button::new("Install pasted bundle")).clicked() { let bytes = self.pasted.as_bytes().to_vec(); if let Err(e) = self.install(engine, store, &bytes, None) { self.error = Some(e); } } });
             ui.separator();
             let installed = self.packages.borrow().clone();
@@ -570,6 +573,7 @@ impl PluginsPanel {
         egui::Window::new(&form.label)
             .id(egui::Id::new("plugin-action-form"))
             .open(&mut open)
+            .fit_screen(ctx)
             .show(ctx, |ui| {
                 ui.small(&form.id);
                 if let Some(error) = &form.error {

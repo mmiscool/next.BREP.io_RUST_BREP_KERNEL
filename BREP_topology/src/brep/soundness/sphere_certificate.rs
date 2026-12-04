@@ -4,7 +4,7 @@ use crate::make_sphere_surface;
 
 macro_rules! decline {
     () => {{
-        if std::env::var("BREP_DEBUG_SPHERE_CERTIFICATE").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_SPHERE_CERTIFICATE").is_ok() {
             eprintln!("soundness.sphere_certificate decline line={}", line!());
         }
         return false;
@@ -21,11 +21,11 @@ pub(super) fn enabled() -> bool {
     // This proof uses the full scanner's sphere atlas and trim classification.
     // An explicit request for either alternative keeps that scanner path.
     if env_read!("BREP_NO_SPHERE_CHARTS").is_some()
-        || std::env::var_os("BREP_NO_SPHERE_CHART_TRIM").is_some()
+        || brep_geometry::env_read::var_os("BREP_NO_SPHERE_CHART_TRIM").is_some()
     {
         return false;
     }
-    match std::env::var("BREP_SOUNDNESS_SPHERE_CERTIFICATE") {
+    match brep_geometry::env_read::var("BREP_SOUNDNESS_SPHERE_CERTIFICATE") {
         Ok(value) => value == "1" || value == "on",
         Err(std::env::VarError::NotPresent) => true,
         Err(_) => false,

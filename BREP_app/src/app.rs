@@ -339,6 +339,8 @@ pub struct BrepApp {
     /// binary's `main` starts it, so a harness or a test never checks.
     #[cfg(not(target_arch = "wasm32"))]
     updater: crate::update::Updater,
+    /// The "app was updated on the server, reload" card (`stale_page`).
+    stale_page: crate::stale_page::Card,
     /// The desktop help, downloaded on the first Help press. Inert (the
     /// relative help URL, as in the browser) until the desktop `main` turns
     /// the site on or a script points it at a test server.
@@ -525,6 +527,15 @@ impl BrepApp {
     ///
     /// Native only: called before the first frame for the command line, and
     /// mid-session for a remote stream's upload ([`Self::open_uploaded_file`]).
+    /// `--plm-open part/<part>/rev/<revision>`: open that revision through
+    /// the door the hosted app's `?open=` takes (`panels::plm_launch`), once
+    /// the store's index has it: read-only until Check out, as the web's Open
+    /// in CAD.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_plm_revision_at_start(&mut self, key: String) {
+        self.plm_launch = Some(crate::panels::plm_launch::Launch::new(key));
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_path_from_command_line(&mut self, path: &std::path::Path) {
         // Absolute, so the store resolves it as a real file rather than as a
@@ -1020,6 +1031,7 @@ impl BrepApp {
             recovery,
             #[cfg(not(target_arch = "wasm32"))]
             updater: crate::update::Updater::inert(),
+            stale_page: crate::stale_page::Card::default(),
             #[cfg(not(target_arch = "wasm32"))]
             help: crate::help_local::HelpDownloader::inert(),
             report_followup: crate::report_followup::ReportFollowup::new(),
@@ -1378,6 +1390,7 @@ impl BrepApp {
                     self.docs.engine_mut().push_notice(format!("Work part: {error}"));
                 }
             }
+            ComponentActionRequest::OpenPart { component_path } => self.open_part_alone(&component_path),
             ComponentActionRequest::Info { targets } => {
                 self.info_windows.open_for(&targets, self.viewport.last_rect());
             }
@@ -1387,6 +1400,31 @@ impl BrepApp {
                     self.dock.show_pane(PaneKind::History);
                 }
             }
+        }
+    }
+
+    /// "Open part": the part alone in a tab of its own ([`crate::document::open_part`]).
+    /// A part with a file opens as that file's tab, as File > Open opens it
+    /// (the live link carries the assembly's newer copy into it); a part with
+    /// no file opens from the assembly's copy, linked to that assembly.
+    fn open_part_alone(&mut self, component_path: &str) {
+        use crate::document::open_part::OpenPartSource;
+        let result = match self.docs.open_part_source(component_path) {
+            // Its file is gone: from the assembly's copy, like a part with none.
+            Ok(OpenPartSource::File(key)) if self.model_store.residency(&key) == crate::store::Residency::Absent
+                && self.docs.index_of_source(&key).is_none() =>
+            {
+                self.docs.open_embedded_part(component_path).map(drop)
+            }
+            Ok(OpenPartSource::File(key)) => {
+                self.file.open_part_file(&mut self.docs, self.model_store.as_ref(), &key);
+                Ok(())
+            }
+            Ok(OpenPartSource::Embedded) => self.docs.open_embedded_part(component_path).map(drop),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            self.docs.engine_mut().push_notice(format!("Open part: {error}"));
         }
     }
 
@@ -1458,7 +1496,7 @@ impl BrepApp {
             crate::automation::registry::publish("__brepCamera", "camera state: kind, eye, target, up, near/far, projection block, worldPerPixel", &preview.engine.camera_state_json());
             crate::automation::registry::publish("__brepPpp", "pixels per point of the surface", &format!("{}", ui.ctx().pixels_per_point()));
             crate::automation::registry::publish("__brepHistory", "history listing {step, features:[{index,type,id}]}", &self.docs.engine().history_listing_json());
-            crate::automation::registry::publish("__brepDocuments", "open document tabs {active, tabs:[{title,name,dirty}]}", &document_tabs::state_json(&self.docs));
+            crate::automation::registry::publish("__brepDocuments", "open document tabs {active, tabs:[{title,name,dirty,contextSolids}]}", &document_tabs::state_json(&self.docs));
         }
         let close = match action {
             PreviewAction::Accept => {
@@ -1666,6 +1704,7 @@ impl BrepApp {
             "__brepHistory" => engine.history_listing_json(),
             "__brepGizmo" => engine.gizmo_state_json(),
             "__brepFile" => self.file.file_state_json(&self.docs, self.model_store.as_ref()),
+            "__brepRecent" => crate::panels::file::recent_state_json(self.model_store.as_ref()),
             // Keyed on exactly what the signature reports (rollback step, each
             // solid's name, triangle count and bounds), so building the key
             // skips only the JSON, never a change.
@@ -1693,6 +1732,8 @@ impl BrepApp {
                     "featureType": p.feature_type,
                 })),
                 "cancelled": engine.cancelled_run(),
+                "stopped": engine.runner_stopped(),
+                "appUpdated": crate::stale_page::updated(),
             })
             .to_string(),
             "__brepBusy" => self.busy.state_json(),
@@ -3185,6 +3226,9 @@ impl eframe::App for BrepApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.help.show(&ctx);
+        // --- a page older than its server: a document whose worker could not
+        // start against the redeployed app is not built until the page reloads.
+        self.stale_page.show(&ctx, &self.docs, self.model_store.plm_client().is_some());
         self.close_when_written(&ctx);
 
         if let Some((format, name, bytes)) = self.file.take_stl_import() {
@@ -3570,6 +3614,13 @@ impl eframe::App for BrepApp {
             // protrudes above the Box top (y=20), on the camera-facing sides — the
             // verifier tries them until one picks "Pin".
             crate::automation::registry::publish("__brepView", "the 3D viewport rect {x,y,w,h} in egui points", &self.viewport.viewport_rect_json());
+            // Every open window and modal/popup with its outer rect, beside the
+            // screen: what the phone-width dialog sweep asserts stays on screen.
+            crate::automation::registry::publish(
+                "__brepAreas",
+                "open floating areas {screen, windows, modals}: [x,y,w,h] in egui points (windows = egui Middle order, modals = Foreground: modals, menus, popups)",
+                &crate::automation::hit_rects::floating_areas_json(&ctx),
+            );
             // Dock layout snapshot (per-pane visible / rendered) so the verifier
             // can see which side panels are on-screen and, once a user tabs panels
             // together, activate the right tab before asserting on its widgets.

@@ -10,7 +10,7 @@ fn repair_edges_from_consistent_pcurves(
     solid: &mut BrepSolid,
     tolerance: f64,
 ) -> Result<(), KernelRefusal> {
-    let enabled = std::env::var("BREP_OFFSET_LAZY_REPAIR_TRACE")
+    let enabled = brep_geometry::env_read::var("BREP_OFFSET_LAZY_REPAIR_TRACE")
         .map_or(true, |value| value == "1" || value == "on");
     let started = web_time::Instant::now();
     let work = repair_edges_from_consistent_pcurves_mode(solid, tolerance, enabled)?;

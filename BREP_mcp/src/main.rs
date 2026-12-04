@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 mod cli;
-use cli::{Command, SkillCommand};
+use cli::{Command, SkillCommand, TokenCommand};
 
 // Each script gets its own record, including partial sessions that fail during
 // setup. Stderr only: program replies and artifact contracts stay unchanged.
@@ -125,6 +125,24 @@ fn main() {
     let cli = cli::parse();
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let code = match cli.command {
+        Command::Token { command } => {
+            use brep_mcp::http::Credential;
+            let dir = Credential::named_dir();
+            let done = match command {
+                // The token goes to stdout alone, the one time it is shown.
+                TokenCommand::Issue { name } => Credential::issue_named(&dir, &name).map(|token| {
+                    println!("{token}");
+                    eprintln!("brep-mcp: token `{name}` issued in {}; it is not shown again", dir.display());
+                }),
+                TokenCommand::List => {
+                    if Credential::path().exists() { println!("default\t{}", Credential::path().display()); }
+                    for name in Credential::list_named(&dir) { println!("{name}\t{}", dir.join(&name).display()); }
+                    Ok(())
+                }
+                TokenCommand::Revoke { name } => Credential::revoke_named(&dir, &name).map(|()| eprintln!("brep-mcp: token `{name}` revoked")),
+            };
+            match done { Ok(()) => 0, Err(error) => { eprintln!("brep-mcp: token: {error}"); 1 } }
+        }
         Command::Skills { command } => match skill_command(command) {
             Ok(value) => { println!("{value}"); 0 }
             Err(error) => { eprintln!("brep-mcp: skills: {error}"); 1 }
@@ -254,6 +272,14 @@ fn main() {
                 eprintln!("brep-mcp: backend `{backend}` is not available yet; using headless");
             }
             let server = BrepServer::new(session_root(root), brep_mcp::headless_backend()).with_commands(&brep_mcp::command_descriptions());
+            let store_tmpfs = brep_mcp::runner::store_tmpfs();
+            if let Some(dir) = &store_tmpfs {
+                let swept = brep_mcp::runner::sweep_stale_stores(dir);
+                if swept > 0 {
+                    eprintln!("test: removed {swept} session store(s) a killed run left in {}", dir.display());
+                }
+            }
+            eprintln!("test: session stores {}", store_tmpfs.as_ref().map_or("on disk (BREP_MCP_STORE_ON_DISK)".to_string(), |p| format!("held on {} (BREP_MCP_STORE_ON_DISK=1 keeps them on disk)", p.display())));
             let out_root = out.unwrap_or_else(|| PathBuf::from("target/test-mcp"));
             let baselines = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/baselines");
             let mut worst = brep_mcp::script::exit::PASS;
@@ -304,9 +330,19 @@ fn main() {
                     // and a `session_restart` comes back to it. It is also the
                     // app's config root, where the PLM fixture writes D5's files.
                     timing.next("store");
+                    // Held on tmpfs unless BREP_MCP_STORE_ON_DISK (runner::store_tmpfs);
+                    // the guard copies it back when this iteration ends, after the
+                    // session and the PLM fixture (declared after it) have stopped.
+                    let mut held_store = None;
                     let store = if needs_app || script.plm.is_some() {
-                        match brep_mcp::runner::prepare_store(&out_dir, &script.fixtures) {
-                            Ok(s) => Some(s),
+                        let tmpfs = store_tmpfs
+                            .as_deref()
+                            .filter(|dir| !script.store_on_disk && brep_mcp::runner::tmpfs_has_room(dir));
+                        match brep_mcp::runner::prepare_store_in(&out_dir, &script.fixtures, &script.read_only, tmpfs) {
+                            Ok((s, guard)) => {
+                                held_store = guard;
+                                Some(s)
+                            }
                             Err(e) => {
                                 eprintln!("FAIL {} (store: {e})", script.name);
                                 worst = worst.max(brep_mcp::script::exit::HOST_ERROR);
@@ -379,6 +415,7 @@ fn main() {
                         rt.block_on(stop_session(&server));
                     }
                     drop(plm);
+                    drop(held_store);
                     let status = if result.passed { "PASS" } else { "FAIL" };
                     eprintln!("{status} {} ({} steps, exit {})", script.name, result.steps.len(), result.exit_code);
                     if let Some(v) = &result.video {

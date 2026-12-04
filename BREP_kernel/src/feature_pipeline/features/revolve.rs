@@ -10,7 +10,7 @@
 //! SKETCH construction/model line (`scene.resolve_axis`, published by the sketch)
 //! or a resident solid EDGE (`scene.resolve_edge` → `common::edge_axis`).
 //!
-//! `revolve_profile_brep_named` (revolve_topology.rs) stamps the FINAL face names
+//! `revolve_profile_brep_named_seamed` (revolve_topology.rs) stamps the FINAL face names
 //! itself, carrying `side_names` across winding normalization + axis-lying-curve
 //! skips: `side_names[i] = {edgeName}_RV` (aligned with the outer loop curves);
 //! `cap_names = [{id}:L{loopId}_START, {id}:L{loopId}_END]` (a partial revolution
@@ -31,7 +31,7 @@
 use crate::feature_pipeline::features::common;
 use crate::feature_pipeline::{Axis, FeatureContext, FeatureRefusal, FeatureResult, SketchProfile};
 use crate::{KernelStage, OrRefuse};
-use crate::revolve_profile_brep_named;
+use crate::revolve_profile_brep_named_seamed;
 use crate::Vec3;
 use serde_json::Value;
 
@@ -125,7 +125,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
 
         let (start, end) = &caps.per_loop[region_index];
         let cap_names = [Some(start.clone()), Some(end.clone())];
-        let mut solid = revolve_profile_brep_named(
+        let mut solid = revolve_profile_brep_named_seamed(
             &outer.curves,
             axis.point,
             direction,
@@ -153,7 +153,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
                         .iter()
                         .map(|edge| edge.as_ref().map(|name| format!("{name}_RV")))
                         .collect();
-                    revolve_profile_brep_named(
+                    revolve_profile_brep_named_seamed(
                         &hole.curves,
                         axis.point,
                         direction,

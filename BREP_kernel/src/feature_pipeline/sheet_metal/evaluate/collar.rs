@@ -134,7 +134,7 @@ pub(super) fn build_collar(
         Some(format!("{}:wall:B", hole_bend.id)),
         Some(format!("{}:B", hole_bend.id)),
     ];
-    let collar = revolve_profile_brep_named(
+    let collar = revolve_profile_brep_named_seamed(
         &profile,
         Vec3::new(0.0, 0.0, 0.0),
         Vec3::new(0.0, 1.0, 0.0),

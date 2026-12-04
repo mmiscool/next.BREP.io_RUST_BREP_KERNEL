@@ -285,7 +285,7 @@ fn trace_corner_ball(
     residual: f64,
     tolerance: f64,
 ) -> Result<(), KernelRefusal> {
-    if std::env::var("BREP_DEBUG_CORNER_BALL").is_err() {
+    if brep_geometry::env_read::var("BREP_DEBUG_CORNER_BALL").is_err() {
         return Ok(());
     }
     let mut line = format!(

@@ -13,9 +13,9 @@ pub const EXTENSION: &str = "io.modelcontextprotocol/skills";
 pub struct Skill { pub name: &'static str, pub description: &'static str, pub version: &'static str, pub text: &'static str }
 pub const SKILLS: &[Skill] = &[
     Skill { name: "inspect-model", version: "2.0.0", description: "Inspect BREP documents, units, solid validity, bounds and volume before choosing an edit.", text: include_str!("skills/inspect-model/SKILL.md") },
-    Skill { name: "safe-parametric-edit", version: "2.0.0", description: "Edit a BREP feature using document identity, revision checks and post-edit verification.", text: include_str!("skills/safe-parametric-edit/SKILL.md") },
+    Skill { name: "safe-parametric-edit", version: "2.1.0", description: "Edit a BREP feature using document identity, revision checks and post-edit verification.", text: include_str!("skills/safe-parametric-edit/SKILL.md") },
     Skill { name: "import-step", version: "2.0.0", description: "Import a STEP artifact into BREP and qualify the resulting solids and operation outcome.", text: include_str!("skills/import-step/SKILL.md") },
-    Skill { name: "recover-execution", version: "2.0.0", description: "Recover a lost BREP script response or reconcile failed and cancelled CAD work without duplicating changes.", text: include_str!("skills/recover-execution/SKILL.md") },
+    Skill { name: "recover-execution", version: "2.1.0", description: "Recover a lost BREP script response or reconcile failed and cancelled CAD work without duplicating changes.", text: include_str!("skills/recover-execution/SKILL.md") },
     Skill { name: "edit-assembly", version: "2.0.0", description: "Edit BREP assembly components and constraints while preserving work-part context and component identity.", text: include_str!("skills/edit-assembly/SKILL.md") },
     Skill { name: "repair-feature", version: "2.0.0", description: "Diagnose and repair a refused BREP feature using its actual schema, geometry references and refusal details.", text: include_str!("skills/repair-feature/SKILL.md") },
     Skill { name: "export-model", version: "2.0.0", description: "Validate a BREP model and export it to an authorized format and destination.", text: include_str!("skills/export-model/SKILL.md") },

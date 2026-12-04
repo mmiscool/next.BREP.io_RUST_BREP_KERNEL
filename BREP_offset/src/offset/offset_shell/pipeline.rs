@@ -82,7 +82,7 @@ fn coheres_face_normals(solid: &mut BrepSolid) -> Result<(), KernelRefusal> {
 /// pinched keeps its exact previous path.  Escape hatch:
 /// `BREP_SELF_TOUCH_SPLIT=0`, the same one the imprint lane honours.
 fn split_self_touching_source(source: &BrepSolid) -> Result<Option<BrepSolid>, KernelRefusal> {
-    if std::env::var("BREP_SELF_TOUCH_SPLIT").as_deref() == Ok("0") {
+    if brep_geometry::env_read::var("BREP_SELF_TOUCH_SPLIT").as_deref() == Ok("0") {
         return Ok(None);
     }
     // The same derivation `offset_shell_impl` uses for every other band, so
@@ -512,11 +512,99 @@ pub fn membrane_shell_indices(solid: &BrepSolid, distance: f64) -> Vec<usize> {
         hi = Vec3::new(hi.x.max(vertex.point.x), hi.y.max(vertex.point.y), hi.z.max(vertex.point.z));
     }
     let thickness = (1e-6 * hi.sub(lo).length()).min(1e-3 * distance.abs());
+    let mode = membrane_certificate_mode();
     (0..solid.shells.len())
         .filter(|&index| {
-            shell_volume_and_area(solid, index).is_some_and(|(volume, area)| volume.abs() <= thickness * area)
+            let mut alone = solid.clone();
+            alone.shells = vec![solid.shells[index].clone()];
+            let certified = mode != crate::env_read::Mode::Off && shell_encloses_more_than(&alone, thickness);
+            if certified && mode == crate::env_read::Mode::On {
+                return false;
+            }
+            // `alone` keeps a mass reading the certificate's own fallback took.
+            let membrane = crate::solid_mass_properties(&alone).is_ok_and(|mass| mass.volume.abs() <= thickness * mass.surface_area);
+            if mode == crate::env_read::Mode::Check {
+                // The mass pass decides; a certified shell it calls a membrane is the only disagreement.
+                eprintln!(
+                    "offset.membrane_certificate_check shell={index} faces={} certified={certified} membrane={membrane} {}",
+                    alone.shells[0].faces.len(),
+                    if certified && membrane { "DISAGREES" } else if certified { "AGREES" } else { "UNDECIDED" }
+                );
+            }
+            membrane
         })
         .collect()
+}
+
+/// `BREP_OFFSET_MEMBRANE_CERTIFICATE` (default on; `0` off; `check` runs the
+/// mass pass beside it, lets the mass pass decide and prints one
+/// `offset.membrane_certificate_check` line per shell: AGREES, DISAGREES or
+/// UNDECIDED): [`shell_encloses_more_than`] answers [`membrane_shell_indices`]
+/// for a shell that is plainly not a membrane.
+///
+/// Cause (brep-bench shell/rounded-tray, shell/round-consumed,
+/// shell/drilled-block-open-at-its-bore: 41-49 % of the whole case, 10 % of
+/// the shell category): the membrane test integrated every face's area
+/// adaptively to compare the volume with about 1e-6 of it.
+fn membrane_certificate_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_OFFSET_MEMBRANE_CERTIFICATE", true)
+}
+
+
+/// Whether the one shell of `alone` is proved to enclose `|V| > thickness × A`
+/// (so it is no membrane) without integrating its area.
+///
+/// `A` is at most `Σ n_f × (the face's knot rectangle)`: `n_f >= |S_u × S_v|`
+/// over the carrier's domain from its control net
+/// (`solid_props::surface_flux_bounds`), and a face whose every pcurve control
+/// lies in that rectangle (weights positive, so the pcurve does too) is trimmed
+/// inside it (a control may stand 1e-9 of the rectangle's side outside it, as
+/// rounding leaves a rim's corner: the strip that adds is 4e-9 of the rectangle,
+/// far inside the bar's factor of two). `V` is read by `signed_volume_against`, whose verdict against a
+/// bar is the mass pass's own volume's. The bar is twice the bound, so the
+/// quadrature's rounding in the area the mass pass would have read cannot
+/// reach it. `false` for anything else (a control outside the rectangle, a
+/// weight not positive, a bound or reading that fails or is not finite, a bar
+/// that is not positive, a volume inside the bar): the caller then measures the shell as before.
+fn shell_encloses_more_than(alone: &BrepSolid, thickness: f64) -> bool {
+    let mut area_bound = 0.0f64;
+    for face in alone.shells.iter().flat_map(|shell| &shell.faces) {
+        let surface = &face.surface;
+        let (ku, kv) = (&surface.knots_u, &surface.knots_v);
+        if ku.len() < 2 * (surface.degree_u + 1) || kv.len() < 2 * (surface.degree_v + 1) {
+            return false;
+        }
+        let (u0, u1) = (ku[surface.degree_u], ku[ku.len() - surface.degree_u - 1]);
+        let (v0, v1) = (kv[surface.degree_v], kv[kv.len() - surface.degree_v - 1]);
+        let (slack_u, slack_v) = (1e-9 * (u1 - u0), 1e-9 * (v1 - v0));
+        for control in face.loops.iter().flat_map(|l| &l.coedges).flat_map(|coedge| &coedge.pcurve.control_points) {
+            if !(control.w > 0.0) {
+                return false;
+            }
+            let (u, v) = (control.x / control.w, control.y / control.w);
+            if !(u >= u0 - slack_u && u <= u1 + slack_u && v >= v0 - slack_v && v <= v1 + slack_v) {
+                os_debug!("membrane certificate: face {} has a pcurve control ({u}, {v}) outside [{u0}, {u1}] x [{v0}, {v1}]", face.id);
+                return false;
+            }
+        }
+        // About one of the carrier's own controls: a rational net's bound loosens with the centre's distance.
+        let Some(centre) = surface.control_points.first().and_then(|row| row.first()).and_then(|control| control.point().ok()) else {
+            return false;
+        };
+        let Some((density, _)) = crate::mass_properties::solid_props::surface_flux_bounds(surface, centre) else {
+            os_debug!("membrane certificate: face {} has no control-net bound", face.id);
+            return false;
+        };
+        area_bound += density * (u1 - u0) * (v1 - v0);
+    }
+    let bar = 2.0 * thickness * area_bound;
+    if !(bar.is_finite() && bar > 0.0) {
+        return false;
+    }
+    let certified = crate::signed_volume_against(alone, bar).is_ok_and(|volume| volume > bar)
+        || crate::signed_volume_against(alone, -bar).is_ok_and(|volume| volume < -bar);
+    os_debug!("membrane certificate: {} face(s), bar {bar:e}: {}", alone.shells.iter().map(|s| s.faces.len()).sum::<usize>(), if certified { "not a membrane" } else { "undecided" });
+    certified
 }
 
 fn offset_shell_lanes(
@@ -1202,7 +1290,7 @@ fn offset_shell_impl(
     }
     let mut carriers = Vec::new();
     let mut open_section_reach = false;
-    if distance < 0.0 && std::env::var("BREP_OFFSET_OPEN_SECTION_REACH").as_deref() != Ok("0") {
+    if distance < 0.0 && brep_geometry::env_read::var("BREP_OFFSET_OPEN_SECTION_REACH").as_deref() != Ok("0") {
         for face in &source_faces {
             if retained.contains(&face.id) && open_profile_has_construction_headroom(face)? {
                 open_section_reach = true;
@@ -1372,7 +1460,7 @@ fn offset_shell_impl(
             if let Some((opening, gap)) =
                 offset_falls_short_of_curved_opening(source, face, &source_faces, &opening_set, distance)?
             {
-                if std::env::var("BREP_OFFSET_CURVED_REACH").as_deref() != Ok("0") {
+                if brep_geometry::env_read::var("BREP_OFFSET_CURVED_REACH").as_deref() != Ok("0") {
                     curved_reach = curved_opening_reach_source(source, face, distance)?;
                 }
                 // `BREP_OFFSET_CURVED_RULED_REACH` (default on; `=0` restores): where the
@@ -4066,6 +4154,11 @@ fn offset_shell_impl(
         }
         return Ok(rebuilt);
     }
+    let merged_coincident = merge_coincident_offsets(&mut chosen_offsets, tolerance);
+    if merged_coincident > 0 {
+        os_debug!("kept one of {merged_coincident} pair(s) of offset fragments that are the same piece of one surface");
+    }
+    refuse_coincident_offsets(&chosen_offsets, &carriers, tolerance)?;
     if chosen_offsets.is_empty() && !shadowed_supports.is_empty() {
         if matches!(body, Body::Shell) {
             if let Some(witness) = cavity_witness(source, opening_face_ids, distance)? {
@@ -5063,6 +5156,104 @@ fn per_edge_opening_pads_on() -> bool {
 /// its slid trim falls short of its narrowest pad.
 fn nonuniform_slid_trim_on() -> bool {
     switch!("BREP_OFFSET_NONUNIFORM_SLID_TRIM", true)
+}
+
+/// `BREP_OFFSET_COINCIDENT_OFFSETS` (default on; `=0` restores the bodies it
+/// refuses): [`refuse_coincident_offsets`] and the zero-area cap of
+/// `weld_coplanar_orphan_rims`.
+pub(super) fn coincident_offsets_refused() -> bool {
+    switch!("BREP_OFFSET_COINCIDENT_OFFSETS", true)
+}
+
+/// `BREP_OFFSET_COINCIDENT_MERGE` (default on; `=0` leaves such a pair to the
+/// refusal): see [`merge_coincident_offsets`].
+fn coincident_offsets_merged() -> bool {
+    switch!("BREP_OFFSET_COINCIDENT_MERGE", true)
+}
+
+thread_local! {
+    static COINCIDENT_MERGE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `action` with [`merge_coincident_offsets`] held back, so such a pair
+/// is refused. The rounded shrink asks for this: it rounds the joins of the
+/// sharp body, and where the sharp shrink swallows a feature whole the
+/// rounded one does not (the drum's flange leaves a bulge between its two
+/// reflex edges, 624.366229 against the sharp 615.752160), so the merged
+/// sharp body rounds to the wrong solid and the refusal hands the shrink to
+/// the erosion lanes instead.
+pub(super) fn without_coincident_merge<T>(action: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COINCIDENT_MERGE_HELD.with(|held| held.set(self.0));
+        }
+    }
+    let _restore = Restore(COINCIDENT_MERGE_HELD.with(|held| held.replace(true)));
+    action()
+}
+
+/// The build that follows [`refuse_coincident_offsets`]: two source faces on
+/// one surface whose carriers were both continued over what stood between
+/// them each cut the SAME piece out of that surface, so the body's boundary
+/// there is one face and the second copy is dropped. "The same piece" is read
+/// from the fragments themselves: every interior point the fragmentation
+/// wrote for one (its test point and the extra ones) is the other's, in
+/// order. A pair that only shares its test point is left for the refusal.
+/// Returns how many fragments were dropped.
+fn merge_coincident_offsets(chosen: &mut Vec<FaceFragmentRecord>, tolerance: f64) -> usize {
+    if !coincident_offsets_merged() || COINCIDENT_MERGE_HELD.with(|held| held.get()) {
+        return 0;
+    }
+    let same_piece = |first: &FaceFragmentRecord, second: &FaceFragmentRecord| {
+        first.operand != second.operand
+            && first.same_sense == second.same_sense
+            && first.test_point.sub(second.test_point).length() <= 10.0 * tolerance
+            && first.extra_test_points.len() == second.extra_test_points.len()
+            && first.extra_test_points.iter().zip(&second.extra_test_points).all(|(a, b)| a.sub(*b).length() <= 10.0 * tolerance)
+    };
+    let mut dropped = 0usize;
+    let mut index = 0usize;
+    while index < chosen.len() {
+        let mut other = index + 1;
+        while other < chosen.len() {
+            if same_piece(&chosen[index], &chosen[other]) {
+                chosen.remove(other);
+                dropped += 1;
+            } else {
+                other += 1;
+            }
+        }
+        index += 1;
+    }
+    dropped
+}
+
+/// A piece of the result's boundary belongs to one face. Two offset carriers
+/// that kept fragments about the same interior point are two source faces on
+/// one surface (a cylinder wall a flange splits in two) whose carriers were
+/// both continued over what stood between them once its offsets were omitted
+/// as shadowed, each then keeping the whole band: the assembled body carries
+/// that wall twice, closes, validates, and measures twice its volume (a drum
+/// of radius 8 and height 6 with a flange to 11, shrunk by 1: 1231.504320 for
+/// π·49·4 = 615.752160; its closed shell 261.380509 for 877.132669). Refused
+/// by name before anything is sewn.
+fn refuse_coincident_offsets(chosen: &[FaceFragmentRecord], carriers: &[Carrier], tolerance: f64) -> Result<(), KernelRefusal> {
+    if !coincident_offsets_refused() {
+        return Ok(());
+    }
+    for (index, first) in chosen.iter().enumerate() {
+        for second in &chosen[index + 1..] {
+            if first.operand != second.operand && first.test_point.sub(second.test_point).length() <= 10.0 * tolerance {
+                let source = |fragment: &FaceFragmentRecord| carriers.get(fragment.operand as usize).map_or(0, |carrier| carrier.source_face_id);
+                return Err(KernelRefusal::unsupported(KernelStage::Select, refusals::COINCIDENT_OFFSETS, format!(
+                    "offset_shell: the offsets of source faces {} and {} both keep the same piece of one surface about ({:.6}, {:.6}, {:.6}): the two faces lie on one surface and what stood between them does not survive this distance, so the body would carry that wall twice — refusing rather than returning it",
+                    source(first), source(second), first.test_point.x, first.test_point.y, first.test_point.z
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cascade_omission_enabled() -> bool {

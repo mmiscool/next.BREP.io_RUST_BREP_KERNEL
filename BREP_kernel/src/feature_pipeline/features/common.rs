@@ -1402,6 +1402,36 @@ pub fn consume_sketch(ctx: &FeatureContext, reference_name: &str, result: &mut F
     consume_sketch_always(reference_name, result);
 }
 
+/// A sweep's PATH sketches are consumed like its profile sketch, under the same
+/// `consumeProfileSketch` switch: a path line left standing after the sweep is
+/// the sketch still on show, and where the path runs past the body it reads as
+/// an edge drawn past its end. Only a 2D SKETCH is consumed: the reference (bare,
+/// aliased, or one drawn segment `{sketch}:G{gid}`) must not be a resident edge,
+/// and must name something that published both a frame and a path and is not a
+/// solid. A resident edge, a helix or a spline used as the path stays. Consuming only takes the sketch off show;
+/// a later feature still resolves its path, frame and points.
+pub fn consume_path_sketches(ctx: &FeatureContext, path_names: &[String], result: &mut FeatureResult) {
+    if !consume_profile_sketch(ctx) {
+        return;
+    }
+    for reference in path_names {
+        // A resident EDGE is never a sketch, whatever its name looks like: the
+        // edge `Prof:G10_SWP|Box_NX[0]` reads as "segment G10… of sketch Prof"
+        // to the name rule below. Same order as `resolve_path`: a published
+        // path first, then an edge.
+        if ctx.scene.resolve_path(reference).is_none() && ctx.scene.resolve_edge(reference).is_some() {
+            continue;
+        }
+        let base = sketch_base_name(ctx, crate::feature_pipeline::canonical_sketch_name(reference));
+        let sketch = ctx.scene.resolve_frame(&base).is_some()
+            && ctx.scene.resolve_path(&base).is_some()
+            && ctx.scene.resolve_solid(&base).is_none();
+        if sketch {
+            consume_sketch_always(&base, result);
+        }
+    }
+}
+
 /// Sheet-metal contract: a sketch that fed a generated piece of geometry is
 /// ALWAYS consumed (removed from the scene) — there is no keep-the-sketch
 /// switch. Non-sheet-metal profile consumers keep the `consumeProfileSketch`

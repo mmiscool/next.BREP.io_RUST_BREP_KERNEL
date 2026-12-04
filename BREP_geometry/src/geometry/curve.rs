@@ -142,7 +142,7 @@ pub(crate) const EVALUATOR_STACK_ORDER: usize = EVALUATOR_STACK_DEGREE + 1;
 /// STEP import's `first_error`, say — still names the offending construction
 /// site. Off by default; the message stays byte-identical without the var.
 fn knot_reject(reason: &str, knots: &[f64], degree: usize) -> String {
-    if std::env::var("BREP_DEBUG_KNOTS").is_err() {
+    if crate::env_read::var("BREP_DEBUG_KNOTS").is_err() {
         return reason.to_string();
     }
     let mut worst_descent = f64::NEG_INFINITY;
@@ -1119,7 +1119,7 @@ impl NurbsCurve {
             Ok(tangent) => return Ok(tangent),
             Err(error) => error,
         };
-        if std::env::var("BREP_CUSP_TANGENT_RESCUE").as_deref() == Ok("0") {
+        if crate::env_read::var("BREP_CUSP_TANGENT_RESCUE").as_deref() == Ok("0") {
             return Err(error);
         }
         self.stationary_tangent_rescue(parameter, range_start, range_end)

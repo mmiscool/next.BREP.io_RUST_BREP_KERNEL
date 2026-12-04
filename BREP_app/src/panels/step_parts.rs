@@ -26,6 +26,7 @@
 //! and the store-write + component-add lives in `StepPartsPanel::import_step_text`,
 //! all unit-tested with injected data — no network in the test suite.
 
+use crate::ui_kit::chrome_parts::FitScreen;
 use crate::http::query_component;
 use crate::http::{fetch_bytes, fetch_text};
 use crate::automation::hit_keys::HitKeyDoc;
@@ -462,7 +463,7 @@ impl StepPartsPanel {
             .open(&mut open)
             .movable(true)
             .resizable(true)
-            .default_size([460.0, 520.0])
+            .fit_default_size(ctx, [460.0, 520.0])
             .default_pos([820.0, 70.0])
             .show(ctx, |ui| match self.view {
                 View::Search => self.search_view(ui, ctx),

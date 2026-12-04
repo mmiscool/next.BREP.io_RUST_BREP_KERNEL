@@ -113,6 +113,8 @@ struct Node {
 struct NodeLookup {
     tolerance: f64,
     width: f64,
+    /// [`node_cell_reach_on`], read once per lookup table.
+    reachable_only: bool,
     cells: Option<FxHashMap<[i64; 2], Vec<usize>>>,
 }
 
@@ -122,6 +124,7 @@ impl NodeLookup {
         Self {
             tolerance,
             width,
+            reachable_only: node_cell_reach_on(),
             // Squared distances can underflow and accept farther points at
             // tiny tolerances. Preserve that legacy behavior with a scan.
             cells: (indexed && tolerance >= 1e-150 && width.is_finite()).then(FxHashMap::default),
@@ -136,6 +139,28 @@ impl NodeLookup {
         q.iter()
             .all(|v| v.is_finite() && v.abs() <= (1u64 << 48) as f64)
             .then(|| q.map(|v| v.floor() as i64))
+    }
+
+    /// The neighbour offsets along one axis whose cells can hold a node
+    /// within the tolerance of `coordinate` (which lies in `cell`). A node
+    /// at computed distance at most the tolerance is within half a cell
+    /// times (1 + 4ε) of the point along the axis, and each of the two
+    /// quotients is rounded by at most ε of its size (sizes within one of
+    /// each other, at most 2^48): `margin` is over ten times their sum. So a
+    /// node in the cell below needs the point's fraction of its cell under
+    /// a half plus the margin, and one in the cell above needs it over a
+    /// half less the margin.
+    fn reach(&self, coordinate: f64, cell: i64) -> std::ops::RangeInclusive<i64> {
+        if !self.reachable_only {
+            return -1..=1;
+        }
+        let quotient = coordinate / self.width;
+        // exact: both lie within 2^48 and the floor is the cell
+        let fraction = quotient - cell as f64;
+        let margin = 1e-9 + (quotient.abs() + 1.0) * (16.0 * f64::EPSILON);
+        let low = if fraction < 0.5 + margin { -1 } else { 0 };
+        let high = if fraction > 0.5 - margin { 1 } else { 0 };
+        low..=high
     }
 
     fn find_or_insert(&mut self, point: Vec2, nodes: &mut Vec<Node>) -> usize {
@@ -153,8 +178,16 @@ impl NodeLookup {
         }
         let found = if let (Some(cells), Some([x, y])) = (&self.cells, key) {
             let mut first = None;
-            for dx in -1..=1 {
-                for dy in -1..=1 {
+            // Of the nine cells about the point's own, a node within the
+            // tolerance can lie only on the side of the cell's middle the
+            // point is on: a cell is two tolerances wide, so a match is at
+            // most half a cell away along each axis (plus the rounding of
+            // the distance and of the two quotients, which `reach` bounds).
+            // The cells on the far side are not read; the lowest matching
+            // index over the cells that can hold one is the same.
+            let [x_range, y_range] = [(point.x, x), (point.y, y)].map(|(coordinate, cell)| self.reach(coordinate, cell));
+            for dx in x_range.clone() {
+                for dy in y_range.clone() {
                     if let Some(indices) = cells.get(&[x + dx, y + dy]) {
                         // Each bucket is in insertion order. Later nodes in
                         // this bucket cannot beat an already earlier match.
@@ -190,6 +223,12 @@ impl NodeLookup {
         }
         index
     }
+}
+
+/// `BREP_ARRANGE_NODE_CELL_REACH` (default on; `=0` reads all nine cells):
+/// [`NodeLookup::reach`]. The node found is the same either way.
+fn node_cell_reach_on() -> bool {
+    switch!("BREP_ARRANGE_NODE_CELL_REACH", true)
 }
 
 fn tolerance_parameter(segment: &Segment2, tolerance: f64) -> f64 {

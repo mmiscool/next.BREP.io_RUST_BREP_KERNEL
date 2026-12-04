@@ -69,6 +69,7 @@ impl EngineState {
                 self.run_generation += 1;
                 // A new run supersedes a cancelled one's notice.
                 self.cancelled_run = None;
+                self.runner_stopped = None;
                 // A worker left down after a failed restart is replaced
                 // first: the library and the run go to the live one.
                 self.revive_runner_if_down();
@@ -446,6 +447,17 @@ impl EngineState {
         self.cancelled_run.as_deref()
     }
 
+    /// What the background worker said when it stopped for the second time in
+    /// a row and was left down, until the next submit. While this is set the
+    /// document on screen is NOT built from its history, and
+    /// [`cancelled_run`](Self::cancelled_run) (set alongside, for the readers
+    /// that only ask whether the report on hand is current) does not mean a
+    /// cancel: the host says why instead (the browser's page whose app was
+    /// updated on the server names the reload that fixes it).
+    pub fn runner_stopped(&self) -> Option<&str> {
+        self.runner_stopped.as_deref()
+    }
+
     /// CANCEL the in-flight run. The runner abandons its work and comes back
     /// with an EMPTY resident registry (a fresh thread / a fresh worker — see
     /// [`crate::runner::HistoryRunner::cancel`]), so this side forgets
@@ -571,6 +583,7 @@ impl EngineState {
             self.runner_failures = 0;
             self.runner_down = true;
             self.cancelled_run = was_running.then(|| stalled_on.unwrap_or_default());
+            self.runner_stopped = Some(error.clone());
             self.push_notice(format!(
                 "The model's background worker stopped again ({error}). The model shows the last \
                  completed result; reload the page to try again."
@@ -1154,6 +1167,11 @@ impl EngineState {
         // before the library is installed, and the move is reported once.
         let migration_notices =
             super::part_mass::migrate_occurrence_part_attributes(&mut document);
+        // A constraint's `open` flag is interface state (its dialog is up), not
+        // part of the model: a document opens with every constraint closed, so
+        // the Constraints tab shows the tree. Older files carry the flag, some on
+        // every row (constraints added by a script were each minted open).
+        strip_constraint_open_flags(&mut document);
         // SEED this thread's kernel parts library from the document's block.
         // The per-run request no longer carries the block (see
         // `History::parts_library`), so this explicit install is the ONE door
@@ -1223,6 +1241,8 @@ impl EngineState {
                 serde_json::Value::String(self.settings.workbench.clone()),
             );
         }
+        // Which constraint's dialog is open is the session's, never the file's.
+        strip_constraint_open_flags(&mut document);
         document
     }
 
@@ -1971,3 +1991,21 @@ impl EngineState {
     }
 }
 
+
+/// Remove every assembly constraint's `open` flag (`assembly.constraints[*].open`)
+/// from a document: the flag says which constraint's dialog is up, which is the
+/// session's state. Applied when a document is loaded, so it opens on the tree,
+/// and to the saved form, so files stop carrying it. A missing flag reads closed.
+pub fn strip_constraint_open_flags(document: &mut serde_json::Value) {
+    if let Some(rows) = document
+        .get_mut("assembly")
+        .and_then(|assembly| assembly.get_mut("constraints"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for row in rows {
+            if let Some(row) = row.as_object_mut() {
+                row.remove("open");
+            }
+        }
+    }
+}

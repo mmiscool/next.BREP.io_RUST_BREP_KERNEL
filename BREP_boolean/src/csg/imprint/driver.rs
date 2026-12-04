@@ -57,7 +57,7 @@ pub(super) fn fit_split_report() {
 /// the intervening cap must survive the fit.
 fn section_refine_gate() -> Option<f64> {
     static GATE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
-    *GATE.get_or_init(|| match std::env::var("BREP_SECTION_REFINE_GATE") {
+    *GATE.get_or_init(|| match brep_geometry::env_read::var("BREP_SECTION_REFINE_GATE") {
         Ok(value) if value == "on" => Some(SECTION_REFINE_GATE),
         Ok(value) => value.parse::<f64>().ok().filter(|gate| *gate >= 0.0),
         Err(_) => None,
@@ -311,7 +311,7 @@ fn even_sliver_ends(
 ) -> Result<usize, String> {
     static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let mode = MODE.get_or_init(|| {
-        std::env::var("BREP_SECTION_SLIVER_END").unwrap_or_else(|_| "resolve".to_string())
+        brep_geometry::env_read::var("BREP_SECTION_SLIVER_END").unwrap_or_else(|_| "resolve".to_string())
     });
     if !(mode == "drop" || mode == "resolve") {
         return Ok(0);
@@ -385,7 +385,7 @@ const SLIVER_END_ROUNDS: usize = 4;
 fn sliver_end_fraction() -> f64 {
     static FRACTION: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *FRACTION.get_or_init(|| {
-        std::env::var("BREP_SECTION_SLIVER_FRACTION")
+        brep_geometry::env_read::var("BREP_SECTION_SLIVER_FRACTION")
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|fraction| *fraction > 0.0 && *fraction < 1.0)
@@ -396,7 +396,7 @@ fn sliver_end_fraction() -> f64 {
 fn section_fit_degree() -> usize {
     static DEGREE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *DEGREE.get_or_init(|| {
-        std::env::var("BREP_SECTION_FIT_DEGREE")
+        brep_geometry::env_read::var("BREP_SECTION_FIT_DEGREE")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|degree| (1..=7).contains(degree))
@@ -417,7 +417,7 @@ enum SpanBudgetSwitch {
 
 fn span_budget_switch() -> SpanBudgetSwitch {
     static SWITCH: std::sync::OnceLock<SpanBudgetSwitch> = std::sync::OnceLock::new();
-    *SWITCH.get_or_init(|| match std::env::var("BREP_SPAN_BUDGET") {
+    *SWITCH.get_or_init(|| match brep_geometry::env_read::var("BREP_SPAN_BUDGET") {
         Ok(value) if value == "fit" => SpanBudgetSwitch::Fit,
         Ok(value) if value == "off" || value == "0" => SpanBudgetSwitch::Off,
         Ok(value) => value
@@ -444,7 +444,7 @@ pub(super) fn span_budget(options: &ImprintOptions, scale: f64) -> Option<f64> {
 
 /// [`ImprintOptions::hermite_sections`] under its environment override.
 fn hermite_sections(options: &ImprintOptions) -> bool {
-    match std::env::var("BREP_HERMITE_SECTIONS").as_deref() {
+    match brep_geometry::env_read::var("BREP_HERMITE_SECTIONS").as_deref() {
         Ok("0") => false,
         Ok(_) => true,
         Err(_) => options.hermite_sections,
@@ -491,7 +491,7 @@ pub fn take_rescue_firings() -> (u64, u64) {
 /// alone); `snap` (the ordering with run-through starts consumed); `tree`
 /// (A4 alone); `order+tree`; anything else all three.
 fn march_starts(options: &ImprintOptions, carrier_tree_seeds: bool) -> (bool, bool, bool) {
-    match std::env::var("BREP_MARCH_STARTS").as_deref() {
+    match brep_geometry::env_read::var("BREP_MARCH_STARTS").as_deref() {
         Ok("0") | Ok("off") => (false, false, false),
         Ok("order") => (true, false, false),
         Ok("snap") => (true, true, false),
@@ -506,10 +506,10 @@ fn march_starts(options: &ImprintOptions, carrier_tree_seeds: bool) -> (bool, bo
 /// corpus replay can be read for station growth and refine-route firings
 /// under a budget. `BREP_CENSUS_LABEL` names the run on every line.
 fn span_census(line: impl FnOnce() -> String) {
-    if let Ok(path) = std::env::var("BREP_SPAN_CENSUS") {
+    if let Ok(path) = brep_geometry::env_read::var("BREP_SPAN_CENSUS") {
         use std::io::Write;
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let label = std::env::var("BREP_CENSUS_LABEL").unwrap_or_default();
+            let label = brep_geometry::env_read::var("BREP_CENSUS_LABEL").unwrap_or_default();
             let _ = writeln!(file, "span-budget census: label {label} {}", line());
         }
     }
@@ -681,7 +681,7 @@ const SLIVER_RING_CONTRAST: f64 = 3.0e4;
 fn sliver_ring_contrast() -> f64 {
     static CONTRAST: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *CONTRAST.get_or_init(|| {
-        std::env::var("BREP_SECTION_SLIVER_CONTRAST")
+        brep_geometry::env_read::var("BREP_SECTION_SLIVER_CONTRAST")
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|contrast| *contrast >= 1.0)
@@ -695,7 +695,7 @@ fn sliver_ring_contrast() -> f64 {
 fn sliver_min_miss() -> f64 {
     static MIN: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *MIN.get_or_init(|| {
-        std::env::var("BREP_SECTION_SLIVER_MIN_MISS")
+        brep_geometry::env_read::var("BREP_SECTION_SLIVER_MIN_MISS")
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|miss| *miss >= 0.0)
@@ -783,7 +783,7 @@ fn even_sliver_ends_measured_inner(
     )?;
     let after_misses = midspan_misses_only(&evened_fit, first, second)?;
     let after = after_misses.iter().copied().fold(0.0f64, f64::max);
-    if let Ok(path) = std::env::var("BREP_SECTION_SLIVER_CENSUS") {
+    if let Ok(path) = brep_geometry::env_read::var("BREP_SECTION_SLIVER_CENSUS") {
         use std::io::Write;
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let chords = |points: &[Vec3]| points.windows(2).map(|pair| format!("{:.4e}", pair[1].sub(pair[0]).length())).collect::<Vec<_>>().join(" ");
@@ -911,7 +911,7 @@ fn refine_section_against_carriers_inner(
     // `BREP_SECTION_REFINE_CENSUS`: one `section-refine round:` line per round,
     // bound to its section by the run's head and tail, so a stall can be read
     // round by round (debug only; nothing below reads it).
-    let round_census = std::env::var("BREP_SECTION_REFINE_CENSUS").ok();
+    let round_census = brep_geometry::env_read::var("BREP_SECTION_REFINE_CENSUS").ok();
     let (head, tail) = (section[0], section[section.len() - 1]);
     // Whether EVERY original point of the run lies on both carriers within the
     // fit tolerance (projector upper readings, NaN = no): only such a run takes
@@ -1494,7 +1494,7 @@ fn build_imprints_with_carrier_seeds(
     let _edge_hulls = super::support::EdgeHullScope::open(super::support::edge_hull_memo_enabled());
     let _intersection_cache = super::intersection_cache::Scope::open();
     let reuse_whole_miss = open_carriers &&
-        std::env::var("BREP_OFFSET_IMPRINT_READINGS").map_or(true, |v| v != "0" && v != "off");
+        brep_geometry::env_read::var("BREP_OFFSET_IMPRINT_READINGS").map_or(true, |v| v != "0" && v != "off");
     let mut section_evidence = false;
     let edges = edge_map(solid_a, solid_b);
     // FEATURE SCALE (`BREP_FEATURE_SCALE_IMPRINT`, default on, `=0` off):
@@ -1718,7 +1718,7 @@ fn build_imprints_with_carrier_seeds(
         );
         paired.sort_unstable();
         order_sections(&mut paired, &second_faces, "second");
-        let debug_pairs = std::env::var("BREP_DEBUG_PAIRS").is_ok();
+        let debug_pairs = brep_geometry::env_read::var("BREP_DEBUG_PAIRS").is_ok();
         if debug_pairs {
             eprintln!(
                 "bvh first_face={} -> {} candidate pairs {:?}",
@@ -2431,7 +2431,7 @@ fn build_imprints_with_carrier_seeds(
                         let tangent = match derivative.normalized() {
                             Ok(tangent) => tangent,
                             Err(error) => {
-                                if std::env::var("BREP_CUSP_TANGENT_RESCUE").as_deref() == Ok("0") {
+                                if brep_geometry::env_read::var("BREP_CUSP_TANGENT_RESCUE").as_deref() == Ok("0") {
                                     return Err(error)
                                         .or_refuse(KernelStage::Intersect, "normalized");
                                 }
@@ -2594,7 +2594,7 @@ fn build_imprints_with_carrier_seeds(
             if branches.is_empty()
                 && !seed_points.is_empty()
                 && pair_classification.relation == SurfacePairRelation::Candidate
-                && std::env::var("BREP_MARCH_SWAP_RESCUE").as_deref() != Ok("0")
+                && brep_geometry::env_read::var("BREP_MARCH_SWAP_RESCUE").as_deref() != Ok("0")
             {
                 // FAIL-SOFT: the forward order already returned Ok(empty); a
                 // swapped-march error (trace-exhaustion is a real error class —
@@ -2666,7 +2666,7 @@ fn build_imprints_with_carrier_seeds(
                 && !seed_points.is_empty()
                 && min_seed_tangency < 0.5
                 && pair_classification.relation == SurfacePairRelation::Candidate
-                && std::env::var("BREP_MARCH_SWAP_CLIP_RESCUE").as_deref() != Ok("0")
+                && brep_geometry::env_read::var("BREP_MARCH_SWAP_CLIP_RESCUE").as_deref() != Ok("0")
             {
                 let swapped = super::work_profile::trace(
                     second_march,
@@ -2876,7 +2876,7 @@ fn build_imprints_with_carrier_seeds(
                 && seed_points.is_empty()
                 && !grazing_hits.is_empty()
                 && options.tangent_curve_lane
-                && std::env::var("BREP_GRAZING_PIERCE_RECORD").as_deref() != Ok("0")
+                && brep_geometry::env_read::var("BREP_GRAZING_PIERCE_RECORD").as_deref() != Ok("0")
             {
                 let mut inside: Vec<(Vec3, f64, u8, u64)> = Vec::new();
                 for &(point, tangency, operand, edge_id, t, on_first) in &grazing_hits {
@@ -2919,7 +2919,7 @@ fn build_imprints_with_carrier_seeds(
                 // none does is the contact recorded for the attribution. The
                 // retry is fail-soft like the swap rescue: an Err keeps the
                 // empty forward result. Hatch: BREP_GRAZING_SEED_MARCH=0.
-                if !inside.is_empty() && std::env::var("BREP_GRAZING_SEED_MARCH").as_deref() != Ok("0") {
+                if !inside.is_empty() && brep_geometry::env_read::var("BREP_GRAZING_SEED_MARCH").as_deref() != Ok("0") {
                     let bound = (options.tolerance / (2.0 * builder.scale.max(options.tolerance))).sqrt();
                     let pierces: Vec<Vec3> = inside.iter().map(|(point, _, _, _)| *point).collect();
                     let rescued = super::work_profile::trace(
@@ -3060,7 +3060,7 @@ fn build_imprints_with_carrier_seeds(
             // its O.S10 pcurve fit then misses its stations by 2.6e-3.
             // `BREP_GRAZING_CLIP_REFINE=0` restores the accepted seeds alone.
             let clip_points: std::borrow::Cow<'_, [Vec3]> = if grazing_hits.is_empty()
-                || std::env::var("BREP_GRAZING_CLIP_REFINE").as_deref() == Ok("0")
+                || brep_geometry::env_read::var("BREP_GRAZING_CLIP_REFINE").as_deref() == Ok("0")
             {
                 std::borrow::Cow::Borrowed(&seed_points)
             } else {
@@ -3252,7 +3252,7 @@ fn build_imprints_with_carrier_seeds(
                         )
                         .or_refuse(KernelStage::Intersect, "csg.imprint.driver.sliver_end")?;
                         if evening != SliverEvening::NoSliver {
-                            if let Ok(path) = std::env::var("BREP_SECTION_SLIVER_CENSUS") {
+                            if let Ok(path) = brep_geometry::env_read::var("BREP_SECTION_SLIVER_CENSUS") {
                                 use std::io::Write;
                                 if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
                                     let _ = writeln!(file, "sliver-end census: pair {}x{} {evening:?} stations {}", first.face.id, second.face.id, section.len());
@@ -3269,14 +3269,14 @@ fn build_imprints_with_carrier_seeds(
                             recovered,
                             || {
                                 paired_grazing_crossings
-                                    && std::env::var("BREP_GRAZE_SECTION_REFINE").as_deref() != Ok("0")
+                                    && brep_geometry::env_read::var("BREP_GRAZE_SECTION_REFINE").as_deref() != Ok("0")
                             },
                             met_requested,
                         )
                         .or_else(|| {
                             // `BREP_SECTION_CARRIER_MISS=0` restores the fast path
                             // for an attribution A/B only (default on).
-                            if std::env::var("BREP_SECTION_CARRIER_MISS").as_deref() == Ok("0") {
+                            if brep_geometry::env_read::var("BREP_SECTION_CARRIER_MISS").as_deref() == Ok("0") {
                                 return None;
                             }
                             let (station_upper, midspan_upper) =
@@ -3287,13 +3287,13 @@ fn build_imprints_with_carrier_seeds(
                         let mut refine_worst = 0.0f64;
                         if let Some((gate, route)) = refine_route {
                             let stations_before = fit.kept.len();
-                            let refine_census = std::env::var("BREP_SECTION_REFINE_CENSUS").ok();
+                            let refine_census = brep_geometry::env_read::var("BREP_SECTION_REFINE_CENSUS").ok();
                             let (census_head, census_tail) = (section[0], section[section.len() - 1]);
                             let refine_started = refine_census.is_some().then(Instant::now);
                             // The wrapper's own two lines, inlined so the receipt
                             // can be read (behaviour identical to
                             // `refine_section_against_carriers`).
-                            let representatives = std::env::var("BREP_SECTION_REPRESENTATIVES").as_deref() != Ok("0");
+                            let representatives = brep_geometry::env_read::var("BREP_SECTION_REPRESENTATIVES").as_deref() != Ok("0");
                             let mut receipt = RefineReceipt::default();
                             let (refined, worst, unrefined, rounds, exit) = refine_section_against_carriers_with(
                                 &mut section,
@@ -3362,7 +3362,7 @@ fn build_imprints_with_carrier_seeds(
                         // guessed. Projector distances are upper readings; the line
                         // says so by its field names.
                         {
-                            if let Ok(path) = std::env::var("BREP_SECTION_OVERSHOOT_CENSUS") {
+                            if let Ok(path) = brep_geometry::env_read::var("BREP_SECTION_OVERSHOOT_CENSUS") {
                                 // An unreadable station makes the whole reading NaN
                                 // (f64::max would silently drop it).
                                 let read = |surface: &NurbsSurface, point: Vec3| {
@@ -3437,13 +3437,13 @@ fn build_imprints_with_carrier_seeds(
                                 }
                                 // `BREP_HERMITE_3D_CENSUS=<file>`: one line per section the
                                 // lane is asked to take, appended (debug only).
-                                if let Ok(path) = std::env::var("BREP_HERMITE_3D_CENSUS") {
+                                if let Ok(path) = brep_geometry::env_read::var("BREP_HERMITE_3D_CENSUS") {
                                     use std::io::Write;
                                     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
                                         let _ = writeln!(
                                             file,
                                             "hermite-3d census: label {} pair {}x{} gross {gross} ringing {ringing} worst {refine_worst:.3e} between {:.3e} -> {}",
-                                            std::env::var("BREP_CENSUS_LABEL").unwrap_or_default(),
+                                            brep_geometry::env_read::var("BREP_CENSUS_LABEL").unwrap_or_default(),
                                             first.face.id,
                                             second.face.id,
                                             fit.report.between_stations,
@@ -3564,7 +3564,7 @@ fn build_imprints_with_carrier_seeds(
         }
     };
     lap("pairs", &mut tail_lap, &mut tail_fits, &mut tail_ms);
-    if std::env::var("BREP_SELF_TOUCH_SPLIT").as_deref() != Ok("0") {
+    if brep_geometry::env_read::var("BREP_SELF_TOUCH_SPLIT").as_deref() != Ok("0") {
         let scans_before = super::self_touch::touch_scans();
         let pairs_before = super::self_touch::pair_reads();
         builder.split_self_touching_loops(&first_faces, &face_edge_lists, &cached_subcurve)?;
@@ -3594,7 +3594,7 @@ fn build_imprints_with_carrier_seeds(
             second,
             &face_edge_lists,
             options,
-            std::env::var("BREP_DEBUG_PAIRS").is_ok(),
+            brep_geometry::env_read::var("BREP_DEBUG_PAIRS").is_ok(),
         )?;
     }
     // TANGENT-SECTION T-JUNCTIONS (`ImprintOptions::tangent_curve_imprint`):
@@ -3611,7 +3611,7 @@ fn build_imprints_with_carrier_seeds(
             &first_faces,
             &second_faces,
             options,
-            std::env::var("BREP_DEBUG_PAIRS").is_ok(),
+            brep_geometry::env_read::var("BREP_DEBUG_PAIRS").is_ok(),
         )?;
     }
     lap("self_touch", &mut tail_lap, &mut tail_fits, &mut tail_ms);
@@ -3691,7 +3691,7 @@ fn build_imprints_with_carrier_seeds(
     // keep the first, union the supports/pcurves/by_face registrations of the
     // rest into it. Escape hatch: BREP_COINCIDENT_PIECE_MERGE=0.
     lap("collect", &mut tail_lap, &mut tail_fits, &mut tail_ms);
-    if std::env::var("BREP_COINCIDENT_PIECE_MERGE").as_deref() != Ok("0") {
+    if brep_geometry::env_read::var("BREP_COINCIDENT_PIECE_MERGE").as_deref() != Ok("0") {
         let weld = assembler_weld(options.tolerance).max(options.tolerance * 10.0);
         // Two pieces that coincide along their WHOLE spans (deviation within
         // the weld both ways) also have matching end points, up to direction
@@ -3718,7 +3718,7 @@ fn build_imprints_with_carrier_seeds(
         // boxes do not is skipped before any projection. Exact, so the merged set is
         // the one the sweep alone found. `BREP_COINCIDENT_MERGE_BOX=0` restores the
         // unculled sweep for a before/after reading.
-        let box_cull = std::env::var("BREP_COINCIDENT_MERGE_BOX").as_deref() != Ok("0");
+        let box_cull = brep_geometry::env_read::var("BREP_COINCIDENT_MERGE_BOX").as_deref() != Ok("0");
         let mut boxes: Vec<[Vec3; 2]> = Vec::with_capacity(result.pieces.len());
         for piece in &result.pieces {
             boxes.push(control_hull_box(&piece.curve, weld));
@@ -3797,7 +3797,7 @@ fn build_imprints_with_carrier_seeds(
             }
             index += 1;
         }
-        if !removed.is_empty() && std::env::var("BREP_DEBUG_BOOL").is_ok() {
+        if !removed.is_empty() && brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
             eprintln!("coincident-piece merge: absorbed {:?}", removed);
         }
     }
@@ -3845,7 +3845,7 @@ fn build_imprints_with_carrier_seeds(
         &charts,
         options.tolerance,
     )?;
-    if dissolved > 0 && std::env::var("BREP_DEBUG_BOOL").is_ok() {
+    if dissolved > 0 && brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
         eprintln!("origin-dissolve: {dissolved} parameterization vertex/vertices removed");
     }
     lap("origin_dissolve", &mut tail_lap, &mut tail_fits, &mut tail_ms);
@@ -3893,7 +3893,7 @@ fn build_imprints_with_carrier_seeds(
             .join(" ");
         profile_line!("imprint.stage_fits {fits}");
     }
-    if let Ok(path) = std::env::var("BREP_IMPRINT_SECTION_CENSUS") {
+    if let Ok(path) = brep_geometry::env_read::var("BREP_IMPRINT_SECTION_CENSUS") {
         use std::io::Write;
         // A private observation of the complete imprint, including section
         // curves, pcurves and junctions. Canonicalize only the set-valued
@@ -3926,7 +3926,7 @@ fn report_graze_contacts(
     solid_b: &BrepSolid,
     tolerance: f64,
 ) -> Result<(), KernelRefusal> {
-    if std::env::var("BREP_DEBUG_GRAZE").as_deref() != Ok("1") {
+    if brep_geometry::env_read::var("BREP_DEBUG_GRAZE").as_deref() != Ok("1") {
         return Ok(());
     }
     let raw_extent = raw_solid_extent(solid_a).max(raw_solid_extent(solid_b));
@@ -4288,7 +4288,7 @@ fn land_run_ends_on_tangent_rim(
     tolerance: f64,
 ) -> Result<Vec<(u8, u64, f64, Vec3, Vec3)>, KernelRefusal> {
     let mut landings = Vec::new();
-    if run.len() < 2 || std::env::var("BREP_TANGENT_RIM_LANDING").as_deref() == Ok("0") {
+    if run.len() < 2 || brep_geometry::env_read::var("BREP_TANGENT_RIM_LANDING").as_deref() == Ok("0") {
         return Ok(landings);
     }
     for index in [0, run.len() - 1] {
@@ -4398,7 +4398,7 @@ fn land_run_ends_on_tangent_node(
     tolerance: f64,
 ) -> Result<Vec<(u8, u64, f64, Vec3, Vec3)>, KernelRefusal> {
     let mut landings = Vec::new();
-    if run.len() < 2 || std::env::var("BREP_TANGENT_NODE_LANDING").as_deref() == Ok("0") {
+    if run.len() < 2 || brep_geometry::env_read::var("BREP_TANGENT_NODE_LANDING").as_deref() == Ok("0") {
         return Ok(landings);
     }
     for at_end in [false, true] {

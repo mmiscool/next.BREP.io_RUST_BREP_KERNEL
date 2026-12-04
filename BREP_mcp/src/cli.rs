@@ -24,6 +24,7 @@ pub(crate) struct Cli {
 
 pub(crate) enum Command {
     Skills { command: SkillCommand },
+    Token { command: TokenCommand },
     Serve {
         session_root: Option<PathBuf>,
         state_dir: Option<PathBuf>,
@@ -49,6 +50,13 @@ pub(crate) enum Command {
     /// Everything after `render-mesh` (a leading `--` dropped), unparsed.
     RenderMesh { args: Vec<String> },
     Shot { doc: PathBuf, png: PathBuf, view: String, size: String, ppp: f32, session_root: Option<PathBuf> },
+}
+
+/// `brep-mcp token`: the named HTTP tokens beside `mcp-token`.
+pub(crate) enum TokenCommand {
+    Issue { name: String },
+    List,
+    Revoke { name: String },
 }
 
 pub(crate) enum SkillCommand {
@@ -214,7 +222,29 @@ const ROLLBACK: Leaf = Leaf {
     usage: "brep-mcp skills rollback --directory <DIRECTORY> --sha256 <SHA256>",
 };
 
-/// A command made of subcommands: the top level and `skills`.
+const TOKEN_ISSUE: Leaf = Leaf {
+    path: "token issue",
+    opts: &[HELP_FLAG],
+    pos: &[Pos { name: "NAME", required: true, multi: false }],
+    help: text::TOKEN_ISSUE,
+    usage: "brep-mcp token issue <NAME>",
+};
+const TOKEN_LIST: Leaf = Leaf {
+    path: "token list",
+    opts: &[HELP_FLAG],
+    pos: &[],
+    help: text::TOKEN_LIST,
+    usage: "brep-mcp token list",
+};
+const TOKEN_REVOKE: Leaf = Leaf {
+    path: "token revoke",
+    opts: &[HELP_FLAG],
+    pos: &[Pos { name: "NAME", required: true, multi: false }],
+    help: text::TOKEN_REVOKE,
+    usage: "brep-mcp token revoke <NAME>",
+};
+
+/// A command made of subcommands: the top level, `skills` and `token`.
 struct Group {
     /// The words after `brep-mcp`; empty at the top.
     path: &'static str,
@@ -240,6 +270,7 @@ static TOP: Group = Group {
         ("test", &[], Node::Leaf(&TEST)),
         ("render-mesh", &[], Node::Leaf(&RENDER_MESH)),
         ("shot", &[], Node::Leaf(&SHOT)),
+        ("token", &[], Node::Group(&TOKEN)),
     ],
     help: text::TOP,
     version: true,
@@ -253,6 +284,17 @@ static SKILLS: Group = Group {
         ("rollback", &[], Node::Leaf(&ROLLBACK)),
     ],
     help: text::SKILLS,
+    version: false,
+};
+
+static TOKEN: Group = Group {
+    path: "token",
+    subs: &[
+        ("issue", &[], Node::Leaf(&TOKEN_ISSUE)),
+        ("list", &[], Node::Leaf(&TOKEN_LIST)),
+        ("revoke", &[], Node::Leaf(&TOKEN_REVOKE)),
+    ],
+    help: text::TOKEN,
     version: false,
 };
 
@@ -582,6 +624,9 @@ fn command(leaf: &'static Leaf, args: &[String], raw: &[OsString]) -> Result<Com
             ppp: s("ppp").map(|v| v.parse::<f32>().expect("checked")).unwrap_or(1.0),
             session_root: p("session-root"),
         },
+        "token issue" => Command::Token { command: TokenCommand::Issue { name: m.raw_positionals[0].to_string_lossy().into_owned() } },
+        "token list" => Command::Token { command: TokenCommand::List },
+        "token revoke" => Command::Token { command: TokenCommand::Revoke { name: m.raw_positionals[0].to_string_lossy().into_owned() } },
         "skills bundle" => Command::Skills { command: SkillCommand::Bundle { output: p("output").expect("required") } },
         "skills install" => Command::Skills {
             command: SkillCommand::Install {
@@ -833,11 +878,56 @@ pub(crate) const TOP: &str = concat!(
     "  test         Run test-mcp scripts through a headless session each\n",
     "  render-mesh  Rasterise a triangle mesh `{positions, indices}` to a PNG on the CPU and report its silhouette — the native STEP-validation renderer. No host, no GPU, no window; `--help` prints the full option list. The same command is `BREP_mcp_core`'s `render_mesh` example, which step-validation calls directly so it need not build this binary's app host\n",
     "  shot         Render a document to a PNG through the headless host\n",
+    "  token        Issue, list and revoke named HTTP tokens, one per agent\n",
     "  help         Print this message or the help of the given subcommand(s)\n",
     "\n",
     "Options:\n",
     "  -h, --help     Print help\n",
     "  -V, --version  Print version\n",
+);
+pub(crate) const TOKEN: &str = concat!(
+    "Issue, list and revoke named HTTP tokens, one per agent\n",
+    "\n",
+    "Usage: brep-mcp token <COMMAND>\n",
+    "\n",
+    "Commands:\n",
+    "  issue   Mint a token named NAME and print it, once; an existing name is refused\n",
+    "  list    Print the names of the named tokens (never a token)\n",
+    "  revoke  Delete the token named NAME; a running server refuses it at once\n",
+    "  help    Print this message or the help of the given subcommand(s)\n",
+    "\n",
+    "Options:\n",
+    "  -h, --help  Print help\n",
+);
+pub(crate) const TOKEN_ISSUE: &str = concat!(
+    "Mint a token named NAME and print it, once; an existing name is refused\n",
+    "\n",
+    "Usage: brep-mcp token issue <NAME>\n",
+    "\n",
+    "Arguments:\n",
+    "  <NAME>  1 to 64 of a-z, 0-9, _ and -, not `default`\n",
+    "\n",
+    "Options:\n",
+    "  -h, --help  Print help\n",
+);
+pub(crate) const TOKEN_LIST: &str = concat!(
+    "Print the names of the named tokens (never a token)\n",
+    "\n",
+    "Usage: brep-mcp token list\n",
+    "\n",
+    "Options:\n",
+    "  -h, --help  Print help\n",
+);
+pub(crate) const TOKEN_REVOKE: &str = concat!(
+    "Delete the token named NAME; a running server refuses it at once\n",
+    "\n",
+    "Usage: brep-mcp token revoke <NAME>\n",
+    "\n",
+    "Arguments:\n",
+    "  <NAME>  The token's name\n",
+    "\n",
+    "Options:\n",
+    "  -h, --help  Print help\n",
 );
 pub(crate) const SKILLS: &str = concat!(
     "Export and manage the reviewed Markdown skill bundle offline\n",

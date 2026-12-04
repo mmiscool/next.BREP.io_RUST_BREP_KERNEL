@@ -1,4 +1,4 @@
-//! Closed-form booleans (`BREP_CLOSED_FORM_BOOLEAN`, off unless set): for a
+//! Closed-form booleans (`BREP_CLOSED_FORM_BOOLEAN`, on; `0` turns it off): for a
 //! fixed list of operand pairs whose result can be written down from closed
 //! forms, the result is built directly instead of being imprinted, fragmented,
 //! selected and assembled.
@@ -21,7 +21,9 @@ use crate::topology::HashSet;
 use crate::{KernelDiagnostics, KernelOutcome, KernelTolerances, Vec3};
 
 mod ball_cut;
+mod ball_pair;
 mod compare;
+mod stack;
 mod through_hole;
 
 /// What the general pipeline hands its caller.
@@ -31,8 +33,9 @@ pub(super) type PipelineAnswer = Result<(KernelOutcome<BrepSolid>, Option<HashSe
 pub(super) type Decline = &'static str;
 
 fn mode() -> Mode {
-    crate::mode_switch!("BREP_CLOSED_FORM_BOOLEAN", false)
+    crate::mode_switch!("BREP_CLOSED_FORM_BOOLEAN", true)
 }
+
 
 fn census() -> bool {
     crate::debug_flag!("BREP_CLOSED_FORM_CENSUS")
@@ -196,9 +199,6 @@ fn attempt(
     operation: BooleanOperation,
     options: &BooleanOptions,
 ) -> Result<Answer, Decline> {
-    if matches!(operation, BooleanOperation::Union) {
-        return Err("no rule for this operation");
-    }
     if !plain(options) {
         return Err("non-default options");
     }
@@ -210,14 +210,28 @@ fn attempt(
     let policy = boolean_policy(first, second, options).map_err(|_| "the tolerance policy refuses")?;
     // The first rule that answers; a pair none answers reports the last
     // rule's reason.
+    let pair = || ball_pair::combine(first, second, operation, &policy).map(|built| ("ball_pair", built));
     let (rule, built) = match operation {
         BooleanOperation::Subtract => match through_hole::subtract(first, second, &policy) {
             Ok(built) => ("through_hole", built),
-            Err(_) => ("ball_cut", ball_cut::cut(first, second, false, &policy)?),
+            Err(_) => match ball_cut::cut(first, second, false, &policy) {
+                Ok(built) => ("ball_cut", built),
+                Err(_) => pair()?,
+            },
         },
-        BooleanOperation::Intersect => ("ball_cut", ball_cut::cut(first, second, true, &policy)?),
-        BooleanOperation::Union => return Err("no rule for this operation"),
+        BooleanOperation::Intersect => match ball_cut::cut(first, second, true, &policy) {
+            Ok(built) => ("ball_cut", built),
+            Err(_) => pair()?,
+        },
+        BooleanOperation::Union => match stack::unite(first, second, &policy) {
+            Ok(built) => ("stack", built),
+            Err(_) => pair()?,
+        },
     };
+    // The final validation the pipeline runs on what it assembled, over the
+    // same scope: topology everywhere, geometry on the touched faces and
+    // their neighbours. A body that fails it is not refused here: the
+    // pipeline answers instead.
     // With pass-through off (`BREP_UNTOUCHED_PASSTHROUGH=0`) the pipeline
     // scopes nothing, and neither does this.
     let scoped = super::untouched_passthrough(options);

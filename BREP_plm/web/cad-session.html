@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CAD session — next.BREP.io PLM</title>
+<link rel="stylesheet" href="/cad-session.css">
+</head>
+<body>
+<div id="stage"><canvas id="screen" tabindex="0"></canvas></div>
+<div id="bar">
+  <a id="back" href="/" title="Back to the PLM">PLM</a>
+  <span id="doc"></span>
+  <span id="role" hidden>Watching</span>
+  <button type="button" id="take" hidden>Take control</button>
+  <button type="button" id="close" title="End this CAD session on the server. Save first: unsaved work is lost.">Close session</button>
+</div>
+<div id="agent" hidden>Agent is driving</div>
+<div id="notice" hidden><p id="notice-text"></p><p><a href="/">Back to the PLM</a></p></div>
+<script type="module" src="/cad-session.js"></script>
+</body>
+</html>

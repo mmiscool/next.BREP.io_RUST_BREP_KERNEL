@@ -172,6 +172,83 @@ fn held_generatrix_enabled() -> bool {
     crate::switch!("BREP_REVOLUTION_HELD_GENERATRIX", true)
 }
 
+/// `BREP_REVOLUTION_FOOT_POLISH` (default OFF): every projection onto a
+/// general revolution takes its foot on to the stationary point
+/// ([`polished_generatrix_foot`]). Off because readers across the kernel are
+/// settled on the projector's early stop: with it on everywhere, six tests of
+/// a full `--lib` run moved (an offset left two shells where one was pinned, a
+/// STEP fixture scanned six self-crossing loops for four, three import digests
+/// and a cone union's volume moved). A boolean reads exact feet for its own
+/// pipeline through [`ExactRevolutionFoot`].
+fn revolution_foot_polish() -> bool {
+    EXACT_REVOLUTION_FOOT.with(|depth| depth.get() > 0) || crate::switch!("BREP_REVOLUTION_FOOT_POLISH", false)
+}
+
+thread_local! {
+    static EXACT_REVOLUTION_FOOT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// While one is open on this thread, every projection onto a general
+/// revolution takes its foot on to the stationary point, as under
+/// `BREP_REVOLUTION_FOOT_POLISH`. A boolean's imprint opens one while it
+/// imprints a section circle and while it settles the junctions
+/// (`BREP_BOOLEAN_EXACT_REVOLUTION_FOOT`): the section's pcurve, the piece
+/// ends and the junctions all take feet on the face, and fixing the pcurve
+/// alone left the round of radius 1 about a rim of radius 8, cut by the
+/// coaxial cylinder of radius 8.6, with its section circle settled 2.2e-8 off
+/// the cylinder (volume 2.5e-8 off).
+pub struct ExactRevolutionFoot(());
+
+impl ExactRevolutionFoot {
+    pub fn open(enabled: bool) -> Option<Self> {
+        enabled.then(|| {
+            EXACT_REVOLUTION_FOOT.with(|depth| depth.set(depth.get() + 1));
+            Self(())
+        })
+    }
+}
+
+impl Drop for ExactRevolutionFoot {
+    fn drop(&mut self) {
+        EXACT_REVOLUTION_FOOT.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// The foot `v` of `query` on a revolution's generatrix, taken on to the
+/// stationary point. The curve projector stops as soon as an iterate is
+/// within the model tolerance of the query (1e-7), which is where it should
+/// stop for a point OFF the curve but leaves a point ON it up to that far
+/// along: a point of the torus round of radius 1 about a rim of radius 8,
+/// exactly on the face at v = 2 − √2, read v 3.4e-8 short and 5.5e-8 away, and
+/// a boolean wrote the pcurve of the ridge circle through it at that v, so
+/// the face was trimmed 4.4e-8 inside its own exact edge (area 6.2e-8 low).
+/// A few Newton steps from the projector's answer, each kept only while it
+/// stays in the domain and comes no farther from the query.
+fn polished_generatrix_foot(generatrix: &NurbsCurve, query: Vec3, v: f64, distance: f64) -> f64 {
+    let Ok([start, end]) = generatrix.domain() else { return v };
+    let (mut v, mut distance) = (v, distance);
+    for _ in 0..4 {
+        let Ok(derivatives) = generatrix.derivatives(v, 2) else { break };
+        let offset = derivatives[0].sub(query);
+        let numerator = offset.dot(derivatives[1]);
+        let denominator = derivatives[1].dot(derivatives[1]) + offset.dot(derivatives[2]);
+        if !(denominator > 0.0) {
+            break;
+        }
+        let next = v - numerator / denominator;
+        if !(next >= start && next <= end) || next == v {
+            break;
+        }
+        let Ok(point) = generatrix.evaluate(next) else { break };
+        let next_distance = point.sub(query).length();
+        if !(next_distance <= distance) {
+            break;
+        }
+        (v, distance) = (next, next_distance);
+    }
+    v
+}
+
 impl AnalyticSurface {
     /// Closed-form point projection in the surface's own parameterization.
     /// Returns the exact nearest parameter; the caller evaluates the NURBS at
@@ -292,7 +369,7 @@ impl AnalyticSurface {
                         candidates.push((1.0, point_at_angle(angle - *sweep)));
                     }
                 }
-                let mut best: Option<(f64, f64, f64)> = None;
+                let mut best: Option<(f64, f64, f64, Vec3)> = None;
                 for (u, query) in candidates {
                     let projection = match held {
                         Some(held) => held.project(query),
@@ -302,13 +379,14 @@ impl AnalyticSurface {
                         return None;
                     };
                     if best
-                        .map(|(_, _, distance)| projection.distance < distance)
+                        .map(|(_, _, distance, _)| projection.distance < distance)
                         .unwrap_or(true)
                     {
-                        best = Some((u, projection.u, projection.distance));
+                        best = Some((u, projection.u, projection.distance, query));
                     }
                 }
-                let (u, v, _) = best?;
+                let (u, v, distance, query) = best?;
+                let v = if revolution_foot_polish() { polished_generatrix_foot(generatrix, query, v, distance) } else { v };
                 (u, v)
             }
         };

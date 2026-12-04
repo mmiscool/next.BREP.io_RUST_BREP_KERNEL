@@ -24,6 +24,7 @@
 //! the button to look is free, and pressing Generate twice is a no-op because
 //! the kernel leaves an already-constrained pair alone.
 
+use crate::ui_kit::chrome_parts::FitScreen;
 use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use brep_render::assembly_status;
@@ -187,7 +188,7 @@ impl AutoConstraintsWindow {
             .resizable(true)
             // 450 tall: with the 24 px ui_kit rows (UI refresh step 5) the
             // Create button sat just below a 400-tall window's fold on open.
-            .default_size([380.0, 450.0])
+            .fit_default_size(ctx, [380.0, 450.0])
             .default_pos(super::below_chrome(ctx, 820.0, 24.0))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()

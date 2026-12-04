@@ -60,7 +60,7 @@ use crate::{KernelRefusal, KernelStage, OrRefuse};
 /// Which road `move_faces` takes. The old one unless `BREP_FACE_MOVE_ROAD` is
 /// set to `carrier` — so an unset environment is the tree's behaviour exactly.
 pub(super) fn carrier_road_selected() -> bool {
-    std::env::var("BREP_FACE_MOVE_ROAD").as_deref() == Ok("carrier")
+    brep_geometry::env_read::var("BREP_FACE_MOVE_ROAD").as_deref() == Ok("carrier")
 }
 
 const OP: &str = "move_faces(carrier)";
@@ -225,7 +225,7 @@ pub(super) fn move_faces_by_carrier(
         } else {
             vertex.point
         };
-        if std::env::var("BREP_FACE_MOVE_CARRIER_DEBUG").is_ok() {
+        if brep_geometry::env_read::var("BREP_FACE_MOVE_CARRIER_DEBUG").is_ok() {
             eprintln!("CORNER v{} at faces {:?}  seed {:?}", vertex.id, ids, seed);
             for (face_id, surface) in ids.iter().zip(at.iter()) {
                 let kind = match surface.analytic() {

@@ -27,7 +27,7 @@ use super::*;
 
 macro_rules! decline {
     () => {{
-        if std::env::var_os("BREP_DEBUG_CONCENTRIC_BALLS").is_some() {
+        if brep_geometry::env_read::var_os("BREP_DEBUG_CONCENTRIC_BALLS").is_some() {
             eprintln!("soundness.concentric_balls decline line={}", line!());
         }
         return false;

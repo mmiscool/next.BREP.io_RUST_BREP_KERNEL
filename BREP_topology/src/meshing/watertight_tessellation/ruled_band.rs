@@ -262,7 +262,7 @@ fn split_sagging_diagonals(face: &FaceRecord, vertices: &mut Vec<FaceVertex>, tr
 }
 
 fn decline(face_id: u32, why: &str) -> Result<bool, String> {
-    if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
         eprintln!("[ruled-band] face {face_id}: declined: {why}");
     }
     Ok(false)
@@ -342,7 +342,7 @@ pub(super) fn tessellate_ruled_band(
         return decline(face_id, "a triangle leaves the surface by more than the chord, or turns against it");
     }
     let ccw = vertices;
-    if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
         eprintln!("[ruled-band] face {face_id}: {} triangles ({} added stations), sharpest corner {sharpest:.2} degrees, crowding {crowding:.1e}", triangles.len(), ccw.len() - boundary);
     }
     let base = (mesh.positions.len() / 3) as u32;

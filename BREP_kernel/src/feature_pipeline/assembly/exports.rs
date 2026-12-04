@@ -702,6 +702,13 @@ pub fn assembly_add_constraint_impl(constraint_type: &str, params_json: &str) ->
                 id
             }
         };
+        // A new constraint opens its dialog, and at most one dialog is open: every
+        // other row closes here, where the flag is minted, so constraints added by a
+        // script or a batch never pile up open (each would queue its dialog in the
+        // Constraints tab, one "Return to tree" per constraint).
+        for entry in &mut session.state.constraints {
+            entry.open = false;
+        }
         session.state.constraints.push(ConstraintEntry {
             constraint_type: constraint_type.to_string(),
             input_params: params.clone(),

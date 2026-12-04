@@ -46,6 +46,12 @@ pub mod groups {
     /// their results. Nothing else — a worker
     /// account cannot create parts or release anything.
     pub const WORKER: &str = "worker";
+    /// May open a part in a CAD session that runs ON THE SERVER and streams
+    /// to the browser ([`crate::cad_sessions`]). Until sessions run in a
+    /// sandbox, a session runs as the server's own OS user, so this is
+    /// granted deliberately: administrators have it, others only when an
+    /// administrator adds them to this group.
+    pub const CAD_SESSION: &str = "cad-session";
 }
 
 /// One account. The password is never stored — only the PBKDF2 verifier in
@@ -89,6 +95,11 @@ impl User {
     /// May release a revision and break another user's lock.
     pub fn can_checkin(&self) -> bool {
         self.in_group(groups::CHECKIN)
+    }
+
+    /// May start a CAD session on the server ([`groups::CAD_SESSION`]).
+    pub fn can_start_cad_session(&self) -> bool {
+        self.in_group(groups::CAD_SESSION)
     }
 
     /// May administer users and part types.
@@ -168,6 +179,12 @@ pub struct ApiToken {
     /// a person made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<DesktopDevice>,
+    /// The server-side CAD session this token was minted for
+    /// ([`crate::cad_sessions`]): revoked when the session ends, swept at
+    /// start-up, never listed, and refused every account and credential
+    /// route whoever its owner is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cad_session: Option<String>,
 }
 
 /// What a desktop app said about itself when it asked to sign in.

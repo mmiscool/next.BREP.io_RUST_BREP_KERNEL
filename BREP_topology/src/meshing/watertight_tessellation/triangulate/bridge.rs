@@ -78,7 +78,7 @@ pub fn bridge_holes(outer: Vec<FaceVertex>, holes: Vec<Vec<FaceVertex>>) -> Vec<
         });
         let hole = remaining.remove(hole_index);
         let anchor = hole[hole_anchor];
-        if std::env::var("BREP_DEBUG_TESS_BRIDGE").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_BRIDGE").is_ok() {
             eprintln!(
                 "bridge: anchor=({:.3},{:.3}) -> polygon[{target}]=({:.3},{:.3}) len={}",
                 anchor.uv[0],
@@ -89,7 +89,7 @@ pub fn bridge_holes(outer: Vec<FaceVertex>, holes: Vec<Vec<FaceVertex>>) -> Vec<
             );
         }
         polygon = merged;
-        if std::env::var("BREP_DEBUG_TESS_BRIDGE").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TESS_BRIDGE").is_ok() {
             eprintln!("   merged simple={}", polygon_is_simple(&polygon));
         }
     }

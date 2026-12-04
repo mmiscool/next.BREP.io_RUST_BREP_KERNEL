@@ -662,6 +662,7 @@
         <label class="inline"><input type="checkbox" value="checkin"> checkin</label>
         <label class="inline"><input type="checkbox" value="admin"> admin</label>
         <label class="inline"><input type="checkbox" value="worker"> worker</label>
+        <label class="inline"><input type="checkbox" value="cad-session"> cad-session</label>
       </fieldset>
       <button type="submit">Create user</button>
     </form>
@@ -891,6 +892,18 @@
         <span class="muted" id="settings-status"></span>
       </div>
     </form>
+    <section id="cad-sessions-card" class="card settings">
+      <h2>CAD sessions on the server</h2>
+      <p id="cad-sessions-state" class="muted"></p>
+      <p class="warn">A CAD session on the server runs as this server's own operating-system
+        account, until sessions run in a sandbox. Its user reaches the PLM only with their own
+        rights, and its file dialogs stay inside the session's own folder, but the CAD
+        application itself runs with the server's account. Allow it only for people you trust
+        with the server.</p>
+      <p class="muted">Who may start one: administrators, and the users an administrator adds
+        to the <code>cad-session</code> group (Users).</p>
+      <table id="cad-sessions-table" class="list"><thead><tr><th>User</th><th>Part</th><th>Started</th><th>Browsers</th><th>Memory</th><th></th></tr></thead><tbody></tbody></table>
+    </section>
   </main>
 
   <!-- Scripts -->

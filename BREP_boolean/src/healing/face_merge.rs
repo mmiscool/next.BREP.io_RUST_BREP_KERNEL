@@ -214,7 +214,7 @@ fn arc_circle_support(
     for sample in &samples {
         let delta = sample.sub(center);
         if (delta.length() - radius).abs() > band || delta.dot(normal).abs() > band {
-            if std::env::var("BREP_DEBUG_MERGE").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_MERGE").is_ok() {
                 eprintln!(
                     "    arc reject: radius={radius} dr={} dplane={} band={band}",
                     (delta.length() - radius).abs(),
@@ -291,7 +291,7 @@ pub fn ruled_cylinder_support(
     allow_apex: bool,
 ) -> Result<Option<CylinderSupport>, KernelRefusal> {
     let surface = &face.surface;
-    let debug = std::env::var("BREP_DEBUG_MERGE").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_MERGE").is_ok();
     let (arc_first, columns) = match (surface.degree_u, surface.degree_v) {
         (2, 1) => (true, surface.control_points[0].len()),
         (1, 2) => (false, surface.control_points.len()),
@@ -461,7 +461,7 @@ fn cosurface_cylinder_pair(
     tolerance: f64,
     lanes: MergeLanes<'_>,
 ) -> Result<Option<CylinderSupport>, KernelRefusal> {
-    let debug = std::env::var("BREP_DEBUG_MERGE").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_MERGE").is_ok();
     let Some(support_a) = ruled_cylinder_support(first, tolerance, lanes.cones, false)? else {
         if debug {
             eprintln!(
@@ -735,7 +735,7 @@ fn coextrusion_pair(
     newer: &FaceRecord,
     tolerance: f64,
 ) -> Result<Option<(ExtrusionSupport, [f64; 2])>, KernelRefusal> {
-    let debug = std::env::var("BREP_DEBUG_MERGE").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_MERGE").is_ok();
     let Some(support_a) = ruled_extrusion_support(older, tolerance)? else {
         return Ok(None);
     };
@@ -1420,7 +1420,7 @@ fn opposed_planar_trims_agree(
 /// merge, so a later lane can read the same pair again.
 macro_rules! fall_through {
     ($older:expr, $newer:expr, $label:lifetime) => {{
-        if std::env::var("BREP_DEBUG_MERGE").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_MERGE").is_ok() {
             eprintln!(
                 "merge {}x{}: lane left at face_merge.rs:{}",
                 $older.id,
@@ -1439,7 +1439,7 @@ macro_rules! fall_through {
 /// which is how the E13 cosurface report (2026-10-13) hid its cause.
 macro_rules! decline {
     ($older:expr, $newer:expr) => {{
-        if std::env::var("BREP_DEBUG_MERGE").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_MERGE").is_ok() {
             eprintln!(
                 "merge {}x{}: declined at face_merge.rs:{}",
                 $older.id,
@@ -2019,7 +2019,7 @@ pub fn try_merge_pair_lanes(
             + face_area(newer).or_refuse(KernelStage::Sew, "face_area")?;
         let actual = face_area(&merged).or_refuse(KernelStage::Sew, "face_area")?;
         if (actual - expected).abs() > expected.abs().max(1e-9) * 5e-3 {
-            if std::env::var("BREP_DEBUG_MERGE").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_MERGE").is_ok() {
                 eprintln!(
                     "coextrusion {}x{}: area mismatch {actual} vs {expected}",
                     older.id, newer.id
@@ -2288,7 +2288,7 @@ fn reseam_accepts(
     tolerance: f64,
     support: &CylinderSupport,
 ) -> Result<bool, KernelRefusal> {
-    let debug = std::env::var("BREP_DEBUG_MERGE").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_MERGE").is_ok();
     let mut perimeter = 0.0f64;
     let mut bbox_lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut bbox_hi = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -2420,9 +2420,9 @@ fn merge_cylinder_full_turn(
     shared_edges: &HashSet<u64>,
     lanes: MergeLanes<'_>,
 ) -> Result<Option<FaceRecord>, KernelRefusal> {
-    let debug = std::env::var("BREP_DEBUG_MERGE").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_MERGE").is_ok();
     // `BREP_FULL_TURN_MERGE=0` hatches the lane off, for attribution only.
-    if std::env::var("BREP_FULL_TURN_MERGE").as_deref() == Ok("0") {
+    if brep_geometry::env_read::var("BREP_FULL_TURN_MERGE").as_deref() == Ok("0") {
         return Ok(None);
     }
     // Every non-degenerate use of either face, tagged with which face it came
@@ -3328,7 +3328,7 @@ const DECLINE_MEMO_COEDGES: usize = 32;
 fn decline_memo_on() -> bool {
     switch!("BREP_MERGE_DECLINE_MEMO", true)
         && crate::reading_memo::memo_on()
-        && std::env::var_os("BREP_DEBUG_MERGE").is_none()
+        && brep_geometry::env_read::var_os("BREP_DEBUG_MERGE").is_none()
 }
 
 /// Drop every memoised decline (`reading_memo::clear`).
@@ -3403,7 +3403,7 @@ fn pair_identity(
     // The two process switches the pair test reads: a decline stored under
     // one setting is not the reading under the other.
     lane.bool(shared_trim_certificate_enabled());
-    lane.bool(std::env::var("BREP_FULL_TURN_MERGE").as_deref() == Ok("0"));
+    lane.bool(brep_geometry::env_read::var("BREP_FULL_TURN_MERGE").as_deref() == Ok("0"));
     lane.bool(boundary_area_check_on());
     for coedge in uses() {
         let edge = edges[&coedge.edge_id];
@@ -3948,7 +3948,7 @@ fn finish_merge(
     if !validate {
         return Ok(result);
     }
-    if std::env::var("BREP_DEBUG_MERGE").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_MERGE").is_ok() {
         let entry_faces: i64 = solid.shells.iter().map(|s| s.faces.len() as i64).sum();
         let entry_holes: i64 = solid
             .shells
@@ -4007,14 +4007,14 @@ fn finish_merge(
     // degenerate edges the strict behavior is unchanged.
     let has_degenerate = result.edges.iter().any(|edge| edge.degenerate);
     if numerator < 0 || numerator % 2 != 0 {
-        if std::env::var("BREP_DEBUG_MERGE").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_MERGE").is_ok() {
             eprintln!(
                 "merge euler reject: V={vertex_count} E={edge_count} F={face_count} H={hole_count} S={} euler={euler} numerator={numerator} degenerate={has_degenerate}",
                 result.shells.len()
             );
         }
         if !has_degenerate
-            || std::env::var("BREP_MERGE_DEGENERATE_EULER_STRICT").as_deref() == Ok("1")
+            || brep_geometry::env_read::var("BREP_MERGE_DEGENERATE_EULER_STRICT").as_deref() == Ok("1")
         {
             return Err(KernelRefusal::new(
                 RefusalClass::NonIntegralGenus {

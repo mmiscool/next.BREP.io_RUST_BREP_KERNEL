@@ -106,12 +106,12 @@ fn route(first: &BrepSolid, second: &BrepSolid, operation: BooleanOperation) -> 
     // route declines the ring, the operand stands as it came.
     let again = |tube: &Tube, by_tube: bool| if by_tube { None } else { super::sweep_torus_tube(tube).ok() };
     let (first_again, second_again) = (again(&a, first_by_tube), again(&b, second_by_tube));
-    if std::env::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok() {
         eprintln!("tube boolean: operands by the tube route as they came: [{first_by_tube}, {second_by_tube}]; built again: [{}, {}]", first_again.is_some(), second_again.is_some());
     }
     let answer = tube_boolean(&a, first_again.as_ref().unwrap_or(first), &b, second_again.as_ref().unwrap_or(second), operation);
     if let Err(refusal) = &answer {
-        if std::env::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok() {
             eprintln!("tube boolean: refused: {}", refusal.message);
         }
         REFUSED.with(|refused| refused.borrow_mut().push(key));
@@ -189,7 +189,8 @@ fn without_slits(solid: &BrepSolid) -> BrepSolid {
 
 /// The boolean of `first` (the sweep of `a`) and `second` (the sweep of `b`).
 pub fn tube_boolean(a: &Tube, first: &BrepSolid, b: &Tube, second: &BrepSolid, operation: BooleanOperation) -> Result<BrepSolid, KernelRefusal> {
-    let debug = std::env::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok();
+    let _stage = brep_geometry::profile::Stage::open("tubebool.other");
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok();
     let tips: Vec<Vec3> = fold_tips(first).into_iter().chain(fold_tips(second)).collect();
     let (first, second) = (&without_slits(first), &without_slits(second));
     let started = web_time::Instant::now();
@@ -298,7 +299,14 @@ impl Member<'_> {
         let count = 160usize;
         let h = range / count as f64;
         let time = |k: usize| from + h * k as f64;
-        let values: Vec<f64> = (0..=count).map(|k| reach_of(tube, q, time(k))).collect();
+        // (`BREP_TUBE_ORACLE_LEAN`: the same reads from poses kept per tube,
+        // and the two passes below that cannot change the answer left out.)
+        let mut kept = oracle_lean_on().then(|| KeptPoses::take(tube, count));
+        let values: Vec<f64> = match &kept {
+            Some(kept) => (0..=count).map(|k| reach_with(tube, &kept.samples[k], q)).collect(),
+            None => (0..=count).map(|k| reach_of(tube, q, time(k))).collect(),
+        };
+        let speed = tube.reach_speed(q);
         let polish = |lo: f64, hi: f64| -> (f64, f64) {
             // Newton on the derivative by central differences, kept in the
             // bracket; golden section where it would leave it or stalls.
@@ -353,6 +361,12 @@ impl Member<'_> {
         for &k in &minima {
             let (lo, hi) = (time(k.saturating_sub(1)), time((k + 1).min(count)));
             basins.push((lo, hi));
+            // A basin's least lies within one step of its sample, so no lower
+            // than the sample less the speed bound over a step: above the
+            // least found, its polish cannot be the answer.
+            if kept.is_some() && values[k] - speed * h * (1.0 + 1e-9) - 1e-9 * self.size() > best.0 {
+                continue;
+            }
             let (value, t) = polish(lo, hi);
             for (v, t) in [(value, t), (values[k], time(k))] {
                 if v < best.0 {
@@ -361,17 +375,28 @@ impl Member<'_> {
             }
         }
         // Clear the rest by the speed bound.
-        let speed = tube.reach_speed(q);
         // (A pose within this of the least found is a near tie, which the
         // polished basins already read; deeper ones the bound must clear.)
         let tolerance = 1e-6 * self.size();
-        let mut stack: Vec<(f64, f64, f64, f64, usize)> = (0..count)
+        // (each interval with its place among its level's, for the kept poses)
+        let mut stack: Vec<(f64, f64, f64, f64, usize, usize)> = (0..count)
             .filter(|&k| !basins.iter().any(|&(lo, hi)| time(k) >= lo && time(k + 1) <= hi))
-            .map(|k| (time(k), time(k + 1), values[k], values[k + 1], 0))
+            .map(|k| (time(k), time(k + 1), values[k], values[k + 1], 0, k))
             .collect();
-        while let Some((a, b, fa, fb, level)) = stack.pop() {
+        while let Some((a, b, fa, fb, level, place)) = stack.pop() {
             if fa.min(fb) - speed * (b - a) * 0.5 >= best.0 - tolerance {
                 continue;
+            }
+            // The bound from both ends: the distance stays above the ends'
+            // mean less the speed bound over half the interval. Above the
+            // line by a margin that the one-ended test above meets before
+            // the last level, nothing under the interval reads below the
+            // line, so nothing there is polished and the answer stands.
+            if kept.is_some() && level < 24 {
+                let margin = 1e-9 * self.size() + speed * (b - a) / (1u64 << (24 - level)) as f64;
+                if 0.5 * (fa + fb) - speed * (b - a) * 0.5 >= best.0 - tolerance + margin {
+                    continue;
+                }
             }
             if level >= 24 {
                 // a basin finer than the samples: polish it
@@ -382,15 +407,21 @@ impl Member<'_> {
                 continue;
             }
             let m = 0.5 * (a + b);
-            let fm = reach_of(tube, q, m);
+            let fm = match kept.as_mut().and_then(|kept| kept.middle(tube, level, place, m)) {
+                Some(pose) => reach_with(tube, &pose, q),
+                None => reach_of(tube, q, m),
+            };
             if fm < best.0 - tolerance && fm < fa && fm < fb {
                 let (value, t) = polish(a, b);
                 if value < best.0 {
                     best = (value, t);
                 }
             }
-            stack.push((a, m, fa, fm, level + 1));
-            stack.push((m, b, fm, fb, level + 1));
+            stack.push((a, m, fa, fm, level + 1, 2 * place));
+            stack.push((m, b, fm, fb, level + 1, 2 * place + 1));
+        }
+        if let Some(kept) = kept {
+            kept.give_back();
         }
         (best.0, best.1)
     }
@@ -452,7 +483,93 @@ impl Member<'_> {
     }
 }
 
+/// Whether the global depth read keeps each tube's poses at its sample times
+/// and at the first halvings between them, and leaves out a basin's polish
+/// and an interval's halving where a bound shows they cannot change the
+/// answer (default on, `BREP_TUBE_ORACLE_LEAN=0` reads everything afresh; the
+/// same depth and time, bit for bit).
+fn oracle_lean_on() -> bool {
+    crate::switch!("BREP_TUBE_ORACLE_LEAN", true)
+}
+
+/// `Tube::reach` at a pose already built (the same arithmetic).
+fn reach_with(tube: &Tube, pose: &crate::solid_sweep_trim::Rigid, q: Vec3) -> f64 {
+    REACH_CALLS.with(|c| c.set(c.get() + 1));
+    let local = pose.invert(q).sub(tube.centre);
+    let up = local.dot(tube.axis);
+    let flat = local.sub(tube.axis.scale(up)).length();
+    (flat - tube.major).hypot(up)
+}
+
+/// The halvings whose middle poses are kept (160·(2⁴ − 1) poses a tube).
+const KEPT_LEVELS: usize = 4;
+
+/// A tube's poses at the global read's sample times and at the middles of
+/// its first halvings, kept on the thread by the motion and its range.
+struct KeptPoses {
+    key: [u64; 16],
+    samples: Vec<crate::solid_sweep_trim::Rigid>,
+    /// Per level, per interval: the middle's time (its bits) and pose.
+    middles: Vec<Vec<Option<(u64, crate::solid_sweep_trim::Rigid)>>>,
+}
+
+impl KeptPoses {
+    fn key(tube: &Tube) -> [u64; 16] {
+        let m = &tube.motion;
+        let mut key = [0u64; 16];
+        let values = [tube.from, tube.to, m.rates[0], m.rates[1]];
+        let vectors = [m.points[0], m.points[1], m.directions[0], m.directions[1]];
+        for (slot, value) in key.iter_mut().zip(values.into_iter().chain(vectors.into_iter().flat_map(|v| [v.x, v.y, v.z]))) {
+            *slot = value.to_bits();
+        }
+        key
+    }
+
+    /// The thread's poses for this tube's motion (taken out while a read
+    /// uses them), made at first use.
+    fn take(tube: &Tube, count: usize) -> KeptPoses {
+        let key = Self::key(tube);
+        if let Some(found) = KEPT_POSES.with(|all| {
+            let mut all = all.borrow_mut();
+            all.iter().position(|k| k.key == key && k.samples.len() == count + 1).map(|at| all.swap_remove(at))
+        }) {
+            return found;
+        }
+        let h = (tube.to - tube.from) / count as f64;
+        let samples = (0..=count).map(|k| tube.motion.pose(tube.from + h * k as f64)).collect();
+        let middles = (0..KEPT_LEVELS).map(|level| vec![None; count << level]).collect();
+        KeptPoses { key, samples, middles }
+    }
+
+    /// The pose at time `m`, the middle of interval `place` of `level`:
+    /// kept, or built and kept; None past the kept levels (or where the
+    /// slot holds another time).
+    fn middle(&mut self, tube: &Tube, level: usize, place: usize, m: f64) -> Option<crate::solid_sweep_trim::Rigid> {
+        let slot = self.middles.get_mut(level)?.get_mut(place)?;
+        match slot {
+            Some((bits, pose)) => (*bits == m.to_bits()).then_some(*pose),
+            None => {
+                let pose = tube.motion.pose(m);
+                *slot = Some((m.to_bits(), pose));
+                Some(pose)
+            }
+        }
+    }
+
+    fn give_back(self) {
+        KEPT_POSES.with(|all| {
+            let mut all = all.borrow_mut();
+            // (a few tubes a boolean; an old one makes room)
+            if all.len() >= 8 {
+                all.remove(0);
+            }
+            all.push(self);
+        });
+    }
+}
+
 thread_local! {
+    static KEPT_POSES: std::cell::RefCell<Vec<KeptPoses>> = const { std::cell::RefCell::new(Vec::new()) };
     static ORACLE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static REACH_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -752,6 +869,7 @@ pub fn shared_pose_nodes(a: &Tube, b: &Tube) -> Vec<Vec3> {
 /// The crossing of the two tubes' boundaries, traced from seeds where A's K
 /// (where A exposes it) and B's K change side of the other.
 pub fn crossing(a: &Tube, b: &Tube) -> Result<Crossing, String> {
+    let _stage = brep_geometry::profile::Stage::open("tubebool.crossing");
     let members = [Member { tube: a }, Member { tube: b }];
     let size = members[0].size().max(members[1].size());
     let nodes = shared_pose_nodes(a, b);
@@ -845,7 +963,7 @@ pub fn crossing(a: &Tube, b: &Tube) -> Result<Crossing, String> {
             return Err(format!("the crossing's nodes are met by {degrees:?} arc ends, not {} each", if full_x { "four" } else { "an even count" }));
         }
     }
-    if std::env::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok() {
         let points: usize = arcs.iter().map(|arc| arc.points.len()).sum();
         let (calls, reads) = oracle_counts();
         eprintln!("crossing: {} arcs ({points} points) in {:.2} s, of which tracing {tracing:.2} s; {calls} depth reads, {reads} distance reads", arcs.len(), started.elapsed().as_secs_f64());
@@ -894,7 +1012,7 @@ fn trace_way(members: [Member; 2], start: CrossPoint, direction: Vec3, nodes: &[
             Locked::Covered(_) => {
                 // a crease within the step: cross it exactly
                 if let Some((crease, past, direction)) = cross_crease(members, here, along, h, size) {
-                    if std::env::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok() {
                         eprintln!("crossing: a crease at ({:.6}, {:.6}, {:.6}), times {:?} -> {:?}, turn {:.3}", crease.point.x, crease.point.y, crease.point.z, here.times, past.times, direction.dot(along).clamp(-1.0, 1.0).acos());
                     }
                     travelled += crease.point.sub(here.point).length() + past.point.sub(crease.point).length();
@@ -928,7 +1046,7 @@ fn trace_way(members: [Member; 2], start: CrossPoint, direction: Vec3, nodes: &[
             if turn > 0.1 && h > 4.0 * h_min {
                 return None;
             }
-            if turn > 0.1 && std::env::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok() {
+            if turn > 0.1 && brep_geometry::env_read::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok() {
                 eprintln!("crossing: a crease at ({:.6}, {:.6}, {:.6}), turn {turn:.3}, time jumped {jumped}", next.point.x, next.point.y, next.point.z);
             }
             Some((next, t, length))
@@ -978,6 +1096,7 @@ pub fn assemble_by_membership(
     imprint: &crate::ImprintResultRecord,
     operation: BooleanOperation,
 ) -> Result<BrepSolid, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("tubebool.assemble");
     let options = crate::BooleanOptions::default();
     let policy = crate::boolean::boolean_policy(first, second, &options)?;
     let tolerance = policy.model;
@@ -985,7 +1104,7 @@ pub fn assemble_by_membership(
     let (split_second, _) = crate::apply_edge_splits_with_map(second, 1, imprint)?;
     let fragments_a = crate::fragment::fragment_solid_against(&split_first, 0, imprint, None)?;
     let fragments_b = crate::fragment::fragment_solid_against(&split_second, 1, imprint, None)?;
-    if std::env::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok() {
         eprintln!("tube boolean: {} + {} fragments", fragments_a.len(), fragments_b.len());
     }
     let members = [Member { tube: a }, Member { tube: b }];
@@ -1037,7 +1156,7 @@ pub fn assemble_by_membership(
         kept += 1;
         selected.push(fragment);
     }
-    if std::env::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok() {
         eprintln!("tube boolean: {kept} fragments kept ({ambiguous} ambiguous)");
         // every edge of the kept fragments is used by exactly two of them
         let mut uses: HashMap<String, Vec<(u8, u64, Vec3)>> = HashMap::new();
@@ -1559,11 +1678,12 @@ fn face_of(solid: &BrepSolid, id: u64) -> Option<&crate::FaceRecord> {
 /// where it meets their edges (and the nodes), its pieces between them each
 /// on one face of either, with a pcurve on each, and the operands' edge splits.
 pub fn sections(a: &Tube, first: &BrepSolid, b: &Tube, second: &BrepSolid, crossing: &Crossing) -> Result<crate::ImprintResultRecord, String> {
+    let _stage = brep_geometry::profile::Stage::open("tubebool.sections");
     let mut crossing = crossing.clone();
     let crossing = &mut crossing;
     let members = [Member { tube: a }, Member { tube: b }];
     let size = members[0].size().max(members[1].size());
-    let debug = std::env::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_TUBE_BOOLEAN").is_ok();
     let started = web_time::Instant::now();
     let solids = [first, second];
     // 1. Arcs the seeds missed: any root of the other's depth on an

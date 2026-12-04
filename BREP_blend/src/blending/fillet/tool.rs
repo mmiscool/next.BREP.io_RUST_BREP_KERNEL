@@ -677,7 +677,7 @@ fn fillet_or_chamfer_inner(
             "cutter_first",
             "the cutter has the first turn in this composition",
         ))
-    } else if std::env::var("BREP_CUTTER_FIRST").is_ok() {
+    } else if brep_geometry::env_read::var("BREP_CUTTER_FIRST").is_ok() {
         Err(lane_note("cutter_first_env", "BREP_CUTTER_FIRST set"))
     } else if closed {
         crate::blend::blend_closed_edge_reusing(solid, edge_id, radius, chamfer, name)
@@ -776,7 +776,7 @@ fn fillet_or_chamfer_inner(
                 let chain = crate::blend::blend_smooth_chain(solid, edge_id, radius, chamfer, name);
                 let chain_ms = rung.stop();
                 if let Err(error) = &chain {
-                    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                         eprintln!("last rung, smooth chain of edge {edge_id} refused after {chain_ms:.1} ms: {error}");
                     }
                 }
@@ -789,7 +789,7 @@ fn fillet_or_chamfer_inner(
                         let open = crate::blend::blend_open_edge(solid, edge_id, radius, chamfer, name);
                         let open_ms = rung.stop();
                         if let Err(error) = &open {
-                            if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                            if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                                 eprintln!("last rung, open march of edge {edge_id} refused after {open_ms:.1} ms: {error}");
                             }
                         }
@@ -964,7 +964,7 @@ pub(super) fn build_exact_tool(
             } else {
                 profile.to_vec()
             };
-            revolve_profile_brep(&rotated, *center, *axis, total)
+            revolve_profile_brep_seamed(&rotated, *center, *axis, total)
                 .or_refuse(KernelStage::Fragment, "revolve_profile")?
         }
     };
@@ -1713,6 +1713,13 @@ fn chamfer_miter_unit_through(solid: &BrepSolid, edge_id: u64, distance: f64, na
     chamfer_through_ends(solid, edge_id, &cross, &profile, name, true)
 }
 
+/// `BREP_CUTTER_OVERSHOOT_IN_AIR` (default on, `=0` restores): a group
+/// composition's overshoot cutter is refused when its own faces stand on the
+/// result (see the ladder in [`fillet_or_chamfer_exact`]).
+fn cutter_overshoot_in_air_on() -> bool {
+    crate::switch!("BREP_CUTTER_OVERSHOOT_IN_AIR", true)
+}
+
 fn fillet_or_chamfer_exact(
     solid: &BrepSolid,
     edge_id: u64,
@@ -1800,6 +1807,28 @@ fn fillet_or_chamfer_exact(
             match assembled {
                 Ok(result) => {
                     let survivors = count_cutter_scaffold(&result);
+                    // An OVERSHOOT cutter in a group's composition is the
+                    // rescue of an end the flush cutter could not assemble at,
+                    // and it is that only where it runs past the end into air.
+                    // One whose own faces stand on the result ran on into
+                    // material: at the 3 mm stub beside nist-ctc-02's reflex
+                    // corner (2026-12-03) it cut one radius past the stub's
+                    // end, through the corner, and the composition returned a
+                    // valid body with 3779 mm3 taken where 2688 is the round.
+                    // The flush cut's bulkhead is the composition's own (the
+                    // next cutter in the chain removes it) and stays accepted.
+                    if !prefer_through && overshoot > 0.0 && survivors > 0 && cutter_overshoot_in_air_on() {
+                        crate::blend::record_count("count.cutter.overshoot_in_material", 1);
+                        last_error = KernelRefusal::internal(
+                            KernelStage::Validate,
+                            "cutter_overshoot_in_material",
+                            format!(
+                                "the cutter, run {overshoot} past the edge's ends, left {survivors} of its own faces \
+                                 standing on the result: it cut material beyond the edge"
+                            ),
+                        );
+                        continue;
+                    }
                     if !prefer_through {
                         return Ok(result);
                     }

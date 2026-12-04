@@ -519,7 +519,7 @@ fn plan_restriction(
                 ) {
                     Ok(plan) => return Ok(Some(Plan::Single(plan))),
                     Err(reason) => {
-                        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+                        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                             eprintln!("blend restriction: own-loop crossing not resolved — {reason}");
                         }
                     }
@@ -1111,7 +1111,7 @@ fn trace_piece(
             }
         }
         worst = deviation.max(drift);
-        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             eprintln!(
                 "blend restriction: chain piece on face {} traced {traced} points at step \
                  {step:.4} — off-carrier {deviation:.3e} drift {drift:.3e} (bands {fit_band:.3e} \
@@ -1527,7 +1527,7 @@ fn solve_trim_curve(
             }
         }
         worst = deviation.max(drift);
-        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             eprintln!(
                 "blend restriction: traced {traced} points at step {step:.4} — off-carrier \
                  blend={:.3e} obstacle={:.3e} drift blend={:.3e} obstacle={:.3e} \
@@ -1986,7 +1986,7 @@ fn apply_restriction(
     //     carrier, and the same repair closes it: split the trim where it
     //     crosses the meridian and trim the seam edge to the crossing. ---
     if plan.through_seam {
-        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             dump_loop_walk(result, plan.obstacle_face, "obstacle before seam split");
         }
         let Some(split) =
@@ -2010,7 +2010,7 @@ fn apply_restriction(
     for face in [plan.blend_face, plan.obstacle_face, plan.mate_face].into_iter().chain(split_off) {
         check_loops_closed(result, face)?;
     }
-    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
         eprintln!(
             "blend restriction: face {} trimmed against obstacle face {} along edge {} \
              (mate {} loops {} and {}, position {}) — fit {:.3e}",
@@ -2337,7 +2337,7 @@ fn apply_chain(
     {
         check_loops_closed(result, face)?;
     }
-    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
         eprintln!(
             "blend restriction: face {} trimmed against obstacle faces {:?} along a chain of {} \
              pieces (mate {}, {} junctions)",
@@ -2560,7 +2560,7 @@ fn plan_void(
     let mut removed_edges: Vec<u64> = Vec::new();
     for ((edge, hits), outside) in candidates.iter().zip(&crossings).zip(&beyond) {
         let (a, b) = (removed(edge.start_vertex_id), removed(edge.end_vertex_id));
-        if std::env::var("BREP_DEBUG_NETWORK").is_ok() && (!hits.is_empty() || !outside.is_empty() || a || b) {
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() && (!hits.is_empty() || !outside.is_empty() || a || b) {
             let p0 = edge.curve.evaluate(edge.t0).or_refuse(KernelStage::Refine, "evaluate")?;
             let p1 = edge.curve.evaluate(edge.t1).or_refuse(KernelStage::Refine, "evaluate")?;
             let [c0, c1] = edge.curve.domain().or_refuse(KernelStage::Refine, "domain")?;
@@ -2854,13 +2854,13 @@ pub(in crate::blend) fn restrict_closures(
         crate::classification::classify_profile_report("blend.restriction.closure");
         crate::classification::containment_profile_report("blend.restriction.closure");
         if inside == outside {
-            if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                 eprintln!("blend restriction: closure face {closure}: convexity undecided ({inside} in, {outside} out), left alone");
             }
             continue;
         }
         let convex = inside > outside;
-        if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             eprintln!(
                 "blend restriction: closure face {closure} same_sense={} probes {inside} in / {outside} out -> convex={convex}; neighbours {:?}",
                 face.same_sense, neighbours
@@ -2890,7 +2890,7 @@ pub(in crate::blend) fn restrict_closures(
 /// (a mate's edge grazing the blend's own boundary on the rounded-cone wall
 /// document, 2026-09-26).  The reason is printed under `BREP_DEBUG_NETWORK`.
 fn unresolved_void(reason: String) -> Result<Option<VoidRestriction>, KernelRefusal> {
-    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
         eprintln!("blend restriction: void not resolved — {reason}");
     }
     Ok(None)
@@ -3107,7 +3107,7 @@ fn apply_void(
     for face in std::iter::once(plan.blend_face).chain(affected.iter().copied()) {
         check_loops_closed(result, face)?;
     }
-    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
         for face in std::iter::once(plan.blend_face).chain(affected.iter().copied()) {
             dump_loop_walk(result, face, "after the void");
         }

@@ -11,7 +11,7 @@
 //!   `make_torus_brep((0,0,0),(0,1,0), major, minor)` — direction is irrelevant.
 //! - When NOT full, we revolve the tube-circle profile — four quarter arcs centered
 //!   at `(majorRadius, 0, 0)` in the X/Y plane — about the +Y axis through the
-//!   origin by `sweep` radians via [`crate::revolve_profile_brep_named`], passing
+//!   origin by `sweep` radians via [`crate::revolve_profile_brep_named_seamed`], passing
 //!   the names applied POSITIONALLY.
 //! - A NEGATIVE `arc` reverses the sweep DIRECTION: the +|arc| solid is spun a half
 //!   turn about X (`common::rotate_half_turn_about_x`) onto the opposite side. The
@@ -24,11 +24,11 @@
 //! `[`${featureID}_Side` ×4, `${featureID}_Cap0`, `${featureID}_Cap1`]` — all four
 //! revolved tube-quarters share the SAME `_Side` name, and `Cap0`/`Cap1` are the
 //! start/end caps (metadata roles `startCap`/`endCap`, matching
-//! `revolve_profile_brep_named`'s `cap_names = [start, end]` order).
+//! `revolve_profile_brep_named_seamed`'s `cap_names = [start, end]` order).
 
 use crate::feature_pipeline::features::{common, transform_bake};
 use crate::feature_pipeline::{FeatureContext, FeatureResult};
-use crate::{make_arc, make_torus_brep, revolve_profile_brep_named, Vec3};
+use crate::{make_arc, make_torus_brep, revolve_profile_brep_named_seamed, Vec3};
 
 pub fn execute(ctx: &FeatureContext) -> FeatureResult {
     match build(ctx) {
@@ -49,7 +49,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         Some(_) => ctx.number("arc")?,
     };
     let raw = if !raw.is_finite() || raw == 0.0 { 360.0 } else { raw };
-    // The sweep MAGNITUDE builds the geometry (`revolve_profile_brep_named` requires
+    // The sweep MAGNITUDE builds the geometry (`revolve_profile_brep_named_seamed` requires
     // a positive angle in (0, 2π]); a NEGATIVE arc reverses the sweep DIRECTION,
     // realized by a half-turn flip after the build. A full turn is direction-
     // agnostic, so the sign is moot there.
@@ -94,7 +94,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
             Some(format!("{}_Cap0", ctx.id)),
             Some(format!("{}_Cap1", ctx.id)),
         ];
-        revolve_profile_brep_named(
+        revolve_profile_brep_named_seamed(
             &profile,
             Vec3::new(0.0, 0.0, 0.0),
             Vec3::new(0.0, 1.0, 0.0),

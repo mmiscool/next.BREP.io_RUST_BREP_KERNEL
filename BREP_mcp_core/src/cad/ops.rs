@@ -100,12 +100,18 @@ pub struct Caller {
     pub actor: String,
     pub execution: Option<String>,
     pub grants: Grants,
+    /// Whose `run` retry keys these are (host-established, never from the
+    /// request): `local` for stdio and the app itself, `token:<name>` over
+    /// HTTP (plus `/session:<id>` for a legacy session), `page:<id>` for one
+    /// WebMCP page load. Only retry keys are scoped by it; executions are
+    /// still read by id under `scope`.
+    pub key_scope: String,
 }
 
 impl Caller {
     /// The direct MCP client of this local server (one scope, one actor).
     pub fn local() -> Self {
-        Caller { scope: "local".into(), actor: "local".into(), execution: None, grants: Grants::trusted() }
+        Caller { scope: "local".into(), actor: "local".into(), execution: None, grants: Grants::trusted(), key_scope: "local".into() }
     }
     pub fn owner(&self) -> Owner {
         Owner { scope: self.scope.clone(), execution: self.execution.clone() }

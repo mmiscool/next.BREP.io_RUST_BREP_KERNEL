@@ -248,6 +248,11 @@ fn improved_projected_analytic_trim(surface: &NurbsSurface, edge: &EdgeRecord, f
 /// from a few at 183-308.
 pub(super) const PROJECTED_FOOT_REFINE_EDGE_CONTROLS: usize = 128;
 
+/// The widest gap (mm) a loop closes at a point at a vertex the file gives a
+/// tolerance of its own: the Parasolid translator's own end snap
+/// (`SNAP_ENDS_MM`), past which it moves the vertex instead.
+const VERTEX_TOLERANCE_BRIDGE_MM: f64 = 0.1;
+
 /// The largest body (faces in the file) the projected-foot refinement runs
 /// on when it is on; `BREP_STEP_REFINE_BODY_FACES` overrides it, and `0` lifts
 /// both this and [`PROJECTED_FOOT_REFINE_EDGE_CONTROLS`] (the refinement on
@@ -902,7 +907,7 @@ impl<'a> SolidBuilder<'a> {
             }
         }
 
-        if std::env::var("BREP_DEBUG_STEP_LOOP").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_STEP_LOOP").is_ok() {
             for (index, item) in placed.iter().enumerate() {
                 let edge = self.edge_record(item.edge_id);
                 let p0 = edge.curve.evaluate(edge.t0).unwrap_or_default();
@@ -990,6 +995,8 @@ impl<'a> SolidBuilder<'a> {
         // sub-period gap.
         let seam_tol = 1e-3 * u_span.max(v_span).max(1.0);
         let mut coedges: Vec<CoedgeRecord> = Vec::new();
+        // Sub-period pole edges made below: (index in `coedges`, from, to).
+        let mut pole_bridges: Vec<(usize, (f64, f64), (f64, f64))> = Vec::new();
         let count = placed.len();
         for index in 0..count {
             let current = &placed[index];
@@ -1076,12 +1083,45 @@ impl<'a> SolidBuilder<'a> {
                         bridge_vertex,
                         true,
                     )?);
+                    pole_bridges.push((coedges.len() - 1, current.end, next.start));
                 }
+            }
+        }
+        // A pole edge on a row the surface closes along can run either way
+        // round the pole: both collapse to it. The straight run between its
+        // neighbours' ends is the way their parameter representatives happen
+        // to point, which can wind the whole loop once round (ABC 00006536,
+        // half a lemon's cap: the rim runs v 0.25 -> -0.25 across the seam,
+        // the next meridian starts at 0.75, and a pole edge 0.75 -> 0.25 made
+        // the loop wind once, so the face read as the rest of the spindle).
+        // A loop that meets the pole closes there and does not wind round it:
+        // the one pole edge along that row is run the other way.
+        if switch!("BREP_STEP_POLE_EDGE_KEEPS_WINDING", true) && pole_bridges.len() == 1 {
+            let (index, from, to) = pole_bridges[0];
+            for (axis, closed, span) in [(0, closed_u, u_span.abs()), (1, closed_v, v_span.abs())] {
+                let along = |p: (f64, f64)| if axis == 0 { p.0 } else { p.1 };
+                let across = |p: (f64, f64)| if axis == 0 { p.1 } else { p.0 };
+                let sweep = along(to) - along(from);
+                if !closed || span <= 1e-12 || (across(to) - across(from)).abs() > seam_tol || sweep.abs() <= seam_tol {
+                    continue;
+                }
+                let net = placed.iter().map(|item| along(item.end) - along(item.start)).sum::<f64>() + sweep;
+                let turns = (net / span).round();
+                let turned = sweep - turns * span;
+                if turns.abs() != 1.0 || (net - turns * span).abs() > seam_tol || turned.abs() >= span - seam_tol || turned.abs() <= seam_tol {
+                    continue;
+                }
+                let end = if axis == 0 { (along(from) + turned, across(to)) } else { (across(to), along(from) + turned) };
+                if brep_geometry::env_read::var("BREP_DEBUG_STEP_LOOP").is_ok() {
+                    eprintln!("POLE-TURN axis={axis} sweep={sweep} net={net} -> sweep {turned}");
+                }
+                coedges[index].pcurve = make_line(Vec3::new(from.0, from.1, 0.0), Vec3::new(end.0, end.1, 0.0))?;
+                break;
             }
         }
 
         let loop_id = self.fresh();
-        if std::env::var("BREP_DEBUG_STEP_LOOP").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_STEP_LOOP").is_ok() {
             let described: Vec<String> = coedges
                 .iter()
                 .map(|coedge| format!("ce{}→e{}", coedge.id, coedge.edge_id))
@@ -1227,10 +1267,30 @@ impl<'a> SolidBuilder<'a> {
                 }
             }
         }
-        if std::env::var("BREP_DEBUG_STEP_LOOP").is_ok() {
+        // TOLERANT VERTEX (`BREP_STEP_BRIDGE_WITHIN_VERTEX_TOLERANCE`, default
+        // on, =0 restores): a vertex the file gives a tolerance of its own (a
+        // Parasolid tolerant vertex, named so by the translator) lies within
+        // that tolerance of every curve meeting it, so the gap its edges' ends
+        // leave there is closed at it when the bridged row stays within it.
+        // ABC 00006483 SAGOMA_RIDUTTORE (1728): a torus face's loop opens by
+        // 0.010467 mm at a vertex of tolerance 0.010487 mm. Closed at a point
+        // only up to `VERTEX_TOLERANCE_BRIDGE_MM`: a wider gap is a hole a
+        // point cannot stand for (a cone's 1.2 mm one fails the pcurve
+        // check); the translator's reseat handles those vertices.
+        if bridge_artefact_ok && !bridge_seam_artefact && !row_collapsed && switch!("BREP_STEP_BRIDGE_WITHIN_VERTEX_TOLERANCE", true) {
+            if let Some(band) = bridge_vertex.and_then(|vertex_id| self.stated_vertex_tolerance(vertex_id)).map(|band| band.min(VERTEX_TOLERANCE_BRIDGE_MM)).filter(|band| *band > coincidence_band) {
+                let deviation = row_from_vertex(band);
+                if deviation.is_some_and(|deviation| deviation <= band) {
+                    vertex_row_deviation = deviation;
+                    bridge_seam_artefact = true;
+                }
+            }
+        }
+        if brep_geometry::env_read::var("BREP_DEBUG_STEP_LOOP").is_ok() {
             eprintln!(
-                "BRIDGE from={from:?} to={to:?} |a-b|={:.9} row_dev={row_deviation:.9} vertex_row_dev={vertex_row_deviation:?} tol={tolerance:.9} band={coincidence_band:.9} scale={scale:.4} bridge_vertex={bridge_vertex:?} artefact_ok={bridge_artefact_ok}",
-                a.sub(b).length()
+                "BRIDGE from={from:?} to={to:?} |a-b|={:.9} row_dev={row_deviation:.9} vertex_row_dev={vertex_row_deviation:?} tol={tolerance:.9} band={coincidence_band:.9} scale={scale:.4} bridge_vertex={bridge_vertex:?} artefact_ok={bridge_artefact_ok} vertex_at={:?}",
+                a.sub(b).length(),
+                bridge_vertex.map(|vertex_id| self.vertex_point(vertex_id))
             );
         }
         if (!row_collapsed && !bridge_seam_artefact)

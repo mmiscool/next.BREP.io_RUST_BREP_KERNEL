@@ -215,7 +215,7 @@ pub(super) fn spine_first_composition(
     name: Option<&str>,
     planar_floors: bool,
 ) -> Option<(BrepSolid, BlendSelection)> {
-    let debug = std::env::var("BREP_DEBUG_NETWORK").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     let (runouts, split, with_spines) = detect(solid, selected_ids, radius, planar_floors)?;
     let mut spines: Vec<usize> = runouts.iter().map(|runout| runout.spine).chain(with_spines).collect();
     spines.sort_unstable();

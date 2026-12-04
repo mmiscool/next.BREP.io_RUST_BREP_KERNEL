@@ -30,6 +30,12 @@ use std::collections::VecDeque;
 
 const TAU: f64 = std::f64::consts::TAU;
 
+/// The name the Parasolid translator gives a tolerant vertex's VERTEX_POINT,
+/// followed by the tolerance in mm. STEP has no vertex tolerance; a loop that
+/// opens at such a vertex by no more than it is closed there (Parasolid's
+/// tolerant vertex lies within its tolerance of every curve meeting it).
+pub(crate) const VERTEX_TOLERANCE_NAME: &str = "Parasolid vertex tolerance mm ";
+
 pub(crate) mod parse;
 mod supplied;
 mod bodies;
@@ -37,6 +43,7 @@ mod assembly;
 mod assembly_pmi;
 mod mapped;
 mod builder;
+pub(crate) use builder::brep_with_voids_volume_tolerance;
 mod geometry;
 mod styles;
 mod pmi;

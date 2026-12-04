@@ -452,7 +452,7 @@ fn raw_unit_normal(
         Ok(normal) => return Ok(normal),
         Err(error) => error,
     };
-    if std::env::var("BREP_CUSP_TANGENT_RESCUE").as_deref() == Ok("0") {
+    if crate::env_read::var("BREP_CUSP_TANGENT_RESCUE").as_deref() == Ok("0") {
         return Err(error);
     }
     let ([u0, u1], [v0, v1]) = domains(surface)?;
@@ -543,7 +543,7 @@ fn raw_extended_point(
     if su.normalized().is_ok() && sv.normalized().is_ok() {
         return Ok(point);
     }
-    if std::env::var("BREP_CUSP_TANGENT_RESCUE").as_deref() == Ok("0") {
+    if crate::env_read::var("BREP_CUSP_TANGENT_RESCUE").as_deref() == Ok("0") {
         return Ok(point);
     }
     let (closed_u, closed_v) = surface.closed_directions()?;
@@ -710,7 +710,7 @@ fn well_rounded_partials(
     if !small_u && !small_v {
         return Ok((su, sv));
     }
-    if std::env::var("BREP_CUSP_TANGENT_RESCUE").as_deref() == Ok("0") {
+    if crate::env_read::var("BREP_CUSP_TANGENT_RESCUE").as_deref() == Ok("0") {
         return Ok((su, sv));
     }
     let (anchor_u, anchor_v) = extension_anchor(surface, u, v)?;
@@ -803,7 +803,7 @@ impl OffsetEvaluator<'_> {
         v: f64,
     ) -> Result<Option<StationaryChart>, String> {
         if self.convention != OffsetNormal::Raw
-            || std::env::var("BREP_CUSP_TANGENT_RESCUE").as_deref() == Ok("0")
+            || crate::env_read::var("BREP_CUSP_TANGENT_RESCUE").as_deref() == Ok("0")
         {
             return Ok(None);
         }
@@ -1262,7 +1262,7 @@ impl Drop for DiagnosticSink {
 
 fn diagnostic_stride() -> u64 {
     static STRIDE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *STRIDE.get_or_init(|| match std::env::var("BREP_OFFSET_DIAG") {
+    *STRIDE.get_or_init(|| match crate::env_read::var("BREP_OFFSET_DIAG") {
         Ok(value) => value.trim().parse::<u64>().unwrap_or(1).max(1),
         Err(_) => 0,
     })

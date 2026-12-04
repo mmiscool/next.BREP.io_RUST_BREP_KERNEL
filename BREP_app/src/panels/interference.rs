@@ -25,6 +25,7 @@
 //! ([`brep_render::assembly_status`]) and volumes from the ONE measurement
 //! formatter (`super::info_windows::num`) — no re-rolled styling.
 
+use crate::ui_kit::chrome_parts::FitScreen;
 use crate::ui_kit;
 use crate::automation::hit_keys::HitKeyDoc;
 use brep_render::assembly_status;
@@ -145,7 +146,7 @@ impl InterferenceWindow {
             .open(&mut open)
             .movable(true)
             .resizable(true)
-            .default_size([360.0, 320.0])
+            .fit_default_size(ctx, [360.0, 320.0])
             .default_pos(super::below_chrome(ctx, 860.0, 0.0))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()

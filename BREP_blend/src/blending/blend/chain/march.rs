@@ -325,7 +325,7 @@ pub fn march_chain_typed(
             };
             let node = continue_station(&solve_centered, &hop, &left, chain_t(position), 0)
                 .map_err(|error| {
-                    if std::env::var("BREP_BLEND_STATION_TRACE").ok().as_deref() == Some("1") {
+                    if brep_geometry::env_read::var("BREP_BLEND_STATION_TRACE").ok().as_deref() == Some("1") {
                         eprintln!(
                             "blend chain: segment {index} position {position} (t {:.9}) from position {from}: {error}",
                             chain_t(position)
@@ -358,7 +358,7 @@ pub fn march_chain_typed(
         let segment_end = per_segment as isize;
         {
             let (uv, center) = solve_centered(chain_t(mid_position), seed_mid).map_err(|error| {
-                if std::env::var("BREP_BLEND_STATION_TRACE").ok().as_deref() == Some("1") {
+                if brep_geometry::env_read::var("BREP_BLEND_STATION_TRACE").ok().as_deref() == Some("1") {
                     eprintln!("blend chain: segment {index} middle station: {error}");
                 }
                 error
@@ -857,7 +857,7 @@ pub fn chain_dense_contacts(
                     match kept {
                         Some(outcome) => {
                             crate::blend::record_count("count.chain.dense.reused", 1);
-                            if let Some(check) = std::env::var_os("BREP_CHAIN_DENSE_REUSE_CHECK") {
+                            if let Some(check) = brep_geometry::env_read::var_os("BREP_CHAIN_DENSE_REUSE_CHECK") {
                                 let agrees = dense_outcome_bits(&solve_one(t)?) == dense_outcome_bits(&outcome);
                                 crate::blend::record_count("count.chain.dense.reuse_checked", 1);
                                 // A value other than `1` names a file each check
@@ -1035,7 +1035,7 @@ pub fn assign_chain_parameters(
 /// branch hop between two stations hides inside one cubic span. This prints
 /// the samples themselves, so the fit and the march can be told apart.
 fn station_trace(samples: &[ChainSample], budget: &ChainBudget) {
-    if std::env::var("BREP_BLEND_STATION_TRACE").ok().as_deref() != Some("1") {
+    if brep_geometry::env_read::var("BREP_BLEND_STATION_TRACE").ok().as_deref() != Some("1") {
         return;
     }
     eprintln!(

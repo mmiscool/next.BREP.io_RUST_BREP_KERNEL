@@ -882,6 +882,17 @@ pub fn solid_self_intersections(
     // validates the whole body. Every certificate returns this same empty
     // report, so the order changes only what a scan costs.
     if analytic_body::enabled() && analytic_body::certifies(solid, options) {
+        if analytic_body::carriers_apart_check_due() {
+            let full = solid_self_intersections_full(solid, options)?;
+            let faces = solid.shells.iter().map(|shell| shell.faces.len()).sum::<usize>();
+            // an undecided candidate is a refusal the certificate would skip
+            if full.is_flagged() || full.undecided > 0 || full.fold_undecided > 0 || full.truncated {
+                eprintln!("soundness.carriers_apart DISAGREES: the full scan flags a body the certificate passed: {:?} (undecided {}, fold undecided {}, truncated {})", full.summary(), full.undecided, full.fold_undecided, full.truncated);
+            } else {
+                eprintln!("soundness.carriers_apart AGREES faces={faces}");
+            }
+            return Ok(full);
+        }
         if let Some(started) = started {
             profile_line!("soundness.profile ms={:.2} faces={} certificate=analytic_plane_cylinder triangles=0 confirmed=0 folds=0", started.elapsed().as_secs_f64()*1000.0, solid.shells.iter().map(|shell| shell.faces.len()).sum::<usize>());
         }
@@ -920,6 +931,17 @@ pub fn solid_self_intersections(
         });
     }
     if blend_patch::enabled() && blend_patch::certifies(solid, options) {
+        if analytic_body::carriers_apart_check_due() {
+            let full = solid_self_intersections_full(solid, options)?;
+            let faces = solid.shells.iter().map(|shell| shell.faces.len()).sum::<usize>();
+            // an undecided candidate is a refusal the certificate would skip
+            if full.is_flagged() || full.undecided > 0 || full.fold_undecided > 0 || full.truncated {
+                eprintln!("soundness.carriers_apart DISAGREES: the full scan flags a body the certificate passed: {:?} (undecided {}, fold undecided {}, truncated {})", full.summary(), full.undecided, full.fold_undecided, full.truncated);
+            } else {
+                eprintln!("soundness.carriers_apart AGREES faces={faces}");
+            }
+            return Ok(full);
+        }
         if let Some(started) = started {
             profile_line!("soundness.profile ms={:.2} faces={} certificate=analytic_blend triangles=0 confirmed=0 folds=0", started.elapsed().as_secs_f64()*1000.0, solid.shells.iter().map(|shell| shell.faces.len()).sum::<usize>());
         }
@@ -1292,7 +1314,8 @@ fn solid_self_intersections_uncached(
     let mut hits = Vec::new();
     for first in 0..triangle_count {
         hits.clear();
-        bvh.overlapping(boxes[first], 0.0, &mut hits);
+        // every pair once: only the triangles after this one are asked for
+        bvh.overlapping_after(boxes[first], 0.0, first, &mut hits);
         for second in hits.iter().copied() {
             if second <= first {
                 continue;
@@ -3804,7 +3827,7 @@ const VECTOR_AREA_QUADRATURE_RELATIVE: f64 = 1e-13;
 fn vector_area_quadrature_relative() -> f64 {
     static TARGET: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *TARGET.get_or_init(|| {
-        std::env::var("BREP_VECTOR_AREA_QUADRATURE")
+        brep_geometry::env_read::var("BREP_VECTOR_AREA_QUADRATURE")
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|value| *value > 0.0 && value.is_finite())
@@ -3826,7 +3849,7 @@ fn vector_area_quadrature_relative() -> f64 {
 fn vector_area_quadrature_depth() -> usize {
     static DEPTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *DEPTH.get_or_init(|| {
-        std::env::var("BREP_VECTOR_AREA_DEPTH")
+        brep_geometry::env_read::var("BREP_VECTOR_AREA_DEPTH")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|value| *value > 0 && *value <= 24)
@@ -3891,7 +3914,7 @@ pub const VECTOR_AREA_SPAN_BUDGET: usize = 400_000;
 fn vector_area_span_budget() -> usize {
     static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| {
-        std::env::var("BREP_VECTOR_AREA_SPANS")
+        brep_geometry::env_read::var("BREP_VECTOR_AREA_SPANS")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|value| *value > 0)
@@ -3923,7 +3946,7 @@ const VECTOR_AREA_QUADRATURE_FLOOR: f64 = 1e-11;
 fn vector_area_quadrature_floor() -> f64 {
     static FLOOR: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *FLOOR.get_or_init(|| {
-        std::env::var("BREP_VECTOR_AREA_FLOOR")
+        brep_geometry::env_read::var("BREP_VECTOR_AREA_FLOOR")
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|value| *value > 0.0 && value.is_finite())
@@ -5132,7 +5155,7 @@ pub mod network_acceptance_memo {
 
     fn enabled() -> bool {
         if cfg!(target_arch = "wasm32") { return DEFAULT; }
-        match std::env::var("BREP_NETWORK_ACCEPTANCE_MEMO").as_deref() {
+        match brep_geometry::env_read::var("BREP_NETWORK_ACCEPTANCE_MEMO").as_deref() {
             Ok("1") | Ok("on") => true,
             Ok("0") | Ok("off") => false,
             _ => DEFAULT,

@@ -88,7 +88,7 @@ thread_local! {
 /// Whether the memo serves readings (off under the diagnostic hatch or a
 /// test's forcing). The claim memo in `heal.rs` is governed by the same answer.
 pub fn memo_on() -> bool {
-    !HATCH_OFF.with(|cell| *cell.get_or_init(|| std::env::var("BREP_READING_MEMO").as_deref() == Ok("0")))
+    !HATCH_OFF.with(|cell| *cell.get_or_init(|| brep_geometry::env_read::var("BREP_READING_MEMO").as_deref() == Ok("0")))
 }
 
 /// Inspect an existing reading without manufacturing a clean result on a miss.

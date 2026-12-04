@@ -1,6 +1,6 @@
 [package]
 name = "BREP_geometry"
-version = "0.35.0"
+version = "0.36.0"
 edition = "2021"
 license-file = "LICENSE.md"
 description = "Rust B-rep CAD kernel (next.BREP.io): geometry layer: vectors, tolerances, diagnostics, NURBS curves and surfaces, projection and intersection."
@@ -38,6 +38,8 @@ rayon = { version = "1", optional = true }
 
 [features]
 profile-wall = []
+# Every switch!/debug_flag!/mode_switch!/env_read! is its default, as a constant (env_read::FROZEN).
+frozen-switches = []
 parallel = ["dep:rayon"]
 # Marker for the facade's profiled allocator wrapper (wall_profile).
 native-rusty-alloc = []

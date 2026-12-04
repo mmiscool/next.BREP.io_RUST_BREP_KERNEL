@@ -115,7 +115,7 @@ pub(super) fn sample_boundary_chain(curve: &NurbsCurve, bound: f64, cap: usize) 
 
 fn boundary_sag_sampling_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !matches!(std::env::var("BREP_BOUNDARY_SAG_SAMPLING").as_deref(), Ok("0") | Ok("off")))
+    *ON.get_or_init(|| !matches!(brep_geometry::env_read::var("BREP_BOUNDARY_SAG_SAMPLING").as_deref(), Ok("0") | Ok("off")))
 }
 
 /// Deterministic midpoint-bisection refinement of a cut chain's uniform
@@ -142,7 +142,7 @@ pub(super) fn sag_refine_chain(
     points: Vec<Vec2>,
     bound: f64,
 ) -> Result<(Vec<Vec2>, Vec<bool>), KernelRefusal> {
-    if points.len() < 2 || std::env::var("BREP_CHAIN_SAG_REFINE").as_deref() == Ok("0") {
+    if points.len() < 2 || brep_geometry::env_read::var("BREP_CHAIN_SAG_REFINE").as_deref() == Ok("0") {
         let flags = vec![true; points.len()];
         return Ok((points, flags));
     }
@@ -246,7 +246,7 @@ pub(super) fn enforce_boundary_crossing_parity(
     if boundaries.is_empty()
         || points.len() != original.len()
         || original.iter().all(|flag| *flag)
-        || std::env::var("BREP_SAG_CROSSING_GUARD").as_deref() == Ok("0")
+        || brep_geometry::env_read::var("BREP_SAG_CROSSING_GUARD").as_deref() == Ok("0")
     {
         return points;
     }

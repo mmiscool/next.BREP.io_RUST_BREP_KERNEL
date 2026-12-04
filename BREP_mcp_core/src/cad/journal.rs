@@ -34,6 +34,10 @@ pub struct Admission {
     pub status: Value,
     #[serde(default)]
     pub bridge_evidence: bool,
+    /// Whose retry keys the admission was under (`Caller::key_scope`).
+    /// Absent in journals written before it, and for the local scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_scope: Option<String>,
 }
 
 /// Metadata only: never persist call arguments, source, or response bodies.
@@ -52,6 +56,17 @@ pub struct CallCompletion {
     pub ok: Option<bool>,
     #[serde(default)]
     pub operation: Option<OperationObservation>,
+    /// A failed reply's error class (`invalid_arguments`, `not_found`,...):
+    /// an identifier from the service's closed set, never its message. What a
+    /// failure census counts (MCP-045). Absent in journals written before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+/// An error class is a short lower-case identifier; anything else is not
+/// recorded, so no message text can reach the journal through this field.
+pub fn error_code_shape(code: &str) -> bool {
+    (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -62,6 +77,25 @@ pub struct OperationObservation {
     pub effects: Option<String>,
 }
 
+/// Milliseconds since the Unix epoch of `YYYY-MM-DDTHH:MM:SS[.mmm]Z`.
+pub fn epoch_ms(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || *b.last()? != b'Z' { return None; }
+    let num = |r: std::ops::Range<usize>| text.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    let ms = match &text[19..text.len() - 1] { "" => 0, f if f.len() == 4 && f.starts_with('.') => f[1..].parse::<i64>().ok()?, _ => return None };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) { return None; }
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 24 + hh) * 60 + mm) * 60_000 + ss * 1000 + ms)
+}
+
 #[derive(Clone, Debug)]
 pub struct Record {
     pub admission: Admission,
@@ -70,6 +104,15 @@ pub struct Record {
 }
 
 impl Record {
+    /// Whether the execution finished more than `lifetime` before `now`, by
+    /// its outcome's `finishedAt` (RFC 3339, UTC, as `wire::timestamp` writes
+    /// it). An outcome without a readable time never lapses.
+    pub fn finished_before(&self, now: std::time::SystemTime, lifetime: std::time::Duration) -> bool {
+        let Some(finished) = self.outcome.as_ref().and_then(|o| o["finishedAt"].as_str()).and_then(epoch_ms) else { return false };
+        let now = now.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+        now - finished >= lifetime.as_millis() as i64
+    }
+
     pub fn recovery_evidence(&self) -> Value {
         json!({
             "hostCallRecordingEnabled":self.admission.bridge_evidence,
@@ -165,9 +208,19 @@ impl Journal {
         super::canon::sha256_hex(json!([scope, actor, namespace, key]).to_string().as_bytes())
     }
 
+    /// The record a key binds, `None` once its execution finished more than
+    /// [`super::keys::RETRY_KEY_LIFETIME`] ago (by its stored `finishedAt`,
+    /// so the rule holds across a restart): the key is free again. A record
+    /// with no outcome holds its key until the next start's recovery
+    /// finishes it.
     pub fn by_binding(&self, binding: &str, submission: &str) -> Result<Option<&Record>, String> {
+        self.by_binding_at(binding, submission, std::time::SystemTime::now())
+    }
+
+    pub fn by_binding_at(&self, binding: &str, submission: &str, now: std::time::SystemTime) -> Result<Option<&Record>, String> {
         let Some(id) = self.bindings.get(binding) else { return Ok(None) };
         let record = &self.records[id];
+        if record.finished_before(now, super::keys::RETRY_KEY_LIFETIME) { return Ok(None); }
         if record.admission.submission != submission { return Err("idempotency_conflict".into()); }
         Ok(Some(record))
     }
@@ -214,7 +267,11 @@ impl Journal {
         match entry {
             Entry::Admit { admission: a } => {
                 if self.records.len() >= MAX_ADMISSIONS { return Err("execution journal admission capacity reached".into()); }
-                if self.bindings.contains_key(&a.binding) || self.records.contains_key(&a.execution_id) {
+                // A binding is taken over only from a FINISHED execution:
+                // admission asks `by_binding` first, under the same lock, and
+                // reaches here only once that key has lapsed.
+                let held = self.bindings.get(&a.binding).is_some_and(|id| self.records[id].outcome.is_none());
+                if held || self.records.contains_key(&a.execution_id) {
                     return Err("duplicate durable admission".into());
                 }
                 let digest = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
@@ -239,6 +296,9 @@ impl Journal {
                         || op.effects.as_deref().is_some_and(|s| !matches!(s, "none" | "committed" | "unknown" | "partial")) {
                         return Err("invalid operation observation".into());
                     }
+                }
+                if completion.code.as_deref().is_some_and(|c| completion.ok != Some(false) || !error_code_shape(c)) {
+                    return Err("invalid call error code".into());
                 }
                 if call.completion.is_some() || (!completion.reply_received && (completion.ok.is_some() || completion.operation.is_some())) {
                     return Err("invalid or duplicate call completion".into());

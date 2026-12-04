@@ -18,6 +18,7 @@ pub mod attachments;
 pub mod audit_log;
 pub mod backups;
 pub mod bake_worker;
+pub mod cad_sessions;
 mod body_io;
 pub mod bom;
 mod bom_config;
@@ -84,6 +85,15 @@ pub fn router(db: Shared) -> Router {
         .route("/cad/app/", get(cad::entry))
         .route("/cad/app/*path", get(cad::file))
         .route("/cad/config", get(cad::config))
+        // -- CAD sessions run on the server, and their proxy ---------------
+        .route("/api/cad/sessions", get(cad_sessions::list).post(cad_sessions::start))
+        .route("/api/cad/sessions/:id", get(cad_sessions::one).delete(cad_sessions::stop))
+        .route("/cad/s/:id", get(cad_sessions::page_redirect))
+        .route("/cad/s/:id/", get(cad_sessions::page))
+        .route("/cad/s/:id/stream.js", get(cad_sessions::script))
+        .route("/cad/s/:id/ws", get(cad_sessions::ws))
+        .route("/cad/s/:id/uploads/:n", post(cad_sessions::upload))
+        .route("/cad/s/:id/downloads/:n", get(cad_sessions::download))
         .route("/api/setup/import", post(setup::import))
         .route("/api/setup/kicad-libraries", get(setup::kicad_libraries))
         .route("/api/setup/kicad-folders", post(setup::kicad_folders))
@@ -445,7 +455,7 @@ pub async fn guard(State(db): State<Shared>, request: Request, next: Next) -> Re
     // The hosted CAD app and the instructions player ([`crate::player`])
     // answer with their own policy; every other response gets the PLM's,
     // whatever its handler set.
-    let own_policy = if path.starts_with(crate::cad::PREFIX) || path.starts_with("/instructions/") || path.starts_with("/motion/") || path.starts_with("/s/") {
+    let own_policy = if path.starts_with(crate::cad::PREFIX) || path.starts_with("/cad/s/") || path.starts_with("/instructions/") || path.starts_with("/motion/") || path.starts_with("/s/") {
         response.headers_mut().remove(header::CONTENT_SECURITY_POLICY)
     } else {
         None
@@ -496,9 +506,15 @@ fn check_request(db: &Db, method: &Method, path: &str, headers: &HeaderMap) -> R
     match security::credential(headers) {
         Some(Credential::Bearer(secret)) => {
             let identity = identify_token(db, &secret)?;
-            if let Some((_, scope)) = identity.token {
+            if let Some((id, scope)) = identity.token {
                 if let Some(refusal) = security::scope_refusal(scope, method, path) {
                     return Err(Error::forbidden(refusal));
+                }
+                let of_session = db.read(|state| state.api_tokens.iter().any(|t| t.id == id && t.cad_session.is_some()));
+                if of_session {
+                    if let Some(refusal) = security::cad_session_refusal(method, path) {
+                        return Err(Error::forbidden(refusal));
+                    }
                 }
             }
             Ok(())

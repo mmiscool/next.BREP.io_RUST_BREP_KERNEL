@@ -92,7 +92,7 @@ pub use brep_mcp_core::script_sdk::FRONT_DOOR;
 
 /// What `run` says of itself in a page: the server's program format and
 /// forms, with the page's own runner and limits.
-pub const RUN_DOC: &str = "Run a JavaScript program on the CAD app in this page: a script body with top-level `await` and `return`, e.g. `const r = await sdk.scene.mass_properties({}); return { volume: r.volume };`. `sdk` is a global: every app function is `await sdk.<namespace>.<action>(args)`, one object argument; find them with the `sdk` tool. It runs in a Web Worker the page halts on request. An image a program returns from `sdk.capture.screenshot` comes back with the reply. `{code, key?, wait_ms?}` starts a program and waits up to wait_ms (default 60000) for its result; a longer run answers its executionId and status and keeps going. The same key with the same code answers the same execution. `{executionId, wait_ms?}` fetches that execution's result again (wait_ms defaults to 0). `{executionId, halt: true}` terminates its worker; app commands it had already sent run on. The operation service (sdk.operations.*, sdk.artifacts.*) runs in the native app and brep-mcp.";
+pub const RUN_DOC: &str = "Run a JavaScript program on the CAD app in this page: a script body with top-level `await` and `return`, e.g. `const r = await sdk.scene.mass_properties({}); return { volume: r.volume };`. `sdk` is a global: every app function is `await sdk.<namespace>.<action>(args)`, one object argument; find them with the `sdk` tool. It runs in a Web Worker the page halts on request. An image a program returns from `sdk.capture.screenshot` comes back with the reply. `{code, key?, wait_ms?}` starts a program and waits up to wait_ms (default 60000) for its result; a longer run answers its executionId and status and keeps going. Leave `key` out: it is only for re-sending a program whose reply was lost, and is then a fresh random value of at least 16 characters (a UUID); the same key with the same code answers that execution until 10 minutes after it finishes, and keys are this page load's own. `{executionId, wait_ms?}` fetches that execution's result again (wait_ms defaults to 0). `{executionId, halt: true}` terminates its worker; app commands it had already sent run on. The operation service (sdk.operations.*, sdk.artifacts.*) runs in the native app and brep-mcp.";
 
 /// The catalogue a page's programs call and its `sdk` tool describes: the
 /// set's script-callable tools. A page has no operation service and serves
@@ -502,6 +502,14 @@ mod web {
             RunForm::Halt => return to_js(ToolOutput::json(halt(execution))),
             RunForm::Result => settle(execution, wait_ms.unwrap_or(0)).await,
             RunForm::Start => run(&set, &args).await,
+            RunForm::Check => {
+                let code = args.get("code").and_then(Value::as_str).unwrap_or_default();
+                #[cfg(feature = "scripting")]
+                let parse: Option<&dyn Fn(&str) -> Option<String>> = Some(&brep_script_core::worker::parse_problem);
+                #[cfg(not(feature = "scripting"))]
+                let parse: Option<&dyn Fn(&str) -> Option<String>> = None;
+                return to_js(ToolOutput::json(serde_json::json!({ "ok": true, "value": surface(&set).check_program(code, parse) })));
+            }
         };
         // The pictures the program returned ride beside the reply.
         let images = brep_mcp_core::script_sdk::returned_images(&reply, KEEP_IMAGES).iter().filter_map(|id| kept_image(id)).collect();
@@ -521,6 +529,10 @@ mod web {
     const RESULT_BYTES: usize = 64 << 10;
     /// Finished executions kept for `run {executionId}`, newest last.
     const RETAINED: usize = 64;
+    /// A retry key answers until 10 minutes after its execution finishes
+    /// (`brep_mcp_core`'s `RETRY_KEY_LIFETIME`); then it is free. Keys are
+    /// this page load's own: they live in its memory.
+    const KEY_LIFETIME_MS: f64 = 10.0 * 60.0 * 1000.0;
 
     struct WebExec {
         id: String,
@@ -529,6 +541,9 @@ mod web {
         key: Option<String>,
         state: &'static str,
         result: Option<Value>,
+        /// When it finished (`Date.now()` ms): its key answers until
+        /// `KEY_LIFETIME_MS` after.
+        finished_ms: Option<f64>,
         logs: Vec<String>,
         log_bytes: usize,
         outstanding: u32,
@@ -554,10 +569,13 @@ mod web {
             return fail("resource_limit", format!("source is larger than {SOURCE_BYTES} bytes"));
         }
         let key = args.get("key").and_then(Value::as_str).map(str::to_string);
+        // Keys whose executions finished long enough ago are free.
+        let now = js_sys::Date::now();
+        EXECS.with(|e| e.borrow_mut().iter_mut().filter(|x| x.finished_ms.is_some_and(|t| now - t >= KEY_LIFETIME_MS)).for_each(|x| x.key = None));
         // A retry key: the same program answers the execution it started.
         let known = key.as_ref().and_then(|k| EXECS.with(|e| e.borrow().iter().find(|x| x.key.as_ref() == Some(k)).map(|x| (x.id.clone(), x.source == source))));
         let id = match known {
-            Some((_, false)) => return fail("idempotency_conflict", "this key was used for a different program"),
+            Some((_, false)) => return fail("idempotency_conflict", "this key was already used with a different program. A key names ONE program, so that sending the same code with it again recovers that program's result (until 10 minutes after it finishes). Send this program with a fresh random key such as a UUID, or with no key"),
             Some((id, true)) => id,
             None => match start(set, source, key) {
                 Ok(id) => id,
@@ -572,7 +590,7 @@ mod web {
             return Err("too many scripts are running; wait for a result or halt a script".into());
         }
         if EXECS.with(|e| { let xs = e.borrow(); xs.len() >= RETAINED && !xs.iter().any(|x| x.result.is_some() && x.key.is_none()) }) {
-            return Err("execution retention is full; retry keys are preserved until the page reloads".into());
+            return Err("execution retention is full; a retry key is held until 10 minutes after its program finishes".into());
         }
         let n = NEXT_EXEC.with(|c| {
             c.set(c.get() + 1);
@@ -597,7 +615,8 @@ mod web {
             .and_then(|w| w.set_timeout_with_callback_and_timeout_and_arguments_0(wall.as_ref().unchecked_ref(), WALL_MS).ok())
             .unwrap_or(0);
         // The names are all a worker is told of the SDK (no source text).
-        let first = json!({ "names": surface(set).names(), "limits": {}, "source": source }).to_string();
+        let surface = surface(set);
+        let first = json!({ "names": surface.names(), "about": surface.about(), "limits": {}, "source": source }).to_string();
         // The page's own compiled module first: the worker instantiates it
         // instead of fetching and compiling the app's wasm again.
         worker.post_message(&wasm_bindgen::module()).map_err(|e| format!("the code worker refused the module: {e:?}"))?;
@@ -610,7 +629,7 @@ mod web {
                     None => break,
                 }
             }
-            execs.push(WebExec { id: id.clone(), worker, source, key, state: "running", result: None, logs: Vec::new(), log_bytes: 0, outstanding: 0, timer, _onmessage: onmessage, _wall: wall });
+            execs.push(WebExec { id: id.clone(), worker, source, key, state: "running", result: None, finished_ms: None, logs: Vec::new(), log_bytes: 0, outstanding: 0, timer, _onmessage: onmessage, _wall: wall });
         });
         Ok(id)
     }
@@ -746,6 +765,7 @@ mod web {
                 w.clear_timeout_with_handle(x.timer);
             }
             x.state = state;
+            x.finished_ms = Some(js_sys::Date::now());
             let error = error.map(|mut e| {
                 e["executionId"] = json!(id);
                 e

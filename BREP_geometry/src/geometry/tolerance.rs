@@ -474,7 +474,7 @@ pub const CURVE_SCALE_SAMPLES: usize = 16;
 /// definition costs nothing in the shipped path while staying re-measurable.
 pub fn report_scale_migration(site: &str, model_form: f64, origin_form: impl FnOnce() -> f64) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ENABLED.get_or_init(|| std::env::var("BREP_SCALE_DIAG").is_ok()) {
+    if !*ENABLED.get_or_init(|| crate::env_read::var("BREP_SCALE_DIAG").is_ok()) {
         return;
     }
     let origin_form = origin_form();

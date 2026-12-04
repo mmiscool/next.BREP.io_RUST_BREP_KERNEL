@@ -250,7 +250,7 @@ pub fn valid_planar_pslg(outer: &[FaceVertex], holes: &[Vec<FaceVertex>]) -> boo
                         || on_segment(b0, a0, a1)
                         || on_segment(b1, a0, a1);
                     if cross || touch {
-                        if std::env::var("BREP_DEBUG_PSLG").is_ok() {
+                        if brep_geometry::env_read::var("BREP_DEBUG_PSLG").is_ok() {
                             eprintln!(
                                 "[pslg] reject {} ringA={ring_a}(e{edge_a}) ringB={ring_b}(e{edge_b}) a=[{:.6},{:.6}]->[{:.6},{:.6}] b=[{:.6},{:.6}]->[{:.6},{:.6}]",
                                 if cross { "CROSS" } else { "TOUCH" },
@@ -551,7 +551,7 @@ pub(in crate::watertight_tessellation) fn surface_cdt(outer: &[FaceVertex], hole
     let _timer = stage_timer(Stage::Cdt);
     use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
     let decline = |why: &str| -> Option<CdtMesh> {
-        if std::env::var("BREP_DEBUG_CDT").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_CDT").is_ok() {
             eprintln!("[cdt] decline: {why} (outer={}, holes={})", outer.len(), holes.len());
         }
         None
@@ -598,7 +598,7 @@ pub(in crate::watertight_tessellation) fn surface_cdt(outer: &[FaceVertex], hole
         let position = spade::mitigate_underflow(Point2::new(p.uv[0] * su, p.uv[1] * sv));
         let h = cdt.insert(IndexedPoint { position, authored: i });
         let Ok(h) = h else {
-            if std::env::var("BREP_DEBUG_CDT").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_CDT").is_ok() {
                 eprintln!("[cdt] insert {i}: {:?} uv=({:e},{:e}) scaled=({:e},{:e})", h.err(), p.uv[0], p.uv[1], position.x, position.y);
             }
             return decline("insert error");
@@ -723,7 +723,7 @@ pub(in crate::watertight_tessellation) fn surface_cdt(outer: &[FaceVertex], hole
         let opp = dir.get(&(b, a)).copied().unwrap_or(0);
         if directed_boundary.contains(&(a, b)) {
             if opp != 0 {
-                if std::env::var("BREP_DEBUG_CDT").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_CDT").is_ok() {
                     eprintln!(
                         "[cdt]   both-sides edge a={a} b={b} uv_a=({:.5},{:.5}) uv_b=({:.5},{:.5})",
                         vertices[a].uv[0], vertices[a].uv[1], vertices[b].uv[0], vertices[b].uv[1]
@@ -732,7 +732,7 @@ pub(in crate::watertight_tessellation) fn surface_cdt(outer: &[FaceVertex], hole
                 return decline("boundary edge used from both sides");
             }
         } else if opp != 1 {
-            if std::env::var("BREP_DEBUG_CDT").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_CDT").is_ok() {
                 eprintln!(
                     "[cdt]   no-twin edge a={a} b={b} uv_a=({:.5},{:.5}) uv_b=({:.5},{:.5})",
                     vertices[a].uv[0], vertices[a].uv[1], vertices[b].uv[0], vertices[b].uv[1]

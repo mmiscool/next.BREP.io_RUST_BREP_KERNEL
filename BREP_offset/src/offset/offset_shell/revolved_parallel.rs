@@ -27,7 +27,7 @@
 //! axis, a piece whose offset would pass through the axis, or a revolved body
 //! that does not validate.
 use super::*;
-use crate::{make_arc, make_line, parameter_point_in_face, project_point_to_surface, revolve_profile_brep};
+use crate::{make_arc, make_line, parameter_point_in_face, project_point_to_surface, revolve_profile_brep_seamed};
 use crate::{AnalyticSurface, KernelRefusal, KernelStage, NurbsCurve, OrRefuse, PolygonClass, Vec2};
 
 /// The switch, default on (`=0` restores the pipeline's refusal).
@@ -560,6 +560,8 @@ fn meridian_is_exactly_straight(face: &FaceRecord, axis: &Axis, tolerance: f64) 
 fn fit_rim_arc(edge: &EdgeRecord, tolerance: f64) -> Result<Option<super::rim_welds::RimCircle>, KernelRefusal> {
     let at = |fraction: f64| edge.curve.evaluate(edge.t0 + (edge.t1 - edge.t0) * fraction).or_refuse(KernelStage::Classify, "evaluate");
     let (a, m, b) = (at(0.0)?, at(0.5)?, at(1.0)?);
+    // A closed edge ends where it starts: three points a third of the way apart.
+    let (m, b) = if b.sub(a).length() <= tolerance { (at(1.0 / 3.0)?, at(2.0 / 3.0)?) } else { (m, b) };
     let (u, w) = (m.sub(a), b.sub(a));
     let normal = u.cross(w);
     let Ok(axis) = normal.normalized() else { return Ok(None) };
@@ -613,6 +615,17 @@ fn read_half_section(source: &BrepSolid, split_rims: bool, cone_apex: bool) -> R
         }
         let [a, b] = faces.as_slice() else { return Ok(None) };
         let fitted = match super::rim_welds::fit_rim_circle(edge, tolerance)? {
+            // That fit centres the circle on the mean of samples uniform in the
+            // edge's parameter. A section curve is not uniform in angle (the
+            // closed rim a union leaves where a flange's plane cap meets a
+            // drum: its middle sample sits 1e-3 off the diameter), so the mean
+            // is off the axis and the body was declined. Where the circle
+            // through three of its points holds along the edge and is centred
+            // elsewhere, that circle is the rim.
+            Some(circle) if split_rims => match fit_rim_arc(edge, 1e-7 * scale)? {
+                Some(exact) if exact.center.sub(circle.center).length() > tolerance => Some(exact),
+                _ => Some(circle),
+            },
             Some(circle) => Some(circle),
             None if split_rims => fit_rim_arc(edge, 1e-7 * scale)?,
             None => None,
@@ -820,7 +833,7 @@ fn revolved_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<Br
         };
         curves.push(curve);
     }
-    let solid = revolve_profile_brep(&curves, axis.origin, axis.axis, std::f64::consts::TAU).or_refuse(KernelStage::Sew, "revolve")?;
+    let solid = revolve_profile_brep_seamed(&curves, axis.origin, axis.axis, std::f64::consts::TAU).or_refuse(KernelStage::Sew, "revolve")?;
     if !solid.validate().is_empty() {
         return Ok(None);
     }

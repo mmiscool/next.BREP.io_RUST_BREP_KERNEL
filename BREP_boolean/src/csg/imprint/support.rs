@@ -310,16 +310,16 @@ pub fn window_reads() -> usize {
 /// census prints (`BREP_DEBUG_OVERHANG`).
 pub fn restricted_carrier_memoized(face: &FaceRecord) -> Option<MarchWindow> {
     let enabled = crate::reading_memo::memo_on()
-        && std::env::var("BREP_IMPRINT_WINDOW_MEMO").as_deref() != Ok("0")
-        && std::env::var_os("BREP_DEBUG_OVERHANG").is_none();
+        && brep_geometry::env_read::var("BREP_IMPRINT_WINDOW_MEMO").as_deref() != Ok("0")
+        && brep_geometry::env_read::var_os("BREP_DEBUG_OVERHANG").is_none();
     if !enabled {
         WINDOW_READS.with(|reads| reads.set(reads.get() + 1));
         return restricted_carrier(face);
     }
     let mut lane = crate::mass_properties::TwoLane::new();
     crate::mass_properties::hash_face(&mut lane, face);
-    lane.bool(std::env::var("BREP_MARCH_SEAM_LIFT").as_deref() != Ok("0"));
-    lane.bool(std::env::var("BREP_RESTRICT_WRAP_GUARD").as_deref() != Ok("0"));
+    lane.bool(brep_geometry::env_read::var("BREP_MARCH_SEAM_LIFT").as_deref() != Ok("0"));
+    lane.bool(brep_geometry::env_read::var("BREP_RESTRICT_WRAP_GUARD").as_deref() != Ok("0"));
     let key = lane.finish();
     if let Some(window) = WINDOW_MEMO.with(|memo| memo.borrow().get(&key).cloned()) {
         crate::reading_memo::note(true);
@@ -367,7 +367,7 @@ pub fn restricted_carrier(face: &FaceRecord) -> Option<MarchWindow> {
     // domain covers the wrapped image of its overhang too, and the clamp below
     // keeps only the in-domain part — so the section's stretch in the overhang
     // is never marched. One line per face and direction, for the population.
-    if std::env::var_os("BREP_DEBUG_OVERHANG").is_some() {
+    if brep_geometry::env_read::var_os("BREP_DEBUG_OVERHANG").is_some() {
         if let Ok((closed_u, closed_v)) = face.surface.closed_directions() {
             for (axis, closed, domain, low, high) in [
                 (0usize, closed_u, [u0, u1], u_low, u_high),
@@ -408,7 +408,7 @@ pub fn restricted_carrier(face: &FaceRecord) -> Option<MarchWindow> {
     // period. Escape hatch `BREP_MARCH_SEAM_LIFT=0`.
     let mut lifted_surface: Option<NurbsSurface> = None;
     let mut lifted_axis: Option<bool> = None;
-    if std::env::var("BREP_MARCH_SEAM_LIFT").as_deref() != Ok("0") {
+    if brep_geometry::env_read::var("BREP_MARCH_SEAM_LIFT").as_deref() != Ok("0") {
         let (closed_u, closed_v) = face.surface.closed_directions().ok()?;
         for (direction_u, closed, domain, low, high, margin) in [
             (true, closed_u, [u0, u1], u_low, u_high, u_margin),
@@ -471,7 +471,7 @@ pub fn restricted_carrier(face: &FaceRecord) -> Option<MarchWindow> {
     // hull is the material band, drawn unwrapped, so the complement carries no
     // material by construction — and the sample's parameter would be read in
     // the carrier's frame while the window is in the trim's.
-    if std::env::var("BREP_RESTRICT_WRAP_GUARD").as_deref() != Ok("0") {
+    if brep_geometry::env_read::var("BREP_RESTRICT_WRAP_GUARD").as_deref() != Ok("0") {
         let (mut closed_u, mut closed_v) = face.surface.closed_directions().ok()?;
         match lifted_axis {
             Some(true) => closed_u = false,
@@ -1488,7 +1488,7 @@ fn curve_spans_after_whole_miss_impl(
     if curve_lies_on_surface(&rest, &face.surface, tolerance)? {
         spans.push(rest);
     }
-    if std::env::var("BREP_DEBUG_PAIRS").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_PAIRS").is_ok() {
         eprintln!("lies-on spans: face {} {crossing_count} crossing(s), {} span(s) on it", face.id, spans.len());
     }
     Ok(spans)
@@ -2185,7 +2185,7 @@ pub(super) fn planar_iso_section(
 ) -> Result<Option<IsoSection>, KernelRefusal> {
     // Promoted after the whole ON kernel/manifest/HLR and body-byte census.
     // Explicit 0/off retains the pre-promotion production dispatch.
-    let projected = match std::env::var("BREP_NURBS_PLANE_ISO") {
+    let projected = match brep_geometry::env_read::var("BREP_NURBS_PLANE_ISO") {
         Ok(value) => value == "1" || value == "on",
         Err(std::env::VarError::NotPresent) => true,
         Err(_) => false,

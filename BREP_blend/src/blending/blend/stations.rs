@@ -712,7 +712,7 @@ fn jacobian_conditioning(jacobian: &[[f64; 4]; 4]) -> JacobianConditioning {
 /// once, or (tests only) the calling thread's capture.
 pub(in crate::blend) fn newton_trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("BREP_DEBUG_STATION_NEWTON").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| brep_geometry::env_read::var("BREP_DEBUG_STATION_NEWTON").ok().as_deref() == Some("1"))
 }
 
 /// Run `body` with `context` as the station Newtons' context (the previous
@@ -774,7 +774,7 @@ fn emit_newton_trace(seed: [f64; 4], tolerance: f64, trace: &NewtonTrace, result
         trace.solution,
         result.is_ok(),
     );
-    let max = *MAX.get_or_init(|| std::env::var("BREP_DEBUG_STATION_NEWTON_MAX").ok().and_then(|value| value.parse().ok()).unwrap_or(20000));
+    let max = *MAX.get_or_init(|| brep_geometry::env_read::var("BREP_DEBUG_STATION_NEWTON_MAX").ok().and_then(|value| value.parse().ok()).unwrap_or(20000));
     let count = LINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if count < max {
         eprintln!("{line}");
@@ -1047,7 +1047,7 @@ pub fn continue_station(
     };
     // `BREP_BLEND_STATION_TRACE=1` names every retry, so a march's station
     // trace can be read against the hops it was guarded from.
-    if std::env::var("BREP_BLEND_STATION_TRACE").ok().as_deref() == Some("1") {
+    if brep_geometry::env_read::var("BREP_BLEND_STATION_TRACE").ok().as_deref() == Some("1") {
         eprintln!("blend guard: depth {depth}, seed halved — {reason}");
     }
     let halfway = continue_station(solve, hop, left, 0.5 * (left.t + t), depth + 1)?;
@@ -1164,7 +1164,7 @@ fn solve_anchored_start(
             *value -= correction;
         }
     }
-    if std::env::var("BREP_DEBUG_BLEND_MARCH").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_BLEND_MARCH").is_ok() {
         if let Ok(state) = fixed_state(&fixed) {
             eprintln!(
                 "fixed-seam Newton failed: t={seed_t:.9} values={fixed:?} residual={:?}",
@@ -1684,7 +1684,7 @@ fn trace_closed_reseed(attempt: Option<u64>, edge: u64, left_t: f64, right_t: f6
 fn reseed_census_enabled() -> bool {
     #[cfg(not(test))]
     let sink = false;
-    sink || std::env::var_os("BREP_CLOSED_RESEED_CENSUS").is_some()
+    sink || brep_geometry::env_read::var_os("BREP_CLOSED_RESEED_CENSUS").is_some()
 }
 
 /// Correlates every census row of one re-seeded station; numbering only.
@@ -1701,7 +1701,7 @@ fn write_reseed_row(row: serde_json::Value) {
     if captured {
         return;
     }
-    if let Ok(path) = std::env::var("BREP_CLOSED_RESEED_CENSUS") {
+    if let Ok(path) = brep_geometry::env_read::var("BREP_CLOSED_RESEED_CENSUS") {
         use std::io::Write;
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = file.write_all(format!("{row}\n").as_bytes());
@@ -1873,7 +1873,7 @@ impl WallCentreCache {
         }
         if let Some((centres, after)) = self.entries.get(&key) {
             crate::blend::record_count("count.closed.march.wall_centre_reused", 1);
-            if let Some(check) = std::env::var_os("BREP_BLEND_WALL_CENTRE_REUSE_CHECK") {
+            if let Some(check) = brep_geometry::env_read::var_os("BREP_BLEND_WALL_CENTRE_REUSE_CHECK") {
                 let mut fresh_jacobian = *jacobian;
                 let fresh = solve(&mut fresh_jacobian);
                 let bits = |c: &Option<Vec<Vec3>>| c.as_ref().map(|c| c.iter().flat_map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect::<Vec<u64>>());
@@ -2099,7 +2099,7 @@ fn march_stations_impl(
     if let Some(u_lock) = anchor_u {
         seed[0] = u_lock;
     }
-    if std::env::var("BREP_DEBUG_BLEND_MARCH").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_BLEND_MARCH").is_ok() {
         eprintln!(
             "anchor seed: t={t_start:.9} lock={anchor_u:?} uv={seed:?} u_span={u_span:.9}"
         );
@@ -2148,7 +2148,7 @@ fn march_stations_impl(
     crate::blend::record_count("count.closed.march.seed_stations", nodes.len() as u64);
     // Read-only census: distinguish closing-lock winding from curve/edge wrapping.
     // This flag never changes the marched stations or any acceptance decision.
-    if std::env::var_os("BREP_TRACE_CLOSED_STATIONS").is_some() {
+    if brep_geometry::env_read::var_os("BREP_TRACE_CLOSED_STATIONS").is_some() {
         let edge_uv0 = edge_uv_on_face(first.coedge, edge, edge.t0);
         let edge_uv1 = edge_uv_on_face(first.coedge, edge, edge.t1);
         eprintln!("C3-CLOSE-RANGE edge={} edge_range=[{:.17e},{:.17e}] curve_domain={:?} t_start={:.17e} intended_end={:.17e} anchor={:?} u_span={:.17e} edge_uv0={:?} edge_uv1={:?}",
@@ -2253,7 +2253,7 @@ fn march_stations_impl(
                 let fit_timing = crate::blend::BlendTimer::start("timing.closed.march.ladder.fit_ms");
                 let rows = fit_closed_rows(&stations, &parameters, true)?;
                 fit_timing.stop();
-                if std::env::var_os("BREP_TRACE_CLOSED_RAIL_FEET").is_some() {
+                if brep_geometry::env_read::var_os("BREP_TRACE_CLOSED_RAIL_FEET").is_some() {
                     trace_closed_rail_feet(&rows, &stations, &parameters,
                         [&first.face.surface, &second.face.surface]);
                 }
@@ -2263,7 +2263,7 @@ fn march_stations_impl(
                 rails_timing.stop();
                 let worst = misses.iter().copied().fold(0.0_f64, f64::max);
                 let mut count = misses.iter().filter(|&&miss| miss > bar).count();
-                if std::env::var("BREP_DEBUG_CLOSED_RAILS").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_CLOSED_RAILS").is_ok() {
                     eprintln!("closed local rails: edge {} round {round} original {original_count} stations {} failing {count} worst {worst:.9e} bar {bar:.9e} anchor={anchor_u:?}", edge.id, nodes.len());
                 }
                 // Rails on their carriers, a FILLET's wall is judged between
@@ -2291,7 +2291,7 @@ fn march_stations_impl(
                                 wall_failing = walls.iter().map(|wall| !matches!(wall, Some(declared) if *declared <= check.bar)).collect();
                                 wall_worst = walls.iter().flatten().copied().fold(0.0_f64, f64::max);
                                 count = wall_failing.iter().filter(|&&failing| failing).count();
-                                if std::env::var("BREP_DEBUG_CLOSED_RAILS").is_ok() {
+                                if brep_geometry::env_read::var("BREP_DEBUG_CLOSED_RAILS").is_ok() {
                                     eprintln!("closed local wall: edge {} round {round} stations {} failing {count} ({} unreadable) worst declared {wall_worst:.9e} bar {:.9e}",
                                         edge.id, nodes.len(), walls.iter().filter(|wall| wall.is_none()).count(), check.bar);
                                 }

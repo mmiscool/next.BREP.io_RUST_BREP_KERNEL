@@ -36,7 +36,7 @@ pub(super) fn intersect_sphere_cylinder_tangent(first: &NurbsSurface, second: &N
     if !sphere_cylinder_tangent_section_enabled() {
         return None;
     }
-    let debug = std::env::var_os("BREP_DEBUG_VIVIANI").is_some();
+    let debug = crate::env_read::var_os("BREP_DEBUG_VIVIANI").is_some();
     if debug {
         let kind = |s: &NurbsSurface| s.analytic().map(|a| format!("{a:?}").chars().take(14).collect::<String>()).unwrap_or_else(|| "none".into());
         eprintln!("viviani: pair {} x {}", kind(first), kind(second));

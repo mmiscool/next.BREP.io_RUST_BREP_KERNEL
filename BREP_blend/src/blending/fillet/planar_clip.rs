@@ -54,7 +54,7 @@ pub(crate) fn chamfer_by_plane_clip(solid: &BrepSolid, point: Vec3, radius: f64,
     match clip(solid, point, radius, name) {
         Ok(body) => Some(body),
         Err(why) => {
-            if std::env::var_os("BREP_DEBUG_PLANAR_CLIP").is_some() {
+            if brep_geometry::env_read::var_os("BREP_DEBUG_PLANAR_CLIP").is_some() {
                 eprintln!("planar clip declined: {why}");
             }
             None

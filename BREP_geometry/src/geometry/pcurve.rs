@@ -2729,7 +2729,7 @@ pub fn fit_pcurve_on_surface(
                             == [b.x.to_bits(), b.y.to_bits(), b.z.to_bits(), b.w.to_bits()]
                     }) && old.report == new.report
             });
-            if let Ok(path) = std::env::var("BREP_PCURVE_EVAL_CENSUS") {
+            if let Ok(path) = crate::env_read::var("BREP_PCURVE_EVAL_CENSUS") {
                 use std::io::Write;
                 if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
                     let _ = writeln!(file, "pcurve.eval_census identical={identical} controls={} samples={}", old.curve.control_points.len(), old.report.samples);
@@ -2808,7 +2808,7 @@ pub fn fit_pcurve_on_surface_cached(surface: &NurbsSurface, curve: &NurbsCurve, 
             continue;
         }
         if distance > endpoint_tolerance {
-            if std::env::var("BREP_DEBUG_PCURVE").is_ok() {
+            if crate::env_read::var("BREP_DEBUG_PCURVE").is_ok() {
                 let p3 = curve.evaluate(t0 + (t1 - t0) * fraction).ok();
                 let p0 = curve.evaluate(t0).ok();
                 let p1 = curve.evaluate(t1).ok();
@@ -3084,7 +3084,7 @@ pub fn fit_pcurve_on_surface_marched(
         })
     }
 
-    let mode = match std::env::var("BREP_PCURVE_LAZY_GLOBAL") {
+    let mode = match crate::env_read::var("BREP_PCURVE_LAZY_GLOBAL") {
         Ok(mode) => mode,
         Err(std::env::VarError::NotPresent) => "on".to_owned(),
         Err(std::env::VarError::NotUnicode(_)) => String::new(),
@@ -3117,7 +3117,7 @@ pub fn fit_pcurve_on_surface_marched(
         (Err(a), Err(b)) => a == b,
         _ => false,
     };
-    if let Ok(path) = std::env::var("BREP_PCURVE_LAZY_GLOBAL_CENSUS") {
+    if let Ok(path) = crate::env_read::var("BREP_PCURVE_LAZY_GLOBAL_CENSUS") {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)
             .expect("open lazy-global differential ledger");
@@ -3364,7 +3364,7 @@ pub fn affine_pcurve_on_range(
     // `BREP_SECTION_PCURVE_MARCH`). It is what showed that the boolean's
     // planar residuals do NOT come through here: the same binary with this set
     // and unset read identically to every digit on 21_band_rim.
-    if std::env::var("BREP_AFFINE_RANGE_PCURVE").as_deref() == Ok("0") {
+    if crate::env_read::var("BREP_AFFINE_RANGE_PCURVE").as_deref() == Ok("0") {
         return Ok(None);
     }
     let Some(inversion) = AffineInversion::of(surface)? else {
@@ -3530,7 +3530,7 @@ fn repair_branch_jumps(
         return Ok(());
     }
     // Opt-out for A/B bisection of a STEP-import regression against this repair.
-    if std::env::var("BREP_NO_PCURVE_REPAIR").is_ok() {
+    if crate::env_read::var("BREP_NO_PCURVE_REPAIR").is_ok() {
         return Ok(());
     }
     // A pole has no unique coordinate along its collapsed row. Continuing the
@@ -3612,7 +3612,7 @@ fn repair_branch_jumps(
             .length();
         let on_surface = seeded.distance <= 4.0 * global_residual + tolerance.max(1e-12);
         if on_surface && norm_step(candidate, previous) < 0.5 * global_step {
-            if std::env::var("BREP_DEBUG_PCURVE").is_ok() {
+            if crate::env_read::var("BREP_DEBUG_PCURVE").is_ok() {
                 eprintln!(
                     "pcurve repair: jump {global_step:.4} ({global:?}) -> {:.4} ({candidate:?}) res {:.2e}->{:.2e}",
                     norm_step(candidate, previous),

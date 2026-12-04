@@ -14,6 +14,8 @@ use brep_render::engine_state::EngineState;
 
 pub mod cam;
 pub mod live_link;
+pub mod open_part;
+pub mod part_files;
 pub mod owned_save;
 pub mod work_part;
 pub mod ecad;
@@ -346,7 +348,11 @@ fn signature_without(engine: &EngineState, without: Option<&str>) -> String {
 /// edit and its undo compare equal although the re-solve after the undo
 /// started from the solved pose and took 0 iterations instead of 4. What a
 /// solve decides (`status`, `satisfied`, first-solve choices) still counts.
-/// The library's saved rows go too ([`without_saved_rows`]).
+/// The library's saved rows go too ([`without_saved_rows`]). A closed
+/// constraint dialog (`"open": false`) reads as no `open` at all: the
+/// assembly session writes `false` onto every constraint stored without the
+/// key when it first loads them, a view-state fill-in that is not the user's
+/// change (it landed after a Save's baseline when the write was fast).
 /// Comparison only: the saved file keeps the record.
 pub(crate) fn without_run_record(document: &mut serde_json::Value) {
     without_saved_rows(document);
@@ -361,6 +367,11 @@ pub(crate) fn without_run_record(document: &mut serde_json::Value) {
         if let Some(record) = constraint.get_mut("persistentData").and_then(serde_json::Value::as_object_mut) {
             for key in ["error", "kernel", "message"] {
                 record.remove(key);
+            }
+        }
+        if let Some(object) = constraint.as_object_mut() {
+            if object.get("open") == Some(&serde_json::Value::Bool(false)) {
+                object.shift_remove("open");
             }
         }
     }
@@ -932,6 +943,8 @@ pub struct Documents {
     learned_signatures: std::cell::RefCell<std::collections::HashMap<((u64, u64), String), String>>,
     /// The newest state of every source open documents hold ([`live_link`]).
     live: live_link::LiveLinks,
+    /// Embedded parts opened alone, linked to their assembly ([`open_part`]).
+    embedded: open_part::EmbeddedLinks,
     /// The store's spelling of a document identity
     /// ([`crate::store::ModelStore::canonicalizer`]): a tab and a `sourceKey`
     /// naming one file the same way.
@@ -955,6 +968,7 @@ impl Documents {
             synced_cache: Default::default(),
             learned_signatures: Default::default(),
             live: Default::default(),
+            embedded: Default::default(),
             canon: std::rc::Rc::new(str::to_string),
             active: 0,
             new_engine,
@@ -1286,9 +1300,11 @@ impl Documents {
         }
         let settings = self.open[self.active].engine.settings_json();
         self.publish_live(self.active);
+        self.publish_embedded(self.active);
         self.active = index;
         carry_settings(&settings, &mut self.open[index].engine, false);
         self.pull_live(index);
+        self.pull_embedded(index);
         self.install_active_library();
     }
 
@@ -1340,6 +1356,7 @@ impl Documents {
         }
         let closed = self.open.remove(index);
         self.forget_live(closed.id());
+        self.forget_embedded(closed.id());
         // The replacement for a session closed down to nothing is a brand-new
         // tab, so it takes the WHOLE of the session's settings — workbench
         // included — exactly as `New` does through `spawn_engine`.

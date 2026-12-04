@@ -854,7 +854,7 @@ pub fn build(band: &RevolvedBand) -> Result<BrepSolid, KernelRefusal> {
         band.meridian_point(band.high, band.start),
     ).or_refuse(KernelStage::Refine, "make_line")?);
 
-    let solid = crate::revolve_profile_brep(
+    let solid = crate::revolve_profile_brep_seamed(
         &profile,
         band.origin,
         axis,
@@ -927,7 +927,7 @@ pub fn build_partial(partial: &PartialBand) -> Result<Vec<BrepSolid>, KernelRefu
 
     let mut bodies = Vec::with_capacity(2);
     for (label, profile) in [("near", near), ("far", far)] {
-        let solid = crate::revolve_profile_brep(&profile, band.origin, axis, partial.sweep).map_err(|error| {
+        let solid = crate::revolve_profile_brep_seamed(&profile, band.origin, axis, partial.sweep).map_err(|error| {
             KernelRefusal::internal(
                 KernelStage::Refine,
                 "revolve_profile_brep",

@@ -969,7 +969,7 @@ impl UprightSlot {
         let curves: Vec<crate::NurbsCurve> = self.meridian.iter().map(|piece| world_piece(piece, foot, self.x, self.up)).collect::<Result<_, _>>().map_err(refuse)?;
         // The revolve builder's own refusal (a profile it reads as touching the
         // axis, at its absolute 1e-3) is the construction's range, by name.
-        crate::revolve_profile_brep(&curves, foot, self.up, std::f64::consts::TAU).map_err(|e| {
+        crate::revolve_profile_brep_seamed(&curves, foot, self.up, std::f64::consts::TAU).map_err(|e| {
             crate::KernelRefusal::input(crate::KernelStage::Collect, "upright_scale", format!("uprightStroke: the tool is outside the construction's range: the revolve builder declined it ({e})"))
         })
     }

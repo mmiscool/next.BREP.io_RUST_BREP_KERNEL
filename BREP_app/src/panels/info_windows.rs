@@ -4,6 +4,7 @@
 //! Opening an existing target keeps its window; closing it discards its buffers.
 //! Metadata edits persist through [`EngineState`]. Lengths are millimetres.
 
+use crate::ui_kit::chrome_parts::FitScreen;
 use crate::color::rgb_to_hex as hex_string;
 use crate::automation::hit_keys::HitKeyDoc;
 use brep_render::engine_state::EngineState;
@@ -156,7 +157,7 @@ impl PinnedInfoWindow {
             // Bounded default size + a fill ScrollArea (below) so the window is
             // FREELY resizable LARGER than its content (egui otherwise hugs the
             // window to content and refuses to grow).
-            .default_size([300.0, 360.0])
+            .fit_default_size(ctx, [300.0, 360.0])
             .default_pos(self.default_pos)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()

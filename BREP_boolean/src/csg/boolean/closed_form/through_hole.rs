@@ -24,28 +24,30 @@ use crate::topology::{
     BrepSolid, CoedgeRecord, EdgeRecord, FaceRecord, HashMap, HashSet, LoopRecord, VertexRecord,
 };
 use crate::curve::parameter_line;
-use crate::{make_line, AnalyticSurface, KernelTolerances, NurbsCurve, Vec2, Vec3, Vec4};
+use crate::{AnalyticSurface, KernelTolerances, NurbsCurve, Vec2, Vec3, Vec4};
 
 /// A whole cylinder as a primitive builds it: one side face on a ruled
 /// revolution between two flat caps.
-struct Drill<'a> {
-    side: &'a FaceRecord,
-    /// The name of the side's seam edge.
-    seam_name: Option<&'a str>,
+pub(super) struct Drill<'a> {
+    pub(super) side: &'a FaceRecord,
+    /// The flat cap and its rim edge at the `v = 0` end and at the `v = 1` end.
+    pub(super) caps: [(&'a FaceRecord, &'a EdgeRecord); 2],
+    /// The side's seam edge.
+    seam: &'a EdgeRecord,
     /// The axis point at the side surface's `v = 0` end.
-    base: Vec3,
+    pub(super) base: Vec3,
     /// Unit, from the `v = 0` end to the `v = 1` end.
-    axis: Vec3,
-    radius: f64,
-    height: f64,
+    pub(super) axis: Vec3,
+    pub(super) radius: f64,
+    pub(super) height: f64,
 }
 
 impl Drill<'_> {
-    fn axial(&self, point: Vec3) -> f64 {
+    pub(super) fn axial(&self, point: Vec3) -> f64 {
         point.sub(self.base).dot(self.axis)
     }
 
-    fn radial(&self, point: Vec3) -> Vec3 {
+    pub(super) fn radial(&self, point: Vec3) -> Vec3 {
         let offset = point.sub(self.base);
         offset.sub(self.axis.scale(offset.dot(self.axis)))
     }
@@ -55,7 +57,7 @@ pub(super) fn unit_domain(knots: &[f64], degree: usize) -> bool {
     knots.len() > 2 * degree + 1 && knots[degree] == 0.0 && knots[knots.len() - 1 - degree] == 1.0
 }
 
-fn recognise(tool: &BrepSolid) -> Result<Drill<'_>, Decline> {
+pub(super) fn recognise(tool: &BrepSolid) -> Result<Drill<'_>, Decline> {
     const NOT: Decline = "the tool is not a whole cylinder";
     let [shell] = tool.shells.as_slice() else { return Err(NOT) };
     if shell.faces.len() != 3 || tool.edges.len() != 3 || tool.vertices.len() != 2 || tool.genus != 0 {
@@ -92,15 +94,13 @@ fn recognise(tool: &BrepSolid) -> Result<Drill<'_>, Decline> {
     {
         return Err(NOT);
     }
-    let seam_name = side.loops[0]
+    let seam = side.loops[0]
         .coedges
         .iter()
         .filter_map(|coedge| tool.edges.iter().find(|edge| edge.id == coedge.edge_id))
         .find(|edge| edge.start_vertex_id != edge.end_vertex_id)
-        .ok_or(NOT)?
-        .name
-        .as_deref();
-    let drill = Drill { side, seam_name, base, axis, radius, height };
+        .ok_or(NOT)?;
+    let mut drill = Drill { side, caps: [(side, &tool.edges[0]); 2], seam, base, axis, radius, height };
     // The side's natural normal points away from the axis, so with
     // `same_sense` the material is the inside of the cylinder.
     let middle = at(0.0, 0.5)?;
@@ -125,12 +125,16 @@ fn recognise(tool: &BrepSolid) -> Result<Drill<'_>, Decline> {
         if std::mem::replace(&mut ends[end], true) || !side.loops[0].coedges.iter().any(|side_coedge| side_coedge.edge_id == rim.id) {
             return Err(NOT);
         }
+        drill.caps[end] = (cap, rim);
         for step in 0..8 {
             let point = rim.curve.evaluate(rim.t0 + (rim.t1 - rim.t0) * step as f64 / 8.0).map_err(|_| NOT)?;
             if (drill.axial(point) - level).abs() > exact || (drill.radial(point).length() - radius).abs() > exact {
                 return Err(NOT);
             }
         }
+    }
+    if !ends[0] || !ends[1] {
+        return Err(NOT);
     }
     Ok(drill)
 }
@@ -154,6 +158,16 @@ fn control_points(controls: impl Iterator<Item = Vec4>, into: &mut Vec<Vec3>) ->
         into.push(control.point().map_err(|_| "a control point is not finite")?);
     }
     Ok(())
+}
+
+/// Whether the soundness scan's carriers-apart certificate is on
+/// (`BREP_SOUNDNESS_CARRIERS_APART`, `brep/soundness/analytic_body.rs`: planes
+/// and parallel cylinders apart in closed form). With it, a scan that reads
+/// an untouched parallel cylinder beside the new wall ends without meshing,
+/// so the rule answers those calls too; without it they are left to the
+/// pipeline (see `crossings`).
+fn carriers_apart_certificate() -> bool {
+    crate::soundness::analytic_body::carriers_apart_enabled()
 }
 
 /// A lower bound on the distance from `centre` to the edge, both in one plane
@@ -200,7 +214,8 @@ fn crossings(body: &BrepSolid, drill: &Drill, margin: f64, policy: &KernelTolera
     for (shell_index, shell) in body.shells.iter().enumerate() {
         for (face_index, face) in shell.faces.iter().enumerate() {
             let analytic = face.surface.analytic();
-            let reaches = !crate::Aabb::from_surface_controls(&face.surface).is_ok_and(|own| !own.intersects(tool_bounds, policy.sew_search));
+            let reaches = !carriers_apart_certificate()
+                && !crate::Aabb::from_surface_controls(&face.surface).is_ok_and(|own| !own.intersects(tool_bounds, policy.sew_search));
             let plane = match analytic {
                 Some(AnalyticSurface::Plane { origin, u_dir, v_dir, .. }) => {
                     Some((*origin, *u_dir, *v_dir, u_dir.cross(*v_dir).normalized().map_err(|_| "a degenerate plane")?))
@@ -401,17 +416,22 @@ pub(super) fn subtract(body: &BrepSolid, tool: &BrepSolid, policy: &KernelTolera
         let [(low_vertex, low_edge, low_v, low_point), (high_vertex, high_edge, high_v, high_point)] = rims[..] else { return Err(BUILD) };
         let seam_id = next_edge;
         next_edge += 1;
+        // The wall's seam is the drill's own seam edge between the two
+        // levels, on the drill's curve as the pipeline leaves it: a later
+        // operation that lengthens the wall (a blend over the hole's rim)
+        // runs the seam on along that curve.
+        let (seam_curve, seam_t0, seam_t1) = seam_piece(&drill, low_point, high_point)?;
         result.edges.push(EdgeRecord {
             id: seam_id,
-            curve: make_line(low_point, high_point).map_err(|_| BUILD)?,
-            t0: 0.0,
-            t1: 1.0,
+            curve: seam_curve,
+            t0: seam_t0,
+            t1: seam_t1,
             start_vertex_id: low_vertex,
             end_vertex_id: high_vertex,
             degenerate: false,
             // The crossings cut the drill's seam into pieces numbered from
             // its base; this wall's piece is the one after its lower rim.
-            name: drill.seam_name.map(|seam| format!("{seam}_{}", 2 * wall + 1)),
+            name: drill.seam.name.as_deref().map(|seam| format!("{seam}_{}", 2 * wall + 1)),
         });
         let line = |u0: f64, v0: f64, u1: f64, v1: f64| parameter_line(u0, v0, u1, v1).map_err(|_| BUILD);
         // The drill's side with its sense turned: the mirror of the loop a
@@ -452,6 +472,29 @@ pub(super) fn subtract(body: &BrepSolid, tool: &BrepSolid, policy: &KernelTolera
         .collect();
     debug_assert_eq!(result.shells.iter().map(|shell| shell.faces.len()).sum::<usize>(), from_body + found.len() / 2);
     Ok(Built { solid: result, touched, operand_of })
+}
+
+/// The drill's seam curve and the parameters on it of `low` and `high`, the
+/// seam's points at a wall's two levels. The seam of a primitive's side is a
+/// straight edge from one rim to the other; anything else is declined.
+fn seam_piece(drill: &Drill, low: Vec3, high: Vec3) -> Result<(NurbsCurve, f64, f64), Decline> {
+    const SEAM: Decline = "the drill's seam is not a straight edge along its axis";
+    let seam = drill.seam;
+    if seam.curve.degree != 1 || seam.curve.control_points.len() != 2 || seam.degenerate {
+        return Err(SEAM);
+    }
+    let at = |t: f64| seam.curve.evaluate(t).map_err(|_| SEAM);
+    let (from, to) = (drill.axial(at(seam.t0)?), drill.axial(at(seam.t1)?));
+    if !(to - from > 0.5 * drill.height) {
+        return Err(SEAM);
+    }
+    let parameter = |point: Vec3| seam.t0 + (seam.t1 - seam.t0) * (drill.axial(point) - from) / (to - from);
+    let (t0, t1) = (parameter(low), parameter(high));
+    let exact = 1e-10 * drill.radius.max(drill.height);
+    if !(t0 < t1) || at(t0)?.sub(low).length() > exact || at(t1)?.sub(high).length() > exact {
+        return Err(SEAM);
+    }
+    Ok((seam.curve.clone(), t0, t1))
 }
 
 /// `curve` moved by `shift`.

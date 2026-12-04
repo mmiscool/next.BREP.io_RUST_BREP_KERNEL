@@ -119,8 +119,14 @@ pub struct UpdateDimensionArgs {
 pub struct MoveDimensionArgs {
     pub id: String,
     /// How far the dimension line sits from its anchors, paper millimetres.
-    /// Signed: the sign picks the side.
+    /// Signed: the sign picks the side. For a radial or diametral dimension:
+    /// how far past the circle the leader ends, where its value sits.
     pub offset_mm: f64,
+    /// A radial or diametral dimension's leader direction on the paper,
+    /// degrees counter-clockwise from the right (0 right, 90 up); absent
+    /// leaves the angle as it is. Refused on a linear or angular dimension.
+    #[serde(default)]
+    pub angle_deg: Option<f64>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -332,7 +338,7 @@ fn sheet_move_dimension(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, Strin
     let engine = ctx.app.docs.engine_mut();
     // A scripted move is ONE placement, so it is its own undo step: the
     // coalescing lane belongs to the pointer drag that emits a move per frame.
-    engine.sheet_move_dimension(&a.id, a.offset_mm, false)?;
+    engine.sheet_move_dimension(&a.id, a.offset_mm, a.angle_deg, false)?;
     engine.sheet_move_dimension_end();
     Ok(Outcome::Done(json!({})))
 }

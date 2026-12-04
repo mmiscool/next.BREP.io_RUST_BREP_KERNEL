@@ -33,7 +33,7 @@ fn enabled() -> bool {
     RECTANGLE_OVERRIDE.with(|s| s.get()).unwrap_or_else(|| {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            std::env::var("BREP_TESS_NURBS_RECTANGLE")
+            brep_geometry::env_read::var("BREP_TESS_NURBS_RECTANGLE")
                 .map_or(RECTANGLE_DEFAULT, |v| v == "1" || v == "on")
         }
         #[cfg(target_arch = "wasm32")]
@@ -52,7 +52,7 @@ const SPAN_FLOOR_DEFAULT: usize = 1;
 fn span_floor() -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::env::var("BREP_TESS_SPAN_FLOOR")
+        brep_geometry::env_read::var("BREP_TESS_SPAN_FLOOR")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n >= 1)
@@ -111,7 +111,7 @@ pub(super) fn rectangle_edge_guard(face: &FaceRecord) -> bool {
 }
 
 fn decline(face_id: u32, reason: &str) -> Result<bool, String> {
-    if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
         eprintln!("[nurbs-rectangle] face {face_id}: declined: {reason}");
     }
     tess_profile(|p| p.rectangle_declines += 1);
@@ -528,7 +528,7 @@ pub fn within_tolerance(
             .iter()
             .any(|&i| geometric.dot(normals[i]) * sense <= 0.)
         {
-            if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
                 eprintln!(
                     "[nurbs-rectangle] normal failure: {:?}",
                     points.map(|p| p.uv)
@@ -550,7 +550,7 @@ pub fn within_tolerance(
                 && sag >= ANGULAR_SAG_FLOOR * chord
                 && cos < ANGULAR_TOL.cos();
             if sag > chord || angular {
-                if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
                     eprintln!("[nurbs-rectangle] edge failure: {:?} -> {:?}, sag={sag}, chord={chord}, cos={cos}", vertices[i].uv, vertices[j].uv);
                 }
                 let turn = if angular { cos.clamp(-1., 1.).acos() / ANGULAR_TOL } else { 1. };
@@ -575,7 +575,7 @@ pub fn within_tolerance(
                 points[2].position,
             );
             if distance > chord {
-                if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
                     eprintln!(
                         "[nurbs-rectangle] interior failure: {:?}, probe={uv:?}",
                         points.map(|p| p.uv)
@@ -668,7 +668,7 @@ pub fn tessellate_rectangle_watertight(
                 p.rectangle_faces += 1;
                 p.rectangle_vertices += vertices.len() as u64;
             });
-            if std::env::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
                 eprintln!(
                     "[nurbs-rectangle] face {face_id}: {}x{} lines, pass={pass}",
                     us.len(),

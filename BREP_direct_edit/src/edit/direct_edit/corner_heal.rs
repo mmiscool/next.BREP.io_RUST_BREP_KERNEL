@@ -1132,7 +1132,7 @@ pub fn heal_curved_corner_blend_group(
     let scale = solid_model_scale(source);
     let tolerance = (scale * 1e-7).max(1e-9);
     let plane_tolerance = (scale * 1e-6).max(1e-7);
-    let debug = std::env::var("BREP_DEBUG_HEAL").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_HEAL").is_ok();
     let missing = |what: &'static str, id: u64| {
         KernelRefusal::internal(KernelStage::Collect, what, format!("{op}: missing {what} {id}"))
     };

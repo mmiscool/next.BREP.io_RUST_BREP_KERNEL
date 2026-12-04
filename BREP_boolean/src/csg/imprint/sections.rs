@@ -106,7 +106,7 @@ pub(super) fn branch_follows_shared_boundary(
                 }
             }
             if !near {
-                if std::env::var("BREP_DEBUG_BRANCH").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_BRANCH").is_ok() {
                     eprintln!(
                         "branch reject: face {} best={:.3e} limit={:.3e} point=({:.6},{:.6},{:.6})",
                         face.face.id, best, limit, point.x, point.y, point.z
@@ -199,7 +199,7 @@ pub(super) fn piece_rides_exchanged(
 pub fn insert_seed_points_into_branch(points: &[Vec3], seeds: &[Vec3], tolerance: f64) -> Vec<Vec3> {
     if points.len() < 2
         || seeds.is_empty()
-        || std::env::var("BREP_SEED_CLIP_REFINE").as_deref() == Ok("0")
+        || brep_geometry::env_read::var("BREP_SEED_CLIP_REFINE").as_deref() == Ok("0")
     {
         return points.to_vec();
     }
@@ -325,7 +325,7 @@ pub(super) fn clip_branch_to_trims(
     if count < 2 {
         return Ok(Vec::new());
     }
-    let debug_clip = std::env::var("BREP_DEBUG_CLIP").is_ok_and(|value| {
+    let debug_clip = brep_geometry::env_read::var("BREP_DEBUG_CLIP").is_ok_and(|value| {
         value == "all"
             || value == first.face.id.to_string()
             || value == second.face.id.to_string()
@@ -661,10 +661,10 @@ pub(super) fn reuse_boundary_section_edges(
     solid_b: &BrepSolid,
     tolerance: f64,
 ) -> Result<(), KernelRefusal> {
-    if std::env::var("BREP_SHARED_SECTION_EDGE").as_deref() == Ok("0") {
+    if brep_geometry::env_read::var("BREP_SHARED_SECTION_EDGE").as_deref() == Ok("0") {
         return Ok(());
     }
-    let debug = std::env::var("BREP_DEBUG_SHARED_SECTION").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_SHARED_SECTION").is_ok();
     // Endpoint gate: the section's endpoints must lie ON the boundary edge's
     // curve (not merely near its end vertices) — the coincident edge is a SUB-
     // ARC that `apply_edge_splits` later mints at exactly these junction points.
@@ -728,7 +728,7 @@ pub(super) fn reuse_boundary_section_edges(
             // be accepted here (no lower floor): reuse is the ONLY identity
             // mechanism available to rings. Escape hatch:
             // BREP_SHARED_SECTION_RING=0.
-            if std::env::var("BREP_SHARED_SECTION_RING").as_deref() != Ok("0") {
+            if brep_geometry::env_read::var("BREP_SHARED_SECTION_RING").as_deref() != Ok("0") {
                 let mut chosen: Option<Reuse> = None;
                 let mut best_score = f64::INFINITY;
                 for face_key in &piece.support_faces {
@@ -998,7 +998,7 @@ pub(super) fn reuse_boundary_section_edges(
             }
             // Escape hatch BREP_SHARED_SECTION_BOTH=0: drop the cut from the
             // owning face only, as before the two-sided case was handled.
-            reuse.redundant = if std::env::var("BREP_SHARED_SECTION_BOTH").as_deref() == Ok("0") {
+            reuse.redundant = if brep_geometry::env_read::var("BREP_SHARED_SECTION_BOTH").as_deref() == Ok("0") {
                 vec![reuse.owning]
             } else {
                 redundant
@@ -1030,7 +1030,7 @@ pub(super) fn reuse_boundary_section_edges(
             // Reusing an imported boundary must not introduce that boundary's
             // residual onto a different support carrier. Its owning face may
             // inherit an import error; a newly cut face may not borrow it.
-            if std::env::var("BREP_SHARED_SECTION_CARRIER_FLOOR").as_deref() != Ok("0") {
+            if brep_geometry::env_read::var("BREP_SHARED_SECTION_CARRIER_FLOOR").as_deref() != Ok("0") {
                 let [lo, hi] = reuse.arc.domain().or_refuse(KernelStage::Intersect, "domain")?;
                 // Include each knot span so a short span is not skipped by a
                 // whole-domain grid. This is a sampled residual check, like the
@@ -1265,10 +1265,10 @@ pub(super) fn extend_truncated_sections(
     charts: &FaceCharts<'_>,
     tolerance: f64,
 ) -> Result<usize, KernelRefusal> {
-    if std::env::var("BREP_EXTEND_TRUNCATED_SECTIONS").as_deref() == Ok("0") {
+    if brep_geometry::env_read::var("BREP_EXTEND_TRUNCATED_SECTIONS").as_deref() == Ok("0") {
         return Ok(0);
     }
-    let debug = std::env::var("BREP_DEBUG_EXTEND_SECTIONS").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_EXTEND_SECTIONS").is_ok();
 
     let vpoint: HashMap<u64, Vec3> = result.vertices.iter().map(|v| (v.id, v.point)).collect();
     // Section-endpoint valence and each unordered support pair's endpoint set.
@@ -1531,7 +1531,7 @@ pub(super) fn extend_truncated_sections(
         };
         let o_u = unwrap(o_proj.u, spec.d_param.x, fu0, fu1, closed_u);
         let o_v = unwrap(o_proj.v, spec.d_param.y, fv0, fv1, closed_v);
-        if std::env::var("BREP_DEBUG_EXTEND_SECTIONS").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_EXTEND_SECTIONS").is_ok() {
             eprintln!(
                 "extend apply: F={}:{} d_param=({:.4},{:.4}) o_param=({:.4},{:.4},dist={:.2e})",
                 spec.f.operand, spec.f.face_id, spec.d_param.x, spec.d_param.y,
@@ -1647,7 +1647,7 @@ pub(super) fn dissolve_section_origin_vertices(
     charts: &FaceCharts<'_>,
     tolerance: f64,
 ) -> Result<usize, KernelRefusal> {
-    if std::env::var("BREP_SECTION_ORIGIN_DISSOLVE").as_deref() == Ok("0") {
+    if brep_geometry::env_read::var("BREP_SECTION_ORIGIN_DISSOLVE").as_deref() == Ok("0") {
         return Ok(0);
     }
     // An imprint that admitted a TANGENT NODE is left exactly as the march cut
@@ -1666,7 +1666,7 @@ pub(super) fn dissolve_section_origin_vertices(
     if !result.tangent_nodes.is_empty() {
         return Ok(0);
     }
-    let debug = std::env::var("BREP_DEBUG_ORIGIN_DISSOLVE").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_ORIGIN_DISSOLVE").is_ok();
     // The same band `process_curve` calls the meaningful noise floor for
     // "this point is on that edge": anything finer cannot survive as distinct
     // topology anyway.
@@ -1995,7 +1995,7 @@ fn join_section_pieces(
         let pcurve = match joined {
             Some(pcurve) => pcurve,
             None => match {
-                if std::env::var("BREP_DEBUG_ORIGIN_DISSOLVE").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_ORIGIN_DISSOLVE").is_ok() {
                     eprintln!(
                         "origin-dissolve: trim join declined on op{operand} face {face_id}; rebuilding"
                     );

@@ -9,7 +9,7 @@ pub(super) fn motion_trace_enabled() -> bool {
     debug_flag!(live "BREP_JOINT_MOTION_TRACE")
 }
 pub(super) fn trace_motion(value: serde_json::Value) {
-    let Some(path) = std::env::var_os("BREP_JOINT_MOTION_TRACE") else {
+    let Some(path) = brep_geometry::env_read::var_os("BREP_JOINT_MOTION_TRACE") else {
         return;
     };
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -856,7 +856,7 @@ pub(super) fn motion_clear(
             match prepare_swept_edge(&old.curve, [old.t0, old.t1], curve, range) {
                 Ok(swept) => prepared = Some(swept),
                 Err(reason) => {
-                    if std::env::var("BREP_DEBUG_JOINTS").is_ok() {
+                    if brep_geometry::env_read::var("BREP_DEBUG_JOINTS").is_ok() {
                         eprintln!(
                             "edge clearance: edge {} target {} {:?}",
                             old.id,
@@ -879,7 +879,7 @@ pub(super) fn motion_clear(
             1024,
         );
         if !matches!(&result, Ok((true, _, _))) {
-            if std::env::var("BREP_DEBUG_JOINTS").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_JOINTS").is_ok() {
                 eprintln!(
                     "edge clearance: edge {} target {} {result:?}",
                     old.id, face.id
@@ -1292,7 +1292,7 @@ pub(super) fn trim_motion_clear(
             continue;
         }
         let Ok(sf) = face_region(face) else {
-            if std::env::var("BREP_DEBUG_JOINTS").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_JOINTS").is_ok() {
                 eprintln!(
                     "trim clearance: edge {} target {} held at line {}",
                     edge.id,
@@ -1307,7 +1307,7 @@ pub(super) fn trim_motion_clear(
         while let Some((left, right, sf, depth)) = pending.pop() {
             work += 1;
             if work > 1024 || depth >= 48 {
-                if std::env::var("BREP_DEBUG_JOINTS").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_JOINTS").is_ok() {
                     eprintln!(
                         "trim clearance: edge {} target {} held at line {}",
                         edge.id,
@@ -1327,7 +1327,7 @@ pub(super) fn trim_motion_clear(
                 ),
                 sf.bounds(),
             ) else {
-                if std::env::var("BREP_DEBUG_JOINTS").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_JOINTS").is_ok() {
                     eprintln!(
                         "trim clearance: edge {} target {} held at line {}",
                         edge.id,
@@ -1338,7 +1338,7 @@ pub(super) fn trim_motion_clear(
                 return false;
             };
             let Some(image) = trim_image_bounds(surface, merge(a, b)) else {
-                if std::env::var("BREP_DEBUG_JOINTS").is_ok() {
+                if brep_geometry::env_read::var("BREP_DEBUG_JOINTS").is_ok() {
                     eprintln!(
                         "trim clearance: edge {} target {} held at line {}",
                         edge.id,

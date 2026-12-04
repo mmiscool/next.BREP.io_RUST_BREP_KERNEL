@@ -134,6 +134,16 @@ pub struct DomeField {
 
 const BIN_LATITUDES: usize = 101;
 
+/// `BREP_MILL_DOME_LAZY` (default on; `0` reads every candidate's height as
+/// before): [`DomeField`]'s lowest part works out a candidate's height only
+/// when the candidate is read along the direction, and reads its bin of
+/// candidates in place. A part not read never entered the minimum, so the
+/// answer is the same bit for bit; of a circle's stretches in reach only the
+/// one holding the direction is read (one in three on the five-axis dome).
+fn dome_lazy_on() -> bool {
+    crate::switch!("BREP_MILL_DOME_LAZY", true)
+}
+
 use crate::mill_plan::{Field, Part};
 
 impl DomeField {
@@ -222,6 +232,55 @@ impl DomeField {
         }
     }
 
+    /// Whether the tube `index` is read along `d` ([`Self::tube`]'s second
+    /// answer, by the same arithmetic), without its height: an arc by its
+    /// foot's turn alone, a circle's stretch by `d`'s sector (`sector`, read
+    /// once per direction and kept).
+    fn tube_read(&self, index: usize, d: Vec3, sector: &mut Option<usize>) -> bool {
+        if index < self.arcs.len() {
+            let (from, axis, angle) = self.arcs[index];
+            let side = axis.cross(from);
+            let (x, y) = (d.dot(from), d.dot(side));
+            (0.0..=angle).contains(&y.atan2(x).rem_euclid(std::f64::consts::TAU))
+        } else {
+            *sector.get_or_insert_with(|| self.sector_of(d)) == (index - self.arcs.len()) % self.sectors
+        }
+    }
+
+    /// The height along `d` of the part that is lowest among `parts` read
+    /// there: each part's `(height, read)` as [`Self::tube`] and
+    /// [`Self::ball`] give them, the height worked out only for a part that
+    /// is read (an unread part's height was never used). Of a circle's
+    /// stretches in reach only the one holding `d` is read, so the others
+    /// cost a comparison, not a height.
+    fn lowest_of(&self, tubes: &[usize], balls: &[usize], d: Vec3) -> (f64, Part) {
+        let mut best = (self.top, Part::Top);
+        let mut take = |z: f64, part: Part| {
+            if z < best.0 || (z == best.0 && part < best.1) {
+                best = (z, part);
+            }
+        };
+        let mut sector = None;
+        for &i in tubes {
+            if self.tube_read(i, d, &mut sector) {
+                let t = self.tube(i, d).0;
+                if t.is_finite() {
+                    take(t, Part::Tube(i));
+                }
+            }
+        }
+        for &j in balls {
+            let (c, own) = self.balls[j];
+            if !own.is_some_and(|k| self.tube_read(k, d, &mut sector)) {
+                let t = self.centres.reach(d.cross(c).length().atan2(d.dot(c))).unwrap_or(f64::NAN);
+                if t.is_finite() {
+                    take(t, Part::Ball(j));
+                }
+            }
+        }
+        best
+    }
+
     fn ball(&self, index: usize, d: Vec3) -> (f64, bool) {
         let (c, own) = self.balls[index];
         let angle = d.cross(c).length().atan2(d.dot(c));
@@ -233,14 +292,20 @@ impl DomeField {
     /// The parts that may be lowest along `d`: the arcs and starts within a
     /// few of the nearest's longitude, every circle and point near the pole.
     fn candidates(&self, d: Vec3) -> (Vec<usize>, Vec<usize>) {
+        match self.bin_of(d) {
+            Some(bin) => self.bins[bin].clone(),
+            None => self.scan(d, 0.0),
+        }
+    }
+
+    /// The bin holding `d`, from ten degrees under the level plane up; None
+    /// below that (read by a scan).
+    fn bin_of(&self, d: Vec3) -> Option<usize> {
         let lat = d.z.clamp(-1.0, 1.0).asin().to_degrees();
         let lon = d.y.atan2(d.x).to_degrees().rem_euclid(360.0);
         let i = ((lat + 10.0).floor().max(0.0) as usize).min(BIN_LATITUDES - 1);
         let j = (lon.floor() as usize).min(359);
-        if lat >= -10.0 {
-            return self.bins[i * 360 + j].clone();
-        }
-        self.scan(d, 0.0)
+        (lat >= -10.0).then_some(i * 360 + j)
     }
 
     /// The parts within reach of `d`, and `spread` more.
@@ -295,26 +360,38 @@ impl Field for DomeField {
     }
     fn lowest(&self, x: f64, y: f64) -> (f64, Part) {
         let d = chart_direction(x, y);
-        let (tubes, balls) = self.candidates(d);
-        let mut best = (self.top, Part::Top);
-        let mut take = |z: f64, part: Part| {
-            if z < best.0 || (z == best.0 && part < best.1) {
-                best = (z, part);
+        if !dome_lazy_on() {
+            let (tubes, balls) = self.candidates(d);
+            let mut best = (self.top, Part::Top);
+            let mut take = |z: f64, part: Part| {
+                if z < best.0 || (z == best.0 && part < best.1) {
+                    best = (z, part);
+                }
+            };
+            for i in tubes {
+                let (t, read) = self.tube(i, d);
+                if read && t.is_finite() {
+                    take(t, Part::Tube(i));
+                }
             }
-        };
-        for i in tubes {
-            let (t, read) = self.tube(i, d);
-            if read && t.is_finite() {
-                take(t, Part::Tube(i));
+            for j in balls {
+                let (t, read) = self.ball(j, d);
+                if read && t.is_finite() {
+                    take(t, Part::Ball(j));
+                }
+            }
+            return best;
+        }
+        match self.bin_of(d) {
+            Some(bin) => {
+                let (tubes, balls) = &self.bins[bin];
+                self.lowest_of(tubes, balls, d)
+            }
+            None => {
+                let (tubes, balls) = self.scan(d, 0.0);
+                self.lowest_of(&tubes, &balls, d)
             }
         }
-        for j in balls {
-            let (t, read) = self.ball(j, d);
-            if read && t.is_finite() {
-                take(t, Part::Ball(j));
-            }
-        }
-        best
     }
     fn height(&self, part: Part, x: f64, y: f64) -> f64 {
         let d = chart_direction(x, y);

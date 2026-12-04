@@ -120,8 +120,10 @@ pub fn strip_sdk_import(source: &str) -> String {
 const BOOTSTRAP: &str = r#"(() => {
   const host = globalThis.__brep_host;
   const names = JSON.parse(globalThis.__brep_names);
+  const about = JSON.parse(globalThis.__brep_about || "{}");
   delete globalThis.__brep_host;
   delete globalThis.__brep_names;
+  delete globalThis.__brep_about;
   const failure = (error) => {
     const e = new Error(error && error.message ? error.message : "API failure");
     e.name = "ApiFailure";
@@ -137,11 +139,16 @@ const BOOTSTRAP: &str = r#"(() => {
     const action = name.slice(dot + 1);
     if (!own(tree, namespace)) tree[namespace] = {};
     tree[namespace][action] = async (body) => {
+      // The caller's frames, taken before the first await: a refusal arrives
+      // later, when the program's line is no longer on the stack.
+      const callSite = new Error().stack;
       const text = JSON.stringify(body === undefined ? {} : body);
       if (text === undefined) throw new TypeError("sdk." + name + " takes one JSON value (an object of arguments)");
       const reply = JSON.parse(await host(name, text));
       if (reply && reply.ok === true) return reply.value;
-      throw failure(reply ? reply.error : null);
+      const e = failure(reply ? reply.error : null);
+      e.callSite = callSite;
+      throw e;
     };
   }
   const passThrough = new Set(["then", "toJSON", "constructor", "valueOf", "toString", "inspect", "prototype", "__proto__", "length", "name"]);
@@ -170,6 +177,33 @@ const BOOTSTRAP: &str = r#"(() => {
       .slice(0, 3)
       .map(([, k]) => k);
   }
+  // Words for matching a guessed name against what each function does: split
+  // on case and punctuation, with the light stemming the sdk tool's search uses.
+  const stemWord = (w) => {
+    if (w.length > 5 && w.endsWith("ing")) return w.slice(0, -3);
+    if (w.length > 4 && w.endsWith("ies")) return w.slice(0, -3) + "y";
+    if (w.length > 4 && w.endsWith("ed") && !w.endsWith("eed")) return w.slice(0, -2);
+    if (w.length > 3 && w.endsWith("s") && !/(ss|us|is)$/.test(w)) return w.slice(0, -1);
+    return w;
+  };
+  const wordsOf = (t) => (String(t).replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().match(/[a-z0-9]+/g) || []).map(stemWord);
+  // The functions whose names and summaries share the most words with a
+  // guessed name (`history.features_list` is `history.listing`, "The feature
+  // list"): a guess spelled nothing like the real name still finds it.
+  function byPurpose(namespace, key, exclude) {
+    const want = new Set(wordsOf((namespace === null ? "" : namespace) + " " + key));
+    const scored = [];
+    for (const name of names) {
+      if (exclude.includes("sdk." + name)) continue;
+      const have = new Set(wordsOf(name + " " + (about[name] || "")));
+      let score = 0;
+      for (const w of want) if (have.has(w)) score++;
+      for (const w of new Set(wordsOf(name))) if (want.has(w)) score++;
+      if (score >= 3) scored.push([score, name]);
+    }
+    scored.sort((a, b) => b[0] - a[0] || (a[1] < b[1] ? -1 : 1));
+    return scored.slice(0, 2).map(([, n]) => "sdk." + n + (about[n] ? " (" + about[n].slice(0, 90) + ")" : ""));
+  }
   function unknown(namespace, key) {
     const hints = [];
     const add = (path) => { if (hints.length < 4 && !hints.includes(path)) hints.push(path); };
@@ -189,7 +223,9 @@ const BOOTSTRAP: &str = r#"(() => {
     }
     const path = namespace === null ? "sdk." + key : "sdk." + namespace + "." + key;
     const listing = namespace === null ? "the `sdk` tool lists the namespaces: sdk({})" : "the `sdk` tool lists this namespace: sdk({topic: \"" + namespace + "\"})";
-    return path + " does not exist, or is not granted to this program" + (hints.length ? "; did you mean " + hints.join(" or ") + "?" : "") + " (" + listing + ")";
+    const purpose = byPurpose(namespace, key, hints);
+    return path + " does not exist, or is not granted to this program" + (hints.length ? "; did you mean " + hints.join(" or ") + "?" : "")
+      + (purpose.length ? "; by what it does: " + purpose.join(", ") : "") + " (" + listing + ")";
   }
   const guard = (target, namespace) => new Proxy(target, {
     get(t, key, receiver) {
@@ -263,6 +299,25 @@ pub fn syntax_help(source: &str, message: &str, first_row_shift: usize) -> Strin
     let named = position(message).map(|(row, col)| (row, if row == 1 { col.saturating_sub(first_row_shift) } else { col }));
     let (row, col) = named.or_else(|| if unterminated { open_quote(source) } else { None }).unwrap_or((0, 0));
     let lines: Vec<&str> = source.lines().collect();
+    out.push_str(&excerpt(source, row, col));
+    if !source.contains('\n') && source.contains("\\n") {
+        out.push_str("\n\nhint: the program arrived as ONE line holding literal \\n sequences: it was escaped twice. Send real line breaks (one JSON string escape, not two).");
+    } else if unterminated {
+        out.push_str("\n\nhint: a '...' or \"...\" string cannot span lines. A program sent inside JSON turns each \\n into a real line break: write \\\\n in the JSON for the two-character escape, or use a template literal `...` for multi-line text (an expressions_set script, say).");
+        if lines.iter().any(|l| l.contains("n't") || l.contains("'s ")) {
+            out.push_str(" An apostrophe also ends a '...' string early: use \"...\" or `...` for text containing one.");
+        }
+    } else if lines.iter().any(|l| l.starts_with("export ") || l.starts_with("import ")) {
+        out.push_str("\n\nhint: a program is a script body, not a module: write its statements at the top level with `await` and `return` (the returned value is the result). `sdk` is a global, nothing is imported, and `export` is not valid.");
+    }
+    out
+}
+
+/// The program lines around `row` (1-based), a caret under `col` when it is
+/// known (>0): empty when `row` is not a line of `source`.
+fn excerpt(source: &str, row: usize, col: usize) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut out = String::new();
     if (1..=lines.len()).contains(&row) {
         out.push_str("\n");
         for n in row.saturating_sub(1).max(1)..=(row + 1).min(lines.len()) {
@@ -273,15 +328,42 @@ pub fn syntax_help(source: &str, message: &str, first_row_shift: usize) -> Strin
             }
         }
     }
-    if !source.contains('\n') && source.contains("\\n") {
-        out.push_str("\n\nhint: the program arrived as ONE line holding literal \\n sequences: it was escaped twice. Send real line breaks (one JSON string escape, not two).");
-    } else if unterminated {
-        out.push_str("\n\nhint: a '...' or \"...\" string cannot span lines. A program sent inside JSON turns each \\n into a real line break: write \\\\n in the JSON for the two-character escape, or use a template literal `...` for multi-line text (an expressions_set script, say).");
-        if lines.iter().any(|l| l.contains("n't") || l.contains("'s ")) {
-            out.push_str(" An apostrophe also ends a '...' string early: use \"...\" or `...` for text containing one.");
+    out
+}
+
+/// Where in the program body a thrown error was raised: the innermost
+/// `main.js:<row>:<col>` frame of its `stack` (Boa keeps one on every Error),
+/// moved to the body's columns on its first row ([`MAIN_OPEN`] shares it).
+/// `None` for a thrown non-Error or a stack with no frame in the program.
+fn thrown_at(value: &JsValue, cx: &mut Context) -> Option<(usize, usize)> {
+    let object = value.as_object()?;
+    // A refused sdk call carries the frames of the line that made it.
+    let stack = ["stack", "callSite"].into_iter()
+        .filter_map(|key| object.get(js_string!(key), cx).ok()?.as_string().map(|s| s.to_std_string_escaped()))
+        .find(|s| s.contains("main.js:"))?;
+    let at = stack.find("main.js:")? + "main.js:".len();
+    let mut numbers = stack[at..].split(|c: char| !c.is_ascii_digit()).take(2).map(str::parse::<usize>);
+    let row = numbers.next()?.ok()?;
+    let col = numbers.next().and_then(Result::ok).unwrap_or(0);
+    Some((row, if row == 1 { col.saturating_sub(MAIN_OPEN.len()) } else { col }))
+}
+
+/// A runtime failure made actionable: the message, the program lines where
+/// it was raised (when the error says) and, for the mistake agents make
+/// most (reading a key a reply does not have), how to see the reply's shape.
+pub fn runtime_help(source: &str, message: &str, at: Option<(usize, usize)>) -> String {
+    let mut out = message.to_string();
+    if let Some((row, col)) = at {
+        let lines = source.lines().count();
+        if (1..=lines).contains(&row) {
+            out.push_str(&format!("\n\nat line {row} of the program:"));
+            out.push_str(&excerpt(source, row, col));
         }
-    } else if lines.iter().any(|l| l.starts_with("export ") || l.starts_with("import ")) {
-        out.push_str("\n\nhint: a program is a script body, not a module: write its statements at the top level with `await` and `return` (the returned value is the result). `sdk` is a global, nothing is imported, and `export` is not valid.");
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("null' or 'undefined'") || lower.contains("of undefined") || lower.contains("of null")
+        || (lower.contains("undefined") && lower.contains("not a function")) {
+        out.push_str("\n\nhint: a value on that line is undefined or null, most often a key read from an sdk reply that the reply does not have. Return the reply itself (`return r;`) to see its keys, or read the action's result type with the sdk tool (`sdk({topic: \"<namespace>.<action>\"})`).");
     }
     out
 }
@@ -342,12 +424,27 @@ fn position(message: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// Whether `source` (a program body) parses as a program, without running
+/// any of it: `None` when it does, else the message a failed start would
+/// give, with its excerpt and fix (`run({code, check: true})`, MCP-048).
+pub fn parse_problem(source: &str) -> Option<String> {
+    let source = strip_sdk_import(source);
+    let mut cx = Context::builder().module_loader(Rc::new(NoImports)).build().ok()?;
+    let wrapped = module_source(&source);
+    match Module::parse(Source::from_bytes(&wrapped).with_path(std::path::Path::new("main.js")), None, &mut cx) {
+        Ok(_) => None,
+        Err(e) => Some(syntax_help(&source, &describe(e, &mut cx), MAIN_OPEN.len())),
+    }
+}
+
 /// One execution, driven by its host's messages.
 pub struct Realm {
     cx: Context,
     logs: Logs,
     sent: usize,
     main: JsPromise,
+    /// The program body, for placing a runtime failure in it.
+    source: String,
 }
 
 impl Realm {
@@ -368,6 +465,9 @@ impl Realm {
         // what a call by one of them may do.
         let names: Vec<&str> = start.get("names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
         let names = Value::from(names).to_string();
+        // What each name does, for "did you mean" by purpose; absent from an
+        // older host, which then gets the spelling hints alone.
+        let about = start.get("about").filter(|a| a.is_object()).map_or_else(|| "{}".to_string(), Value::to_string);
         let mut cx = match Context::builder().module_loader(Rc::new(NoImports)).build() {
             Ok(cx) => cx,
             Err(e) => {
@@ -381,6 +481,7 @@ impl Realm {
         let setup = (|| -> JsResult<()> {
             install_console(&mut cx, &logs)?;
             cx.register_global_property(js_string!("__brep_names"), js_string!(names), boa_engine::property::Attribute::all())?;
+            cx.register_global_property(js_string!("__brep_about"), js_string!(about), boa_engine::property::Attribute::all())?;
             cx.register_global_builtin_callable(js_string!("__brep_host"), 2, NativeFunction::from_fn_ptr(host_call))?;
             cx.eval(Source::from_bytes(BOOTSTRAP).with_path(std::path::Path::new("sdk")))?;
             Ok(())
@@ -392,7 +493,7 @@ impl Realm {
         let mut sent = 0;
         match Self::start_main(&source, &mut cx) {
             Ok(main) => {
-                let mut realm = Realm { cx, logs, sent, main };
+                let mut realm = Realm { cx, logs, sent, main, source: source.to_string() };
                 if realm.progress() {
                     None
                 } else {
@@ -481,8 +582,13 @@ impl Realm {
                 Err(e) => done_error("invalid_arguments", format!("the program's result is not JSON: {}", describe(e, &mut self.cx))),
             },
             PromiseState::Rejected(v) => {
+                let at = thrown_at(&v, &mut self.cx);
                 let message = describe(JsError::from_opaque(v), &mut self.cx);
-                done_error(if message.contains("RuntimeLimitError") { "resource_limit" } else { "script_failed" }, message)
+                if message.contains("RuntimeLimitError") {
+                    done_error("resource_limit", message)
+                } else {
+                    done_error("script_failed", runtime_help(&self.source, &message, at))
+                }
             }
             PromiseState::Pending if PENDING.with(|p| p.borrow().is_empty()) => {
                 done_error("invalid_arguments", "the program is pending without progress: no host call is outstanding and no job can run".into())

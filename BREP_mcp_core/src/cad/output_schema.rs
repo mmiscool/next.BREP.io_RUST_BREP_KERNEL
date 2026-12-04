@@ -44,7 +44,8 @@ pub fn run() -> Value {
     let artifact = object(json!({"artifactId":text(),"uri":text(),"chunkUriTemplate":text(),"mediaType":text(),"byteLength":{"type":"integer","minimum":0},"sha256":text(),"expiresAt":text()}), &["artifactId","uri","chunkUriTemplate","mediaType","byteLength","sha256","expiresAt"]);
     let operation = object(json!({"operationId":text(),"state":{"enum":["queued","running","evaluating","committing","succeeded","failed","cancelled"]},"effects":reference("effects"),"retainUntil":nullable(text())}), &["operationId","state","effects","retainUntil"]);
     let observation = object(json!({"operation_id":text(),"state":nullable(text()),"effects":nullable(text())}), &["operation_id","state","effects"]);
-    let completion = object(json!({"reply_received":{"type":"boolean"},"ok":{"type":["boolean","null"]},"operation":nullable(observation)}), &["reply_received","ok","operation"]);
+    let completion = object(json!({"reply_received":{"type":"boolean"},"ok":{"type":["boolean","null"]},"operation":nullable(observation),
+        "code":{"type":"string","pattern":"^[a-z0-9_]{1,64}$","description":"A failed call's error class (never its message); absent on success and in journals written before it was kept."}}), &["reply_received","ok","operation"]);
     let call = object(json!({"call_id":{"type":"integer","minimum":0},"method":text(),"completion":nullable(completion)}), &["call_id","method","completion"]);
     let evidence = object(json!({"hostCallRecordingEnabled":{"type":"boolean"},"operationsEvidenceComplete":{"const":false},"automaticReplay":{"const":false},"calls":array(call),"unacknowledgedCallIds":array(json!({"type":"integer","minimum":0})),"observationsMayBeStale":{"const":true},"interrupted":{"type":"boolean"}}), &["hostCallRecordingEnabled","operationsEvidenceComplete","automaticReplay","calls","unacknowledgedCallIds","observationsMayBeStale"]);
     let terminal = object(json!({
@@ -54,10 +55,14 @@ pub fn run() -> Value {
         "persistence":reference("persistence"),"hostCallEvidence":reference("hostCallEvidence"),"recovery":reference("hostCallEvidence")
     }), &["executionId","state","sequence","finishedAt","output","error","operations","pendingOperationIds","artifacts","logArtifact","retainUntil"]);
     let running = object(json!({"running":{"const":true},"status":reference("status")}), &["running","status"]);
-    let value = json!({"oneOf":[reference("terminal"),reference("running"),reference("status")]});
+    let problem = object(json!({"kind":{"enum":["syntax","unknown_action"]},"message":text(),"path":text(),
+        "line":{"type":"integer","minimum":1},"column":{"type":"integer","minimum":1}}), &["kind","message"]);
+    let check = object(json!({"checked":object(json!({"syntax":{"type":"boolean"},"actions":{"type":"boolean"}}), &["syntax","actions"]),
+        "ok":{"type":"boolean"},"problems":array(problem),"version":text()}), &["checked","ok","problems","version"]);
+    let value = json!({"oneOf":[reference("terminal"),reference("running"),reference("status"),reference("check")]});
     json!({"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object",
         "description":"Structured execution reply. ok describes the query/admission envelope; a terminal execution may itself have failed. Transport errors without structured content are MCP errors, not this envelope.",
         "oneOf":[object(json!({"ok":{"const":true},"value":value}), &["ok","value"]),object(json!({"ok":{"const":false},"error":reference("error")}), &["ok","error"])],
-        "$defs":{"effects":effects,"error":error,"status":status,"terminal":terminal,"running":running,"artifact":artifact,"persistence":persistence,"hostCallEvidence":evidence}
+        "$defs":{"effects":effects,"error":error,"status":status,"terminal":terminal,"running":running,"artifact":artifact,"persistence":persistence,"hostCallEvidence":evidence,"check":check}
     })
 }

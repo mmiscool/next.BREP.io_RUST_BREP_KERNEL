@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub fn enabled() -> bool {
     super::scan_profile_enabled()
-        && matches!(std::env::var("BREP_SOUNDNESS_CENSUS").as_deref(), Ok("1" | "on"))
+        && matches!(brep_geometry::env_read::var("BREP_SOUNDNESS_CENSUS").as_deref(), Ok("1" | "on"))
 }
 
 // This is a diagnostic RAW-input comparison, not a mesh or verdict identity.

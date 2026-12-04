@@ -50,7 +50,7 @@
 //! the fallback for a run the sew cannot close, and reads −5.7e-6.
 //!
 //! What a bend COSTS is face count: two half-faces per piece, because
-//! `revolve_profile_brep_named` will not take a single closed profile curve and
+//! `revolve_profile_brep_named_seamed` will not take a single closed profile curve and
 //! the legs must match its rims edge for edge or nothing pairs. A chain of ONE
 //! segment with no corner is still dispatched back to the cylinder lane, so a
 //! tube that never asked for a bend keeps its single-face walls.
@@ -182,7 +182,7 @@ use crate::feature_pipeline::features::common;
 use crate::feature_pipeline::{FeatureContext, FeatureRefusal, FeatureResult};
 use crate::{
     extrude_profile_brep, make_arc, make_cylinder_brep, make_line, make_sphere_brep_framed,
-    revolve_profile_brep_named, sew_solid, sweep_profile_along_chain_with_stations_reported,
+    revolve_profile_brep_named_seamed, sew_solid, sweep_profile_along_chain_with_stations_reported,
     sweep_profile_along_path, AnalyticSurface, BooleanOperation, BooleanOptions, BrepSolid,
     NurbsCurve, Vec3,
 };
@@ -524,7 +524,7 @@ fn assemble_component_by_joints(
     bend: f64,
     name: &str,
 ) -> Option<BrepSolid> {
-    if bend > 0.0 || std::env::var("BREP_TUBE_JOINT_LANE").as_deref() == Ok("0") {
+    if bend > 0.0 || brep_geometry::env_read::var("BREP_TUBE_JOINT_LANE").as_deref() == Ok("0") {
         return None;
     }
     let mut degree: HashMap<usize, usize> = HashMap::new();
@@ -1190,7 +1190,7 @@ fn chain_path(
 /// cylinder per straight run and a revolved torus sector per bend.
 ///
 /// Both builders take the SAME two-arc section, and that is load-bearing rather
-/// than tidy. `revolve_profile_brep_named` refuses a single closed curve
+/// than tidy. `revolve_profile_brep_named_seamed` refuses a single closed curve
 /// ("profile needs at least 2 curves"), so a bend always has two side faces and
 /// its rims are two half-circle edges meeting at two vertices — while
 /// `make_cylinder_brep`'s rim is ONE closed edge with a single seam vertex.
@@ -1241,7 +1241,7 @@ fn chain_pieces(
         let inward = axis.cross(tangent).normalized()?;
         let bend_radius = chord.length() / (2.0 * (turn / 2.0).sin());
         let centre = start.add(inward.scale(bend_radius));
-        pieces.push(revolve_profile_brep_named(&section, centre, axis, turn, &[], &[])?);
+        pieces.push(revolve_profile_brep_named_seamed(&section, centre, axis, turn, &[], &[])?);
     }
     Ok(pieces)
 }

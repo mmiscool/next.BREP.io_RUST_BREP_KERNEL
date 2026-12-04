@@ -425,7 +425,7 @@ fn round_layer(ctx: &FeatureContext, name: &str, thickness: f64) -> Result<Optio
     let shell = |from: f64, to: f64| -> Result<BrepSolid, String> {
         let corners = [at(start, z0, from), at(start, z0, to), at(start, z1, to), at(start, z1, from)];
         let profile = (0..4).map(|k| crate::make_line(corners[k], corners[(k + 1) % 4])).collect::<Result<Vec<_>, _>>()?;
-        crate::revolve_profile_brep(&profile, centre, axis, sweep)
+        crate::revolve_profile_brep_seamed(&profile, centre, axis, sweep)
     };
     let layer = shell(inner, outer)?;
     let slab = if convex { shell(radius - slab_depth(), radius)? } else { shell(radius, radius + slab_depth())? };

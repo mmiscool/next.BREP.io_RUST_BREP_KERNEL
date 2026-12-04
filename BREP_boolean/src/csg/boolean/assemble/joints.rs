@@ -416,7 +416,7 @@ pub fn close_trim_loop_joints_in(
     profile.report(replaced.len());
     if !safe {
         *solid = previous;
-        if std::env::var("BREP_DEBUG_JOINTS").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_JOINTS").is_ok() {
             eprintln!("joints: restored transaction: validation or soundness worsened");
         }
         return Ok(Vec::new());
@@ -519,7 +519,7 @@ fn close_trim_loop_joints_impl(
     // Diagnostic A/B hatch, not a policy: `BREP_TRIM_JOINTS=0` leaves every
     // trim as the fragments carried it, so one binary can read a document
     // both ways (the 2026-09-30 record's before/after columns).
-    if std::env::var("BREP_TRIM_JOINTS").as_deref() == Ok("0") {
+    if brep_geometry::env_read::var("BREP_TRIM_JOINTS").as_deref() == Ok("0") {
         return Ok(replaced);
     }
     let (initial, exact_curved) = paired::reconstruct(solid, trim_joint_bar(solid, tolerance), scope);
@@ -562,7 +562,7 @@ fn close_trim_loop_joints_impl(
                     (Ok(a), Ok(b)) if a.is_finite() && b.is_finite() => {
                         // Numerical integration allowance, not geometric slack.
                         let allowance = 1e-11 * a.abs().max(b.abs()) + bar * bar;
-                        if std::env::var("BREP_DEBUG_JOINTS").is_ok() {
+                        if brep_geometry::env_read::var("BREP_DEBUG_JOINTS").is_ok() {
                             eprintln!("joints: face {} curved area {a:.12} -> {b:.12}, allowance {allowance:.3e}", old.id);
                         }
                         (a - b).abs() <= allowance
@@ -580,7 +580,7 @@ fn close_trim_loop_joints_impl(
         this_round.retain(|item| !rejected_faces.contains(&item.face));
         for (face_index, old_face) in restored {
             *face_at_mut(&mut solid.shells, face_index) = old_face;
-            if std::env::var("BREP_DEBUG_JOINTS").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_JOINTS").is_ok() {
                 eprintln!(
                     "joints: restored face {face_index}: joint or curved material area changed"
                 );
@@ -688,7 +688,7 @@ fn close_trim_loop_joints_once(
 ) -> Result<Vec<ReplacedTrim>, KernelRefusal> {
     let bar = trim_joint_bar(solid, tolerance);
     let debug =
-        std::env::var("BREP_DEBUG_BOOL").is_ok() || std::env::var("BREP_DEBUG_JOINTS").is_ok();
+        brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() || brep_geometry::env_read::var("BREP_DEBUG_JOINTS").is_ok();
 
     let vertices: HashMap<u64, Vec3> = solid
         .vertices

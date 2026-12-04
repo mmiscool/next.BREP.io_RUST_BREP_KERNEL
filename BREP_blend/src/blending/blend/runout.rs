@@ -1622,7 +1622,7 @@ fn build_runout_wall(
     radius: f64,
     name: Option<&str>,
 ) -> Result<RunoutWallReport, KernelRefusal> {
-    let debug = std::env::var("BREP_DEBUG_NETWORK").is_ok();
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     let mates = stripe_mates(ring, &[spine_id], radius)?;
     let (spine, first, second) = &mates[0];
     let mate_ids = [first.face.id, second.face.id];

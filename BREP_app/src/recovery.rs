@@ -340,10 +340,12 @@ impl RecoveryPanel {
         let count = self.entries.len();
         let mut restore = false;
         let mut discard = false;
-        egui::Modal::new(egui::Id::new("brep-recovery"))
+        let shown = egui::Modal::new(egui::Id::new("brep-recovery"))
             .frame(crate::ui_kit::chrome_parts::dialog_frame(&crate::theme::current(ctx)))
             .show(ctx, |ui| {
-            ui.set_width(440.0);
+            // 440 on a desktop; the screen less a margin on a phone, where the
+            // text below wraps instead of running off both sides.
+            ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ctx, 440.0));
             ui.label(egui::RichText::new("Recover unsaved work?").font(crate::theme::current(ctx).font(crate::theme::Text::Title)).color(crate::theme::current(ctx).colors.text_primary));
             ui.add_space(4.0);
             ui.label(format!(
@@ -384,6 +386,9 @@ impl RecoveryPanel {
             ui.add_space(2.0);
             ui.weak("Restored documents open as new tabs with unsaved changes.");
         });
+        // The whole modal, frame included: what a phone-width check asserts
+        // lies inside the screen (title and text, not only the buttons).
+        self.hits.insert("recovery:dialog".into(), shown.response.rect);
         // Esc / click-outside deliberately do NOT dismiss (see the module doc):
         // the offer survives until a button decides.
         if restore {
@@ -419,7 +424,8 @@ impl RecoveryPanel {
         serde_json::json!({ "open": self.is_open(), "entries": entries }).to_string()
     }
 
-    /// The modal's button rects (`recovery:restore` / `recovery:discard`) as
+    /// The modal's rects (`recovery:restore` / `recovery:discard`, and the whole
+    /// modal as `recovery:dialog`) as
     /// `{key: [x, y, w, h]}`, empty while closed.
     pub fn hits_json(&self) -> String {
         crate::automation::hit_rects::hits_json(&self.hits)
@@ -431,4 +437,5 @@ impl RecoveryPanel {
 pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "recovery", prefix: "recovery:restore", meaning: "restore the recovered documents", command: None },
     HitKeyDoc { panel: "recovery", prefix: "recovery:discard", meaning: "discard the recovery blob", command: None },
+    HitKeyDoc { panel: "recovery", prefix: "recovery:dialog", meaning: "the whole modal, frame included (not a button)", command: None },
 ];

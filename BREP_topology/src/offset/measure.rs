@@ -235,7 +235,7 @@ pub fn sphere_fit_reading(
     source: &NurbsSurface, same_sense: bool, fitted: &NurbsSurface, distance: f64, band: f64,
 ) -> Result<MeasuredTolerance, KernelRefusal> {
     sphere_fit_reading_mode(source, same_sense, fitted, distance, band,
-        std::env::var("BREP_OFFSET_SPHERE_READING").map_or(true, |v| v != "0" && v != "off"))
+        brep_geometry::env_read::var("BREP_OFFSET_SPHERE_READING").map_or(true, |v| v != "0" && v != "off"))
 }
 thread_local! {
     static SPHERE_FIT_READINGS: std::cell::RefCell<rustc_hash::FxHashMap<Vec<u64>, f64>> =
@@ -250,7 +250,7 @@ fn sphere_fit_key(source: &NurbsSurface, fitted: &NurbsSurface, same_sense: bool
         + s.control_points.iter().map(|row| 1 + 4 * row.len()).sum::<usize>();
     if size(source) + size(fitted) + 3 > 4096 { return None; }
     let mut key = vec![same_sense as u64, distance.to_bits(),
-        (std::env::var("BREP_CUSP_TANGENT_RESCUE").as_deref() == Ok("0")) as u64];
+        (brep_geometry::env_read::var("BREP_CUSP_TANGENT_RESCUE").as_deref() == Ok("0")) as u64];
     for surface in [source, fitted] {
         key.extend([surface.degree_u as u64, surface.degree_v as u64]);
         for knots in [&surface.knots_u, &surface.knots_v] {
@@ -270,7 +270,7 @@ fn sphere_fit_reading_mode(
     source: &NurbsSurface, same_sense: bool, fitted: &NurbsSurface, distance: f64, band: f64, enabled: bool,
 ) -> Result<MeasuredTolerance, KernelRefusal> {
     // A requested diagnostic trace still visits every station.
-    let key = (enabled && std::env::var_os("BREP_OFFSET_DIAG").is_none())
+    let key = (enabled && brep_geometry::env_read::var_os("BREP_OFFSET_DIAG").is_none())
         .then(|| sphere_fit_key(source, fitted, same_sense, distance)).flatten();
     if let Some(deviation) = key.as_ref().and_then(|key|
         SPHERE_FIT_READINGS.with(|memo| memo.borrow().get(key).copied())) {

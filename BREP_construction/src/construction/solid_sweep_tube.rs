@@ -173,7 +173,12 @@ impl Tube {
 
     /// The least distance from `q` to the core circle placed at time t.
     fn reach(&self, q: Vec3, t: f64) -> f64 {
-        let local = self.motion.pose(t).invert(q).sub(self.centre);
+        self.reach_at(&self.motion.pose(t), q)
+    }
+
+    /// [`Tube::reach`] at a pose already built (the motion's pose at t).
+    fn reach_at(&self, pose: &crate::solid_sweep_trim::Rigid, q: Vec3) -> f64 {
+        let local = pose.invert(q).sub(self.centre);
         let up = local.dot(self.axis);
         let flat = local.sub(self.axis.scale(up)).length();
         (flat - self.major).hypot(up)
@@ -226,6 +231,7 @@ impl Tube {
     /// the speed bound; near `own` (within `window`) the depth is read on a
     /// fine grid and must not dip.
     fn covered(&self, q: Vec3, own: f64, step: f64, window: f64, tie: f64) -> bool {
+        let _stage = brep_geometry::profile::Stage::open("tube.sampling.covered");
         let r = self.minor;
         let speed = self.reach_speed(q);
         let _ = step;
@@ -300,6 +306,7 @@ fn interpolate_grid(points: &[Vec<Vec3>], us: &[f64], vs: &[f64]) -> Result<Nurb
 
 /// The body, or a refusal naming why the tube route does not build it.
 pub fn sweep_torus_tube(tube: &Tube) -> Result<BrepSolid, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("tube.other");
     // Tolerances from the ring's own size, never its distance from the origin;
     // a ring placed farther off than 1e6 of its size is declined (too few
     // digits are left to hold the tube to them).
@@ -396,6 +403,7 @@ pub fn sweep_torus_tube(tube: &Tube) -> Result<BrepSolid, KernelRefusal> {
 /// whose folded part is covered): K's cover traced into loops on the lattice
 /// and K trimmed along them (`trim`).
 fn trimmed_route(tube: &Tube, chunks: [usize; 4], fit: f64, range: f64) -> Result<BrepSolid, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("tube.trim.other");
     let lattice = trim::Lattice::new(chunks, 8, 16);
     // A fold needs no guard here: its folded part is covered by the motion's
     // nearby poses (the own-time read finds them), so the trim removes it.
@@ -438,6 +446,7 @@ fn trimmed_route(tube: &Tube, chunks: [usize; 4], fit: f64, range: f64) -> Resul
 /// with its stations and points.
 #[allow(clippy::type_complexity)]
 pub(crate) fn fit_patch(tube: &Tube, chart: usize, su: [f64; 2], pv: [f64; 2], fit: f64) -> Result<(NurbsSurface, usize, Vec<f64>, Vec<f64>, Vec<Vec<Vec3>>), KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("tube.loft.fit_patch");
     let [s0, s1] = su;
     let [p0, p1] = pv;
     let singular = || decline("tube_singular", "the core circle's sweep is singular".into());
@@ -495,6 +504,7 @@ pub(crate) fn fit_patch(tube: &Tube, chart: usize, su: [f64; 2], pv: [f64; 2], f
 /// ψ and each quarter boundary's curve along σ is one edge of the two patches
 /// it parts, its pcurves the sides of their parameter rectangles.
 fn assemble(patches: &[Vec<(NurbsSurface, [f64; 2], [f64; 2])>]) -> Result<BrepSolid, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("tube.assemble");
     use crate::topology::{CoedgeRecord, EdgeRecord, FaceRecord, LoopRecord, ShellRecord, VertexRecord};
     let (rows, columns) = (patches.len(), patches[0].len());
     let mut next = 1u64;

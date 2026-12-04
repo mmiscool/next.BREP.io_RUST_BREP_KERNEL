@@ -40,7 +40,7 @@ pub(super) fn with_census_disarmed<T>(body: impl FnOnce() -> T) -> T {
 }
 
 pub(super) fn census_directory() -> Option<String> {
-    let directory = std::env::var("BREP_OPEN_HEAL_CENSUS").ok()?;
+    let directory = brep_geometry::env_read::var("BREP_OPEN_HEAL_CENSUS").ok()?;
     (!directory.is_empty() && !INSIDE.with(Cell::get)).then_some(directory)
 }
 

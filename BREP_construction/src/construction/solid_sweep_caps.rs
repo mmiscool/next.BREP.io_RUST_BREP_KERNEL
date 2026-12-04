@@ -649,6 +649,7 @@ fn plane_pcurve(origin: Vec3, u: Vec3, v: Vec3, curve: &NurbsCurve, forward: boo
 }
 
 fn split_polyhedron(screw: &Screw, vertices: &[Vec3], faces: &[Vec<usize>]) -> Result<Split, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("caps.envelope.split");
     if vertices.len() < 4 || faces.len() < 4 {
         return Err(input("polyhedron", "a polyhedron needs at least four corners and four faces".into()));
     }
@@ -850,6 +851,7 @@ fn split_revolved(
     radial: Vec3,
     meridian: &[OutlinePiece],
 ) -> Result<Split, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("caps.envelope.split");
     let w = axis.normalized().map_err(|_| input("axis", "the tool's axis has no direction".into()))?;
     let u1 = radial.sub(w.scale(radial.dot(w))).normalized().map_err(|_| input("radial", "the radial direction lies along the axis".into()))?;
     let u2 = w.cross(u1);
@@ -2324,6 +2326,7 @@ pub fn sweep_solid(tool: &SolidTool, motion: &SolidMotion) -> Result<BrepSolid, 
 }
 
 fn sweep_with(screw: &Screw, tool: &SolidTool) -> Result<BrepSolid, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("sweep.other");
     let screw = *screw;
     if let SolidTool::Revolved { meridian, .. } = tool {
         refuse_elliptic(meridian)?;
@@ -2643,7 +2646,7 @@ fn rod_across_axis(screw: &Screw, origin: Vec3, axis: Vec3, meridian: &[OutlineP
             arc(o, at(r, arms[0]), n, r.atan2(arms[0]))?,
             line(at(0.0, far_plus), at(0.0, -far_minus))?,
         ];
-        frag(crate::revolve_profile_brep(&profile, o, x, TAU), "rod_across")
+        frag(crate::revolve_profile_brep_seamed(&profile, o, x, TAU), "rod_across")
     };
     let o = screw.apply(screw.t0, foot);
     let x = screw.apply(screw.t0, foot.add(w)).sub(o);
@@ -2657,7 +2660,7 @@ fn rod_across_axis(screw: &Screw, origin: Vec3, axis: Vec3, meridian: &[OutlineP
             line(at(length, r), at(0.0, r))?,
             line(at(0.0, r), at(0.0, -r))?,
         ];
-        frag(crate::revolve_profile_brep(&profile, o, turn_axis, theta), "rod_across")
+        frag(crate::revolve_profile_brep_seamed(&profile, o, turn_axis, theta), "rod_across")
     };
     let parts = [filled_at(screw.t0)?, filled_at(screw.t1)?, section(x, arms[0])?, section(x.scale(-1.0), arms[1])?];
     crate::boolean_operation_nary(&parts, crate::BooleanOperation::Union).map(Some)
@@ -3067,7 +3070,7 @@ fn flat_ring(screw: &Screw, origin: Vec3, axis: Vec3, radial: Vec3, meridian: &[
                     frag(make_line(at(big, tube), at(0.0, tube)), "ring_flat")?,
                     frag(make_line(at(0.0, tube), at(0.0, -tube)), "ring_flat")?,
                 ];
-                frag(crate::revolve_profile_brep(&profile, o, w, TAU), "ring_flat")
+                frag(crate::revolve_profile_brep_seamed(&profile, o, w, TAU), "ring_flat")
             };
             let (sewn_on, sewn_check) = (ring_lens_sewn_on(), ring_lens_sewn_check_on());
             if sewn_on || sewn_check {
@@ -3118,7 +3121,7 @@ fn flat_ring(screw: &Screw, origin: Vec3, axis: Vec3, radial: Vec3, meridian: &[
             frag(make_line(at(reach + big, tube), at(reach - big, tube)), "ring_flat")?,
             half_round(at(reach - big, 0.0), at(reach - big, tube))?,
         ];
-        return frag(crate::revolve_profile_brep(&profile, foot, screw.e, TAU), "ring_flat").map(Some);
+        return frag(crate::revolve_profile_brep_seamed(&profile, foot, screw.e, TAU), "ring_flat").map(Some);
     }
     let covered = if theta >= PI { big < reach } else { reach * (0.5 * theta).sin() > big * (1.0 + 1e-9) };
     if !covered {
@@ -3681,7 +3684,7 @@ fn turn_shadow(screw: &Screw, vertices: &[Vec3], faces: &[Vec<usize>], clip: &cr
         };
         curves.push(curve);
     }
-    frag(crate::revolve_profile_brep(&curves, clip.axis_origin, ez, wedge[1] - wedge[0]), "turn_shadow")
+    frag(crate::revolve_profile_brep_seamed(&curves, clip.axis_origin, ez, wedge[1] - wedge[0]), "turn_shadow")
 }
 
 /// A convex polyhedron turned a whole turn (no advance): the solid of
@@ -3732,7 +3735,7 @@ fn whole_turn_shadow(screw: &Screw, vertices: &[Vec3], faces: &[Vec<usize>]) -> 
     if let Some((from, to)) = along.take() {
         curves.push(frag(make_line(world(0.0, from), world(0.0, to)), "line")?);
     }
-    frag(crate::revolve_profile_brep(&curves, screw.a, ez, TAU), "turn_shadow")
+    frag(crate::revolve_profile_brep_seamed(&curves, screw.a, ez, TAU), "turn_shadow")
 }
 
 /// One piece of the shadow's outline: a segment (two points) or a rational
@@ -4031,7 +4034,7 @@ fn ball_across_axis(screw: &Screw, origin: Vec3, axis: Vec3, radial: Vec3, merid
             if radial.length() > r * (1.0 + 1e-9) && gap <= 1e-9 * r {
                 let normal = frag(e.cross(radial).normalized(), "ball_turn")?;
                 let circle = frag(crate::make_circle(centre_tool, normal, r), "ball_turn")?;
-                return Ok(Some(frag(crate::revolve_profile_brep(&[circle], screw.a, e, TAU), "ball_turn")?));
+                return Ok(Some(frag(crate::revolve_profile_brep_seamed(&[circle], screw.a, e, TAU), "ball_turn")?));
             }
         }
         return Ok(None);
@@ -4239,6 +4242,7 @@ pub fn sweep_solid_along(tool: &SolidTool, path: &FrameCurve) -> Result<BrepSoli
 /// [`sweep_solid_along`] by its general routes (the planar ring, the lofted
 /// grazing loop), without the upright route.
 fn sweep_solid_along_general(tool: &SolidTool, path: &FrameCurve) -> Result<BrepSolid, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("sweep.other");
     // A ring on a planar curve, from its slices (`BREP_SWEEP_PLANAR_RING`).
     if let Some(ring) = crate::solid_sweep_planar_ring::planar_ring_on().then(|| crate::solid_sweep_planar_ring::planar_ring_sweep(tool, path)).flatten() {
         return ring;
@@ -5079,6 +5083,7 @@ pub struct TwoTurns {
 /// spans each passing once, and the spans' sweeps are joined (consecutive
 /// spans meet along a grazing loop; distant ones overlap).
 pub fn sweep_solid_tumbled(tool: &SolidTool, motion: &TwoTurns) -> Result<BrepSolid, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("sweep.other");
     let (solid, by_tube) = sweep_solid_tumbled_any_route(tool, motion)?;
     // A ring's sweep is recorded with its motion (and whether the tube route
     // built it), so a boolean of two can take the dedicated two-tube route
@@ -5245,6 +5250,7 @@ pub const DOUBLE_CURVE_CORNER: &str = "the double curve of a wall reaches a corn
 
 /// The tumbled sweep by the lofted walls (a polyhedron by the trim engine).
 fn sweep_solid_tumbled_lofted(tool: &SolidTool, motion: &TwoTurns) -> Result<BrepSolid, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("caps.other");
     if !(motion.from.is_finite() && motion.to.is_finite() && motion.to > motion.from) {
         return Err(input("range", "the motion's range must run forward".into()));
     }
@@ -5596,6 +5602,7 @@ fn signature(split: &Split) -> Result<Signature, KernelRefusal> {
 }
 
 fn lofted(screw: &Screw, origin: Vec3, axis: Vec3, radial: Vec3, meridian: &[OutlinePiece]) -> Result<BrepSolid, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("caps.loft");
     let split_at = |t: f64| -> Result<Split, KernelRefusal> {
         let mut frozen = *screw;
         frozen.frozen = Some(t);
@@ -5799,6 +5806,7 @@ fn lofted(screw: &Screw, origin: Vec3, axis: Vec3, radial: Vec3, meridian: &[Out
 /// line meets the end at the cut's own ends). `fit`: how near the wall keeps
 /// to its exact loop (a length).
 fn wall_regular(surface: &NurbsSurface, fractions: &[f64], removed: &[&[[f64; 2]]], fit: f64) -> Result<(), KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("caps.checks.wall_regular");
     const COLUMNS: usize = 4 * LOFT_SAMPLES;
     let mut rows: Vec<f64> = Vec::with_capacity(2 * fractions.len());
     for j in 0..fractions.len() {
@@ -6026,6 +6034,7 @@ enum TrimPiece {
 ///
 /// `fit`: how near the wall keeps to the exact loop (a length).
 fn end_trim(screw: &Screw, split: &Split, t: f64, wall: &NurbsSurface, end: usize, fit: f64) -> Result<Option<EndTrim>, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("caps.trim.end");
     let v_of = |e: f64| if end == 1 { 1.0 - e } else { e };
     let at = |u: f64, e: f64| -> Result<Vec3, KernelRefusal> { frag(wall.evaluate(u.clamp(0.0, 1.0), v_of(e)), "wall") };
     let f = |u: f64, e: f64| -> Result<f64, KernelRefusal> { Ok(split.distance(screw.invert(t, at(u, e)?)) / (e * e)) };
@@ -6592,6 +6601,7 @@ fn assemble_lofted(
     paths: &HashMap<usize, Vec<Vec3>>,
     fit: f64,
 ) -> Result<BrepSolid, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("caps.assemble");
     let mut shell = Shell::new();
     let ends = [(first, screw.t0), (last, screw.t1)];
     // Where an end pose bulges past a wall near its grazing loop (a saddle side
@@ -6955,6 +6965,7 @@ fn assemble_lofted(
 /// Is the world point y inside the moving tool at some time of the motion?
 /// Steps t by the distance over a bound on the speed of any tool point near y.
 fn covered(screw: &Screw, split: &Split, reach: Option<&ToolReach>, y: Vec3, normal: Vec3, margin: f64) -> Result<bool, KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("caps.sampling.covered");
     // A ball carried by a frame along a cubic: the question read off the cubic
     // (`BREP_SWEEP_BALL_COVER`, default on; its check mode walks as well).
     if crate::solid_sweep_one_pass::ball_cover_on() {
@@ -7613,6 +7624,7 @@ impl ToolReach {
 /// is that distance: it stands a thousand times further off them (whatever
 /// of the tool rides higher than that over such a face is still found).
 fn check_single_pass(screw: &Screw, split: &Split, body: &BrepSolid, sliding: &std::collections::HashSet<u64>) -> Result<(), KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("caps.checks.single_pass");
     let (on, check) = (parallel_turn_one_pass_on(), parallel_turn_one_pass_check_on());
     if (on || check) && parallel_turn_one_pass(screw, split) {
         if !check {

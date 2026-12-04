@@ -1167,7 +1167,7 @@ pub(super) fn interior_pole_loop_seam(
         .x
         .scale(seam_angle.cos())
         .add(frame.y.scale(seam_angle.sin()));
-    if std::env::var("BREP_DEBUG_STEP_LOOP").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_STEP_LOOP").is_ok() {
         eprintln!(
             "sphere interior-pole seam: tied gaps {:.4}/{:.4}, excluded angle {:.4}",
             gaps[0].0, gaps[1].0, seam_angle
@@ -1250,7 +1250,6 @@ pub(super) fn build_sphere(frame: &Frame, radius: f64) -> Result<NurbsSurface, S
 }
 
 pub(super) fn build_torus(frame: &Frame, major: f64, minor: f64) -> Result<NurbsSurface, String> {
-    let tube_center = frame.origin.add(frame.x.scale(major));
     // A horn (major == minor) or degenerate (major < minor) torus has its tube
     // touching or crossing the axis of revolution at the tube's innermost point
     // (tube angle PI): the inner "equator" collapses to a single point on the
@@ -1273,6 +1272,14 @@ pub(super) fn build_torus(frame: &Frame, major: f64, minor: f64) -> Result<Nurbs
     } else {
         0.0
     };
+    build_torus_from(frame, major, minor, start_angle)
+}
+
+/// The torus whose tube circle starts `start_angle` round from its outer
+/// equator (towards the frame's z), so its v seam is the circle at that
+/// angle: for a face whose holes leave the outer equator no room.
+pub(super) fn build_torus_from(frame: &Frame, major: f64, minor: f64, start_angle: f64) -> Result<NurbsSurface, String> {
+    let tube_center = frame.origin.add(frame.x.scale(major));
     let tube = make_arc(
         tube_center,
         frame.x,
@@ -1818,7 +1825,7 @@ pub(super) fn heal_imported_edge_endpoints(
     if exact_conic
         || curve.degree == 0
         || curve.control_points.len() < curve.degree + 1
-        || std::env::var("BREP_STEP_NO_ENDPOINT_HEAL").is_ok()
+        || brep_geometry::env_read::var("BREP_STEP_NO_ENDPOINT_HEAL").is_ok()
     {
         return Ok(curve.clone());
     }
@@ -1974,7 +1981,7 @@ pub(super) fn euler_genus(solid: &BrepSolid) -> i64 {
     // so the derived genus matches the Euler check.
     let characteristic = vertex_count - edge_count + face_count - hole_count
         + solid.coincident_parallel_edge_pairs() as i64;
-    if std::env::var("BREP_DEBUG_STEP_LOOP").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_STEP_LOOP").is_ok() {
         let mut uses = std::collections::HashMap::<u64, usize>::new();
         for coedge in solid
             .shells

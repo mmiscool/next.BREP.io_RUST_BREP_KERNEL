@@ -47,6 +47,69 @@ pub fn dialog_frame(theme: &Theme) -> egui::Frame {
     theme.raised_frame().shadow(theme.shadow_medium()).inner_margin(egui::Margin::same(space::LG as i8))
 }
 
+/// The clear space a dialog keeps from each side of the screen when the
+/// screen is narrower than the dialog would like to be (a phone).
+pub const DIALOG_SCREEN_MARGIN: f32 = space::LG;
+
+/// The CONTENT width (`ui.set_width`) for a dialog drawn in
+/// [`dialog_frame`] that would like to be `wanted` wide: `wanted` itself
+/// wherever it fits, otherwise the width that puts the dialog's whole outer
+/// frame (padding and stroke included) inside the screen less
+/// [`DIALOG_SCREEN_MARGIN`] on each side. Every dialog sizes itself through
+/// this, so none is ever wider than a phone; text in it wraps at that width.
+pub fn dialog_width(ctx: &egui::Context, wanted: f32) -> f32 {
+    let frame = dialog_frame(&crate::theme::current(ctx)).total_margin().sum().x;
+    fit_width(wanted, ctx.content_rect().width(), frame)
+}
+
+/// The largest OUTER size a floating window may take: the screen itself (a
+/// user may still drag a window out to the whole surface).
+pub fn window_max_size(ctx: &egui::Context) -> Vec2 {
+    ctx.content_rect().size().max(Vec2::splat(120.0))
+}
+
+/// The largest size a window OPENS at: the screen less
+/// [`DIALOG_SCREEN_MARGIN`] on each side, so on a phone it opens with a
+/// visible edge rather than flush against the screen.
+pub fn window_default_max(ctx: &egui::Context) -> Vec2 {
+    (ctx.content_rect().size() - Vec2::splat(2.0 * DIALOG_SCREEN_MARGIN)).max(Vec2::splat(120.0))
+}
+
+/// A floating [`egui::Window`] that never outgrows the screen. Every window
+/// sizes itself through one of these in place of `default_size` /
+/// `default_width`: the default is the size asked for wherever it fits
+/// (desktop layouts do not move) and the screen less the margin otherwise, and
+/// neither resizing nor content can push the window past that, so a phone
+/// shows the whole window.
+pub trait FitScreen: Sized {
+    /// `default_size(default)`, capped by [`window_default_max`]; the window
+    /// never grows past [`window_max_size`].
+    fn fit_default_size(self, ctx: &egui::Context, default: impl Into<Vec2>) -> Self;
+    /// `default_width(width)` (the height follows the content), capped.
+    fn fit_default_width(self, ctx: &egui::Context, width: f32) -> Self;
+    /// No default of its own, only the cap.
+    fn fit_screen(self, ctx: &egui::Context) -> Self;
+}
+
+impl FitScreen for egui::Window<'_> {
+    fn fit_default_size(self, ctx: &egui::Context, default: impl Into<Vec2>) -> Self {
+        self.default_size(default.into().min(window_default_max(ctx))).max_size(window_max_size(ctx))
+    }
+    fn fit_default_width(self, ctx: &egui::Context, width: f32) -> Self {
+        self.default_width(width.min(window_default_max(ctx).x)).max_size(window_max_size(ctx))
+    }
+    fn fit_screen(self, ctx: &egui::Context) -> Self {
+        self.max_size(window_max_size(ctx))
+    }
+}
+
+/// [`dialog_width`] without the context: `frame` is the frame's horizontal
+/// margins and stroke, both sides together. Never below a sliver that still
+/// holds a word, even on a screen narrower than that.
+fn fit_width(wanted: f32, screen: f32, frame: f32) -> f32 {
+    wanted.min(screen - 2.0 * DIALOG_SCREEN_MARGIN - frame).max(120.0_f32.min(wanted))
+}
+
 /// A plain menu entry (no icon, no shortcut) that greys with its `Ui`, for
 /// a menu whose entries can be disabled.
 pub fn menu_entry(ui: &mut egui::Ui, label: &str) -> egui::Response {

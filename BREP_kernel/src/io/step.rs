@@ -1109,6 +1109,86 @@ fn void_owner(
 /// sign readings (the coarse certificate, then the sign reading against bars
 /// just above and below zero, whose verdicts are the exact integral's), and by
 /// the integral itself only where they cannot tell.
+/// The pieces a solid is written as: each shell, and inside a shell each set
+/// of faces joined by edges. The reader refuses a `BREP_WITH_VOIDS` shell
+/// whose volume is within its tolerance (`brep_with_voids_volume_tolerance`),
+/// and a piece of no volume is never a void or a body. A subtract under 0.35.0
+/// left four one-face slit shells beside the nist-ctc-02 tub (one face whose
+/// only loop runs one edge out and back, area 1.3e-4 mm² along a 23 mm edge, volume about 1e-8
+/// mm³ against a tolerance of 2e-3), the solid validated, and the STEP written
+/// from it read back 5570 mm³ large. Refused here, naming the piece, so a
+/// wrong model never leaves silently, whether the slits arrive as shells of
+/// their own or inside another shell (a CLOSED_SHELL of several pieces is read
+/// as one). A solid of one shell in one piece is not read: the reader holds it
+/// to its own closure checks.
+fn shells_enclose_volume(solid: &BrepSolid) -> Result<(), String> {
+    if !solid.kind.is_solid() {
+        return Ok(());
+    }
+    let mut pieces: Vec<(usize, crate::topology::ShellRecord)> = Vec::new();
+    for (index, shell) in solid.shells.iter().enumerate() {
+        // Faces joined through a shared edge are one piece.
+        let mut owner: HashMap<u64, usize> = HashMap::default();
+        let mut parent: Vec<usize> = (0..shell.faces.len()).collect();
+        fn root(parent: &mut [usize], mut at: usize) -> usize {
+            while parent[at] != at {
+                parent[at] = parent[parent[at]];
+                at = parent[at];
+            }
+            at
+        }
+        for (face_index, face) in shell.faces.iter().enumerate() {
+            for coedge in face.loops.iter().flat_map(|face_loop| &face_loop.coedges) {
+                if let Some(&other) = owner.get(&coedge.edge_id) {
+                    let (a, b) = (root(&mut parent, face_index), root(&mut parent, other));
+                    parent[a] = b;
+                } else {
+                    owner.insert(coedge.edge_id, face_index);
+                }
+            }
+        }
+        let mut groups: HashMap<usize, Vec<usize>> = HashMap::default();
+        for face_index in 0..shell.faces.len() {
+            groups.entry(root(&mut parent, face_index)).or_default().push(face_index);
+        }
+        if groups.len() == 1 {
+            pieces.push((index, shell.clone()));
+            continue;
+        }
+        let mut groups: Vec<Vec<usize>> = groups.into_values().collect();
+        groups.sort();
+        for group in groups {
+            let mut piece = shell.clone();
+            piece.faces = group.iter().map(|&face_index| shell.faces[face_index].clone()).collect();
+            pieces.push((index, piece));
+        }
+    }
+    if pieces.len() < 2 {
+        return Ok(());
+    }
+    let tolerance = crate::step_import::brep_with_voids_volume_tolerance(solid);
+    for (index, piece) in &pieces {
+        let alone = BrepSolid { shells: vec![piece.clone()], mass_properties_cache: Default::default(), ..solid.clone() };
+        // The coarse sign certificate settles most pieces: their volume lies
+        // in reading ± bound, clear of the tolerance.
+        if crate::mass_properties::solid_sign_coarse_certificate(&alone, crate::mass_properties::COARSE_SIGN_DEPTH)
+            .is_some_and(|sign| sign.reading.abs() - sign.bound > tolerance)
+        {
+            continue;
+        }
+        let volume = crate::mass_properties::shell_signed_volume(piece)?;
+        if !(volume.abs() > tolerance) {
+            return Err(format!(
+                "export_step: shell {index} of {} has a piece of {} face(s) that encloses no volume ({volume:.3e}, \
+                 tolerance {tolerance:.3e}); written out it would be read back wrong",
+                solid.shells.len(),
+                piece.faces.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn shell_is_inward(solid: &BrepSolid, shell: &crate::topology::ShellRecord) -> Result<bool, String> {
     let alone = BrepSolid {
         shells: vec![shell.clone()],
@@ -1191,9 +1271,23 @@ pub struct StepExportReport {
     /// Collapsed face boundaries written as `VERTEX_LOOP` — cone apexes and
     /// sphere poles, which this writer used to drop entirely.
     pub vertex_loops: usize,
-    /// Largest verified ‖S(c₂d(s)) − c₃d(s)‖ among the pcurves actually
-    /// written, in model units.
+    /// Largest MEASURED ‖S(c₂d(s)) − c₃d(s)‖ among the pcurves actually
+    /// written, in model units. A pcurve written after the sample walk
+    /// contributes the maximum over its samples. A pcurve written on a proof
+    /// (`pcurves_certified`; none when `BREP_STEP_PCURVE_STRAIGHT_CERTIFICATE`
+    /// is `0`) contributes only the readings taken for it: its two ends, and
+    /// mid-span for a circular rim. What lies between those readings is
+    /// covered by `max_certified_bound`, so a reader that wants one number
+    /// for the whole file takes the larger of the two fields.
     pub max_pcurve_deviation: f64,
+    /// Pcurves written on a proved bound on their deviation instead of the
+    /// sample walk. Zero when `BREP_STEP_PCURVE_STRAIGHT_CERTIFICATE` is `0`.
+    pub pcurves_certified: usize,
+    /// Largest PROVED bound on ‖S(c₂d(s)) − c₃d(s)‖ among the certified
+    /// pcurves, in model units: every point of each lies within its bound,
+    /// and each bound is inside the export band. A bound, not a measurement
+    /// (it includes an allowance for rounding). Zero when none was certified.
+    pub max_certified_bound: f64,
     /// Largest deviation among the BEST candidate for each OMITTED pcurve —
     /// how far the closest miss was, so an omission can be diagnosed as "a
     /// candidate applied and missed the band by this much" rather than only
@@ -1465,6 +1559,7 @@ pub(crate) fn write_product_geometry(
         if !issues.is_empty() {
             return Err(format!("export_step: invalid solid: {issues:?}"));
         }
+        shells_enclose_volume(solid)?;
     }
     let parametric_context = contexts.parametric_context;
     let mut written = ProductGeometry::default();
@@ -1586,6 +1681,10 @@ pub(crate) fn write_product_geometry(
                             Some(curve_2d) => {
                                 report.max_pcurve_deviation =
                                     report.max_pcurve_deviation.max(outcome.deviation);
+                                if let Some(bound) = outcome.bound {
+                                    report.pcurves_certified += 1;
+                                    report.max_certified_bound = report.max_certified_bound.max(bound);
+                                }
                                 pcurves.push((*surface_id, curve_2d));
                             }
                             None => {

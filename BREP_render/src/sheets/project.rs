@@ -446,6 +446,13 @@ pub struct AnchorPoint {
     pub u: Option<[f64; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub v: Option<[f64; 2]>,
+    /// How much of that ellipse the EDGE covers: the edge runs from `t = 0`
+    /// (at `u`) to `t = sweep` radians (towards `v`). `None` on a closed
+    /// circle and on every non-circle candidate. A radial dimension reads it
+    /// to put its arrow on the edge itself rather than on the circle the edge
+    /// is a piece of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sweep: Option<f64>,
 }
 
 /// A placed text run, centred on `anchor`.
@@ -735,9 +742,14 @@ pub fn project_view_through(
     };
     let exact = plan.as_ref().and_then(|plan| exact_lines_for(plan, &frame, placed, clip, mode));
     if matches!(mode, LinesMode::Export(_)) && exact.is_none() {
-        if plan.is_none() {
-            out.error = "exact geometry is unavailable for this picture".into();
-        }
+        out.error = if plan.is_none() {
+            "exact geometry is unavailable for this picture".into()
+        } else {
+            // The plan was there and the exact lines are not: the pass gave up
+            // on this view (its size budget). A file is not written from the
+            // mesh approximation, so the view says why it is empty.
+            "the exact hidden-line pass gave up on this view (over its size budget)".into()
+        };
         return out;
     }
     out.hidden_line = if exact.is_some() { HiddenLine::Analytic } else { HiddenLine::Mesh }.label().into();
@@ -769,7 +781,7 @@ pub fn project_view_through(
             });
         }
         Some(Derived::Section(setup)) => match exact {
-            Some(ExactLines { runs, cut }) => {
+            Some(ExactLines { runs, cut, .. }) => {
                 // The cut curves are model lines in their own right: nothing
                 // is in front of a cut face to hide them.
                 let mut edges = runs;
@@ -783,7 +795,7 @@ pub fn project_view_through(
                 });
             }
             None => {
-                let ExactLines { runs, cut: cut_paper } =
+                let ExactLines { runs, cut: cut_paper, .. } =
                     mesh_lines_for(scene, unposed, view, report, &frame, placed, clip, Some(&setup.plane));
                 let mut edges = runs;
                 edges.extend(cut_paper.iter().cloned());
@@ -1749,15 +1761,12 @@ fn compute_exact_lines(
 ) -> ExactLines {
     let trims = solid_trims(each, solids);
     let trims: Vec<&super::hlr::SolidTrims> = trims.iter().map(|t| t.as_ref()).collect();
+    let lines = |result: super::hlr::HlrResult, cut: Vec<Vec<[f64; 2]>>| ExactLines { runs: result.runs, cut, gave_up: result.gave_up };
     match clip {
-        LinesClip::Whole => ExactLines {
-            runs: super::hlr::visible_edges_with(solids, &trims, frame, origin, &super::hlr::Clip::Whole).runs,
-            cut: Vec::new(),
-        },
-        LinesClip::Circle { radius } => ExactLines {
-            runs: super::hlr::visible_edges_with(solids, &trims, frame, origin, &super::hlr::Clip::Circle { radius }).runs,
-            cut: Vec::new(),
-        },
+        LinesClip::Whole => lines(super::hlr::visible_edges_with(solids, &trims, frame, origin, &super::hlr::Clip::Whole), Vec::new()),
+        LinesClip::Circle { radius } => {
+            lines(super::hlr::visible_edges_with(solids, &trims, frame, origin, &super::hlr::Clip::Circle { radius }), Vec::new())
+        }
         LinesClip::Section { half } => {
             // The exact cut: the plane against every face, trimmed. Its curves
             // are the hatch's boundary, the cap that hides what is behind the
@@ -1773,7 +1782,7 @@ fn compute_exact_lines(
                 None => cut,
             };
             let clip = super::hlr::Clip::Beyond { cap: &cut, whole, half };
-            ExactLines { runs: super::hlr::visible_edges_with(solids, &trims, frame, origin, &clip).runs, cut }
+            lines(super::hlr::visible_edges_with(solids, &trims, frame, origin, &clip), cut)
         }
     }
 }
@@ -1818,13 +1827,19 @@ fn exact_lines_for(
             lines
         }
     };
+    // A pass that gave up is an answer, not a wait: the placement is drawn by
+    // the mesh approximation, which says so, and the answer is kept so the pass
+    // is not run again for the same view.
+    if relative.gave_up.is_some() {
+        return None;
+    }
     let shift = |lines: Vec<Vec<[f64; 2]>>| -> Vec<Vec<[f64; 2]>> {
         lines
             .into_iter()
             .map(|line| line.into_iter().map(|p| [p[0] + placed.position[0], p[1] + placed.position[1]]).collect())
             .collect()
     };
-    Some(ExactLines { runs: shift(relative.runs), cut: shift(relative.cut) })
+    Some(ExactLines { runs: shift(relative.runs), cut: shift(relative.cut), gave_up: None })
 }
 
 /// How many solids' trims the projection keeps: one for every placement the
@@ -1871,6 +1886,10 @@ fn solid_trims(identities: &[String], solids: &[&brep_kernel::BrepSolid]) -> Vec
 pub struct ExactLines {
     pub runs: Vec<Vec<[f64; 2]>>,
     pub cut: Vec<Vec<[f64; 2]>>,
+    /// Set when the pass gave up on this placement (over its size budget): the
+    /// placement is then drawn by the mesh approximation and says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gave_up: Option<String>,
 }
 
 /// How many placements' exact lines are kept.
@@ -2174,15 +2193,17 @@ fn mesh_lines_for(
                         None => cut,
                     };
                     let beyond = super::hlr::Clip::Beyond { cap: &cut, whole: &whole, half };
-                    ExactLines { runs: super::hlr::visible_mesh_lines(&meshes, frame, &origin, &beyond).runs, cut }
+                    ExactLines { runs: super::hlr::visible_mesh_lines(&meshes, frame, &origin, &beyond).runs, cut, gave_up: None }
                 }
                 (LinesClip::Circle { radius }, _) => ExactLines {
                     runs: super::hlr::visible_mesh_lines(&meshes, frame, &origin, &super::hlr::Clip::Circle { radius }).runs,
                     cut: Vec::new(),
+                    gave_up: None,
                 },
                 _ => ExactLines {
                     runs: super::hlr::visible_mesh_lines(&meshes, frame, &origin, &super::hlr::Clip::Whole).runs,
                     cut: Vec::new(),
+                    gave_up: None,
                 },
             };
             MESH_CACHE.with(|cache| {
@@ -2201,7 +2222,7 @@ fn mesh_lines_for(
             .map(|line| line.into_iter().map(|p| [p[0] + placed.position[0], p[1] + placed.position[1]]).collect())
             .collect()
     };
-    ExactLines { runs: shift(relative.runs), cut: shift(relative.cut) }
+    ExactLines { runs: shift(relative.runs), cut: shift(relative.cut), gave_up: None }
 }
 
 // ---------------------------------------------------------------------------
@@ -2423,6 +2444,7 @@ fn anchor_points(
                 radius: None,
                 u: None,
                 v: None,
+                sweep: None,
             });
         }
         for edge in &solid.edges {
@@ -2463,9 +2485,10 @@ fn anchor_points(
                     radius: None,
                     u: None,
                     v: None,
+                    sweep: None,
                 });
             }
-            if let Some((centre, axis, radius)) = fit_circle(&points) {
+            if let Some((centre, axis, radius, sweep)) = fit_circle(&points) {
                 // The projected circle is an ellipse: `u` and `v` are the paper
                 // images of one pair of conjugate radii, which is everything a
                 // radial dimension needs to find where its leader meets the rim.
@@ -2487,6 +2510,7 @@ fn anchor_points(
                     radius: Some(radius),
                     u: Some(image(u3)),
                     v: Some(image(v3)),
+                    sweep,
                 });
             }
         }
@@ -2564,7 +2588,7 @@ fn along(points: &[[f64; 3]], fraction: f64) -> Option<[f64; 3]> {
 /// samples sit on that circle to f32 rounding while a spline's do not. The
 /// axis follows the right-hand rule along the polyline's own direction, the
 /// kernel's `SelectionGeometry::Circle` convention.
-fn fit_circle(points: &[[f64; 3]]) -> Option<([f64; 3], [f64; 3], f64)> {
+fn fit_circle(points: &[[f64; 3]]) -> Option<([f64; 3], [f64; 3], f64, Option<f64>)> {
     if points.len() < 4 {
         return None;
     }
@@ -2617,7 +2641,17 @@ fn fit_circle(points: &[[f64; 3]]) -> Option<([f64; 3], [f64; 3], f64)> {
     if span.to_degrees() < CIRCLE_MIN_SPAN_DEG {
         return None;
     }
-    Some((centre, axis, radius))
+    // The angle the polyline travels about the axis, sample to sample. The
+    // axis was taken from the polyline's own first third, so the travel is
+    // counter-clockwise about it and the sum is positive; a closed rim comes
+    // back to its first point and is reported as a whole circle (`None`).
+    let mut sweep = 0.0;
+    for pair in points.windows(2) {
+        let (a, b) = (sub(pair[0], centre), sub(pair[1], centre));
+        sweep += dot(cross(a, b), axis).atan2(dot(a, b));
+    }
+    let closed = sweep.abs() >= std::f64::consts::TAU - 1e-3;
+    Some((centre, axis, radius, (!closed).then_some(sweep.abs())))
 }
 
 // ---------------------------------------------------------------------------

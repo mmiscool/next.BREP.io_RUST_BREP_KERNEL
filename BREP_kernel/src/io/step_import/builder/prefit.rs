@@ -145,7 +145,7 @@ impl<'a> SolidBuilder<'a> {
         }
         // `BREP_STEP_ALIAS_VERDICTS`, read here on the loop's thread; never
         // under the joint pass's trace, which runs every scan live.
-        let verdicts = super::alias_verdicts::alias_verdicts_enabled() && std::env::var("BREP_DEBUG_PCURVE").is_err();
+        let verdicts = super::alias_verdicts::alias_verdicts_enabled() && brep_geometry::env_read::var("BREP_DEBUG_PCURVE").is_err();
         let readings = prefit_readings_enabled() && (self.resolver.trim_readings || self.readings.is_some());
         let mut jobs = Vec::with_capacity(pending.len());
         for face in pending {

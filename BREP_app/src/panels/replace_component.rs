@@ -4,6 +4,7 @@
 //! the automation command share. The engine does the swap and the mate
 //! classification (`brep_render::engine_state::replace_component`).
 
+use crate::ui_kit::chrome_parts::FitScreen;
 use brep_render::engine_state::{document_signature, ComponentInsert, EngineState, RefSelectTarget};
 use eframe::egui;
 
@@ -1121,7 +1122,7 @@ impl ReplaceDialog {
             .id(egui::Id::new("replace-component"))
             .open(&mut open)
             .resizable(true)
-            .default_size([420.0, 460.0])
+            .fit_default_size(ctx, [420.0, 460.0])
             .default_pos(super::below_chrome(ctx, 420.0, 60.0))
             .show(ctx, |ui| {
                 if self.summary {

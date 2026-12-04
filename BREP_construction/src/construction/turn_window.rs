@@ -19,7 +19,7 @@
 //! corners, its segments' feet, its arcs' nearest and farthest points, the ray's crossings of the
 //! outline); one circle between each two of them settles every circle there.
 use crate::solid_sweep::{outline_signed_distance, OutlinePiece, SolidMotion, SweepClip, SweptTool};
-use crate::{extrude_profile_brep, make_arc, make_line, revolve_profile_brep, BrepSolid, KernelRefusal, KernelStage, NurbsCurve, OrRefuse, Vec3};
+use crate::{extrude_profile_brep, make_arc, make_line, revolve_profile_brep_seamed, BrepSolid, KernelRefusal, KernelStage, NurbsCurve, OrRefuse, Vec3};
 use std::f64::consts::{PI, TAU};
 
 /// `BREP_SWEEP_TURN_WINDOW` (default on since its promotion; `=0` restores the engine): the
@@ -325,7 +325,7 @@ pub(crate) fn turn_window(tool: &SweptTool, motion: &SolidMotion, clip: &SweepCl
         let at = |rho: f64, h: f64| clip.axis_origin.add(e1.scale(rho * dir[0])).add(e2.scale(rho * dir[1])).add(ez.scale(h));
         let corners = [at(rho_min, h0), at(rho_max, h0), at(rho_max, h1), at(rho_min, h1)];
         let curves: Vec<NurbsCurve> = (0..4).map(|k| make_line(corners[k], corners[(k + 1) % 4]).or_refuse(KernelStage::Fragment, "turn_window_band")).collect::<Result<_, _>>()?;
-        revolve_profile_brep(&curves, clip.axis_origin, ez.scale(sense), a_hi - a_lo).or_refuse(KernelStage::Fragment, "turn_window_band")
+        revolve_profile_brep_seamed(&curves, clip.axis_origin, ez.scale(sense), a_hi - a_lo).or_refuse(KernelStage::Fragment, "turn_window_band")
     };
     let posed = |turn: f64| -> Result<BrepSolid, KernelRefusal> {
         // the prism with its section turned by `turn` (true angle) about the axis

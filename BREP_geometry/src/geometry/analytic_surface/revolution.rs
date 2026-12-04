@@ -242,7 +242,7 @@ pub(super) fn intersect_coaxial_revolutions(
         // keeps tangential=false and is unaffected. Escape hatch:
         // BREP_COAXIAL_TANGENT_SKIP=0.
         if hit.tangential
-            && std::env::var("BREP_COAXIAL_TANGENT_SKIP").as_deref() != Ok("0")
+            && crate::env_read::var("BREP_COAXIAL_TANGENT_SKIP").as_deref() != Ok("0")
         {
             continue;
         }

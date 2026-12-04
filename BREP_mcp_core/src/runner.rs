@@ -721,15 +721,162 @@ pub(crate) fn keep_image(
 /// import through the real explorer without pointing it at the checkout — the
 /// STEP assembly import writes its part documents to whatever directory the
 /// explorer is browsing.
-pub fn prepare_store(out_dir: &Path, fixtures: &[String]) -> Result<PathBuf, String> {
-    let store = out_dir.join("store");
-    if store.exists() {
-        // A run must not inherit the last one's saved models, settings or
-        // recovery blob: those are exactly what the file and recovery scripts
-        // assert the absence of on a cold boot.
-        std::fs::remove_dir_all(&store).map_err(|e| format!("clear store {}: {e}", store.display()))?;
+pub fn prepare_store(out_dir: &Path, fixtures: &[String], read_only: &[String]) -> Result<PathBuf, String> {
+    prepare_store_in(out_dir, fixtures, read_only, None).map(|(store, _)| store)
+}
+
+/// Where a run's session stores are held, off the disk: under
+/// `BREP_MCP_STORE_TMPFS`, else `/dev/shm` where there is one; `None` (the
+/// store a plain directory under the run's out dir, as before) when
+/// `BREP_MCP_STORE_ON_DISK` is set or there is no tmpfs.
+///
+/// Why (2026-12-03, measured): the app fsyncs its store's files on the UI
+/// thread (the PLM URL commit, Save); on the disk nine lanes' builds share one
+/// fsync took 119 s and froze the session, and a script timed out. No script
+/// tests durability against a power cut, and a `session_restart` comes back
+/// to the same directory either way.
+pub fn store_tmpfs() -> Option<PathBuf> {
+    if std::env::var_os("BREP_MCP_STORE_ON_DISK").is_some_and(|v| !v.is_empty() && v != "0") {
+        return None;
     }
-    std::fs::create_dir_all(&store).map_err(|e| format!("store {}: {e}", store.display()))?;
+    std::env::var_os("BREP_MCP_STORE_TMPFS")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from("/dev/shm")).filter(|p| cfg!(target_os = "linux") && p.is_dir()))
+}
+
+/// The tmpfs space a held store must leave free, in MiB
+/// (`BREP_MCP_STORE_TMPFS_MIN_FREE_MB`, default 8192): tmpfs is memory, so a
+/// script whose store would start with less than this free runs on disk
+/// instead. A store is a few MiB (settings, a handful of saved models).
+pub fn store_tmpfs_min_free_mb() -> u64 {
+    std::env::var("BREP_MCP_STORE_TMPFS_MIN_FREE_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8192)
+}
+
+/// Free space under `dir` in MiB, read with `df -Pk`; `None` when it cannot be
+/// read (the store then stays on disk).
+fn free_mb(dir: &Path) -> Option<u64> {
+    let out = std::process::Command::new("df").arg("-Pk").arg(dir).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let kib: u64 = text.lines().nth(1)?.split_whitespace().nth(3)?.parse().ok()?;
+    Some(kib / 1024)
+}
+
+/// Whether a store may be held under `dir`: at least
+/// [`store_tmpfs_min_free_mb`] free there. Says why on stderr when not.
+pub fn tmpfs_has_room(dir: &Path) -> bool {
+    let floor = store_tmpfs_min_free_mb();
+    match free_mb(dir) {
+        Some(free) if free >= floor => true,
+        free => {
+            let free = free.map_or("unknown".to_string(), |f| f.to_string());
+            eprintln!("  store: {} has {free} MiB free (floor {floor} MiB); this script's store is on disk", dir.display());
+            false
+        }
+    }
+}
+
+/// Removes held stores (`brep-mcp-store-<pid>-<n>`) under `tmpfs` whose run
+/// is gone: a runner killed before its guards dropped leaves its stores in
+/// memory. Returns how many were removed. Linux only (reads `/proc/<pid>`).
+pub fn sweep_stale_stores(tmpfs: &Path) -> usize {
+    if !cfg!(target_os = "linux") {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(tmpfs) else { return 0 };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix("brep-mcp-store-")) else { continue };
+        let Some(pid) = rest.split('-').next().and_then(|p| p.parse::<u32>().ok()) else { continue };
+        if pid == std::process::id() || Path::new(&format!("/proc/{pid}")).exists() {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|t| t.is_dir()) && std::fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// A session store held on tmpfs for one script: `<out_dir>/store` is a link
+/// to it while the script runs, so every path the app and the script see is
+/// the same as on disk. Dropped (after the session and the PLM fixture have
+/// stopped), the store's files are copied back into `<out_dir>/store` for the
+/// evidence and the tmpfs directory is removed.
+#[derive(Debug)]
+pub struct HeldStore {
+    link: PathBuf,
+    held: PathBuf,
+}
+
+impl Drop for HeldStore {
+    fn drop(&mut self) {
+        let linked = std::fs::symlink_metadata(&self.link).is_ok_and(|m| m.file_type().is_symlink());
+        if linked && std::fs::remove_file(&self.link).is_ok() {
+            if let Err(e) = copy_tree(&self.held, &self.link) {
+                eprintln!("  store: copying {} back to {}: {e}", self.held.display(), self.link.display());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.held);
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`prepare_store`], with the store held under `tmpfs` (see [`store_tmpfs`])
+/// when one is given: the guard puts it back on disk when dropped. The test
+/// command passes the tmpfs only while [`tmpfs_has_room`].
+pub fn prepare_store_in(out_dir: &Path, fixtures: &[String], read_only: &[String], tmpfs: Option<&Path>) -> Result<(PathBuf, Option<HeldStore>), String> {
+    let store = out_dir.join("store");
+    // A run must not inherit the last one's saved models, settings or
+    // recovery blob: those are exactly what the file and recovery scripts
+    // assert the absence of on a cold boot. (A link a killed run left behind
+    // goes too, not what it points at's parent.)
+    match std::fs::symlink_metadata(&store) {
+        Ok(m) if m.file_type().is_symlink() => {
+            if let Ok(target) = std::fs::read_link(&store) {
+                let _ = std::fs::remove_dir_all(target);
+            }
+            std::fs::remove_file(&store).map_err(|e| format!("clear store {}: {e}", store.display()))?;
+        }
+        Ok(_) => std::fs::remove_dir_all(&store).map_err(|e| format!("clear store {}: {e}", store.display()))?,
+        Err(_) => {}
+    }
+    let guard = match tmpfs {
+        #[cfg(unix)]
+        Some(parent) => {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let held = parent.join(format!("brep-mcp-store-{}-{n}", std::process::id()));
+            if held.exists() {
+                std::fs::remove_dir_all(&held).map_err(|e| format!("clear {}: {e}", held.display()))?;
+            }
+            std::fs::create_dir_all(&held).map_err(|e| format!("store {}: {e}", held.display()))?;
+            std::fs::create_dir_all(out_dir).map_err(|e| format!("out {}: {e}", out_dir.display()))?;
+            std::os::unix::fs::symlink(&held, &store).map_err(|e| format!("store link {}: {e}", store.display()))?;
+            Some(HeldStore { link: store.clone(), held })
+        }
+        _ => {
+            std::fs::create_dir_all(&store).map_err(|e| format!("store {}: {e}", store.display()))?;
+            None
+        }
+    };
     if !fixtures.is_empty() {
         let models = store.join("models");
         std::fs::create_dir_all(&models).map_err(|e| format!("store models {}: {e}", models.display()))?;
@@ -739,9 +886,15 @@ pub fn prepare_store(out_dir: &Path, fixtures: &[String]) -> Result<PathBuf, Str
                 .file_name()
                 .ok_or_else(|| format!("fixture `{fixture}` has no file name"))?;
             std::fs::copy(from, models.join(name)).map_err(|e| format!("fixture {fixture}: {e}"))?;
+            if read_only.iter().any(|ro| std::ffi::OsStr::new(ro) == name) {
+                let path = models.join(name);
+                let mut permissions = std::fs::metadata(&path).map_err(|e| format!("fixture {fixture}: {e}"))?.permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(&path, permissions).map_err(|e| format!("fixture {fixture}: {e}"))?;
+            }
         }
     }
-    Ok(store)
+    Ok((store, guard))
 }
 
 /// One script's START, recorded by an order check: which pass recorded it and

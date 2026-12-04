@@ -150,10 +150,35 @@ pub fn window(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> Vec<(f64, f64)> 
     let step = (angle / rate.abs()).min((to - from) / 8.0);
     let n = ((to - from) / step).ceil() as usize;
     let at = |i: usize| (from + step * i as f64).min(to);
+    // (`BREP_THREAD_WINDOW_SKIP`) The gear's turn carries the point round a
+    // circle of radius ρ about the gear's axis, so between two samples Δt
+    // apart it moves at most ρ·|ω|·Δt; its distance from the thread's axis
+    // and its height along it change no more (both are 1-Lipschitz). From a
+    // sample whose nearest bound lies farther than that over k steps (less a
+    // rounding margin), the next k samples read the same, and are not read.
+    let skip = window_skip_on() && window_gear_turn(tool, motion) && (tool.axis_direction.length() - 1.0).abs() <= 1e-12;
+    let speed = rho * rate.abs() * (1.0 + 1e-9);
+    let margin = 1e-9 * (1.0 + x.length() + point.length() + tool.axis_point.length() + tool.reach() + WINDOW_BAND);
+    // The last sample read as known, and what it reads.
+    let mut known: Option<(usize, bool)> = None;
     let mut out: Vec<(f64, f64)> = Vec::new();
     let mut open: Option<f64> = None;
     for i in 0..=n {
-        let inside = within(tool, motion, x, at(i));
+        let inside = match known {
+            Some((last, value)) if i <= last => value,
+            _ if skip => {
+                let (inside, slack) = within_read(tool, motion, x, at(i));
+                let room = slack - margin;
+                if room > 0.0 && speed > 0.0 && step > 0.0 {
+                    let k = (room / (speed * step)).floor();
+                    if k >= 1.0 {
+                        known = Some((i.saturating_add(k.min(n as f64) as usize), inside));
+                    }
+                }
+                inside
+            }
+            _ => within(tool, motion, x, at(i)),
+        };
         match (inside, open) {
             (true, None) => open = Some(at(i.saturating_sub(1))),
             (false, Some(start)) => {
@@ -173,9 +198,62 @@ pub fn window(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> Vec<(f64, f64)> 
 /// that far outside the sweep, and only its sign counts beyond.
 pub const WINDOW_BAND: f64 = 1.0;
 
+/// `BREP_THREAD_WINDOW_GEAR_TURN` (default on; `0` carries the point back by
+/// both turns): where the thread's axis is the motion's first axis itself
+/// (the same point and direction, to the bit), [`within`] carries the point
+/// back by the gear's turn alone. The tool's own turn is about the axis the
+/// test measures from, so it changes neither the point's distance from that
+/// axis nor its height along it: the test reads the same two lengths, to
+/// rounding, with one rotation where it took two. The window is a band a
+/// whole unit past the thread's reach ([`WINDOW_BAND`]), widened a sample
+/// either way; a hobbed gear spent half its time in this test, most of that
+/// in the two rotations' sines.
+fn window_gear_turn(tool: &ThreadTool, motion: &TwoTurns) -> bool {
+    let same = |a: Vec3, b: Vec3| a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits();
+    crate::switch!("BREP_THREAD_WINDOW_GEAR_TURN", true) && same(tool.axis_point, motion.axes[0].0) && same(tool.axis_direction, motion.axes[0].1)
+}
+
+/// `BREP_THREAD_HOLDS_BOUND` (default on, `0` reads every sample and every refinement step):
+/// [`swept_holds`] passes the samples and refinement steps its rate bound, taken twice over,
+/// shows cannot be positive or refined; the same answer.
+fn holds_bound_on() -> bool {
+    crate::switch!("BREP_THREAD_HOLDS_BOUND", true)
+}
+
+/// Whether the window passes samples its speed bound shows read the same
+/// (default on, `BREP_THREAD_WINDOW_SKIP=0` reads every sample; the same windows).
+fn window_skip_on() -> bool {
+    crate::switch!("BREP_THREAD_WINDOW_SKIP", true)
+}
+
+/// [`within`] where the gear's turn alone carries the point back
+/// ([`window_gear_turn`]), and how far the point lies from the nearest bound
+/// it meets (inside) or from the farthest it breaks (outside).
+fn within_read(tool: &ThreadTool, motion: &TwoTurns, x: Vec3, t: f64) -> (bool, f64) {
+    let (point, direction) = (motion.axes[1].0, motion.axes[1].1.normalized().unwrap_or(motion.axes[1].1));
+    let y = point.add(x.sub(point).rotate_about(direction, -motion.rates[1] * t));
+    let d = y.sub(tool.axis_point);
+    let s = d.dot(tool.axis_direction);
+    let reach = tool.reach() + WINDOW_BAND;
+    let radial = d.sub(tool.axis_direction.scale(s)).length();
+    let inside = radial <= reach && s >= tool.start - reach && s <= tool.end + reach;
+    let slack = if inside {
+        (reach - radial).min(s - (tool.start - reach)).min((tool.end + reach) - s)
+    } else {
+        (radial - reach).max((tool.start - reach) - s).max(s - (tool.end + reach))
+    };
+    (inside, slack)
+}
+
 /// Whether `x` at `t` lies within the thread's reach of its axis, and [`WINDOW_BAND`].
 fn within(tool: &ThreadTool, motion: &TwoTurns, x: Vec3, t: f64) -> bool {
-    let y = carried_back(motion, x, t);
+    let y = if window_gear_turn(tool, motion) {
+        // `carried_back`'s first step alone.
+        let (point, direction) = (motion.axes[1].0, motion.axes[1].1.normalized().unwrap_or(motion.axes[1].1));
+        point.add(x.sub(point).rotate_about(direction, -motion.rates[1] * t))
+    } else {
+        carried_back(motion, x, t)
+    };
     let d = y.sub(tool.axis_point);
     let s = d.dot(tool.axis_direction);
     let reach = tool.reach() + WINDOW_BAND;
@@ -269,20 +347,38 @@ pub fn swept_margin(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> (f64, u32)
 /// neighbours, by the bound on the margin's rate of change ([`time_scale`]).
 pub fn swept_holds(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> bool {
     let (step, rate) = time_scale(tool, motion, x);
+    // (`BREP_THREAD_HOLDS_BOUND`) The same bound, taken twice over and less a rounding margin,
+    // passes what cannot change the answer: the samples it shows below `-reach` (neither
+    // positive nor refined), and a refinement once its bracket is shown below zero.
+    let bound = holds_bound_on();
+    let (fast, slack) = (2.0 * rate, 1e-9 * (1.0 + x.length() + tool.axis_point.length() + tool.reach()));
     for (a, b) in window(tool, motion, x) {
         let n = ((b - a) / step).ceil().clamp(2.0, MAX_SAMPLES as f64) as usize;
         let time = |i: usize| a + (b - a) * i as f64 / n as f64;
+        // Between neighbouring samples the margin rises at most `rate` times half their spacing
+        // above the higher of them.
+        let reach = rate * (b - a) / n as f64;
+        let spacing = (b - a) / n as f64;
         let mut samples = Vec::with_capacity(n + 1);
-        for i in 0..=n {
+        let mut i = 0;
+        while i <= n {
             let m = margin_at(tool, motion, x, time(i)).0;
             if m > 0.0 {
                 return true;
             }
             samples.push(m);
+            if bound && fast > 0.0 && spacing > 0.0 {
+                // Each of the next k samples reads at most m + 2·rate·k·spacing, below -reach.
+                let room = -reach - slack - m;
+                let k = (room / (fast * spacing)).floor();
+                if k >= 1.0 {
+                    let k = (k as usize).min(n - i);
+                    samples.extend(std::iter::repeat(f64::NEG_INFINITY).take(k));
+                    i += k;
+                }
+            }
+            i += 1;
         }
-        // Between neighbouring samples the margin rises at most `rate` times half their spacing
-        // above the higher of them.
-        let reach = rate * (b - a) / n as f64;
         let mut order: Vec<usize> = (0..=n).filter(|&i| samples[i] + reach >= 0.0).collect();
         order.sort_by(|&i, &j| samples[j].total_cmp(&samples[i]));
         for &i in order.iter().take(3) {
@@ -290,9 +386,15 @@ pub fn swept_holds(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> bool {
             let ratio = 0.5 * (5f64.sqrt() - 1.0);
             let (mut c, mut d) = (h - ratio * (h - l), l + ratio * (h - l));
             let (mut fc, mut fd) = (margin_at(tool, motion, x, c).0, margin_at(tool, motion, x, d).0);
+            let mut below = false;
             for _ in 0..48 {
                 if fc > 0.0 || fd > 0.0 {
                     return true;
+                }
+                // Every margin in [l, h] is below zero: no read of this bracket is positive.
+                if bound && fc.max(fd) + fast * (h - l) < -slack {
+                    below = true;
+                    break;
                 }
                 if fc > fd {
                     h = d;
@@ -306,7 +408,7 @@ pub fn swept_holds(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> bool {
                     fd = margin_at(tool, motion, x, d).0;
                 }
             }
-            if fc > 0.0 || fd > 0.0 || margin_at(tool, motion, x, 0.5 * (l + h)).0 > 0.0 {
+            if !below && (fc > 0.0 || fd > 0.0 || margin_at(tool, motion, x, 0.5 * (l + h)).0 > 0.0) {
                 return true;
             }
         }
@@ -367,7 +469,12 @@ pub const AIR_STEP: f64 = 0.03;
 /// it over the space (from `AIR_STEP` of the thread's depth above the face), between the middles
 /// of the tooth tops
 /// either side. `seed`: an angle near the space. Returns the points and the space's middle angle.
-fn slice(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, family: Family, pitch: f64, r: f64, seed: f64, fallback: Option<(f64, f64)>, count: usize) -> Result<(Vec<Vec3>, f64, f64), String> {
+///
+/// With them, where the bottom reads as the five smooth pieces a thread cuts ([`smooth_middle`]),
+/// the same loop with its bottom laid on the sweep's boundary itself, piece by piece (`None`
+/// where it does not read so, or `smooth` is off).
+#[allow(clippy::too_many_arguments)]
+fn slice(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, family: Family, pitch: f64, r: f64, seed: f64, fallback: Option<(f64, f64)>, count: usize, smooth: bool) -> Result<SliceLoop, String> {
     let (o, d, e1, e2) = gear_frame(motion);
     // A slice's point at angle `f` and depth coordinate `z`: on a cylinder of radius `r`, `z` is
     // the height; on the plane at height `r`, the distance from the axis (the rim its face).
@@ -563,8 +670,295 @@ fn slice(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, family: Family
         }
         points.push((cf + sf * a, cz + sz * a));
     }
-    let loop_points = periodic_loop(&points, weight, pitch, (ml, mr), delta, z1, (mr - ml) / nf as f64, (z1 - z0) / nz as f64, count)?;
-    Ok((loop_points.into_iter().map(|(f, z)| place(f, z)).collect(), centre, delta))
+    let cell = ((mr - ml) / nf as f64, (z1 - z0) / nz as f64);
+    let (loop_points, middle) = periodic_loop(&points, weight, pitch, (ml, mr), delta, z1, cell.0, cell.1, count)?;
+    let smoothed = if smooth {
+        let margin = |f: f64, z: f64| swept_margin(tool, motion, place(f, z));
+        let laid = smooth_middle(&margin, &middle, weight, face + AIR_STEP * depth, cell, depth, count).and_then(|laid| {
+            let (start, length) = middle_span(count).ok_or_else(|| format!("{count} points are too few for a slice"))?;
+            let mut points = loop_points.clone();
+            points[start..start + length].copy_from_slice(&laid);
+            Ok(points)
+        });
+        if let Err(why) = &laid {
+            if crate::debug_flag!("BREP_DEBUG_THREAD_SMOOTH") {
+                eprintln!("threadSweep: the slice at {r} keeps its chords: {why}");
+            }
+        }
+        laid.ok().map(|points| points.into_iter().map(|(f, z)| place(f, z)).collect())
+    } else {
+        None
+    };
+    Ok(SliceLoop { points: loop_points.into_iter().map(|(f, z)| place(f, z)).collect(), smooth: smoothed, centre, delta })
+}
+
+/// One slice of a tooth space ([`slice`]): its loop, the same with its bottom on the sweep's
+/// boundary where that could be laid, the space's middle angle and its strips' half-width.
+struct SliceLoop {
+    points: Vec<Vec3>,
+    smooth: Option<Vec<Vec3>>,
+    centre: f64,
+    delta: f64,
+}
+
+/// `BREP_THREAD_SMOOTH_SLICES` (on unless =0): a tooth space's slices carry their bottoms as the
+/// five pieces a thread cuts, each a cubic through points on the sweep's boundary, where every
+/// slice reads so (a wheel cut across its rim does; the face gears' spaces, one side of which the
+/// thread's corner traces whole, do not); off, or where one does not, as chords between points
+/// resampled from the trace. On, a wheel's slices are also tried 21 and 19 to the blank first.
+pub fn smooth_slices_on() -> bool {
+    crate::switch!("BREP_THREAD_SMOOTH_SLICES", true)
+}
+
+/// Where a slice's middle (its bottom between the strips) starts in its loop, and its length.
+fn middle_span(count: usize) -> Option<(usize, usize)> {
+    let [_, walls, _, _, _, _] = sides(count);
+    let (before, after) = strip_counts(count);
+    let (strips, top) = (before + after, (count / 12).max(2));
+    count.checked_sub(2 * walls + 2 * strips + top).filter(|&m| m >= 8).map(|m| (walls + strips, m))
+}
+
+/// How a smooth slice's middle is shared out: the points of each run of air floor (from the
+/// strip to the space's corner, and from the other corner on), of each flank, of each fillet,
+/// and of the root. `None` where the middle is too short for five cubics.
+fn smooth_layout(count: usize) -> Option<(usize, usize, usize, usize)> {
+    let (_, middle) = middle_span(count)?;
+    let air = 3;
+    let rest = middle.checked_sub(2 * air).filter(|&m| m >= 40)?;
+    let (flank, fillet) = (rest / 5, rest / 5);
+    Some((air, flank, fillet, rest - 2 * flank - 2 * fillet))
+}
+
+/// The breaks of a smooth slice's loop and whether the curve from each to the next is a cubic
+/// through its points: [`sides`]' six, and between the strips' crests the space's two corners on
+/// the air floor and the four joins of its flanks, fillets and root.
+fn smooth_sides(count: usize) -> Option<Vec<(usize, bool)>> {
+    let (air, flank, fillet, root) = smooth_layout(count)?;
+    let (start, _) = middle_span(count)?;
+    let [a, b, c, d, e, f] = sides(count);
+    let corner = start + air;
+    let joins = [corner, corner + flank, corner + flank + fillet, corner + flank + fillet + root, corner + flank + 2 * fillet + root, corner + 2 * flank + 2 * fillet + root];
+    let mut out = vec![(a, false), (b, false), (c, false)];
+    out.extend(joins.iter().enumerate().map(|(k, &at)| (at, k < 5)));
+    out.extend([(d, false), (e, false), (f, false)]);
+    Some(out)
+}
+
+/// What shapes a point of a slice's bottom: the air step's floor, one flank of the thread (its
+/// envelope), the thread's tip surface (its envelope, the space's root), or the corner between
+/// them (the fillet that corner traces).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shaper {
+    Air,
+    Flank,
+    Corner,
+    Tip,
+}
+
+/// A slice's middle laid on the sweep's boundary. `middle`: its trace from the left strip's end
+/// to the right strip's start, in slice coordinates (angle, depth), an angle weighing `weight`
+/// as a length; `margin`: the swept margin there and what binds; `air`: the air floor's level;
+/// `cell`: the trace's cell sizes; `depth`: the thread's.
+///
+/// The bottom a thread cuts between two flat tooth tops is five smooth pieces: a flank (the
+/// envelope of one flank of the thread), a fillet (traced by the corner of that flank and the
+/// tip), the root (the envelope of the tip), and the other fillet and flank. Chords across them
+/// from points resampled along the trace stand proud of the fillets by the chords' sag, and the
+/// joins fall at different points of each slice, so a loft through the points ripples. Here the
+/// joins are found where the binding set changes (bisected along the trace, each trial put on
+/// the boundary), the corners with the air floor where the margin crosses zero on it, and each
+/// piece carries a fixed number of points evenly spaced by length between its joins, each put on
+/// the boundary along the trace's normal: the same points of the same pieces on every slice.
+/// `Err` (the slice keeps its chords) where the bottom does not read as those pieces between
+/// two runs of air floor, or a point cannot be put on the boundary.
+fn smooth_middle(margin: &dyn Fn(f64, f64) -> (f64, u32), middle: &[(f64, f64)], weight: f64, air: f64, cell: (f64, f64), depth: f64, count: usize) -> Result<Vec<(f64, f64)>, String> {
+    let (air_count, flank_count, fillet_count, root_count) = smooth_layout(count).ok_or_else(|| format!("{count} points are too few for five pieces"))?;
+    let n = middle.len();
+    let on_air = |q: (f64, f64)| q.1 >= air - 1e-3 * cell.1;
+    if n < 12 || !on_air(middle[0]) || !on_air(middle[n - 1]) {
+        return Err("its strips do not end on the air floor".into());
+    }
+    let shaper = |bind: u32| -> Result<Shaper, String> {
+        let (flank, tip) = (bind & (LEADING_FLANK | TRAILING_FLANK) != 0, bind & TIP != 0);
+        if bind & !(LEADING_FLANK | TRAILING_FLANK | TIP) != 0 || !(flank || tip) {
+            return Err(format!("a bound other than the flanks and the tip shapes it (binding set {bind:#b})"));
+        }
+        Ok(if flank && tip { Shaper::Corner } else if tip { Shaper::Tip } else { Shaper::Flank })
+    };
+    let classes: Vec<Shaper> = middle.iter().map(|&q| if on_air(q) { Ok(Shaper::Air) } else { shaper(margin(q.0, q.1).1) }).collect::<Result<_, _>>()?;
+    // The last point of each run but the last.
+    let mut runs: Vec<(Shaper, usize)> = Vec::new();
+    for (k, &class) in classes.iter().enumerate() {
+        match runs.last_mut() {
+            Some(run) if run.0 == class => run.1 = k,
+            _ => runs.push((class, k)),
+        }
+    }
+    // Air, a flank, its fillet, the root, the other fillet and flank, air. A fillet shorter than
+    // the trace's spacing (as at slices beyond the blank's sides) has no point of the trace: its
+    // two joins are then sought between the same two points. `at[k]`: the trace's last point
+    // before join k.
+    let read: Vec<Shaper> = runs.iter().map(|run| run.0).collect();
+    let last = |k: usize| runs[k].1;
+    let at: [usize; 6] = match read.as_slice() {
+        [Shaper::Air, Shaper::Flank, Shaper::Corner, Shaper::Tip, Shaper::Corner, Shaper::Flank, Shaper::Air] => [last(0), last(1), last(2), last(3), last(4), last(5)],
+        [Shaper::Air, Shaper::Flank, Shaper::Tip, Shaper::Corner, Shaper::Flank, Shaper::Air] => [last(0), last(1), last(1), last(2), last(3), last(4)],
+        [Shaper::Air, Shaper::Flank, Shaper::Corner, Shaper::Tip, Shaper::Flank, Shaper::Air] => [last(0), last(1), last(2), last(3), last(3), last(4)],
+        [Shaper::Air, Shaper::Flank, Shaper::Tip, Shaper::Flank, Shaper::Air] => [last(0), last(1), last(1), last(2), last(2), last(3)],
+        _ => {
+            // The runs' classes and their last points' places.
+            let places: Vec<String> = runs.iter().map(|run| format!("{:?} to #{} ({:.5}, {:.5})", run.0, run.1, middle[run.1].0, middle[run.1].1)).collect();
+            return Err(format!("its bottom reads {}", places.join("; ")));
+        }
+    };
+    // Lengths in the slice: an angle weighs `weight`.
+    let chord = |a: (f64, f64), b: (f64, f64)| (weight * (b.0 - a.0), b.1 - a.1);
+    let length = |a: (f64, f64), b: (f64, f64)| {
+        let (x, y) = chord(a, b);
+        x.hypot(y)
+    };
+    let lerp = |a: (f64, f64), b: (f64, f64), w: f64| (a.0 + (b.0 - a.0) * w, a.1 + (b.1 - a.1) * w);
+    // A root of `g` between `a` and `b`, where it changes sign (regula falsi, the retained end's
+    // value halved when it is kept twice), and what `g` reads beside its value there.
+    // `ends`: `g` at `a` and `b`, where the caller has read it.
+    let root = |g: &dyn Fn(f64) -> (f64, u32), a: f64, b: f64, ends: Option<((f64, u32), (f64, u32))>| -> Result<(f64, u32), String> {
+        let (mut a, mut b) = (a, b);
+        let ((mut fa, bind_a), (mut fb, bind_b)) = ends.unwrap_or_else(|| (g(a), g(b)));
+        if fa == 0.0 {
+            return Ok((a, bind_a));
+        }
+        if fb == 0.0 {
+            return Ok((b, bind_b));
+        }
+        if (fa > 0.0) == (fb > 0.0) {
+            return Err("the margin does not change sign across the trace".into());
+        }
+        let mut kept = 0i32;
+        let mut best = (a, bind_a, fa.abs());
+        for _ in 0..80 {
+            let s = (a * fb - b * fa) / (fb - fa);
+            let (fs, bind) = g(s);
+            if fs.abs() < best.2 {
+                best = (s, bind, fs.abs());
+            }
+            if fs.abs() <= 1e-13 * depth {
+                break;
+            }
+            if (fs > 0.0) == (fb > 0.0) {
+                (b, fb) = (s, fs);
+                if kept == -1 {
+                    fa *= 0.5;
+                }
+                kept = -1;
+            } else {
+                (a, fa) = (s, fs);
+                if kept == 1 {
+                    fb *= 0.5;
+                }
+                kept = 1;
+            }
+            if (b - a).abs() <= 1e-15 * (a.abs() + b.abs()) {
+                break;
+            }
+        }
+        if best.2 > 1e-9 * depth {
+            return Err(format!("a point stays {:e} off the boundary", best.2));
+        }
+        Ok((best.0, best.1))
+    };
+    // `q` put on the boundary along the normal of the trace's chord `a` to `b`, and what binds
+    // there.
+    let project = |q: (f64, f64), a: (f64, f64), b: (f64, f64)| -> Result<((f64, f64), u32), String> {
+        let (x, y) = chord(a, b);
+        let norm = x.hypot(y);
+        if !(norm > 0.0) {
+            return Err("the trace repeats a point".into());
+        }
+        let at = |s: f64| (q.0 - y / norm * s / weight, q.1 + x / norm * s);
+        let g = |s: f64| {
+            let p = at(s);
+            margin(p.0, p.1)
+        };
+        let mut reach = 0.25 * (weight * cell.0).min(cell.1);
+        let mut ends = (g(-reach), g(reach));
+        for _ in 0..4 {
+            if (ends.0 .0 > 0.0) != (ends.1 .0 > 0.0) {
+                break;
+            }
+            reach *= 2.0;
+            ends = (g(-reach), g(reach));
+        }
+        let (s, bind) = root(&g, -reach, reach, Some(ends))?;
+        Ok((at(s), bind))
+    };
+    // The corner of the air floor and a flank, between the trace's last point on the one and
+    // first on the other: where the margin crosses zero along the floor.
+    let corner = |k: usize| -> Result<(f64, f64), String> {
+        let (a, b) = (middle[k].0.min(middle[k + 1].0) - cell.0, middle[k].0.max(middle[k + 1].0) + cell.0);
+        Ok((root(&|f: f64| margin(f, air), a, b, None)?.0, air))
+    };
+    // A join of two pieces between the trace's point `k` and the next: where `before` stops
+    // holding of the shaper, bisected along the chord from `from` on (22 halvings: 2e-7 of a
+    // cell); the join and where on the chord it stands.
+    let join = |k: usize, from: f64, before: &dyn Fn(Shaper) -> bool| -> Result<((f64, f64), f64), String> {
+        let (a, b) = (middle[k], middle[k + 1]);
+        let (mut low, mut high) = (from, 1.0f64);
+        for _ in 0..22 {
+            let w = 0.5 * (low + high);
+            if before(shaper(project(lerp(a, b, w), a, b)?.1)?) {
+                low = w;
+            } else {
+                high = w;
+            }
+        }
+        let w = 0.5 * (low + high);
+        Ok((project(lerp(a, b, w), a, b)?.0, w))
+    };
+    let (flank_ends, w1) = join(at[1], 0.0, &|c| c == Shaper::Flank)?;
+    let (root_starts, _) = join(at[2], if at[2] == at[1] { w1 } else { 0.0 }, &|c| c != Shaper::Tip)?;
+    let (root_ends, w3) = join(at[3], 0.0, &|c| c == Shaper::Tip)?;
+    let (flank_starts, _) = join(at[4], if at[4] == at[3] { w3 } else { 0.0 }, &|c| c != Shaper::Flank)?;
+    let joins = [corner(at[0])?, flank_ends, root_starts, root_ends, flank_starts, corner(at[5])?];
+    // A piece's `points` points from its first join on (its last join the next piece's first):
+    // evenly by length along the trace between the joins, each put on the boundary.
+    let piece = |k: usize, points: usize| -> Result<Vec<(f64, f64)>, String> {
+        let (from, to) = (joins[k], joins[k + 1]);
+        // The trace's points of the run, less those too near a join to give a chord a direction.
+        let near = 0.05 * (weight * cell.0).min(cell.1);
+        let mut path = vec![from];
+        path.extend((at[k] + 1..=at[k + 1]).map(|i| middle[i]).filter(|&q| length(from, q) > near && length(q, to) > near));
+        path.push(to);
+        let mut along = vec![0.0];
+        for i in 1..path.len() {
+            along.push(along[i - 1] + length(path[i - 1], path[i]));
+        }
+        let total = along[along.len() - 1];
+        if !(total > 1e-6 * depth) {
+            return Err(format!("piece {k} of its bottom is {total:e} long"));
+        }
+        let mut out = vec![from];
+        let mut at = 0;
+        for i in 1..points {
+            let s = total * i as f64 / points as f64;
+            while at + 2 < along.len() && along[at + 1] < s {
+                at += 1;
+            }
+            let w = (s - along[at]) / (along[at + 1] - along[at]).max(1e-300);
+            out.push(project(lerp(path[at], path[at + 1], w), path[at], path[at + 1])?.0);
+        }
+        Ok(out)
+    };
+    if crate::debug_flag!("BREP_DEBUG_THREAD_SMOOTH") {
+        let lengths: Vec<String> = (0..5).map(|k| format!("{:.5}", length(joins[k], joins[k + 1]))).collect();
+        eprintln!("threadSweep: a slice's pieces span {} between their joins", lengths.join(", "));
+    }
+    let mut out = Vec::with_capacity(2 * air_count + 2 * flank_count + 2 * fillet_count + root_count);
+    out.extend((0..air_count).map(|i| lerp(middle[0], joins[0], i as f64 / air_count as f64)));
+    for (k, points) in [flank_count, fillet_count, root_count, fillet_count, flank_count].into_iter().enumerate() {
+        out.extend(piece(k, points)?);
+    }
+    out.extend((0..air_count).map(|i| lerp(joins[5], middle[n - 1], i as f64 / air_count as f64)));
+    Ok(out)
 }
 
 /// A slice's traced boundary `points` (angle, height), in the window `lo..hi` (a pitch and twice
@@ -574,8 +968,10 @@ fn slice(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, family: Family
 /// its copy a pitch on are the same where a cell divider through a tooth middle crosses them, and
 /// the cells' divider faces match when turned. Counts are fixed shares of `count`, so the slices'
 /// points correspond. `cell`: the grid's cell sizes, by which points on the frame are told.
+/// Returns the loop, and the trace of its middle (the bottom from the left strip's end to the
+/// right strip's start), which [`smooth_middle`] lays on the boundary.
 #[allow(clippy::too_many_arguments)]
-fn periodic_loop(points: &[(f64, f64)], r: f64, pitch: f64, (lo, hi): (f64, f64), delta: f64, z1: f64, cell_f: f64, cell_z: f64, count: usize) -> Result<Vec<(f64, f64)>, String> {
+fn periodic_loop(points: &[(f64, f64)], r: f64, pitch: f64, (lo, hi): (f64, f64), delta: f64, z1: f64, cell_f: f64, cell_z: f64, count: usize) -> Result<(Vec<(f64, f64)>, Vec<(f64, f64)>), String> {
     let on_frame = |q: (f64, f64)| q.0 - lo < 1e-3 * cell_f || hi - q.0 < 1e-3 * cell_f || z1 - q.1 < 1e-3 * cell_z;
     let n = points.len();
     let start = (0..n).find(|&k| on_frame(points[k])).ok_or_else(|| format!("the slice at r = {r} does not reach its frame"))?;
@@ -671,7 +1067,7 @@ fn periodic_loop(points: &[(f64, f64)], r: f64, pitch: f64, (lo, hi): (f64, f64)
     out.extend(left.iter().map(|&(f, z)| (f + pitch, z)));
     out.extend((0..walls).map(|k| (hi, exit.1 + (z1 - exit.1) * k as f64 / walls as f64)));
     out.extend((0..top).map(|k| (hi + (lo - hi) * k as f64 / top as f64, z1)));
-    Ok(out)
+    Ok((out, middle))
 }
 
 /// The indices at which a slice of `count` points ([`periodic_loop`]) breaks: the left wall, the
@@ -689,18 +1085,34 @@ fn strip_counts(count: usize) -> (usize, usize) {
     (strips / 2, strips - strips / 2)
 }
 
-/// A closed polyline as degree-1 curves, one from each of `breaks` to the next (the last back to
-/// the first), so its corners there are edges of the loft rather than creases inside a face.
-fn closed_polyline(points: &[Vec3], breaks: &[usize]) -> Result<Vec<crate::NurbsCurve>, String> {
+/// The degree-1 curve through the points `from..=to` of a closed loop (indices past its end
+/// wrap).
+fn polyline(points: &[Vec3], from: usize, to: usize) -> Result<crate::NurbsCurve, String> {
+    let (n, m) = (points.len(), to - from);
+    let mut knots = vec![0.0];
+    knots.extend((0..=m).map(|k| k as f64 / m as f64));
+    knots.push(1.0);
+    crate::NurbsCurve::new(1, knots, (from..=to).map(|k| crate::Vec4::from_point(points[k % n], 1.0)).collect())
+}
+
+/// A closed loop of points as curves, one from each of `breaks` to the next (the last back to the
+/// first), so its corners there are edges of the loft rather than creases inside a face: degree 1
+/// through its points, or where the break is marked so a cubic through them (evenly spaced in its
+/// parameter, the same on every slice, so the slices' curves share their knots).
+fn closed_profile(points: &[Vec3], breaks: &[(usize, bool)]) -> Result<Vec<crate::NurbsCurve>, String> {
     let n = points.len();
-    let open = |from: usize, to: usize| -> Result<crate::NurbsCurve, String> {
-        let m = to - from;
-        let mut knots = vec![0.0];
-        knots.extend((0..=m).map(|k| k as f64 / m as f64));
-        knots.push(1.0);
-        crate::NurbsCurve::new(1, knots, (from..=to).map(|k| crate::Vec4::from_point(points[k % n], 1.0)).collect())
-    };
-    (0..breaks.len()).map(|k| open(breaks[k], if k + 1 < breaks.len() { breaks[k + 1] } else { n + breaks[0] })).collect()
+    (0..breaks.len())
+        .map(|k| {
+            let (from, cubic) = breaks[k];
+            let to = if k + 1 < breaks.len() { breaks[k + 1].0 } else { n + breaks[0].0 };
+            if !cubic {
+                return polyline(points, from, to);
+            }
+            let through: Vec<Vec3> = (from..=to).map(|i| points[i % n]).collect();
+            let parameters: Vec<f64> = (0..through.len()).map(|i| i as f64 / (through.len() - 1) as f64).collect();
+            crate::interpolate_curve(&through, 3, &parameters)
+        })
+        .collect()
 }
 
 /// One tooth space the thread cuts from `blank` under `motion`, as a solid to cut from it: traced
@@ -715,6 +1127,7 @@ pub fn tooth_space(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, pitc
 /// the tooth middle after the space, less than half its strip on, so the divider crosses a tooth
 /// tip's flank and not its crest.
 fn traced_space(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, family: Family, pitch: f64, radii: &[f64], seed: f64, count: usize) -> Result<(crate::BrepSolid, Vec<f64>), crate::KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("thread.sampling.slices");
     let fail = |message: String| crate::KernelRefusal::unsupported(crate::KernelStage::Classify, "thread_space", format!("threadSweep: {message}"));
     tool.check().map_err(fail)?;
     if radii.len() < 2 || count < 8 {
@@ -722,23 +1135,37 @@ fn traced_space(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, family:
     }
     let mid = radii.len() / 2;
     let mut sections: Vec<Vec<Vec3>> = vec![Vec::new(); radii.len()];
+    let mut smoothed: Vec<Option<Vec<Vec3>>> = vec![None; radii.len()];
     let mut centres = vec![0.0; radii.len()];
-    let (first, centre, delta) = slice(tool, motion, blank, family, pitch, radii[mid], seed, None, count).map_err(fail)?;
-    sections[mid] = first;
-    centres[mid] = divider_angle(centre, delta, pitch);
-    let middle_delta = delta;
+    // A slice is laid smooth only while every slice before it was: one that keeps its chords
+    // decides for the space.
+    let mut smooth = smooth_slices_on() && smooth_sides(count).is_some();
+    let first = slice(tool, motion, blank, family, pitch, radii[mid], seed, None, count, smooth).map_err(fail)?;
+    let (centre, middle_delta) = (first.centre, first.delta);
+    smooth &= first.smooth.is_some();
+    (sections[mid], smoothed[mid]) = (first.points, first.smooth);
+    centres[mid] = divider_angle(centre, middle_delta, pitch);
     let (mut near, mut strip) = (centre, middle_delta);
-    for k in (0..mid).rev() {
-        let (points, c, delta) = slice(tool, motion, blank, family, pitch, radii[k], near, Some((near, strip)), count).map_err(fail)?;
-        sections[k] = points;
-        (centres[k], near, strip) = (divider_angle(c, delta, pitch), c, delta);
+    for k in (0..mid).rev().chain(mid + 1..radii.len()) {
+        if k == mid + 1 {
+            (near, strip) = (centre, middle_delta);
+        }
+        // (The debug print reads every slice, whatever the ones before it did.)
+        let attempt = smooth || (smooth_slices_on() && crate::debug_flag!("BREP_DEBUG_THREAD_SMOOTH"));
+        let traced = slice(tool, motion, blank, family, pitch, radii[k], near, Some((near, strip)), count, attempt).map_err(fail)?;
+        smooth &= traced.smooth.is_some();
+        (sections[k], smoothed[k]) = (traced.points, traced.smooth);
+        (centres[k], near, strip) = (divider_angle(traced.centre, traced.delta, pitch), traced.centre, traced.delta);
     }
-    (near, strip) = (centre, middle_delta);
-    for k in mid + 1..radii.len() {
-        let (points, c, delta) = slice(tool, motion, blank, family, pitch, radii[k], near, Some((near, strip)), count).map_err(fail)?;
-        sections[k] = points;
-        (centres[k], near, strip) = (divider_angle(c, delta, pitch), c, delta);
-    }
+    let breaks: Vec<(usize, bool)> = match smooth_sides(count) {
+        Some(breaks) if smooth => {
+            for (section, laid) in sections.iter_mut().zip(smoothed) {
+                *section = laid.expect("every slice was laid smooth");
+            }
+            breaks
+        }
+        _ => sides(count).iter().map(|&at| (at, false)).collect(),
+    };
     // The end slices on planes (the loft's end caps must be planar) square to the radius through
     // their middle: the inner one no farther out than the bore at the slice's widest angle from
     // that radius (so no part of the ring lies behind it), the outer one no nearer than the rim.
@@ -772,7 +1199,7 @@ fn traced_space(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, family:
             *q = o.add(along).add(flat.scale(distance / flat.dot(normal)));
         }
     }
-    let profiles: Vec<Vec<crate::NurbsCurve>> = sections.iter().map(|s| closed_polyline(s, &sides(count))).collect::<Result<_, _>>().map_err(fail)?;
+    let profiles: Vec<Vec<crate::NurbsCurve>> = sections.iter().map(|s| closed_profile(s, &breaks)).collect::<Result<_, _>>().map_err(fail)?;
     // The end slices (on their planes, so not turned copies at their two ends) are lofted on
     // their own, so the skin between the inner slices, all of the ring, is theirs alone.
     let skin = if profiles.len() >= 4 { crate::loft_topology::loft_profile_brep_broken(&profiles, &[1, profiles.len() - 2])? } else { crate::loft_profile_brep(&profiles)? };
@@ -793,9 +1220,9 @@ pub fn thread_gear(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, teet
 
 /// The wheel the thread cuts across the rim of `blank` (a ring from `inner`, 0 for a disk, to its
 /// rim at `outer`, between the planes at `bottom` and `face`; `face_outer` unused), its `teeth`
-/// spaces alike, at the kernel's own resolution: plane slices square to the wheel's axis (13
+/// spaces alike, at the kernel's own resolution: plane slices square to the wheel's axis (21
 /// from 0.7/12 of its thickness below it to as far above, one a twelfth beyond each side; failing
-/// that, two other layouts, and then the same nearer the blank), 180 points each. See
+/// that, four other layouts, and then the same nearer the blank), 180 points each. See
 /// [`thread_cut_wheel`].
 pub fn thread_wheel(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, teeth: usize) -> Result<crate::BrepSolid, crate::KernelRefusal> {
     let thick = blank.face - blank.bottom;
@@ -808,11 +1235,16 @@ pub fn thread_wheel(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, tee
     // The layouts are first tried with the booleans' perturbation ladder off (a layout whose cut
     // is degenerate refuses at once, where the ladder spent a minute on it, and the next layout
     // is tried); only if every layout refuses are they tried again in turn with it.
-    let layouts = [(13usize, 0.7), (17, 0.3), (11, 0.5)];
+    // 21 slices first: with the slices' bottoms on the sweep's boundary ([`smooth_middle`]) what
+    // is left is the loft between slices, and the cases' wheel reads within 1e-6 of its reference
+    // from 17 slices on (area -2.7e-6 at 13, -8e-7 at 17, within 2e-7 at 19, 21, 25 and 37; its
+    // volume within 2e-7 at all of them).
+    // With the switch off the layouts are the three the chords were given.
+    let layouts: &[(usize, f64)] = if smooth_slices_on() { &[(21, 0.7), (19, 0.5), (13, 0.7), (17, 0.3), (11, 0.5)] } else { &[(13, 0.7), (17, 0.3), (11, 0.5)] };
     let mut last = None;
     for perturbation in [false, true] {
         for end in [thick / 12.0, thick / 24.0, thick / 48.0] {
-            for (inner, beyond) in layouts {
+            for &(inner, beyond) in layouts {
                 let (from, to) = (blank.bottom - end * beyond, blank.face + end * beyond);
                 let mut levels = vec![blank.bottom - end];
                 levels.extend((0..inner).map(|k| from + (to - from) * k as f64 / (inner - 1) as f64));
@@ -839,6 +1271,7 @@ pub fn thread_cut_wheel(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank,
 /// [`thread_cut_wheel`] with its booleans' perturbation ladder on or off.
 #[allow(clippy::too_many_arguments)]
 fn thread_cut_wheel_with(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, teeth: usize, levels: &[f64], seed: f64, count: usize, perturbation: bool) -> Result<crate::BrepSolid, crate::KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("thread.other");
     let boolean_options = crate::BooleanOptions::default();
     let boolean = |a: &crate::BrepSolid, b: &crate::BrepSolid, operation: crate::BooleanOperation| {
         if perturbation { crate::boolean_operation(a, b, operation, &boolean_options) } else { crate::without_perturbation(|| crate::boolean_operation(a, b, operation, &boolean_options)) }
@@ -889,7 +1322,7 @@ fn thread_cut_wheel_with(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank
     let at_rz = |rho: f64, z: f64| o.add(radial.scale(rho)).add(d.scale(z));
     let corners = [at_rz(blank.inner, blank.bottom), at_rz(blank.outer, blank.bottom), at_rz(blank.outer, blank.face), at_rz(blank.inner, blank.face)];
     let profile: Vec<crate::NurbsCurve> = (0..4).map(|k| line(corners[k], corners[(k + 1) % 4])).collect::<Result<_, _>>().map_err(fail)?;
-    let whole = crate::revolve_profile_brep(&profile, o, d, TAU).map_err(fail)?;
+    let whole = crate::revolve_profile_brep_seamed(&profile, o, d, TAU).map_err(fail)?;
     let piece = boolean(&whole, &wedge, crate::BooleanOperation::Intersect)?;
     // The wedge's divider faces: those its radial lines sweep (their points spread across the
     // radius and over the height).
@@ -961,6 +1394,7 @@ fn divider_angle(centre: f64, delta: f64, pitch: f64) -> f64 {
 /// the space (cubics through those middles in plan, the middles at the blank's radii read
 /// linearly off the neighbouring slices), and is the blank's own between them, built directly.
 pub fn thread_cut_gear(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, teeth: usize, radii: &[f64], seed: f64, count: usize) -> Result<crate::BrepSolid, crate::KernelRefusal> {
+    let _stage = brep_geometry::profile::Stage::open("thread.other");
     let fail = |message: String| crate::KernelRefusal::unsupported(crate::KernelStage::Classify, "thread_gear", format!("threadSweep: {message}"));
     if teeth < 2 || !(blank.inner > 0.0 && blank.outer > blank.inner && blank.face.min(blank.face_outer) > blank.bottom) {
         return Err(fail("a gear needs two teeth or more and a ring of positive size".into()));
@@ -1018,7 +1452,7 @@ pub fn thread_cut_gear(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, 
             .map(|k| crate::NurbsCurve::new(1, vec![0.0, 0.0, 1.0, 1.0], vec![crate::Vec4::from_point(corners[k], 1.0), crate::Vec4::from_point(corners[(k + 1) % 4], 1.0)]))
             .collect::<Result<_, _>>()
             .map_err(fail)?;
-        operands.push(crate::revolve_profile_brep(&profile, o, d, TAU).map_err(fail)?);
+        operands.push(crate::revolve_profile_brep_seamed(&profile, o, d, TAU).map_err(fail)?);
     }
     operands.push(space.clone());
     // The space holds all the cut between the tooth middles and a little past them, and the

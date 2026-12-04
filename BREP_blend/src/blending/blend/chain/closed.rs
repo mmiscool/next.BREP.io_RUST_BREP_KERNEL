@@ -98,7 +98,7 @@ fn blend_closed_smooth_chain(
     chamfer: bool,
     name: Option<&str>,
 ) -> Result<BrepSolid, KernelRefusal> {
-    let mode = std::env::var("BREP_CHAIN_LADDER_MEMO");
+    let mode = brep_geometry::env_read::var("BREP_CHAIN_LADDER_MEMO");
     let (memo_on, verify) = match mode.as_deref() {
         Ok("0") => (false, false),
         Ok("verify") => (true, true),
@@ -1732,7 +1732,7 @@ fn build_closed_chain_from_samples(
     // rails against exact contacts at k-1 interior fractions of every interval,
     // where `rail_deviation` reads only the halfway one. Nothing reads it to
     // decide.
-    if let Some(subdivisions) = std::env::var("BREP_DEBUG_CHAIN_DENSE_RAILS").ok().and_then(|value| value.parse::<usize>().ok()) {
+    if let Some(subdivisions) = brep_geometry::env_read::var("BREP_DEBUG_CHAIN_DENSE_RAILS").ok().and_then(|value| value.parse::<usize>().ok()) {
         let contacts = crate::blend::chain::chain_dense_contacts(segments, radius, budget, &samples, subdivisions.max(2))?;
         let mut worst = (0.0_f64, 0usize, 0isize, 0.0_f64);
         let mut unreadable = 0usize;
@@ -2399,7 +2399,7 @@ fn project_piece_pcurve_track(
     fit_timer.stop();
     crate::blend::record_count("count.track.fit_sections", fit.sections as u64);
     crate::blend::record_count("count.track.local_inserted", inserted as u64);
-    if std::env::var("BREP_DEBUG_TRACK_FIT").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_TRACK_FIT").is_ok() {
         eprintln!("TRACK_FIT closed-chain piece: {inserted} sample(s) inserted locally");
         eprintln!(
             "TRACK_FIT closed-chain piece: miss {:.3e} at {} samples of {} ({} breaks), on floor {}",
@@ -2436,7 +2436,7 @@ fn project_piece_pcurve_track(
     // each of them reaches the floor. What still misses is a rail the march tore
     // (2.7 to 3.3 on the oversized radii, a body refused or rejected anyway).
     if !fit.on_floor {
-        if std::env::var("BREP_DEBUG_TRACK_FIT").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TRACK_FIT").is_ok() {
             // The piece's two ends against the carrier: a rail end that is
             // itself off the carrier holds the ladder however fine the fit.
             for (label, t) in [("start", d0), ("end", d1)] {

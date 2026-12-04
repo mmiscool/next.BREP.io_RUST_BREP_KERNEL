@@ -385,8 +385,8 @@ pub fn loop_split_face(
     piece_ids: &[u64],
     index: &FragmentIndex,
 ) -> Result<Result<Vec<FaceFragmentRecord>, Decline>, KernelRefusal> {
-    let cycles = !matches!(std::env::var("BREP_LOOP_SPLIT_CYCLES").as_deref(), Ok("0") | Ok("off"));
-    let shared_rings = !matches!(std::env::var("BREP_LOOP_SPLIT_SHARED_RINGS").as_deref(), Ok("0") | Ok("off"));
+    let cycles = !matches!(brep_geometry::env_read::var("BREP_LOOP_SPLIT_CYCLES").as_deref(), Ok("0") | Ok("off"));
+    let shared_rings = !matches!(brep_geometry::env_read::var("BREP_LOOP_SPLIT_SHARED_RINGS").as_deref(), Ok("0") | Ok("off"));
     let touch_rings = touch_rings_enabled();
     loop_split_face_impl(solid, operand, face, face_key, piece_ids, index, cycles, shared_rings, touch_rings, touch_rings && junction_chords_enabled())
 }
@@ -613,7 +613,7 @@ fn loop_split_face_impl(
         };
         let closed = piece.start_vertex_id == piece.end_vertex_id
             && samples[0].sub(samples[samples.len() - 1]).length() <= uv_match;
-        if std::env::var_os("BREP_DEBUG_LOOP_SPLIT").is_some() {
+        if brep_geometry::env_read::var_os("BREP_DEBUG_LOOP_SPLIT").is_some() {
             let nearest = |point: Vec3, at: Vec2| {
                 regions
                     .iter()
@@ -1197,7 +1197,7 @@ fn loop_split_face_impl(
         let area = region.outer.area() + region.holes.iter().map(|hole| hole.area()).sum::<f64>();
         let candidates = interior_points_in_polygons(&outer_polygon, &hole_polygons, area, 3);
         let debug_no_interior = |candidates: &[Vec2], class: Option<PolygonClass>| {
-            if std::env::var_os("BREP_DEBUG_LOOP_SPLIT").is_some() {
+            if brep_geometry::env_read::var_os("BREP_DEBUG_LOOP_SPLIT").is_some() {
                 eprintln!(
                     "loop-split face {} NoInterior: outer area {:.4e} ({} points) holes {:?} area {area:.4e} candidates {:?} class {class:?} outer_sign {outer_sign}",
                     face.id,
@@ -1419,10 +1419,10 @@ pub fn fragments_agree(split: &[FaceFragmentRecord], arranged: &[FaceFragmentRec
 
 /// `BREP_LOOP_SPLIT_CENSUS=<file>`: one line per face the check mode read.
 pub fn loop_split_census(line: impl FnOnce() -> String) {
-    if let Ok(path) = std::env::var("BREP_LOOP_SPLIT_CENSUS") {
+    if let Ok(path) = brep_geometry::env_read::var("BREP_LOOP_SPLIT_CENSUS") {
         use std::io::Write;
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let label = std::env::var("BREP_CENSUS_LABEL").unwrap_or_default();
+            let label = brep_geometry::env_read::var("BREP_CENSUS_LABEL").unwrap_or_default();
             let _ = writeln!(file, "loop-split census: label {label} {}", line());
         }
     }

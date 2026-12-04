@@ -730,7 +730,7 @@ pub fn march_open_stations_core(
                 let (left, right) = (station_ts[index], station_ts[index + 1]);
                 // Within a hair of an existing station: that station is the break.
                 let hair = 1e-9 * (right - left).abs().max(1e-300);
-                if std::env::var_os("BREP_DEBUG_NETWORK").is_some() {
+                if brep_geometry::env_read::var_os("BREP_DEBUG_NETWORK").is_some() {
                     eprintln!(
                         "boundary station: edge {} crossing at t {t:.9} between stations {index}/{} ({left:.9}, {right:.9}), gap fraction {:.3e}",
                         edge.id, index + 1, ((t - left) / (right - left)).min((right - t) / (right - left))
@@ -1078,7 +1078,7 @@ fn open_station_trace(
     solutions: &[[f64; 4]],
     evaluate: impl Fn(f64, [f64; 4]) -> Result<(Vec3, Vec3, Vec3, Vec3), KernelRefusal>,
 ) {
-    if std::env::var("BREP_BLEND_STATION_TRACE").ok().as_deref() != Some("1") {
+    if brep_geometry::env_read::var("BREP_BLEND_STATION_TRACE").ok().as_deref() != Some("1") {
         return;
     }
     eprintln!(
@@ -2434,7 +2434,7 @@ pub(in crate::blend) fn resolve_free_end(
         Ok(face) => face,
         Err(error) if matches!(&error.class, RefusalClass::UnsupportedGeometry { what } if what == "end_face_none") => {
             let planned = super::split_floor::plan_split_floor(solid, blended, first, second, rows, vertex, at_start, first_edge_id, second_edge_id);
-            if std::env::var("BREP_DEBUG_SPLIT_FLOOR").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_SPLIT_FLOOR").is_ok() {
                 eprintln!("split floor: edge {edge_id} vertex {vertex} exact {} planned {}", rows.exact_extrusion, planned.is_some());
             }
             let Some((face, plan, piece)) = planned else {
@@ -2541,7 +2541,7 @@ pub(in crate::blend) fn resolve_free_end(
                 landing
             }
         };
-    if std::env::var("BREP_DEBUG_NETWORK").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
         // The landing, measured: where each trimmed rail ends and how far that
         // point stands off its mate (a rail end off its carrier cannot carry
         // a pcurve on it).
@@ -2664,7 +2664,7 @@ pub(in crate::blend) fn resolve_free_end(
                     let (Ok(on_row), Ok(on_boundary)) = (row.evaluate_extended(clamp01(parameter)), boundary.curve.evaluate_extended(edge_parameter)) else { continue };
                     let (Some(row_off), Some(boundary_off)) = (off_plane(on_row), off_plane(on_boundary)) else { continue };
                     if row_off > band && boundary_off <= band {
-                        if std::env::var("BREP_DEBUG_TRANSVERSE_FIT").is_ok() {
+                        if brep_geometry::env_read::var("BREP_DEBUG_TRANSVERSE_FIT").is_ok() {
                             eprintln!("transverse end {slot} pinned to boundary {}: rail end {row_off:.3e} off the planar end face (band {band:.3e}), boundary point {boundary_off:.3e}", boundary.id);
                         }
                         points[slot] = Some(on_boundary);
@@ -3701,7 +3701,7 @@ pub fn support_crossing_uv(
     } else {
         raw_gap
     };
-    if std::env::var("BREP_DEBUG_BLEND_MARCH").is_ok() {
+    if brep_geometry::env_read::var("BREP_DEBUG_BLEND_MARCH").is_ok() {
         let on_support = support.evaluate_extended(s).or_refuse(KernelStage::Refine, "evaluate_extended")?;
         let on_boundary = boundary.curve.evaluate_extended(t).or_refuse(KernelStage::Refine, "evaluate_extended")?;
         let domain = boundary.curve.domain().unwrap_or([f64::NAN, f64::NAN]);
@@ -4058,7 +4058,16 @@ pub fn transverse_curve_with_ends(
     // whose shells were inside their bars (2026-10-18 batch 4).
     const FIRST_SECTIONS: usize = 16;
     const MAX_SECTIONS: usize = 256;
-    let Some(shell_bar) = shell_bar else {
+    // `BREP_TRANSVERSE_POINTWISE` (default on; `0` restores the 16-section
+    // cut and its shell-bar ladder): the ladder also climbs until
+    // the blend pcurve's image stands within the pcurve floor of the edge,
+    // with or without a shell bar. The 16-section cut agrees with the wall at
+    // its samples and stands 1e-6..1e-5 off between them (fillet/knife-edge
+    // 7.4e-6, bezier-dome-one-edge 1.1e-5, 2026-12-01), over the 2e-7 a later
+    // boolean offers an inherited trim for refit at; 64 to 128 sections bring
+    // it under 1e-7. The rung kept is then the one with the smallest miss.
+    let pointwise = transverse_pointwise_on();
+    let Some(shell_bar) = shell_bar.or(pointwise.then_some(f64::INFINITY)) else {
         return transverse_curve_sections(rows, end_face, cr_parameter, cs_parameter, exact_ends, end_points, FIRST_SECTIONS);
     };
     let mut sections = FIRST_SECTIONS;
@@ -4069,7 +4078,7 @@ pub fn transverse_curve_with_ends(
         // An unreadable sliver is read as over the bar: the ladder climbs,
         // and keeps the first build if no rung reads.
         let sliver = if sliver.is_finite() { sliver } else { f64::INFINITY };
-        if std::env::var("BREP_DEBUG_TRANSVERSE_FIT").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TRANSVERSE_FIT").is_ok() {
             let miss = transverse_pcurve_miss(rows, &built, 4 * sections)?;
             eprintln!(
                 "transverse ladder: end face {:?}, exact ends {exact_ends:?}, {sections} sections, pcurve images {miss:.3e} off the edge; \
@@ -4081,7 +4090,13 @@ pub fn transverse_curve_with_ends(
         if sections > FIRST_SECTIONS {
             crate::blend::record_count("count.transverse.refined_rungs", 1);
         }
-        let done = sliver <= shell_bar || sections >= MAX_SECTIONS;
+        let (done, sliver) = if pointwise {
+            // Ranked by the pointwise miss; the sliver bar still has to hold.
+            let miss = transverse_pcurve_miss(rows, &built, 4 * sections)?;
+            ((sliver <= shell_bar && miss <= crate::pcurve::PCURVE_REFINEMENT_TOLERANCE) || sections >= MAX_SECTIONS, miss)
+        } else {
+            (sliver <= shell_bar || sections >= MAX_SECTIONS, sliver)
+        };
         if best.as_ref().map_or(true, |(_, known)| sliver < *known) {
             best = Some((built, sliver));
         }
@@ -4091,6 +4106,11 @@ pub fn transverse_curve_with_ends(
         sections *= 2;
     }
     Ok(best.expect("one build at least").0)
+}
+
+/// `BREP_TRANSVERSE_POINTWISE` (default on): see [`transverse_curve_with_ends`].
+fn transverse_pointwise_on() -> bool {
+    crate::switch!(live "BREP_TRANSVERSE_POINTWISE", true)
 }
 
 /// How far the transverse section's BLEND pcurve's image stands off its
@@ -4247,7 +4267,7 @@ fn transverse_curve_sections(
             // From the branch-continuing foot: only an excursion past the
             // domain moves it.
             let (u, v, _) = crate::blend::planar_chart::extended_foot_from(&end_face.surface, point, [projection.u, projection.v])?;
-            if std::env::var("BREP_DEBUG_TRANSVERSE_FIT").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_TRANSVERSE_FIT").is_ok() {
                 let du = end_face.surface.domain_u().unwrap_or([f64::NAN; 2]);
                 let dv = end_face.surface.domain_v().unwrap_or([f64::NAN; 2]);
                 eprintln!(
@@ -4313,7 +4333,7 @@ fn transverse_curve_sections(
             }
             derivatives3[side] = tangent;
             derivatives_uv[side] = Vec3::new((b1 * a22 - b2 * a12) / det, (a11 * b2 - a12 * b1) / det, 0.0);
-            if std::env::var("BREP_DEBUG_RULED_CHART").is_ok() {
+            if brep_geometry::env_read::var("BREP_DEBUG_RULED_CHART").is_ok() {
                 let tilt = free_d3.normalized().map(|free| (1.0 - free.dot(direction)).max(0.0)).unwrap_or(f64::NAN);
                 eprintln!("transverse exact end {side}: the free fit's end tangent stood 1 - cos = {tilt:.3e} off the wall ∩ end-face direction");
             }
@@ -4328,7 +4348,7 @@ fn transverse_curve_sections(
             free_blend.derivatives(parameters[0], 1).or_refuse(KernelStage::Refine, "derivatives")?[1],
             free_blend.derivatives(parameters[sections], 1).or_refuse(KernelStage::Refine, "derivatives")?[1],
         ];
-        if let Ok(path) = std::env::var("BREP_DUMP_TRANSVERSE_ENDS") {
+        if let Ok(path) = brep_geometry::env_read::var("BREP_DUMP_TRANSVERSE_ENDS") {
             // The samples and end derivatives as JSON lines: the regression
             // case for `fit::interpolate_curve_with_end_tangents`'s knot fix.
             let row = |v: &Vec3| format!("[{:.17e},{:.17e},{:.17e}]", v.x, v.y, v.z);
@@ -4355,7 +4375,7 @@ fn transverse_curve_sections(
         let curve = shared(&points, derivatives3)?;
         let blend_pcurve = shared(&blend_points, blend_derivatives)?;
         let end_pcurve = shared(&uv_points, derivatives_uv)?;
-        if std::env::var("BREP_DEBUG_TRANSVERSE_FIT").is_ok() {
+        if brep_geometry::env_read::var("BREP_DEBUG_TRANSVERSE_FIT").is_ok() {
             // Between the samples, how far each fit stands off the two
             // surfaces it is the intersection of (the end face on its
             // extension, the wall by projection).
