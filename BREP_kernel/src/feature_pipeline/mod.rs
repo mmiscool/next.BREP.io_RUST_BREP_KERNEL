@@ -115,13 +115,13 @@ pub(crate) mod scene_metadata;
 pub use scene_metadata::IsolatedSceneMetadata;
 // The colour-only read of the name-keyed store: THREAD-LOCAL, so a caller whose
 // history runs off-thread must read it runner-side (`io/appearance.rs`).
-pub use scene_metadata::{scene_metadata_colors_json, scene_metadata_part_colors_json, scene_metadata_weld_colors_json};
+pub use scene_metadata::{scene_copy_sources, scene_metadata_colors_json, scene_metadata_part_colors_json, scene_metadata_weld_colors_json};
 mod schema;
 // The kernel-owned feature-schema catalogue, reachable by NATIVE Rust consumers
 // (the engine-native egui UI in brep-app, via a brep-render re-export) — the same
 // definitions the wasm `feature_schemas_json` export serves the caller's feature registry.
 pub use schema::feature_schema_catalogue;
-pub use schema::feature_hidden_params;
+pub use schema::{feature_hidden_params, schema_hidden_params};
 pub mod context_offer;
 // Selection-context applicability: the per-feature show/no-show predicates the
 // app's context bar runs against the current selection (schema.rs's sibling —
@@ -332,6 +332,25 @@ impl ScenePoint {
     }
 }
 
+/// What the sketch editor needs of a curved face's unrolled chart: the face's
+/// carrier, its sense and the chart anchor (so the editor rebuilds the same
+/// [`brep_geometry::FaceMap`] to show the sketch on the face as it is drawn),
+/// and the face's boundary in chart coordinates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FaceChart {
+    pub surface: crate::NurbsSurface,
+    pub same_sense: bool,
+    pub anchor: brep_geometry::FaceMapAnchor,
+    /// Each boundary loop of the face as a chart polyline, unwrapped so it is
+    /// continuous across the chart's period (a full turn's loop spans one
+    /// period). Edges that are the face's own seam are left out here and
+    /// listed in `seams`.
+    pub boundary: Vec<Vec<[f64; 2]>>,
+    /// The face's seam edges (an edge used twice by the face, the cut of a
+    /// full turn), as chart polylines at both of their uses.
+    pub seams: Vec<Vec<[f64; 2]>>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FeatureResult {
     #[serde(default, rename = "persistentData", skip_serializing_if = "Option::is_none")]
@@ -381,6 +400,13 @@ pub struct FeatureResult {
     /// Additive: absent when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boolean_auto_target: Option<String>,
+    /// The feature made nothing because a feature is SUPPRESSED: its own id
+    /// when its `suppress` field holds, else the FIRST suppressed feature whose
+    /// outputs it was given (it passed through empty, and so did every
+    /// feature between). `None` for a feature that ran. Not an error and no
+    /// halt: the history goes on without it. Additive: absent when `None`.
+    #[serde(default, rename = "suppressedBy", skip_serializing_if = "Option::is_none")]
+    pub suppressed_by: Option<String>,
     /// `reference_selection` names this feature could not resolve against the
     /// scene-map. NOT an error/halt — the caller runs a snapshot-repair pass and
     /// re-dispatches (migration-plan Stage 5 gate).
@@ -419,6 +445,12 @@ pub struct FeatureResult {
     /// so a later SKETCH can resolve its plane by name, fully headless.
     #[serde(skip)]
     pub frames: Vec<(String, Frame)>,
+    /// The unrolled chart a sketch on a curved face is drawn on, under the
+    /// sketch id ([`FaceChart`]). Same INTERNAL `#[serde(skip)]` side-channel:
+    /// the editor draws the face's boundary in the chart and the live sketch
+    /// mapped onto the face from it. Empty for every other feature.
+    #[serde(skip)]
+    pub face_charts: Vec<(String, FaceChart)>,
     /// Named axis lines this feature produced (a SKETCH emits one per line
     /// geometry). Same INTERNAL `#[serde(skip)]` side-channel — ingested into
     /// `scene.axes` so a later revolve/sweep can resolve its axis by name.
@@ -481,6 +513,12 @@ pub struct FeatureResult {
     /// versions like one for the history cache.
     #[serde(skip)]
     pub solid_aliases: Vec<(String, String)>,
+    /// Solids this feature did not make but counts among its outputs for a
+    /// live feature reference ([`FEATURE_REF_PREFIX`]): a NONE pattern's
+    /// sources, which stay in the scene beside their copies. Listed first,
+    /// before `added`.
+    #[serde(default, rename = "outputSources", skip_serializing_if = "Vec::is_empty")]
+    pub output_sources: Vec<String>,
 }
 
 impl FeatureResult {
@@ -498,12 +536,14 @@ impl FeatureResult {
             fulfilment: None,
             refused_step: None,
             boolean_auto_target: None,
+            suppressed_by: None,
             unresolved: Vec::new(),
             notes: Vec::new(),
             approximations: Vec::new(),
             reused: false,
             profiles: Vec::new(),
             frames: Vec::new(),
+            face_charts: Vec::new(),
             axes: Vec::new(),
             paths: Vec::new(),
             path_segment_names: Vec::new(),
@@ -514,6 +554,7 @@ impl FeatureResult {
             ports: Vec::new(),
             components: Vec::new(),
             solid_aliases: Vec::new(),
+            output_sources: Vec::new(),
         }
     }
 
@@ -1008,6 +1049,44 @@ pub struct SceneMap {
     /// result is applied to the map.
     #[serde(default)]
     pub weld_prepared: HashMap<String, Vec<Preparation>>,
+    /// Feature id -> the solids it made, in order (its `output_sources`, then
+    /// its `added`). What a live feature reference (`@feature:<id>`, see
+    /// [`FEATURE_REF_PREFIX`]) expands to, filtered to the names still in
+    /// [`Self::solids`]. Written as each feature's result is applied.
+    #[serde(default)]
+    pub feature_outputs: HashMap<String, Vec<String>>,
+}
+
+/// A reference entry `@feature:<id>` (stored as that string, or as the object
+/// `{"feature": "<id>"}`) stands for every solid feature `<id>` made, resolved
+/// at each regenerate: a pattern whose count changes changes what it means.
+pub const FEATURE_REF_PREFIX: &str = "@feature:";
+
+/// The feature id of a live feature reference entry, if `name` is one.
+pub fn feature_ref_id(name: &str) -> Option<&str> {
+    name.trim().strip_prefix(FEATURE_REF_PREFIX).map(str::trim).filter(|id| !id.is_empty())
+}
+
+/// Every feature id a params value refers to by a live feature reference.
+pub fn feature_ref_ids(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) => {
+            if let Some(id) = feature_ref_id(text) {
+                out.push(id.to_string());
+            }
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|item| feature_ref_ids(item, out)),
+        serde_json::Value::Object(map) => {
+            if let Some(id) = map.get("feature").and_then(serde_json::Value::as_str).filter(|id| !id.trim().is_empty()) {
+                if map.len() == 1 {
+                    out.push(id.trim().to_string());
+                    return;
+                }
+            }
+            map.values().for_each(|item| feature_ref_ids(item, out));
+        }
+        _ => {}
+    }
 }
 
 /// One weld's preparation of a solid ([`SceneMap::weld_prepared`]).
@@ -1072,6 +1151,15 @@ impl SceneMap {
 
     /// Resolve a solid name to its resident handle (exact match, then a
     /// legacy alias of a resident solid — [`Self::solid_aliases`]).
+    /// The solids a live feature reference `@feature:<id>` stands for now:
+    /// the feature's outputs still in the scene, in order. `None` when the
+    /// name is not a feature reference or the feature made nothing yet.
+    pub fn resolve_feature_ref(&self, name: &str) -> Option<Vec<(String, u32)>> {
+        let id = feature_ref_id(name)?;
+        let outputs = self.feature_outputs.get(id)?;
+        Some(outputs.iter().filter_map(|output| self.resolve_solid(output).map(|handle| (output.clone(), handle))).collect())
+    }
+
     pub fn resolve_solid(&self, name: &str) -> Option<u32> {
         early_cutoff::note_read(name);
         self.solids.get(name).copied().or_else(|| {
@@ -1222,6 +1310,35 @@ impl SceneMap {
         let found = sketch_alias_lookup(&self.paths, name);
         early_cutoff::note_read(found.map_or(name, |(canonical, _)| canonical));
         found.map(|(_, value)| value)
+    }
+
+    /// Every per-geometry path of the sketch `name` spells (`{sketch}:G{gid}`,
+    /// one curve list per non-construction geometry, in geometry-id order), or
+    /// `None` when `name` is not a sketch that publishes them. A whole-sketch
+    /// path chain ([`SceneMap::resolve_path`]) holds only the sketch's longest
+    /// open run, so a consumer that must take ALL of a sketch (the tube's
+    /// sketch pick) reads these instead.
+    pub fn resolve_sketch_geometry_paths(&self, name: &str) -> Option<Vec<(&str, &Vec<NurbsCurve>)>> {
+        let (canonical, _) = sketch_alias_lookup(&self.paths, name)?;
+        let prefix = format!("{canonical}:G");
+        let mut found: Vec<(&str, &Vec<NurbsCurve>)> = self
+            .paths
+            .iter()
+            .filter(|(key, _)| key.strip_prefix(prefix.as_str()).is_some_and(|rest| !rest.is_empty() && !rest.contains(':')))
+            .map(|(key, value)| (key.as_str(), value))
+            .collect();
+        if found.is_empty() {
+            return None;
+        }
+        found.sort_by(|a, b| {
+            let id = |key: &str| key[prefix.len()..].parse::<u64>().ok();
+            id(a.0).cmp(&id(b.0)).then_with(|| a.0.cmp(b.0))
+        });
+        early_cutoff::note_read(canonical);
+        for (key, _) in &found {
+            early_cutoff::note_read(key);
+        }
+        Some(found)
     }
 
     /// The per-segment SOURCE NAMES of a named path chain, resolved exactly as
@@ -1387,6 +1504,11 @@ impl SceneMap {
         // is still a collision).
         for added in &result.added {
             self.solids.insert(added.name.clone(), added.handle);
+        }
+        if !result.id.is_empty() {
+            let mut outputs = result.output_sources.clone();
+            outputs.extend(result.added.iter().map(|added| added.name.clone()));
+            self.feature_outputs.insert(result.id.clone(), outputs);
         }
         let resident: std::collections::HashSet<u32> = self.solids.values().copied().collect();
         for added in &result.added {
@@ -2124,8 +2246,9 @@ fn has_persistent_data(value: &serde_json::Value) -> bool {
         serde_json::Value::Null => false,
         // A gear's `gearData` is derived output (diameters, thicknesses) and
         // holds no reference, so it alone does not count; nor does a draft's
-        // `draft` (its resolved pull and neutral point, numbers only).
-        serde_json::Value::Object(map) => map.keys().any(|key| key != "gearData" && key != "draft"),
+        // `draft` (its resolved pull and neutral point, numbers only), nor a
+        // rectangular tube's `tubeSection` (its preview frame, numbers only).
+        serde_json::Value::Object(map) => map.keys().any(|key| key != "gearData" && key != "draft" && key != "tubeSection"),
         serde_json::Value::Array(items) => !items.is_empty(),
         serde_json::Value::String(text) => !text.is_empty(),
         _ => true,
@@ -2312,6 +2435,150 @@ fn feature_output_version(
 /// RESOLVED from has to be versioned here, or a consumer referencing that name
 /// records nothing in its consumed set, its `output_version` never moves, and it
 /// replays stale geometry across a real upstream edit.
+/// Whether a feature's `suppress` field holds: absent, `null`, `false`, `0`
+/// or an empty string is off; `true`, a non-zero number, or an expression
+/// that evaluates non-zero (`pins_x == 0`) is on. An expression that does not
+/// evaluate is an error naming the field.
+fn suppress_holds(descriptor: &FeatureDescriptor, env: &Env) -> Result<bool, String> {
+    use serde_json::Value;
+    let field = |why: String| format!("suppress: {why}; write 0 (off), 1 (on) or an expression such as `pins_x == 0`");
+    match descriptor.input_params.get("suppress") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(on)) => Ok(*on),
+        Some(Value::Number(number)) => Ok(number.as_f64().is_some_and(|value| value != 0.0)),
+        Some(Value::String(source)) => {
+            let source = source.trim();
+            if source.is_empty() {
+                return Ok(false);
+            }
+            let value = match source.parse::<f64>() {
+                Ok(value) => value,
+                Err(_) => env.eval(source).map_err(|error| field(format!("`{source}` does not evaluate ({error})")))?,
+            };
+            if value.is_nan() {
+                return Err(field(format!("`{source}` is not a number")));
+            }
+            Ok(value != 0.0)
+        }
+        Some(other) => Err(field(format!("`{other}` is not a number or an expression"))),
+    }
+}
+
+/// The suppressed feature a scene name belongs to, as its FIRST cause: a name
+/// that feature made when it last ran, a live reference to it
+/// (`@feature:<id>`), or a name whose head is its id followed by `:` or `_`
+/// (`E1`, `E1:SIDE`, `PAT1_2`; never `E10` or `E1b`, whose heads are other
+/// ids). The longest matching head wins.
+fn suppressed_owner<'a>(
+    name: &str,
+    suppressed: &'a std::collections::BTreeMap<String, String>,
+    suppressed_names: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    if let Some(cause) = suppressed_names.get(name) {
+        return Some(cause);
+    }
+    if let Some(id) = feature_ref_id(name) {
+        return suppressed.get(id).map(String::as_str);
+    }
+    let name = name.trim();
+    if let Some(cause) = suppressed.get(name) {
+        return Some(cause);
+    }
+    name.char_indices()
+        .filter(|(_, c)| matches!(c, ':' | '_'))
+        .filter_map(|(at, _)| suppressed.get(&name[..at]))
+        .last()
+        .map(String::as_str)
+}
+
+/// The references a feature's params make to suppressed features' outputs:
+/// `(name, first cause)` for every string that names nothing available and
+/// belongs to a suppressed feature ([`suppressed_owner`]). The feature's own
+/// `id` is not a reference.
+fn suppressed_references(
+    params: &serde_json::Value,
+    available: &HashMap<String, ()>,
+    suppressed: &std::collections::BTreeMap<String, String>,
+    suppressed_names: &HashMap<String, String>,
+) -> Vec<(String, String)> {
+    fn walk(
+        value: &serde_json::Value,
+        top: bool,
+        out: &mut Vec<(String, String)>,
+        available: &HashMap<String, ()>,
+        suppressed: &std::collections::BTreeMap<String, String>,
+        suppressed_names: &HashMap<String, String>,
+    ) {
+        match value {
+            serde_json::Value::String(text) => {
+                if !available.contains_key(text.as_str()) && !out.iter().any(|(name, _)| name == text) {
+                    if let Some(cause) = suppressed_owner(text, suppressed, suppressed_names) {
+                        out.push((text.clone(), cause.to_string()));
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                items.iter().for_each(|item| walk(item, false, out, available, suppressed, suppressed_names))
+            }
+            serde_json::Value::Object(map) => {
+                for (key, item) in map {
+                    if !(top && key == "id") {
+                        walk(item, false, out, available, suppressed, suppressed_names);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(params, true, &mut out, available, suppressed, suppressed_names);
+    out
+}
+
+/// A feature given a suppressed feature's outputs. When it made nothing and
+/// everything it missed belongs to a suppressed feature (and its refusal, if
+/// it refused, was for an unresolved reference or carried no class), it
+/// PASSES THROUGH EMPTY: no error, no halt, `suppressed_by` the first cause.
+/// When it made something, those names leave its unresolved list and a note
+/// says what was left out. Any other miss or error stands as it was.
+fn pass_through_suppressed(
+    result: &mut FeatureResult,
+    refs: &[(String, String)],
+    suppressed: &std::collections::BTreeMap<String, String>,
+    suppressed_names: &HashMap<String, String>,
+) {
+    let owner = |name: &str| -> Option<String> {
+        refs.iter()
+            .find(|(reference, _)| reference == name)
+            .map(|(_, cause)| cause.clone())
+            .or_else(|| suppressed_owner(name, suppressed, suppressed_names).map(str::to_string))
+    };
+    let (attributed, other): (Vec<String>, Vec<String>) =
+        result.unresolved.iter().cloned().partition(|name| owner(name).is_some());
+    let made_nothing = produced_names(result).is_empty() && result.removed.is_empty();
+    let refused_for_a_reference = match &result.refusal {
+        None => true,
+        Some(refusal) => matches!(&refusal.class, crate::RefusalClass::InvalidInput { what } if what == "unresolved_reference"),
+    };
+    if other.is_empty() && made_nothing && (result.error.is_none() || refused_for_a_reference) {
+        let cause = attributed.first().and_then(|name| owner(name)).unwrap_or_else(|| refs[0].1.clone());
+        let mut passed = FeatureResult::empty(result.id.clone(), result.feature_type.clone());
+        passed.suppressed_by = Some(cause);
+        *result = passed;
+        return;
+    }
+    if result.error.is_none() && !attributed.is_empty() {
+        let mut causes: Vec<String> = attributed.iter().filter_map(|name| owner(name)).collect();
+        causes.sort();
+        causes.dedup();
+        result.unresolved = other;
+        if let Some(fulfilment) = &mut result.fulfilment {
+            fulfilment.rejected.retain(|rejected| !attributed.contains(&rejected.name));
+        }
+        result.notes.push(format!("left out {}: suppressed", causes.join(", ")));
+    }
+}
+
 fn produced_names(result: &FeatureResult) -> Vec<String> {
     let mut names = Vec::new();
     for added in &result.added {
@@ -2460,6 +2727,14 @@ pub fn execute_history_observed(
         name_version.insert(name, version);
     }
 
+    // SUPPRESSION: each feature that makes nothing this run because of a
+    // suppressed feature -> the FIRST cause (itself, when its own `suppress`
+    // holds), and the names those features made when they last ran in this
+    // process -> the same cause. A reference to such a name resolves to
+    // nothing without an error (`suppressed_references`).
+    let mut suppressed: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut suppressed_names: HashMap<String, String> = HashMap::new();
+
     let total = request.features.len();
     // Lane X row 11b: each feature's inputParams text, and whether any feature
     // AFTER index i carries persistent data (an id-based reference this walk
@@ -2480,6 +2755,37 @@ pub fn execute_history_observed(
         // touching no cached state (a duplicate must not free the entry its
         // first occurrence just wrote).
         let cacheable = !id.is_empty() && seen_ids.insert(id.clone(), ()).is_none();
+        // A feature whose `suppress` field holds makes nothing: it does not run,
+        // its old entry dies like a dirty one's (so whatever read its outputs
+        // re-runs), and the names it made join `suppressed_names`. A field that
+        // cannot be evaluated is the feature's error, never a silent "off".
+        let suppress = suppress_holds(descriptor, &env);
+        if !matches!(suppress, Ok(false)) {
+            let mut result = FeatureResult::empty(id.clone(), descriptor.feature_type.clone());
+            if cacheable {
+                if let Some(old) = HISTORY_CACHE.with(|cache| cache.borrow_mut().remove(&id)) {
+                    for name in produced_names(&old.result) {
+                        suppressed_names.entry(name).or_insert_with(|| id.clone());
+                    }
+                    free_entry(&old);
+                    changed.extend(old.touched.iter().map(|(name, _)| (name.clone(), ())));
+                }
+            }
+            match suppress {
+                Err(error) => result.error = Some(error),
+                Ok(_) => {
+                    suppressed.insert(id.clone(), id.clone());
+                    result.suppressed_by = Some(id.clone());
+                }
+            }
+            let halt = result.error.is_some();
+            results.push(result);
+            timings.push((id.clone(), 0.0));
+            if halt || request.stop_at_id.as_deref() == Some(id.as_str()) {
+                break;
+            }
+            continue;
+        }
         let fingerprint = descriptor_fingerprint(descriptor, &env);
         // Assemblies: an ACOMP instance's effective input includes its
         // parts-library entry's CONTENT (key/signature/document — not the
@@ -2489,6 +2795,31 @@ pub fn execute_history_observed(
         let (fingerprint, library_dirty) =
             parts_library::mix_descriptor_fingerprint(descriptor, fingerprint);
         let mut consumed = scan_consumed(descriptor, &available);
+        // A live feature reference consumes what the feature makes NOW, so a
+        // pattern whose count changes re-runs every feature that refers to it.
+        {
+            let mut ids = Vec::new();
+            feature_ref_ids(&descriptor.input_params, &mut ids);
+            for id in ids {
+                if let Some(outputs) = scene.feature_outputs.get(&id) {
+                    consumed.extend(outputs.iter().filter(|name| scene.solids.contains_key(*name)).cloned());
+                }
+                consumed.insert(format!("{FEATURE_REF_PREFIX}{id}"));
+            }
+        }
+        // The references this feature makes to a SUPPRESSED feature's outputs.
+        // Their causes key the cache, so suppressing or restoring a feature
+        // re-runs every feature that reads it, and a cached pass-through is
+        // never replayed for a cause that has changed. Empty (and the cache
+        // keys exactly as before) while nothing is suppressed.
+        let suppressed_refs = if suppressed.is_empty() {
+            Vec::new()
+        } else {
+            suppressed_references(&descriptor.input_params, &available, &suppressed, &suppressed_names)
+        };
+        for (_, cause) in &suppressed_refs {
+            consumed.insert(format!("@suppressed:{cause}"));
+        }
         // A boolean with an operation and no picked target runs into the
         // part's ONLY solid, which its descriptor never names
         // (`common::implicit_boolean_target`). It consumes every candidate
@@ -2591,6 +2922,9 @@ pub fn execute_history_observed(
                 HISTORY_CACHE.with(|cache| cache.borrow().get(&id).unwrap().result.clone());
             result.reused = true;
             scene.apply(&result);
+            if let Some(cause) = &result.suppressed_by {
+                suppressed.insert(id.clone(), cause.clone());
+            }
             if shadow {
                 if !shadow_clean {
                     early_cutoff::record(|report| report.shadow_stricter.push(id.clone()));
@@ -2622,9 +2956,13 @@ pub fn execute_history_observed(
 
         // Dirty: the old entry (if any) dies — its blast radius joins `changed`.
         let mut old_shadow: Option<early_cutoff::ShadowEntry> = None;
+        let mut old_produced: Vec<String> = Vec::new();
         if cacheable {
             if let Some(old) = HISTORY_CACHE.with(|cache| cache.borrow_mut().remove(&id)) {
                 old_shadow = old.shadow.clone();
+                if !suppressed_refs.is_empty() {
+                    old_produced = produced_names(&old.result);
+                }
                 free_entry(&old);
                 changed.extend(old.touched.iter().map(|(name, _)| (name.clone(), ())));
             }
@@ -2657,6 +2995,15 @@ pub fn execute_history_observed(
         let mut result =
             execute_feature_with_later(descriptor, &env, &scene, later_inputs, rejoin_references.as_deref());
         let feature_ms = feat_start.elapsed().as_secs_f64() * 1000.0;
+        if !suppressed_refs.is_empty() {
+            pass_through_suppressed(&mut result, &suppressed_refs, &suppressed, &suppressed_names);
+            if let Some(cause) = &result.suppressed_by {
+                suppressed.insert(id.clone(), cause.clone());
+                for name in old_produced {
+                    suppressed_names.entry(name).or_insert_with(|| cause.clone());
+                }
+            }
+        }
         if trace {
             early_cutoff::end_trace(&id, &consumed, &producer);
         }
@@ -3121,6 +3468,7 @@ pub fn execute_history_json(request_json: &str) -> Result<String, JsValue> {
     let result = execute_history(&request);
     serde_json::to_string(&result).map_err(|error| JsValue::from_str(&error.to_string()))
 }
+
 
 
 

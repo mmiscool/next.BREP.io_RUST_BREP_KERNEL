@@ -18,6 +18,10 @@ use crate::view::{add3, cross3, dot3, scale3, sub3, Projection, Ray, ViewCamera}
 /// Pick thresholds in CSS pixels (ported from `selectionMethods`).
 pub const EDGE_PICK_PX: f64 = 6.0;
 pub const VERTEX_PICK_PX: f64 = 6.0;
+/// The reach of a FINGER for edges and vertices (CSS px): half the 44 pt touch
+/// target, the radius the app already grabs handles with. Touch mode only
+/// ([`PickOptions::finger`]); a mouse keeps the 6 px above.
+pub const FINGER_PICK_PX: f64 = 22.0;
 const MAX_CANDIDATES: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -78,6 +82,12 @@ pub struct PickOptions {
     pub double_sided: bool,
     pub edge_px: f64,
     pub vertex_px: f64,
+    /// Drop an EDGE or VERTEX candidate that a face hides: one deeper than the
+    /// front face at its own screen point. Off with a mouse (6 px reaches
+    /// little that is hidden, and the desktop list stays as it was); on for a
+    /// finger, whose 22 px reach would otherwise let the far side's edges win
+    /// a tap on the near face.
+    pub occlude_lines: bool,
 }
 
 impl Default for PickOptions {
@@ -88,7 +98,19 @@ impl Default for PickOptions {
             double_sided: true,
             edge_px: EDGE_PICK_PX,
             vertex_px: VERTEX_PICK_PX,
+            occlude_lines: false,
         }
+    }
+}
+
+impl PickOptions {
+    /// The options for a FINGER: edges and vertices reached within
+    /// [`FINGER_PICK_PX`], hidden ones not reached. The ranking is unchanged
+    /// (a vertex within reach beats an edge within reach beats the face under
+    /// the finger), and so is everything else: the selection filter, the
+    /// long-press candidate list and hover all read the same options.
+    pub fn finger(self) -> Self {
+        Self { edge_px: FINGER_PICK_PX, vertex_px: FINGER_PICK_PX, occlude_lines: true, ..self }
     }
 }
 
@@ -157,6 +179,26 @@ pub(crate) fn front_face_at(
     hits.into_iter().min_by(|a, b| a.depth.total_cmp(&b.depth))
 }
 
+/// Remove the EDGE and VERTEX candidates a face hides ([`PickOptions::occlude_lines`]):
+/// each is tested at its OWN screen point, where it is drawn, against the front
+/// face there. An edge lies on the faces it bounds, so a visible one sits at the
+/// front face's depth within the tessellation's sag; the allowance is two pixels
+/// of world length plus a relative epsilon. A silhouette edge seen past its
+/// solid has no face in front of it and stays.
+fn drop_hidden_lines(scene: &RenderScene, camera: &ViewCamera, options: &PickOptions, hits: &mut Vec<PickCandidate>) {
+    let allowance = 2.0 * camera.world_per_pixel();
+    hits.retain(|hit| {
+        if !matches!(hit.kind, PickKind::Edge | PickKind::Vertex) {
+            return true;
+        }
+        let (sx, sy, _) = camera.project(hit.position);
+        match front_face_at(scene, camera, sx, sy, options) {
+            Some(front) => hit.depth <= front.depth + allowance + 1e-6 * front.depth.abs().max(1.0),
+            None => true,
+        }
+    });
+}
+
 /// The view depth of a world point (along the camera's forward axis).
 pub(crate) fn point_view_depth(camera: &ViewCamera, point: [f64; 3]) -> f64 {
     let (_, _, forward) = camera.basis();
@@ -198,6 +240,9 @@ pub fn pick(
         }
         pick_edges(solid, camera, x, y, forward, persp, options, &mut hits);
         pick_vertices(solid, camera, x, y, forward, persp, options, &mut hits);
+    }
+    if options.occlude_lines {
+        drop_hidden_lines(scene, camera, options, &mut hits);
     }
 
     hits.sort_by(|a, b| {

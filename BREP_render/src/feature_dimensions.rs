@@ -63,6 +63,11 @@ pub struct FeatureDimAnnotation {
     /// ANGULAR only: the sweep's ZERO reference (unit, in the plane ⟂ `axis`).
     /// `[0;3]` for a linear annotation.
     pub ref_dir: [f64; 3],
+    /// A drag keeps the value above zero instead of carrying it through zero
+    /// to the other side: a radius, a diameter, a depth, a chamfer setback
+    /// have no negative (`Self::positive`). Signed dims (a cube side, an
+    /// offset distance) leave it off.
+    pub positive: bool,
 }
 
 impl FeatureDimAnnotation {
@@ -81,7 +86,13 @@ impl FeatureDimAnnotation {
             center: [0.0; 3],
             axis: [0.0; 3],
             ref_dir: [0.0; 3],
+            positive: false,
         }
+    }
+
+    /// This dimension's value never goes through zero when dragged.
+    pub(crate) fn positive(self) -> Self {
+        Self { positive: true, ..self }
     }
 
     /// An angular annotation: `value` DEGREES swept about `axis` from `ref_dir`,
@@ -123,6 +134,7 @@ impl FeatureDimAnnotation {
             center,
             axis,
             ref_dir,
+            positive: false,
         }
     }
 
@@ -171,6 +183,26 @@ pub struct ResolvedRefs {
     /// Screen-constant so the handle is a consistent size; ignored once the value
     /// is non-zero.
     pub plane_dim_length: Option<f64>,
+    /// Fillet (`F`) and chamfer (`CH`): the first selected edge's SHARP CORNER
+    /// (the point where its two planar faces' planes meet, nearest the blend)
+    /// and the CENTROID of the blend face the feature built on that edge
+    /// (`{id}:BLEND:{edge}`). Across planar faces the blend's section scales
+    /// with the size about the corner, so `corner → centroid` is a leader whose
+    /// length is proportional to the radius or setback. `None` when the edge's
+    /// faces are not both planar, the selection names a face, or the blend is
+    /// not in the scene.
+    pub blend: Option<([f64; 3], [f64; 3])>,
+    /// Push face (`PF`), offset face (`O.F`) and shell (`O.S`): the plane of
+    /// the face the distance is measured from, `(centroid, unit outward
+    /// normal)`, as the scene shows it after the feature: the pushed face
+    /// where it now is; the offset face, which does not move; the shell's
+    /// outer face, whose `{name}_Offset` twin is the inner skin.
+    pub face_plane: Option<([f64; 3], [f64; 3])>,
+    /// Hole (`H`): the first hole's axis, `(entry, into, radial)`: the point
+    /// where the axis meets the hole's placement plane (or the top of the bore
+    /// wall when that plane is not known), the unit axis pointing into the
+    /// material, and a unit direction square to it.
+    pub hole: Option<HoleAxis>,
     /// Draft (`DRAFT`): the resolved unit PULL direction the feature drafted
     /// for, from its result's `persistentData.draft.pull`.
     pub draft_pull: Option<[f64; 3]>,
@@ -178,6 +210,20 @@ pub struct ResolvedRefs {
     /// `persistentData.draft.neutral` — where the angle arcs and the pull arrow
     /// stand.
     pub draft_neutral: Option<[f64; 3]>,
+}
+
+/// A hole's axis as the scene shows it ([`ResolvedRefs::hole`]).
+#[derive(Clone, Copy, Debug)]
+pub struct HoleAxis {
+    /// Where the depth is measured from: the axis on the hole's placement
+    /// plane, when the placement sketch's plane is known.
+    pub entry: Option<[f64; 3]>,
+    /// The axis at the top of the bore wall (the end toward the entry).
+    pub wall_top: [f64; 3],
+    /// Unit axis direction into the material.
+    pub into: [f64; 3],
+    /// Unit direction square to the axis, for the diameter's leader.
+    pub radial: [f64; 3],
 }
 
 /// Build the linear dimension annotations for a feature `type` from its
@@ -216,8 +262,116 @@ pub fn build_annotations_with_refs(
         "R" => build_revolve(input_params, resolved),
         "P" => build_plane(input_params, resolved),
         "DRAFT" => build_draft(input_params, resolved),
+        "F" | "FILLET" => build_blend(input_params, resolved, "radius", "R"),
+        "CH" | "CHAMFER" => build_blend(input_params, resolved, "distance", "C"),
+        "PF" | "PUSHFACE" | "PUSH FACE" => build_face_distance(input_params, resolved, FaceDistance::Moved),
+        "O.F" | "OFFSET FACE" | "OFFSETFACE" => build_face_distance(input_params, resolved, FaceDistance::Ahead),
+        "O.S" | "OFFSET SHELL" | "OFFSETSHELL" => build_face_distance(input_params, resolved, FaceDistance::Inward),
+        "H" | "HOLE" => build_hole(input_params, resolved),
         _ => Vec::new(),
     }
+}
+
+/// Fillet radius / chamfer setback (`key`): one leader from the edge's sharp
+/// corner to the blend face's centroid ([`ResolvedRefs::blend`]), its value the
+/// parameter. The blend's section scales with the value about the corner, so a
+/// drag along the leader maps the pointer's distance from the corner to the
+/// value at the current ratio and the handle stays under the pointer.
+///
+/// Not placed, because the leader would not scale with the value: a fillet
+/// tapered to a different end radius (`radiusEnd`), and a two-distance
+/// chamfer (`distance2 > 0`: dragging `distance` moves one side only). A
+/// distance-angle chamfer scales as a whole and is placed.
+fn build_blend(params: &Value, resolved: &ResolvedRefs, key: &str, label: &str) -> Vec<FeatureDimAnnotation> {
+    let Some((corner, centroid)) = resolved.blend else {
+        return Vec::new();
+    };
+    let value = resolve_number(params, key);
+    let tapered = params.get("radiusEnd").is_some_and(|end| {
+        let end = resolve_value(end);
+        end.is_finite() && end > 0.0 && (end - value).abs() > 1e-9
+    });
+    let lopsided = params.get("distance2").is_some_and(|d2| {
+        let d2 = resolve_value(d2);
+        d2.is_finite() && d2 > 0.0
+    });
+    if !value.is_finite() || value <= 0.0 || (key == "radius" && tapered) || (key == "distance" && lopsided) || norm3(sub3(centroid, corner)) < 1e-9 {
+        return Vec::new();
+    }
+    vec![FeatureDimAnnotation::linear(key, corner, centroid, value, label).positive()]
+}
+
+/// Which way a face-distance leader runs from the face it is measured on
+/// ([`build_face_distance`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FaceDistance {
+    /// Push face: the face has MOVED by the distance along its normal; the
+    /// leader runs from where it was to where it is.
+    Moved,
+    /// Offset face: the face stays; the offset sheet stands the distance
+    /// ahead of it along its normal.
+    Ahead,
+    /// Shell: the inner skin stands the thickness inside the outer face.
+    Inward,
+}
+
+/// The signed `distance` of a push face, offset face or shell, as a leader
+/// along the face's normal ([`ResolvedRefs::face_plane`]). Dragged through the
+/// face the value changes sign (push in, offset back, shell outward), as the
+/// kernel reads it. At ~0 the leader gets the screen-constant stub the Plane
+/// and Extrude dims use, so it can still be pulled out.
+fn build_face_distance(params: &Value, resolved: &ResolvedRefs, how: FaceDistance) -> Vec<FeatureDimAnnotation> {
+    let Some((centroid, normal)) = resolved.face_plane else {
+        return Vec::new();
+    };
+    let normal = normalize_or(normal, [0.0, 0.0, 1.0]);
+    let distance = resolve_number(params, "distance");
+    if !distance.is_finite() {
+        return Vec::new();
+    }
+    let along = |p: [f64; 3], k: f64| [p[0] + normal[0] * k, p[1] + normal[1] * k, p[2] + normal[2] * k];
+    let extent = if distance.abs() > 1e-6 { distance } else { resolved.plane_dim_length.unwrap_or(1.0) };
+    let (from, to) = match how {
+        FaceDistance::Moved => {
+            let from = along(centroid, -distance);
+            (from, along(from, extent))
+        }
+        FaceDistance::Ahead => (centroid, along(centroid, extent)),
+        FaceDistance::Inward => (centroid, along(centroid, -extent)),
+    };
+    let label = if how == FaceDistance::Inward { "T" } else { "D" };
+    vec![FeatureDimAnnotation::linear("distance", from, to, distance, label)]
+}
+
+/// Hole (`H`): the DIAMETER as a leader from the axis to the bore wall at its
+/// top (value the diameter, so the handle on the wall is half the value away
+/// and a drag maps 1:2), and the DEPTH along the axis from the placement plane
+/// ([`HoleAxis::entry`]). The depth is not placed for a through hole (it has
+/// none), nor when the placement plane is unknown and the hole has a
+/// counterbore or countersink (the bore wall then starts below the plane, so
+/// its top is not where the depth is measured from).
+fn build_hole(params: &Value, resolved: &ResolvedRefs) -> Vec<FeatureDimAnnotation> {
+    let Some(hole) = resolved.hole else {
+        return Vec::new();
+    };
+    let diameter = resolve_number(params, "diameter");
+    let mut out = Vec::new();
+    if diameter.is_finite() && diameter > 0.0 {
+        let r = diameter * 0.5;
+        let rim = [hole.wall_top[0] + hole.radial[0] * r, hole.wall_top[1] + hole.radial[1] * r, hole.wall_top[2] + hole.radial[2] * r];
+        out.push(FeatureDimAnnotation::linear("diameter", hole.wall_top, rim, diameter, "\u{2300}").positive());
+    }
+    let through = params.get("throughAll").and_then(Value::as_bool).unwrap_or(false);
+    let plain = matches!(params.get("holeType").and_then(Value::as_str).unwrap_or("SIMPLE"), "SIMPLE" | "THREADED");
+    let depth = resolve_number(params, "depth");
+    let entry = hole.entry.or(plain.then_some(hole.wall_top));
+    if let (false, Some(entry)) = (through, entry) {
+        if depth.is_finite() && depth > 0.0 {
+            let bottom = [entry[0] + hole.into[0] * depth, entry[1] + hole.into[1] * depth, entry[2] + hole.into[2] * depth];
+            out.push(FeatureDimAnnotation::linear("depth", entry, bottom, depth, "H").positive());
+        }
+    }
+    out
 }
 
 /// Cube (`P.CU`): minimum corner at the local origin, extending `+sizeX/Y/Z`
@@ -567,9 +721,14 @@ fn read_vec3(transform: Option<&Value>, key: &str, default: [f64; 3]) -> [f64; 3
 /// (the engine pre-resolves expressions before building, so this is only the
 /// pure-geometry fallback). Mirrors the numeric input-param resolution fallback.
 fn resolve_number(params: &Value, key: &str) -> f64 {
-    match params.get(key) {
-        Some(Value::Number(n)) => n.as_f64().filter(|v| v.is_finite()).unwrap_or(0.0),
-        Some(Value::String(s)) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0),
+    params.get(key).map_or(0.0, resolve_value)
+}
+
+/// One param value as a number: a number, or a numeric string; else 0.
+fn resolve_value(value: &Value) -> f64 {
+    match value {
+        Value::Number(n) => n.as_f64().filter(|v| v.is_finite()).unwrap_or(0.0),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0),
         _ => 0.0,
     }
 }

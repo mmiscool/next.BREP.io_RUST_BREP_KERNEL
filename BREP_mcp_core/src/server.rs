@@ -156,9 +156,12 @@ Scripts may have partial effects; halting a script does not undo changes or canc
 The local credential grants application and file access. Coordinates are egui points, origin top-left. \
 Return compact summaries and artifact references; return sdk.capture.screenshot's result to get its image inline. \
 Before building or substantially editing a part or assembly, read the design guide: sdk({topic: 'guide.design-part'}) (the resource skill://design-part/SKILL.md). \
-Design rules: one document per part, joined by assembly components and constraints that leave only the intended freedom; drive editable sizes from expressions; \
+Design rules: refine the existing files in place, never a new copy or version unless asked; \
+one document per part (never one file of bodies standing for parts), joined as assembly components by deliberately chosen constraints that leave only the intended freedom; \
+parts made from sheet stock use the SM.* sheet metal features; drive editable sizes from expressions; \
 sketch true arcs and splines, use Hole features for fastener holes and Pattern for repeats; fillets and chamfers go last; check featureErrors, solid count and volume after every feature. \
-Author drawings, PDFs and instruction viewers only with the application's own functions, inspecting every exported page; say so when they cannot do what was asked.";
+Place PMI deliberately: clear space, aligned, uncrossed leaders. \
+Make annotated views, drawings and guides with the PMI, Drawing (sdk.sheets) and Instructions functions and flat patterns by export, inspecting every exported page; say so when they cannot do what was asked.";
 
 /// Everything the handler shares across requests: the tool and resource sets
 /// (rebuilt from the registries whenever a session starts or stops), the

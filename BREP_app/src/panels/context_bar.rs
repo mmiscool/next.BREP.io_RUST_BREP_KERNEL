@@ -656,7 +656,9 @@ fn component_selection(sel: &Selection, state: &EngineState) -> ComponentSelecti
 /// solid, whose producer is the harness tail and not a history feature —
 /// disabled with the tooltip saying what to edit instead.
 fn edit_owning_item(sel: &Selection) -> Option<ActionItem> {
-    sel.owning_feature.as_ref()?;
+    let owner = sel.owning_feature.as_ref()?;
+    // The touch strip's tile: "Edit" and the feature it opens, one per line.
+    let strip = format!("Edit\n{owner}");
     let item = match sel.harness_bundle() {
         Some(spline) => ActionItem::new(
             "action:edit-owning",
@@ -670,7 +672,7 @@ fn edit_owning_item(sel: &Selection) -> Option<ActionItem> {
             "Roll to and edit the feature that created this",
         ),
     };
-    Some(item)
+    Some(item.strip_label(strip))
 }
 
 /// What to edit instead of a bundle solid's (non-existent) owning feature.

@@ -61,6 +61,14 @@ pub struct SketchColors {
     pub point: u32,
     /// Construction point (orange) while it can move; a locked one takes `locked`.
     pub construction_point: u32,
+    /// References (the part origin and linked model edges): violet, drawn
+    /// dash-dot with a link mark so they never read as construction geometry
+    /// (owner, 2026-12-09). 6.4:1 on the shipped viewport background.
+    pub reference: u32,
+    /// The viewport background (the `background` display setting, not a sketch
+    /// colour of its own): a reference curve's casing, so violet reads on a light
+    /// face fill too.
+    pub background: u32,
     /// Heuristic under-constrained point.
     pub under_constrained_point: u32,
     /// Selected entity — amber (the transform-gizmo accent); beats hover.
@@ -85,6 +93,8 @@ impl Default for SketchColors {
             geometry: 0xffff88,
             point: 0x9ec9ff,
             construction_point: 0xffa86a,
+            reference: 0xc77dff,
+            background: 0x131b24,
             under_constrained_point: 0xffb347,
             selected: 0xffa500,
             hovered: 0x7fd0ff,
@@ -340,6 +350,8 @@ pub struct RenderSettings {
     pub sketch_geometry_color: Rgba,
     pub sketch_point_color: Rgba,
     pub sketch_construction_point_color: Rgba,
+    /// References (origin, linked edges) — see [`SketchColors::reference`].
+    pub sketch_reference_color: Rgba,
     pub sketch_under_constrained_point_color: Rgba,
     pub sketch_selected_color: Rgba,
     pub sketch_hovered_color: Rgba,
@@ -364,6 +376,11 @@ pub struct RenderSettings {
     /// draw only while this is on. Owned here so the panel toggle, persistence,
     /// and the overlay renderer all read ONE flag.
     pub show_constraint_graphics: bool,
+    /// Show Datum Planes: draw (and pick) the construction datum and plane
+    /// features' planes. Off hides every one of them at once, whatever the
+    /// Scene tree's per-plane checkboxes say; a capture turns it off for a
+    /// clean picture of the part.
+    pub show_datum_planes: bool,
     /// The BOM's COLUMN CONFIGURATION — the raw text of the Settings panel's
     /// Assemblies textarea (one `[*]prefix.Field` per line). Stored VERBATIM,
     /// exactly as the user typed it: parsing, the known-field catalogue and the
@@ -454,6 +471,7 @@ impl Default for RenderSettings {
             sketch_geometry_color: hex(sk.geometry, 1.0),
             sketch_point_color: hex(sk.point, 1.0),
             sketch_construction_point_color: hex(sk.construction_point, 1.0),
+            sketch_reference_color: hex(sk.reference, 1.0),
             sketch_under_constrained_point_color: hex(sk.under_constrained_point, 1.0),
             sketch_selected_color: hex(sk.selected, 1.0),
             sketch_hovered_color: hex(sk.hovered, 1.0),
@@ -466,6 +484,7 @@ impl Default for RenderSettings {
             // graphics shown while a document has constraints.
             assembly_auto_solve: true,
             show_constraint_graphics: true,
+            show_datum_planes: true,
             // Empty = the app's shipped BOM column configuration.
             bom_columns: String::new(),
         }
@@ -526,6 +545,7 @@ impl RenderSettings {
         color("sketchGeometryColor", &mut self.sketch_geometry_color);
         color("sketchPointColor", &mut self.sketch_point_color);
         color("sketchConstructionPointColor", &mut self.sketch_construction_point_color);
+        color("sketchReferenceColor", &mut self.sketch_reference_color);
         color("sketchUnderConstrainedPointColor", &mut self.sketch_under_constrained_point_color);
         color("sketchSelectedColor", &mut self.sketch_selected_color);
         color("sketchHoveredColor", &mut self.sketch_hovered_color);
@@ -682,6 +702,9 @@ impl RenderSettings {
         if let Some(v) = value.get("showConstraintGraphics").and_then(|v| v.as_bool()) {
             self.show_constraint_graphics = v;
         }
+        if let Some(v) = value.get("showDatumPlanes").and_then(|v| v.as_bool()) {
+            self.show_datum_planes = v;
+        }
         // "Render Quality" is a named dropdown (Draft…Ultra) mapping to the display
         // LOD factor (higher quality = finer mesh = smaller factor). We store the
         // resolved f64 so the tessellation path is unchanged.
@@ -751,6 +774,7 @@ impl RenderSettings {
             "sketchGeometryColor": rgba_to_css_hex(self.sketch_geometry_color),
             "sketchPointColor": rgba_to_css_hex(self.sketch_point_color),
             "sketchConstructionPointColor": rgba_to_css_hex(self.sketch_construction_point_color),
+            "sketchReferenceColor": rgba_to_css_hex(self.sketch_reference_color),
             "sketchUnderConstrainedPointColor": rgba_to_css_hex(self.sketch_under_constrained_point_color),
             "sketchSelectedColor": rgba_to_css_hex(self.sketch_selected_color),
             "sketchHoveredColor": rgba_to_css_hex(self.sketch_hovered_color),
@@ -760,6 +784,7 @@ impl RenderSettings {
             "workbench": self.workbench,
             "assemblyAutoSolve": self.assembly_auto_solve,
             "showConstraintGraphics": self.show_constraint_graphics,
+            "showDatumPlanes": self.show_datum_planes,
             "bomColumns": self.bom_columns,
         });
         for ((key, _), invert) in SPACEMOUSE_AXES.iter().zip(self.spacemouse_invert) {
@@ -781,6 +806,8 @@ impl RenderSettings {
             geometry: rgba_to_u32(self.sketch_geometry_color),
             point: rgba_to_u32(self.sketch_point_color),
             construction_point: rgba_to_u32(self.sketch_construction_point_color),
+            reference: rgba_to_u32(self.sketch_reference_color),
+            background: rgba_to_u32([self.background[0], self.background[1], self.background[2], 1.0]),
             under_constrained_point: rgba_to_u32(self.sketch_under_constrained_point_color),
             selected: rgba_to_u32(self.sketch_selected_color),
             hovered: rgba_to_u32(self.sketch_hovered_color),
@@ -1152,6 +1179,8 @@ pub fn settings_schema() -> Vec<SettingsField> {
             "Vertices",
             FieldKind::Number { min: 0.0, max: 64.0, step: 0.5 },
         ),
+        // --- Planes --------------------------------------------------------
+        f("showDatumPlanes", "Show datum planes", "Planes", FieldKind::Bool),
         // --- Picking -------------------------------------------------------
         f("pickDoubleSided", "Pick double-sided", "Picking", FieldKind::Bool),
         // How a plain viewport click builds a multi-selection: the classic
@@ -1174,6 +1203,7 @@ pub fn settings_schema() -> Vec<SettingsField> {
         f("sketchGeometryColor", "Geometry (no mobility)", "Sketch", FieldKind::Color),
         f("sketchPointColor", "Point", "Sketch", FieldKind::Color),
         f("sketchConstructionPointColor", "Construction point", "Sketch", FieldKind::Color),
+        f("sketchReferenceColor", "Reference (origin, linked edges)", "Sketch", FieldKind::Color),
         f("sketchUnderConstrainedPointColor", "Under-constrained point", "Sketch", FieldKind::Color),
         f("sketchSelectedColor", "Selected", "Sketch", FieldKind::Color),
         f("sketchHoveredColor", "Hovered", "Sketch", FieldKind::Color),
@@ -1404,8 +1434,10 @@ impl Emphasis {
     }
 }
 
-/// The visual state of one displayed face/edge (hover wins over selected, the
-/// `SelectionState` order).
+/// The visual state of one displayed face, edge or vertex. SELECTED wins over
+/// hover (owner 2026-12-06): a click with the pointer left where it was must
+/// change the colour at once; with hover on top the pick looked as if the click
+/// had done nothing until the pointer moved away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmphasisState {
     Base,
@@ -1415,24 +1447,20 @@ pub enum EmphasisState {
 
 impl Emphasis {
     pub fn face_state(&self, solid: &str, face: &str) -> EmphasisState {
-        if self.hovered_solids.contains(solid) || (!face.is_empty() && self.hovered_faces.contains(face)) {
-            EmphasisState::Hovered
-        } else if self.selected_solids.contains(solid)
-            || (!face.is_empty() && self.selected_faces.contains(face))
-        {
+        if self.selected_solids.contains(solid) || (!face.is_empty() && self.selected_faces.contains(face)) {
             EmphasisState::Selected
+        } else if self.hovered_solids.contains(solid) || (!face.is_empty() && self.hovered_faces.contains(face)) {
+            EmphasisState::Hovered
         } else {
             EmphasisState::Base
         }
     }
 
     pub fn edge_state(&self, solid: &str, edge: &str) -> EmphasisState {
-        if self.hovered_solids.contains(solid) || (!edge.is_empty() && self.hovered_edges.contains(edge)) {
-            EmphasisState::Hovered
-        } else if self.selected_solids.contains(solid)
-            || (!edge.is_empty() && self.selected_edges.contains(edge))
-        {
+        if self.selected_solids.contains(solid) || (!edge.is_empty() && self.selected_edges.contains(edge)) {
             EmphasisState::Selected
+        } else if self.hovered_solids.contains(solid) || (!edge.is_empty() && self.hovered_edges.contains(edge)) {
+            EmphasisState::Hovered
         } else {
             EmphasisState::Base
         }
@@ -1447,10 +1475,10 @@ impl Emphasis {
                     && (r.position[2] - position[2]).abs() <= tol
             })
         };
-        if matches(&self.hovered_vertices) {
-            EmphasisState::Hovered
-        } else if matches(&self.selected_vertices) {
+        if matches(&self.selected_vertices) {
             EmphasisState::Selected
+        } else if matches(&self.hovered_vertices) {
+            EmphasisState::Hovered
         } else {
             EmphasisState::Base
         }

@@ -4,11 +4,23 @@
 
 const PROTOCOL = 1;
 
+// The phone/tablet layout, decided as the web build decides it
+// (BREP_app/web/index.html): the browser's identity, or ?mobile=1 / ?mobile=0
+// on the page's address. Width or a coarse pointer alone never switch a
+// desktop browser into it.
+export function mobileBrowser(search = location.search, nav = navigator) {
+  const override = new URLSearchParams(search).get("mobile");
+  if (override !== null) return !["0", "false", "off"].includes(override.toLowerCase());
+  return nav.userAgentData?.mobile === true ||
+    /Android|iPhone|iPad|iPod/i.test(nav.userAgent || "") ||
+    (nav.platform === "MacIntel" && nav.maxTouchPoints > 1);
+}
+
 function mods(e) {
   return { c: !!e.ctrlKey, s: !!e.shiftKey, a: !!e.altKey, m: !!e.metaKey };
 }
 
-export function connect({ url, token, canvas, role = "control", onEvent } = {}) {
+export function connect({ url, token, canvas, role = "control", onEvent, touch = mobileBrowser() } = {}) {
   if (!canvas) throw new Error("connect: canvas is required");
   const listeners = new Map();
   const emit = (type, detail) => {
@@ -30,8 +42,34 @@ export function connect({ url, token, canvas, role = "control", onEvent } = {}) 
   ime.setAttribute("autocomplete", "off");
   ime.setAttribute("spellcheck", "false");
   Object.assign(ime.style, { position: "fixed", left: "0px", top: "0px", width: "1px", height: "1px", opacity: "0", border: "0", padding: "0", resize: "none", pointerEvents: "none" });
+  // On a phone the on-screen keyboard shows only while the session has a
+  // text field focused (`ime_area`), not on every tap: the textarea keeps
+  // focus but asks for no keyboard until then.
+  if (touch) {
+    ime.inputMode = "none";
+    if ("virtualKeyboardPolicy" in ime) ime.virtualKeyboardPolicy = "manual";
+  }
   document.body.appendChild(ime);
   let composing = false;
+  let typing = false;
+  // The session has a text field focused (its last `ime_area` had a place).
+  let fieldFocused = false;
+  const keyboard = (on) => {
+    // A blur clears `typing` but leaves the input mode: compare both, so a
+    // field left after a blur still puts the keyboard away.
+    if (!touch || (on === typing && ime.inputMode === (on ? "text" : "none"))) return;
+    typing = on;
+    ime.inputMode = on ? "text" : "none";
+    const vk = navigator.virtualKeyboard;
+    if (on) {
+      // The tap that focused the field is still the page's user activation:
+      // focusing again raises the keyboard where `show` is missing.
+      if (document.activeElement !== ime) ime.focus({ preventScroll: true });
+      if (vk && vk.show) vk.show(); else { ime.blur(); ime.focus({ preventScroll: true }); }
+    } else if (vk && vk.hide) {
+      vk.hide();
+    }
+  };
 
   const send = (msg) => {
     if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg));
@@ -53,7 +91,7 @@ export function connect({ url, token, canvas, role = "control", onEvent } = {}) 
   const sendResize = () => {
     const s = cssSize();
     ppp = s.dpr;
-    send({ t: "resize", ...s });
+    send({ t: "resize", ...s, touch });
   };
 
   async function onFrame(buf) {
@@ -117,12 +155,19 @@ export function connect({ url, token, canvas, role = "control", onEvent } = {}) 
         if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(msg.s).catch(() => {});
         emit("clipboard", { text: msg.s });
         break;
+      case "layout":
+        // The session draws the compact (touch) layout, or the desktop one.
+        stats.compact = msg.compact;
+        emit("layout", msg);
+        break;
       case "open_url":
         window.open(msg.url, "_blank", "noopener");
         break;
       case "ime_area": {
         const r = canvas.getBoundingClientRect();
         if (msg.x !== undefined) Object.assign(ime.style, { left: `${r.left + msg.x}px`, top: `${r.top + msg.y + msg.h}px` });
+        fieldFocused = msg.x !== undefined;
+        keyboard(fieldFocused);
         break;
       }
       case "upload": {
@@ -150,7 +195,7 @@ export function connect({ url, token, canvas, role = "control", onEvent } = {}) 
     const { w, h, dpr } = cssSize();
     ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
-    ws.onopen = () => ws.send(JSON.stringify({ t: "hello", v: PROTOCOL, token: token || "", role, w, h, dpr }));
+    ws.onopen = () => ws.send(JSON.stringify({ t: "hello", v: PROTOCOL, token: token || "", role, w, h, dpr, touch }));
     ws.onmessage = (ev) => {
       if (typeof ev.data === "string") onControl(JSON.parse(ev.data));
       else onFrame(ev.data);
@@ -223,31 +268,40 @@ export function connect({ url, token, canvas, role = "control", onEvent } = {}) 
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   canvas.addEventListener("pointermove", (e) => {
     if (!control()) return;
-    if (e.pointerType === "touch") return touch(e, "move");
+    if (e.pointerType === "touch") return sendTouch(e, "move");
     const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
     const last = events[events.length - 1] || e;
-    send({ t: "pm", ...pos(last) });
+    send({ t: "pm", ...pos(last), ...pen(e) });
   });
   canvas.addEventListener("pointerdown", (e) => {
     if (!control()) return;
     ime.focus({ preventScroll: true });
     canvas.setPointerCapture(e.pointerId);
-    if (e.pointerType === "touch") return touch(e, "start");
+    if (e.pointerType === "touch") return sendTouch(e, "start");
     e.preventDefault();
-    send({ t: "pb", ...pos(e), b: buttons[e.button] ?? 0, down: true, mods: mods(e) });
+    send({ t: "pb", ...pos(e), b: buttons[e.button] ?? 0, down: true, mods: mods(e), ...pen(e) });
   });
   canvas.addEventListener("pointerup", (e) => {
     if (!control()) return;
-    if (e.pointerType === "touch") return touch(e, "end");
-    send({ t: "pb", ...pos(e), b: buttons[e.button] ?? 0, down: false, mods: mods(e) });
+    if (e.pointerType === "touch") {
+      // The keyboard was closed by hand while the field kept its focus: a tap
+      // (a user gesture, which a phone needs) brings it back.
+      if (fieldFocused && !typing) keyboard(true);
+      return sendTouch(e, "end");
+    }
+    send({ t: "pb", ...pos(e), b: buttons[e.button] ?? 0, down: false, mods: mods(e), ...pen(e) });
   });
   canvas.addEventListener("pointercancel", (e) => {
-    if (control() && e.pointerType === "touch") touch(e, "cancel");
+    if (control() && e.pointerType === "touch") sendTouch(e, "cancel");
   });
   canvas.addEventListener("pointerleave", (e) => {
     if (control() && e.pointerType !== "touch") send({ t: "leave" });
   });
-  function touch(e, phase) {
+  // A stylus: the session lets the pen draw and a finger navigate (B6).
+  function pen(e) {
+    return e.pointerType === "pen" ? { pen: true } : {};
+  }
+  function sendTouch(e, phase) {
     send({ t: "touch", id: e.pointerId, phase, ...pos(e), force: e.pressure || null });
   }
   canvas.addEventListener("wheel", (e) => {
@@ -282,9 +336,31 @@ export function connect({ url, token, canvas, role = "control", onEvent } = {}) 
     const s = e.clipboardData ? e.clipboardData.getData("text/plain") : "";
     if (control() && s) send({ t: "paste", s });
   });
+  // A soft keyboard often sends no usable keydown (key "Unidentified", code
+  // 229): its typing arrives as input. Keys the keydown handler took never
+  // get here (it prevented them), so nothing is sent twice.
+  ime.addEventListener("beforeinput", (e) => {
+    if (!control() || composing || e.isComposing) return;
+    const press = (key) => {
+      send({ t: "key", key, code: key, down: true, mods: mods(e) });
+      send({ t: "key", key, code: key, down: false, mods: mods(e) });
+    };
+    if (e.inputType === "insertText" && e.data) send({ t: "text", s: e.data });
+    else if (e.inputType === "deleteContentBackward") press("Backspace");
+    else if (e.inputType === "deleteContentForward") press("Delete");
+    else if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") press("Enter");
+    else return;
+    e.preventDefault();
+  });
   ime.addEventListener("input", () => { if (!composing) ime.value = ""; });
-  ime.addEventListener("focus", () => send({ t: "focus", on: true }));
-  ime.addEventListener("blur", () => send({ t: "focus", on: false }));
+  // A phone's keyboard closing blurs the textarea; the session keeps its
+  // field focused (as a desktop window keeps focus while typing elsewhere
+  // on the page would not).
+  ime.addEventListener("focus", () => { if (!touch) send({ t: "focus", on: true }); });
+  ime.addEventListener("blur", () => {
+    if (!touch) send({ t: "focus", on: false });
+    else typing = false;
+  });
 
   let resizeTimer = 0;
   const ro = new ResizeObserver(() => {
@@ -302,6 +378,7 @@ export function connect({ url, token, canvas, role = "control", onEvent } = {}) 
     download,
     focus() { ime.focus({ preventScroll: true }); },
     get role() { return myRole; },
+    get touch() { return touch; },
     stats,
     close() { closed = true; ro.disconnect(); ime.remove(); if (ws) ws.close(); },
   };

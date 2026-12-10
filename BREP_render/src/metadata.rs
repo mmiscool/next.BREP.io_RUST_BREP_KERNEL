@@ -312,11 +312,12 @@ impl EngineState {
         // `self.scene` is borrowed mutably.
         let ignore = self.settings.override_model_colors;
         let metadata = &self.metadata;
+        let copies = Copies { sources: &self.copy_sources, tags: &self.copy_tags };
         let changed = self.scene.apply_metadata_colors(|name| {
             if ignore {
                 return None;
             }
-            shown_color(metadata, name)
+            shown_color(metadata, &copies, name)
                 .and_then(crate::style::parse_css_hex)
                 // A derived BOARD body has a colour of its own and no producing
                 // feature to have coloured it, so without this fallback the
@@ -335,7 +336,7 @@ impl EngineState {
         // An edge's own `color` and `transparency`: the stored attributes
         // only (no board default), the colour hidden by the override.
         let changed = self.scene.apply_metadata_edge_looks(
-            |name| if ignore { None } else { shown_color(metadata, name).and_then(crate::style::parse_css_hex) },
+            |name| if ignore { None } else { shown_color(metadata, &copies, name).and_then(crate::style::parse_css_hex) },
             |name| metadata.attribute(name, TRANSPARENCY_METADATA_KEY).and_then(transparency_opacity),
         ) || changed;
         if changed {
@@ -355,21 +356,67 @@ impl EngineState {
     }
 }
 
-/// The colour an entity shows: its own `color`, except that a Pattern
-/// Component instance's entity whose colour was not set on the instance itself
-/// (none, or still the `partColor` it took from its part) shows its SEED
-/// entity's colour, so a colour set on the seed in the assembly reaches every
-/// copy, and a copy of a copy through its own seed. A colour set on the
-/// instance wins.
-fn shown_color<'a>(metadata: &'a MetadataStore, name: &str) -> Option<&'a str> {
+impl EngineState {
+    /// The colour an entity SHOWS, as the viewport resolves it
+    /// ([`Self::sync_colors_from_metadata`]): its own `color`, a Pattern
+    /// Component instance's seed's, or a Pattern / Mirror copy's source's.
+    /// The exporters write this, so a file carries the colour the user sees.
+    /// `override_model_colors` is not applied here: it is a display switch.
+    pub(crate) fn shown_color_of(&self, name: &str) -> Option<&str> {
+        let copies = Copies { sources: &self.copy_sources, tags: &self.copy_tags };
+        shown_color(&self.metadata, &copies, name)
+    }
+}
+
+/// The copies of the last run, as the colour pass reads them.
+struct Copies<'a> {
+    /// copy solid → the solid it copies
+    sources: &'a std::collections::HashMap<String, String>,
+    /// what a copied face's or edge's name carries after `::`
+    tags: &'a std::collections::HashSet<String>,
+}
+
+/// How many copies of copies the colour pass follows: a cycle cannot happen
+/// within one run, but a stale record must not hang the display.
+pub(crate) const COPY_DEPTH: usize = 16;
+
+/// The colour an entity shows: its own `color`, except that
+///
+/// - a Pattern Component instance's entity whose colour was not set on the
+///   instance itself (none, or still the `partColor` it took from its part)
+///   shows its SEED entity's colour, so a colour set on the seed in the
+///   assembly reaches every copy, and a copy of a copy through its own seed. A
+///   colour set on the instance wins;
+/// - a COPY with no colour of its own (a Pattern instance, a Mirror copy, their
+///   UNION, a source a name template renamed) shows its source's: a copied
+///   solid its source solid's, a copied face `F::tag` the face `F`'s. A colour
+///   set on the copy wins, and a copy of a copy reaches the first source.
+fn shown_color<'a>(metadata: &'a MetadataStore, copies: &Copies, name: &str) -> Option<&'a str> {
+    shown_color_at(metadata, copies, name, 0)
+}
+
+fn shown_color_at<'a>(metadata: &'a MetadataStore, copies: &Copies, name: &str, depth: usize) -> Option<&'a str> {
     let own = metadata.attribute(name, COLOR_METADATA_KEY);
     let set_on_instance = own.is_some() && own != metadata.attribute(name, PART_COLOR_METADATA_KEY);
     if !set_on_instance {
-        if let Some(color) = pattern_seed_entity(name).and_then(|seed| shown_color(metadata, &seed)) {
+        if let Some(color) = pattern_seed_entity(name).and_then(|seed| shown_color_at(metadata, copies, &seed, depth)) {
             return Some(color);
         }
     }
-    own
+    if own.is_some() || depth >= COPY_DEPTH {
+        return own;
+    }
+    copied_from(copies, name).and_then(|source| shown_color_at(metadata, copies, source, depth + 1))
+}
+
+/// What a copied entity copies: a copy solid's source solid, or for a copied
+/// face or edge (`F::tag`, a tag a copy's names carry) the entity `F`.
+fn copied_from<'n>(copies: &Copies<'n>, name: &'n str) -> Option<&'n str> {
+    if let Some(source) = copies.sources.get(name) {
+        return Some(source.as_str());
+    }
+    let (entity, tag) = name.rsplit_once("::")?;
+    copies.tags.contains(tag).then_some(entity)
 }
 
 /// The marker the kernel stamps on a component entity's colour taken from

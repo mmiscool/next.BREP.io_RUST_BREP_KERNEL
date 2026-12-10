@@ -42,6 +42,14 @@ pub mod file_association;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod files_root;
 pub mod handles;
+
+/// The phone/tablet (compact, touch) layout in a native app: what a streamed
+/// session's phone page asks for (`stream`), and what an MCP host's `touch`
+/// session draws. The web build takes it from the page's mobile policy.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_touch_layout(ctx: &egui::Context, on: bool) {
+    viewport::touch::set_stream_touch(ctx, on);
+}
 pub mod fonts;
 pub mod form;
 pub mod form_view;
@@ -54,6 +62,9 @@ mod net;
 /// `env_logger`; the wasm build logs through the browser console instead.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod logger;
+/// The operating system's file dialogs, on Windows only (`native_choice`);
+/// a stub on every other target, the web build included.
+pub mod native_dialog;
 /// The embedded MCP server (`brep-app --mcp`); native builds with `mcp`.
 #[cfg(all(not(target_arch = "wasm32"), feature = "mcp"))]
 pub mod mcp;
@@ -82,6 +93,7 @@ pub mod web_pump;
 pub mod offsite;
 pub mod palette;
 pub mod panels;
+pub mod part_library;
 /// Where a frame's milliseconds go — the per-frame timing record behind the
 /// `__brepPerf` blob and the Info window's Performance rows.
 pub mod perf;
@@ -123,6 +135,7 @@ pub mod viewport;
 pub mod webmcp;
 pub mod workbench;
 pub mod plugins;
+pub mod project_workspace;
 pub mod javascript;
 
 

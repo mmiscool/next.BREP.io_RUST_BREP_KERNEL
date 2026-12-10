@@ -28,6 +28,29 @@ pub struct TransformArm {
     pub(super) mode: GizmoMode,
     /// The live handle drag, captured on pointer-down over a gizmo handle.
     pub(super) drag: Option<TransformDrag>,
+    /// A DIMENSION handle drag is in progress (its first drag frame has run and
+    /// its release has not). The first frame and the release each end the
+    /// history's coalescing run, so one drag is exactly one undo step: two
+    /// drags of the same feature in a row, or a typed edit then a drag, are
+    /// two steps (`feature_dimension_drag`, `feature_dimension_release`).
+    pub(super) dimension_dragging: bool,
+    /// The dragged feature's dimension handles as last placed during this
+    /// drag: a value the feature refuses leaves nothing in the scene to place
+    /// them on, and the drag goes on from these (`feature_dimension_drag`).
+    /// The feature whose handles the SELECTION armed (`selection_handles`);
+    /// cleared by any other arm, which takes the gizmo over.
+    pub(super) selection_armed: Option<String>,
+    /// The selection the handle feature was last worked out for, and that
+    /// feature, so the lookup runs when the selection changes, not each frame.
+    pub(super) selection_key: Option<String>,
+    pub(super) selection_feature: Option<String>,
+    /// A selection-armed handle was dragged and let go: its feature, until the
+    /// host takes it (`take_selection_handle_edited`).
+    pub(super) selection_edited: Option<String>,
+    /// A feature form is open in the host (`set_feature_form_open`): the
+    /// selection leaves the gizmo to it.
+    pub(super) form_open: bool,
+    pub(super) drag_annotations: Option<(String, Vec<crate::feature_dimensions::FeatureDimAnnotation>)>,
     /// When the armed subject is ONE SPLINE ANCHOR rather than the feature's
     /// `transform` param: the anchor index into `persistentData.spline.points`
     /// of `feature_id` (an SP feature). The same gizmo, press / drag / release
@@ -1251,6 +1274,16 @@ impl EngineState {
             return Some(format!(
                 "it maps to '{target}', and that point's placement is this one's"
             ));
+        }
+        // Not placed yet: handles at the part origin would place it there by
+        // default, which is exactly what an unset point must not do.
+        let unset = point.get("unset").and_then(serde_json::Value::as_bool) == Some(true)
+            && point.get("transform").and_then(|transform| transform.get("position")).is_none()
+            && ["pointRef", "contactBody"].iter().all(|key| {
+                point.get(*key).and_then(serde_json::Value::as_str).is_none_or(|text| text.trim().is_empty())
+            });
+        if unset {
+            return Some("nothing places it yet: pick the point or the body it sits on first".to_string());
         }
         let transform = point.get("transform")?;
         for key in ["position", "rotationEuler"] {

@@ -791,7 +791,10 @@ pub(in crate::step_import) fn build_solid_from_shell_captured(
     solid.genus = euler_genus(&solid);
     lap("finalize", &mut lap_started, &mut laps);
 
-    let issues = solid.validate();
+    // A face of no area (read only under `BREP_VALIDATE_ZERO_AREA_FACE`) is
+    // kept here: the import feature folds it once its faces are named
+    // (`import3d.rs`), so no positional face name shifts.
+    let issues: Vec<_> = solid.validate().into_iter().filter(|issue| issue.kind != crate::IssueKind::ZeroAreaFace).collect();
     lap("validate", &mut lap_started, &mut laps);
     if !issues.is_empty() {
         // Debug escape hatch: dump the invalid solid for offline triage

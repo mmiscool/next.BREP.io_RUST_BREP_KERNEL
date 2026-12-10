@@ -206,6 +206,15 @@ fn boolean_target_hint(report: &serde_json::Value, id: &str) -> Option<String> {
         .then(|| "pick the target: the part holds several solids".to_string())
 }
 
+/// Why a feature made nothing because of a suppressed feature, for its tree
+/// row: `suppressed` when its own `suppress` field holds, else `no inputs: X
+/// is suppressed` naming the FIRST suppressed feature behind it (the report's
+/// `featureSuppressed`). `None` for a feature that ran.
+fn feature_suppressed_message(report: &serde_json::Value, id: &str) -> Option<String> {
+    let cause = report.get("featureSuppressed")?.get(id)?.as_str()?;
+    Some(if cause == id { "suppressed".to_string() } else { format!("no inputs: {cause} is suppressed") })
+}
+
 fn feature_note_message(report: &serde_json::Value, id: &str) -> Option<String> {
     let prefix = format!("{id}: ");
     let notes: Vec<String> = report
@@ -270,6 +279,9 @@ pub struct HistoryPanel {
     /// populated from the kernel feature catalogue. Generic + engine-agnostic —
     /// this panel drives it and acts on the returned type code.
     palette: Palette,
+    /// The egui pass the add palette was last drawn in by the tree, so the
+    /// shell draws it (`show_palette_undrawn`) only when the tree did not.
+    palette_drawn_pass: u64,
     palette_display_loaded: bool,
     /// A schema `button` field click staged this frame — `(feature id, button
     /// key)` — applied AFTER the draw loop (so no engine mutation runs mid-render).
@@ -336,14 +348,11 @@ impl HistoryPanel {
         // from another surface, a document load that changed the ids wholesale.
         // With no Cancel there is no dirty state to protect, so there is nothing
         // to ask the user about (params edits are already committed and undoable).
-        if let Some(id) = self.mode.feature_id() {
-            if feature_index_of(state, id).is_none() {
-                self.mode = PanelMode::Tree;
-            }
-        }
+        self.form_validity_guard(state);
 
         // Last-run report → per-feature timing + output solid names (parsed once).
         let report: Value = serde_json::from_str(&state.history_report_json()).unwrap_or(Value::Null);
+        crate::form::set_live_output_counts(&report);
 
         // Tight, tree-like row spacing so connector verticals read continuously.
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -356,6 +365,7 @@ impl HistoryPanel {
                 state.refresh_spline_edit_overlay(None, None);
                 state.refresh_cage_edit_overlay(None);
                 state.refresh_deform_edit_overlay(None);
+                state.refresh_tube_section_overlay(None);
                 self.show_tree(ui, state, &report);
             }
             PanelMode::Form { feature_id } => self.show_form(ui, state, &report, &feature_id),
@@ -366,6 +376,40 @@ impl HistoryPanel {
             self.handle_feature_button(state, &fid, &key);
         }
 
+        self.form_gizmo_transition(state);
+    }
+
+    /// The validity guard: a form whose SUBJECT is gone falls back, silently.
+    /// One check covers every hazard — undo that removed the feature, a delete
+    /// from another surface, a document load that changed the ids wholesale.
+    /// With no Cancel there is no dirty state to protect, so there is nothing
+    /// to ask the user about (params edits are already committed and undoable).
+    fn form_validity_guard(&mut self, state: &EngineState) {
+        if let Some(id) = self.mode.feature_id() {
+            if feature_index_of(state, id).is_none() {
+                self.mode = PanelMode::Tree;
+            }
+        }
+    }
+
+    /// The frame work of an open form that does not depend on drawing it:
+    /// the validity guard, then the gizmo arming on open / disarming on
+    /// close. `show` runs both itself; the phone's sheet runs this on every
+    /// frame its peek hides the form (`panels::dock`, mobile editing A1), so
+    /// a form opened, closed or deleted at the peek arms and disarms exactly
+    /// as a drawn one does.
+    pub fn sync_undrawn_form(&mut self, state: &mut EngineState) {
+        self.form_validity_guard(state);
+        if self.mode.feature_id().is_none() {
+            state.refresh_spline_edit_overlay(None, None);
+            state.refresh_cage_edit_overlay(None);
+            state.refresh_deform_edit_overlay(None);
+            state.refresh_tube_section_overlay(None);
+        }
+        self.form_gizmo_transition(state);
+    }
+
+    fn form_gizmo_transition(&mut self, state: &mut EngineState) {
         // --- gizmo-on-open (Phase 1) ------------------------------------------
         // Arm the DIMENSION gizmo for the feature whose FORM is open so its
         // draggable arrows appear on open (the reported bug), and DISARM on
@@ -378,6 +422,9 @@ impl HistoryPanel {
         let open_feature = self.mode.feature_id().map(str::to_string);
         if self.gizmo_armed_for != open_feature {
             self.anchor_selected = None;
+            // While a form is open it owns the gizmo; closed, a selection's
+            // handles may show again (`EngineState::sync_selection_handles`).
+            state.set_feature_form_open(open_feature.is_some());
             state.disarm_transform();
             if let Some(id) = open_feature.clone() {
                 if state.feature_dimension_annotations_json(&id) != "[]" {
@@ -472,6 +519,8 @@ impl HistoryPanel {
         // countersink/counterbore fields). Recomputed every frame from the live
         // params, so it reacts to both opening the form and changing a field.
         let hidden = features::feature_hidden_params(&ty, &params);
+        // The schema's one-line help under each field that has one.
+        let help = features::feature_help_lines(&ty);
         // The feature's error shows HERE, as a banner above the fields — and the
         // tree row keeps its own error leaf, so a failure is still visible while
         // scanning the tree.
@@ -485,6 +534,7 @@ impl HistoryPanel {
         // fields, so a feature that also repaired something loses nothing.
         let partial = feature_fulfilment_message(report, id);
         let note = feature_note_message(report, id);
+        let suppressed_by = feature_suppressed_message(report, id).map(|why| format!("Makes nothing: {why}"));
         let approximations = feature_approximations(report, id);
         let approximation_summaries = approximations
             .iter()
@@ -501,6 +551,7 @@ impl HistoryPanel {
         let banner = error
             .as_deref()
             .map(|message| FormBanner::error(message, status(ui).error))
+            .or_else(|| suppressed_by.as_deref().map(|message| FormBanner::note(message, status(ui).info)))
             .or_else(|| partial.as_deref().map(|message| FormBanner::note(message, status(ui).partial)))
             .or_else(|| note.as_deref().map(|message| FormBanner::note(message, status(ui).note)))
             .or_else(|| {
@@ -558,6 +609,21 @@ impl HistoryPanel {
         let draw_cage = |ui: &mut egui::Ui| {
             cage_editor::draw(ui, cage_summary.as_ref(), &cage_points, &cage_selected, &cage_intents, &cage_hits);
         };
+        // A rectangular Tube: the legend of its section preview in the viewport.
+        let is_tube_section = state.tube_section_preview(id).is_some();
+        let draw_tube_legend = |ui: &mut egui::Ui| {
+            let swatch = |ui: &mut egui::Ui, color: [f32; 3], text: &str| {
+                let color = egui::Color32::from_rgb((color[0] * 255.0) as u8, (color[1] * 255.0) as u8, (color[2] * 255.0) as u8);
+                ui.horizontal(|ui| {
+                    ui.colored_label(color, "■");
+                    ui.label(text);
+                });
+            };
+            for (side, color) in brep_render::engine_state::TUBE_SIDE_COLORS {
+                swatch(ui, color, &format!("{side} face"));
+            }
+            swatch(ui, brep_render::engine_state::TUBE_ARROW_COLOR, "Direction of travel (the path as drawn)");
+        };
 
         // The reference pick running in THIS feature's form, if one is: that
         // field draws focused, lists the engine's running picks and ends the
@@ -571,13 +637,18 @@ impl HistoryPanel {
             subtitle: None,
             fields: &fields,
             hidden: Some(&hidden),
+            help: Some(&help),
             banner,
             trailing: Some(trailing.as_slice()),
-            exit_label: "Return to tree",
+            // On a phone the form is the bottom sheet's, with no tree behind
+            // it to return to (mobile editing A1).
+            exit_label: if crate::viewport::touch::phone(ui.ctx()) { "Done" } else { "Return to tree" },
             extra: if is_spline {
                 Some(("Anchors", &draw_anchors as &dyn Fn(&mut egui::Ui)))
             } else if is_cage {
                 Some(("Cage", &draw_cage as &dyn Fn(&mut egui::Ui)))
+            } else if is_tube_section {
+                Some(("Section preview", &draw_tube_legend as &dyn Fn(&mut egui::Ui)))
             } else {
                 None
             },
@@ -620,6 +691,9 @@ impl HistoryPanel {
         // A Deform Face form shows its pick handles in the viewport (the
         // engine ignores any other feature type).
         state.refresh_deform_edit_overlay(Some(id));
+        // A rectangular Tube's form shows its section on the first edge (the
+        // engine ignores any other feature, and a round tube).
+        state.refresh_tube_section_overlay(Some(id));
 
         // WHICH feature the form is showing, as a presence-only zero-size rect
         // beside the header's real rect (`form:feature`) — the same convention
@@ -825,8 +899,12 @@ impl HistoryPanel {
             // "not active" language (see `panels::toolbar_button`). Dimmed, NOT
             // disabled: a double click on one still rolls the model FORWARD to it.
             let pending = i > current;
+            // A SUPPRESSED feature (its own `suppress` field holds, or it was
+            // given only a suppressed feature's outputs) made nothing: its row
+            // greys like a not-yet-built one, and a leaf below says why.
+            let suppressed_by = feature_suppressed_message(report, &id);
             ui.scope(|ui| {
-                if pending {
+                if pending || suppressed_by.is_some() {
                     ui.set_opacity(ui.visuals().disabled_alpha());
                 }
                 // --- feature header row: [+/-] {glyph} id LongName  N ms [✎] [X] --
@@ -936,6 +1014,13 @@ impl HistoryPanel {
                     let color = status(ui).error;
                     tree::message_leaf(ui, &g, true, message, color);
                 } else {
+                    // --- suppressed node: why this feature made nothing, so an
+                    // empty result is never silent.
+                    if let Some(message) = &suppressed_by {
+                        let g = tree::child_guides(&[], is_last_feature);
+                        let color = ui.visuals().weak_text_color();
+                        tree::message_leaf(ui, &g, true, message, color);
+                    }
                     // --- partial node: the feature SUCCEEDED on fewer
                     // references than it was asked for. Its own leaf, in
                     // orange, because a partial and a repair can both be true
@@ -1105,6 +1190,7 @@ impl HistoryPanel {
         // A pick returns the chosen feature TYPE CODE; add that feature to the
         // engine-owned history with schema-derived defaults + a unique id.
         let ctx = ui.ctx().clone();
+        self.palette_drawn_pass = ctx.cumulative_pass_nr();
         if let Some(type_code) = self.palette.show(&ctx) {
             self.add_feature_of_type(state, &type_code);
         }
@@ -1170,6 +1256,53 @@ impl HistoryPanel {
         (self.mode.feature_id(), self.form_opens)
     }
 
+    /// The open form's title, as its heading reads (`{id}  {name}`): the
+    /// phone sheet's one-line peek (`panels::dock`, mobile editing A1).
+    pub fn form_title(&self, state: &EngineState) -> Option<String> {
+        let id = self.mode.feature_id()?;
+        let index = feature_index_of(state, id)?;
+        let ty = state.feature_type_at(index).unwrap_or_else(|| "?".into());
+        Some(format!("{id}  {}", crate::plugins::feature_label(state, &ty)))
+    }
+
+    /// Open the Add feature palette, as the tree's Add new feature button
+    /// does (the touch layout's bottom bar, mobile editing).
+    pub fn open_add_palette(&mut self, state: &EngineState) {
+        let items = feature_palette_items_scoped(&state.settings.workbench, Some(state));
+        self.palette.open(items, "Add feature", "Search features\u{2026}");
+    }
+
+    /// Draw the Add feature palette when the tree did not draw it this pass
+    /// (its pane is closed on a phone): a pick adds the feature as the tree's
+    /// palette does.
+    pub fn show_palette_undrawn(&mut self, ctx: &egui::Context, state: &mut EngineState) {
+        if !self.palette.is_open() || self.palette_drawn_pass == ctx.cumulative_pass_nr() {
+            return;
+        }
+        if let Some(type_code) = self.palette.show(ctx) {
+            self.add_feature_of_type(state, &type_code);
+        }
+    }
+
+    /// Leave the open form exactly as its exit button does (the phone sheet's
+    /// peek has the same Done): commit a pick running in it, return to the
+    /// tree, roll to the tip.
+    pub fn close_form(&mut self, state: &mut EngineState) {
+        if self.mode.feature_id().is_none() {
+            return;
+        }
+        if state
+            .ref_select_field()
+            .is_some_and(|f| matches!(f.target, RefSelectTarget::Feature | RefSelectTarget::PointPick))
+        {
+            state.finish_ref_select();
+        }
+        self.mode = PanelMode::Tree;
+        state.roll_to(state.history_len().saturating_sub(1));
+        // Nothing draws the panel on this path: disarm here.
+        self.sync_undrawn_form(state);
+    }
+
     /// Act on a schema `button` field click on a feature. `editSketch` on a SKETCH
     /// feature opens the engine-native sketcher on THAT feature (roll-to-before +
     /// plane orient) and returns the panel to the tree (the sketch-mode bar takes
@@ -1177,12 +1310,11 @@ impl HistoryPanel {
     /// stray click on a non-sketch is a harmless no-op.
     fn handle_feature_button(&mut self, state: &mut EngineState, feature_id: &str, key: &str) {
         match key {
+            // A sketch that cannot be opened says why on screen (it used to fail
+            // with a line on stderr only, and the click looked dead).
             "editSketch" => match state.enter_sketch_mode(feature_id) {
                 Ok(_) => self.mode = PanelMode::Tree,
-                Err(_err) => {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    eprintln!("Edit Sketch failed for '{feature_id}': {_err}");
-                }
+                Err(error) => state.push_notice(format!("Edit Sketch {feature_id}: {error}")),
             },
             brep_render::brep_kernel::SKETCH3D_EDIT_BUTTON => match state.enter_sketch3d_mode(feature_id) {
                 Ok(_) => self.mode = PanelMode::Tree,
@@ -1205,6 +1337,20 @@ impl HistoryPanel {
             }
             _ => {}
         }
+    }
+
+    /// The whole of the form field drawn under `pos` this frame (its row and
+    /// every part of it: `field:<key>`, `field:<key>#…`), in screen points and
+    /// unclipped, or `None` off every field. The phone's sheet lifts itself to
+    /// show a tapped field its bottom edge cut (mobile editing A1).
+    pub fn field_rect_at(&self, pos: egui::Pos2) -> Option<egui::Rect> {
+        let (key, _) = self.hits.iter().find(|(key, rect)| key.starts_with("field:") && rect.contains(pos))?;
+        let base = key.split('#').next().unwrap_or(key);
+        self.hits
+            .iter()
+            .filter(|(key, _)| key.as_str() == base || key.strip_prefix(base).is_some_and(|rest| rest.starts_with('#')))
+            .map(|(_, rect)| *rect)
+            .reduce(|a, b| a.union(b))
     }
 
     /// The published widget hit-rects (egui points) for the headed verifier.
@@ -1259,12 +1405,40 @@ impl HistoryPanel {
         // fields from the current selection, the way the context bar's
         // feature buttons do (one pipeline, `context_bar::prefill_from_selection`).
         crate::panels::context_bar::prefill_from_selection(state, type_code, &mut params);
+        if type_code == "WP" {
+            seed_waypoint(state, &mut params);
+        }
         let feature = serde_json::json!({
             "type": type_code, "inputParams": params, "persistentData": {}
         });
         if state.add_feature(&feature.to_string()).is_ok() {
             self.open_form(id);
         }
+    }
+}
+
+/// A new routing waypoint starts where it is meant to be, not at the origin
+/// whatever the view ([`EngineState::waypoint_seed`]): on the selected route (along it),
+/// else in the harness or the view. Written before the append, so the seed is
+/// part of the creation's one undo step and the form's open arms the gizmo on it.
+fn seed_waypoint(state: &EngineState, params: &mut Value) {
+    let seed = state.waypoint_seed();
+    let round = |v: f64| (v * 1e6).round() / 1e6 + 0.0;
+    params["transform"]["position"] = serde_json::json!(seed.position.map(round));
+    // A selected route's edge seats `directionRef` (the selection prefill),
+    // but the waypoint STEERS that route: its edge's chord is not the route's
+    // direction here, and a waypoint hung off the curve it shapes would loop.
+    // The seed's local direction takes its place.
+    if let Some(route) = &seed.route {
+        let names_route = |v: &Value| v.as_str().and_then(|n| state.waypoint_route_named(n)).is_some_and(|r| &r == route);
+        let prefilled = params.get("directionRef").is_some_and(|r| names_route(r) || r.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(names_route)));
+        if prefilled {
+            params["directionRef"] = Value::Null;
+        }
+    }
+    let referenced = params.get("directionRef").is_some_and(|r| !r.is_null() && r.as_str() != Some("") && r.as_array().is_none_or(|a| !a.is_empty()));
+    if let (Some(direction), false) = (seed.direction, referenced) {
+        params["transform"]["rotationEuler"] = serde_json::json!(brep_render::engine_state::waypoint_rotation_for(direction).map(round));
     }
 }
 

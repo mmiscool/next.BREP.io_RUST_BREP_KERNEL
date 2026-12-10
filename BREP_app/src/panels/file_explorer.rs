@@ -1072,18 +1072,76 @@ fn fmt_date(modified: Option<f64>) -> String {
 /// wasm-safe and never touches `SystemTime`.
 use brep_render::sheets::frame::civil_from_days;
 
-/// Split a POSIX-ish location into `(label, navigable-path)` breadcrumb segments,
+/// Split a location into `(label, navigable-path)` breadcrumb segments,
 /// starting at the root. e.g. `/home/me/models` →
 /// `[("/", "/"), ("home", "/home"), ("me", "/home/me"), ("models", "/home/me/models")]`.
+///
+/// A Windows location keeps its own root and separator: `C:\Users\me` →
+/// `[("C:\\", "C:\\"), ("Users", "C:\\Users"), ("me", "C:\\Users\\me")]`, a UNC
+/// `\\server\share\x` roots at `\\server\share\`, and the verbatim `\\?\`
+/// prefix `canonicalize` returns stays on the root. Every path is fed
+/// straight back to `browser_navigate`. Pure string logic, so the Windows
+/// shapes are tested on any host (once every crumb
+/// was `/`-prefixed, so clicking `C:\…` asked for `/C:\…`, "not a directory").
 fn breadcrumb_segments(location: &str) -> Vec<(String, String)> {
-    let mut out = vec![("/".to_string(), "/".to_string())];
-    let mut acc = String::new();
-    for comp in location.split('/').filter(|s| !s.is_empty()) {
-        acc.push('/');
+    let (root, rest, sep) = split_root(location);
+    let mut out = vec![(root.clone(), root.clone())];
+    let mut acc = root;
+    // A Windows location takes either slash; a POSIX one only `/` (a `\` is
+    // part of a POSIX file name).
+    let seps: &[char] = if sep == '\\' { &['/', '\\'] } else { &['/'] };
+    for comp in rest.split(seps).filter(|s| !s.is_empty()) {
+        if !acc.ends_with(seps) {
+            acc.push(sep);
+        }
         acc.push_str(comp);
         out.push((comp.to_string(), acc.clone()));
     }
     out
+}
+
+/// `(root, rest, separator)` of a location: `/` for a POSIX path; for a
+/// Windows one the drive (`C:\`), the UNC share (`\\server\share\`) or
+/// either behind a verbatim `\\?\` / `\\?\UNC\` prefix (kept), with `\` as the
+/// separator. Either slash is accepted in a Windows location.
+fn split_root(location: &str) -> (String, &str, char) {
+    let is_sep = |c: u8| c == b'/' || c == b'\\';
+    // A drive `C:` at the head of `s`.
+    let drive = |s: &str| s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':';
+    for verbatim in ["\\\\?\\", "//?/"] {
+        if let Some(after) = location.strip_prefix(verbatim) {
+            if let Some(unc) = after.strip_prefix("UNC\\").or_else(|| after.strip_prefix("UNC/")) {
+                let (share, end) = unc_share(unc);
+                return (format!("\\\\?\\UNC\\{share}\\"), &unc[end..], '\\');
+            }
+            if drive(after) {
+                return (format!("\\\\?\\{}\\", &after[..2]), &after[2..], '\\');
+            }
+        }
+    }
+    if drive(location) {
+        return (format!("{}\\", &location[..2]), &location[2..], '\\');
+    }
+    let b = location.as_bytes();
+    if b.len() >= 2 && is_sep(b[0]) && is_sep(b[1]) && location.contains('\\') {
+        let (share, end) = unc_share(&location[2..]);
+        return (format!("\\\\{share}\\"), &location[2 + end..], '\\');
+    }
+    ("/".to_string(), location, '/')
+}
+
+/// `server\share` (either slash) at the head of `s`, rewritten with `\`,
+/// and the byte length it took.
+fn unc_share(s: &str) -> (String, usize) {
+    let mut parts = s.splitn(3, ['/', '\\']);
+    let server = parts.next().unwrap_or("");
+    let share = parts.next().unwrap_or("");
+    let end = (server.len() + 1 + share.len()).min(s.len());
+    if share.is_empty() {
+        (server.to_string(), end)
+    } else {
+        (format!("{server}\\{share}"), end)
+    }
 }
 
 /// Whether the tap being reported is the second half of a double tap whose

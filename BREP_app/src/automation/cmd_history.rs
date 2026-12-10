@@ -137,7 +137,9 @@ pub struct Report {
     /// approximation (the STEP import's `import.shell_closure`), the key absent when none
     /// does —, `featureAutoTargets` — a feature id → the solid name its boolean ran into
     /// when it named no target and the part held exactly one solid, the key absent when
-    /// none did —, `unresolved`, `displayErrors`, timings…).
+    /// none did —, `featureSuppressed` — a feature id → the FIRST suppressed feature that
+    /// made it make nothing (itself when its own `suppress` holds), the key absent when
+    /// nothing is suppressed —, `unresolved`, `displayErrors`, timings…).
     pub report: Value,
     pub step: usize,
     pub history_len: usize,
@@ -450,7 +452,11 @@ fn feature_set_persistent(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, Str
     let a: SetPersistentArgs = parse_args(args)?;
     let index = index_of(ctx, &a.id)?;
     let engine = ctx.app.docs.engine_mut();
-    engine.history.set_feature_persistent_field(index, &a.key, a.value);
+    let mut value = a.value;
+    // An incoming sketch point flag `fixed: true` grounds only an unconstrained point.
+    let feature_type = engine.history.feature_type(index).unwrap_or_default();
+    engine.screen_incoming_persistent(&a.id, &feature_type, &a.key, &mut value);
+    engine.history.set_feature_persistent_field(index, &a.key, value);
     let step = engine.history_rollback();
     let r = engine.roll_to(step);
     report(ctx, &r)

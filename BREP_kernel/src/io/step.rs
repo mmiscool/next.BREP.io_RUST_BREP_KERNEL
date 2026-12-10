@@ -1121,9 +1121,29 @@ fn void_owner(
 /// their own or inside another shell (a CLOSED_SHELL of several pieces is read
 /// as one). A solid of one shell in one piece is not read: the reader holds it
 /// to its own closure checks.
-fn shells_enclose_volume(solid: &BrepSolid) -> Result<(), String> {
-    if !solid.kind.is_solid() {
+/// `BREP_EXPORT_ZERO_AREA_FACE_GUARD` (default on, `=0` off): a face whose
+/// only loop is two edges on one curve (`zero_area_faces`, within the weld)
+/// bounds no region of its surface; a reader that measures faces (the bench's
+/// harness/mass) refuses the file. nist-ctc-02's stopped-end fillet caps
+/// (2026-12-03) reached the STEP this way through validation and the volume
+/// guard. Refused here, naming the face.
+fn faces_have_area(solid: &BrepSolid) -> Result<(), String> {
+    if !crate::switch!("BREP_EXPORT_ZERO_AREA_FACE_GUARD", true) {
         return Ok(());
+    }
+    match brep_topology::zero_area_faces(solid, crate::tolerance::COINCIDENCE_DISTANCE_FLOOR).first() {
+        Some(face) => Err(format!(
+            "export_step: face {} has no area: its only loop is edges {} and {}, one running along the other",
+            face.face_id, face.kept_edge, face.along_edge
+        )),
+        None => Ok(()),
+    }
+}
+
+fn shells_enclose_volume(solid: &BrepSolid) -> Result<Vec<Option<bool>>, String> {
+    let mut inward: Vec<Option<bool>> = vec![None; solid.shells.len()];
+    if !solid.kind.is_solid() {
+        return Ok(inward);
     }
     let mut pieces: Vec<(usize, crate::topology::ShellRecord)> = Vec::new();
     for (index, shell) in solid.shells.iter().enumerate() {
@@ -1164,19 +1184,56 @@ fn shells_enclose_volume(solid: &BrepSolid) -> Result<(), String> {
         }
     }
     if pieces.len() < 2 {
-        return Ok(());
+        return Ok(inward);
+    }
+    // A shell that is one piece has its sign settled here, as
+    // `shell_is_inward` would read it (`step_shell_sign_once_mode`).
+    let mut piece_count = vec![0usize; solid.shells.len()];
+    for (index, _) in &pieces {
+        piece_count[*index] += 1;
     }
     let tolerance = crate::step_import::brep_with_voids_volume_tolerance(solid);
+    let exact_declined = step_coarse_exact_declined_mode();
     for (index, piece) in &pieces {
         let alone = BrepSolid { shells: vec![piece.clone()], mass_properties_cache: Default::default(), ..solid.clone() };
         // The coarse sign certificate settles most pieces: their volume lies
         // in reading ± bound, clear of the tolerance.
-        if crate::mass_properties::solid_sign_coarse_certificate(&alone, crate::mass_properties::COARSE_SIGN_DEPTH)
-            .is_some_and(|sign| sign.reading.abs() - sign.bound > tolerance)
-        {
+        let certificate = if exact_declined == crate::env_read::Mode::On {
+            crate::mass_properties::solid_sign_coarse_certificate_exact_declined(&alone, crate::mass_properties::COARSE_SIGN_DEPTH)
+        } else {
+            crate::mass_properties::solid_sign_coarse_certificate(&alone, crate::mass_properties::COARSE_SIGN_DEPTH)
+        };
+        let certificate = certificate.filter(|sign| sign.reading.abs() - sign.bound > tolerance);
+        if exact_declined == crate::env_read::Mode::Check {
+            // What the wider certificate would settle, against the reading that decides.
+            let wide = crate::mass_properties::solid_sign_coarse_certificate_exact_declined(&alone, crate::mass_properties::COARSE_SIGN_DEPTH)
+                .filter(|sign| sign.reading.abs() - sign.bound > tolerance);
+            let decided = match certificate {
+                Some(sign) => Some(sign.reading),
+                None => Some(crate::mass_properties::shell_signed_volume(piece)?).filter(|volume| volume.abs() > tolerance),
+            };
+            let agree = match wide {
+                None => true,
+                Some(sign) => decided.is_some_and(|value| (value < 0.0) == (sign.reading < 0.0)),
+            };
+            eprintln!(
+                "step.coarse_exact_declined{} shell={index} faces={} wide={} decided={decided:?}",
+                if agree { "" } else { " DISAGREE" },
+                piece.faces.len(),
+                wide.map_or("none".to_string(), |sign| format!("{:e}±{:e}", sign.reading, sign.bound)),
+            );
+        }
+        if let Some(sign) = certificate {
+            // The interval `reading ± bound` holds the volume and clears zero.
+            if piece_count[*index] == 1 {
+                inward[*index] = Some(sign.reading < 0.0);
+            }
             continue;
         }
         let volume = crate::mass_properties::shell_signed_volume(piece)?;
+        if piece_count[*index] == 1 {
+            inward[*index] = Some(volume < 0.0);
+        }
         if !(volume.abs() > tolerance) {
             return Err(format!(
                 "export_step: shell {index} of {} has a piece of {} face(s) that encloses no volume ({volume:.3e}, \
@@ -1186,7 +1243,36 @@ fn shells_enclose_volume(solid: &BrepSolid) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
+    Ok(inward)
+}
+
+/// `BREP_STEP_COARSE_EXACT_DECLINED` (default on since 0.37.0, `=0` off; `1` on, `check` reads
+/// both and prints one `step.coarse_exact_declined` line per piece, the old
+/// reading deciding): [`shells_enclose_volume`] takes the coarse certificate
+/// that reads a face it would decline whole by its exact route
+/// ([`crate::mass_properties::solid_sign_coarse_certificate_exact_declined`])
+/// instead of the plain one, so that a few declining faces no longer send the
+/// whole piece to the full integral. The certificate's interval still holds
+/// the volume and must clear the reader's tolerance as before. On the
+/// bench's crossed tumbling tori the union's 386-face outer shell was
+/// integrated in full (12.6 s, host) because a few hopped faces declined; it
+/// now certifies at about 27.1 ± 2.7.
+fn step_coarse_exact_declined_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_STEP_COARSE_EXACT_DECLINED", true)
+}
+
+/// `BREP_STEP_SHELL_SIGN_ONCE` (default on since 0.37.0, `=0` off; `1` on, `check` reads both and
+/// prints one `step.shell_sign_once` line per shell, the old reading
+/// deciding): a shell that [`shells_enclose_volume`] read whole (one piece of
+/// a solid of several) already has its sign, from the coarse certificate
+/// clear of the reader's tolerance or from the integral itself, and
+/// [`shell_is_inward`] takes it instead of reading the shell again: the same
+/// coarse certificate first, then the sign readings, whose verdicts are the
+/// integral's. On the bench's crossed tumbling tori the union's outer shell
+/// of 386 freeform faces was integrated in full by the volume check and then
+/// certified again by the sign reading, about 14 of the writer's 33 s (host).
+fn step_shell_sign_once_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_STEP_SHELL_SIGN_ONCE", true)
 }
 
 fn shell_is_inward(solid: &BrepSolid, shell: &crate::topology::ShellRecord) -> Result<bool, String> {
@@ -1550,6 +1636,7 @@ pub(crate) fn write_product_geometry(
     bodies: &[(String, &BrepSolid)],
     report: &mut StepExportReport,
 ) -> Result<ProductGeometry, String> {
+    let mut settled_signs: Vec<Vec<Option<bool>>> = Vec::with_capacity(bodies.len());
     for (_, solid) in bodies {
         let policy = KernelTolerances::for_solid(solid, 1e-7);
         let issues = solid.validate_with_tolerances(&KernelTolerances {
@@ -1559,11 +1646,13 @@ pub(crate) fn write_product_geometry(
         if !issues.is_empty() {
             return Err(format!("export_step: invalid solid: {issues:?}"));
         }
-        shells_enclose_volume(solid)?;
+        settled_signs.push(shells_enclose_volume(solid)?);
+        faces_have_area(solid)?;
     }
+    let sign_once = step_shell_sign_once_mode();
     let parametric_context = contexts.parametric_context;
     let mut written = ProductGeometry::default();
-    for (solid_name, solid) in bodies {
+    for (body_index, (solid_name, solid)) in bodies.iter().enumerate() {
         let solid = *solid;
         let solid_name = solid_name.as_str();
         let band = KernelTolerances::for_solid(solid, 1e-7).export_knit;
@@ -1582,7 +1671,7 @@ pub(crate) fn write_product_geometry(
         let mut edge_ids = HashMap::<u64, usize>::default();
         let mut surfaces = HashMap::<usize, (usize, bool, EmittedSurface)>::default();
         let mut emitted_shells = Vec::new();
-        for shell in &solid.shells {
+        for (shell_index, shell) in solid.shells.iter().enumerate() {
             // Pass 1 — SURFACES. A pcurve references the surface entity it
             // parameterizes, so every surface id has to exist before the first
             // edge is written. (Before curve-on-surface geometry the writer
@@ -1827,7 +1916,21 @@ pub(crate) fn write_product_geometry(
             let closed_shell = writer.add_fmt(format_args!("CLOSED_SHELL('',{})", id_list(&face_ids)));
             // A void is a shell of negative volume; its size is read only
             // where a void must choose among outward shells (below).
-            let inward = solid.shells.len() > 1 && shell_is_inward(solid, shell)?;
+            let settled = settled_signs[body_index].get(shell_index).copied().flatten();
+            let inward = solid.shells.len() > 1
+                && match (sign_once, settled) {
+                    (crate::env_read::Mode::On, Some(inward)) => inward,
+                    (crate::env_read::Mode::Check, Some(inward)) => {
+                        let read = shell_is_inward(solid, shell)?;
+                        eprintln!(
+                            "step.shell_sign_once{} shell={shell_index} faces={} settled_inward={inward} read_inward={read}",
+                            if read == inward { "" } else { " DISAGREE" },
+                            shell.faces.len()
+                        );
+                        read
+                    }
+                    _ => shell_is_inward(solid, shell)?,
+                };
             emitted_shells.push((closed_shell, inward, f64::NAN));
         }
         if emitted_shells.iter().any(|&(_, inward, _)| inward) {

@@ -601,6 +601,7 @@ pub fn schema() -> serde_json::Value {
         },
         "continuity": {
             "type": "options",
+            "appliesWhen": { "field": "crossCurves", "empty": true },
             "options": [
                 "POSITION",
                 "TANGENT"

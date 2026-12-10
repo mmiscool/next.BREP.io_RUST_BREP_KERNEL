@@ -99,6 +99,15 @@ fn solid_mass_properties_cached(solid: &BrepSolid) -> Result<MassProperties, Str
     Ok(properties)
 }
 
+/// Whether a full reading may be read in one pass and kept:
+/// the memo on (`BREP_MASS_MOMENTS_MEMO`, not its check) and allowed to keep
+/// a reading on this thread now (`moments_memo_holds`: switches read once,
+/// no sign reading's scope open, which covers the coarse quadtree and the
+/// sliver measure, nothing forced for a test).
+fn moments_fill_allowed() -> bool {
+    matches!(moments_memo_mode(), crate::env_read::Mode::On) && moments_memo_holds()
+}
+
 pub fn solid_mass_properties_inner(solid: &BrepSolid) -> Result<MassProperties, String> {
     let mut properties = MassProperties {
         surface_area: 0.0,
@@ -421,6 +430,24 @@ pub struct CoarseSign {
 /// difference in summation order, as in [`sliver_bound_certificate`].
 /// Nothing is memoised.
 pub fn solid_sign_coarse_certificate(solid: &BrepSolid, depth: usize) -> Option<CoarseSign> {
+    coarse_certificate(solid, depth, false)
+}
+
+/// [`solid_sign_coarse_certificate`], except that a face the coarse pass
+/// declines is read whole by its exact route, with bound zero, rather than
+/// declining the whole certificate. Faces decline on the hopped unwrap route,
+/// for a skipped region past an open end, or for a carrier with no net
+/// bound; a thin trim is already read this way. The interval
+/// `reading ± bound` holds the volume as before: the exact route's terms are
+/// the reading's own, and nothing of such a face is left to bound. On the
+/// bench's crossed tumbling tori a few hopped faces declined the certificate
+/// of the union's 386-face outer shell, and that shell was then integrated
+/// in full.
+pub fn solid_sign_coarse_certificate_exact_declined(solid: &BrepSolid, depth: usize) -> Option<CoarseSign> {
+    coarse_certificate(solid, depth, true)
+}
+
+fn coarse_certificate(solid: &BrepSolid, depth: usize, exact_declined: bool) -> Option<CoarseSign> {
     let (mut reading, mut bound, mut scale, mut skipped) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     // Early out: a sign is settled only when |reading| exceeds the bound, and
     // a body's volume is at most that of a box holding its carriers' controls
@@ -452,6 +479,11 @@ pub fn solid_sign_coarse_certificate(solid: &BrepSolid, depth: usize) -> Option<
                 (face_volume_terms_about(face, local), super::trimmed::CoarseMeasure { depth, ..Default::default() })
             } else {
                 super::trimmed::with_coarse_quadtree(depth, || face_volume_terms_about(face, local))
+            };
+            let (terms, measure) = if exact_declined && measure.declined {
+                (face_volume_terms_about(face, local), super::trimmed::CoarseMeasure { depth, ..Default::default() })
+            } else {
+                (terms, measure)
             };
             let terms = terms.ok()?;
             if measure.declined || !terms.iter().all(|v| v.is_finite()) {
@@ -1310,6 +1342,106 @@ pub(super) fn affine_moment(face: &FaceRecord, kind: Integrand) -> Result<f64, S
     Ok(total)
 }
 
+/// `BREP_MASS_MOMENTS_ONE_PASS` (default off; `=1` on; `=check` reads both
+/// ways, prints one `mass.moments_one_pass same|DIFFER` line per face and
+/// keeps the per-kind reading): on a face the moments loop hands to
+/// [`face_moment`] (an affine face, or an untrimmed one), the nine moment
+/// integrands are read in ONE pass, [`face_moments_one_pass`], instead of
+/// nine `face_moment` calls that each walked the trim (affine) or swept the
+/// station grid (untrimmed) again.
+pub fn moments_one_pass_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_MASS_MOMENTS_ONE_PASS", false)
+}
+
+/// Every `kind` of [`face_moment`] for a face the moments loop sends there
+/// (affine, or untrimmed), in one pass, bit for bit what one `face_moment`
+/// call per kind reads:
+///
+/// - Affine: [`face_moment`] goes straight to [`affine_moment`], and
+///   [`affine_moments_multi`] is that walk with one accumulator per kind:
+///   the same stations, the same per-kind expression, the same order of
+///   additions into each accumulator.
+/// - Untrimmed (one loop, its trim the whole domain): [`face_moment`] first
+///   asks [`biperiodic_band_integral`] for the one kind, and every route
+///   that can answer there needs more than one loop (the band with holes
+///   more than two, the band range and the torus lift exactly two), so it
+///   answers `None` for any kinds; then [`integrate_untrimmed`], which is
+///   `integrate_untrimmed_multi(face, &[kind])[0]`. The multi sweep adds each
+///   kind into its own slot from the same station values in the same order,
+///   and its one kind-dependent step, the adaptive re-read, touches only an
+///   `Area` slot, which the moments never ask for.
+/// - Anything else (not reached from the moments loop): one `face_moment`
+///   per kind, as before.
+pub fn face_moments_one_pass(face: &FaceRecord, kinds: &[Integrand]) -> Result<Vec<f64>, String> {
+    if is_affine(&face.surface)? {
+        return affine_moments_multi(face, kinds);
+    }
+    if face.loops.len() == 1 && is_untrimmed(face)? {
+        return super::integration::integrate_untrimmed_multi(face, kinds);
+    }
+    kinds.iter().map(|kind| face_moment(face, *kind)).collect()
+}
+
+/// [`affine_moment`] for several kinds in one walk of the trim: per kind the
+/// same inner rule, the same boundary stations and chords and the same
+/// order of additions, so each total is bit for bit the single-kind one.
+pub(super) fn affine_moments_multi(face: &FaceRecord, kinds: &[Integrand]) -> Result<Vec<f64>, String> {
+    let ku = crate::KnotVector::new(face.surface.knots_u.clone(), face.surface.degree_u)?;
+    let kv = crate::KnotVector::new(face.surface.knots_v.clone(), face.surface.degree_v)?;
+    let [u0, u1] = ku.domain();
+    let [v0, v1] = kv.domain();
+    let points = &face.surface.control_points;
+    let p00 = points[0][0].point()?;
+    let p10 = points[1][0].point()?;
+    let p01 = points[0][1].point()?;
+    let du = p10.sub(p00).scale(1.0 / (u1 - u0));
+    let dv = p01.sub(p00).scale(1.0 / (v1 - v0));
+    let weighted_normal = du.cross(dv);
+    let g = |kind: Integrand, u: f64, v: f64| {
+        let point = p00.add(du.scale(u - u0)).add(dv.scale(v - v0));
+        integrand_value(kind, point, weighted_normal)
+    };
+    let inner = |kind: Integrand, u: f64, v: f64| {
+        let half = (u - u0) * 0.5;
+        let middle = (u + u0) * 0.5;
+        let mut sum = 0.0;
+        for index in 0..GAUSS_X.len() {
+            sum += GAUSS_W[index] * g(kind, middle + half * GAUSS_X[index], v);
+        }
+        sum * half
+    };
+    let mut totals = vec![0.0f64; kinds.len()];
+    for loop_record in &face.loops {
+        for coedge in &loop_record.coedges {
+            for pair in curve_breaks(&coedge.pcurve)?.windows(2) {
+                for panel in rule::curve_panels(&coedge.pcurve, pair[0], pair[1])? {
+                    for (parameter, weight) in panel.stations() {
+                        let (point, tangent) = coedge.pcurve.deriv1(parameter)?;
+                        for (total, kind) in totals.iter_mut().zip(kinds) {
+                            *total += weight * inner(*kind, point.x, point.y) * tangent.y;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (end, start) in loop_closing_chords(face)? {
+        let step = start.y - end.y;
+        if step == 0.0 {
+            continue;
+        }
+        for index in 0..GAUSS_X.len() {
+            let fraction = 0.5 * (GAUSS_X[index] + 1.0);
+            let u = end.x + (start.x - end.x) * fraction;
+            let v = end.y + step * fraction;
+            for (total, kind) in totals.iter_mut().zip(kinds) {
+                *total += 0.5 * GAUSS_W[index] * inner(*kind, u, v) * step;
+            }
+        }
+    }
+    Ok(totals)
+}
+
 pub fn face_moment(face: &FaceRecord, kind: Integrand) -> Result<f64, String> {
     if is_affine(&face.surface)? {
         return affine_moment(face, kind);
@@ -1448,6 +1580,83 @@ pub fn principal_frame(inertia: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
 /// integrals use divergence-theorem surface quadrature (exact for untrimmed
 /// spans, trim-polygon scanline accuracy for trimmed faces).
 pub fn solid_mass_properties_full(solid: &BrepSolid) -> Result<FullMassProperties, String> {
+    match moments_memo_mode() {
+        crate::env_read::Mode::Off => solid_mass_properties_full_read(solid),
+        crate::env_read::Mode::On => solid_mass_properties_full_memo(solid),
+        crate::env_read::Mode::Check => {
+            // The memo's entry, if it is this solid's, against a fresh read.
+            let fresh = solid_mass_properties_full_read(solid);
+            if !moments_memo_holds() {
+                return fresh;
+            }
+            let identity = face_set_identity(solid);
+            let caps = super::sphere_caps::sphere_caps_mode();
+            let held = solid.mass_properties_cache.full.get().filter(|(id, route, _)| *id == identity && *route == caps);
+            match (held, fresh.as_ref()) {
+                (Some((_, _, held)), Ok(fresh)) => {
+                    let same = format!("{held:?}") == format!("{fresh:?}");
+                    eprintln!("mass.moments_memo{} faces={}", if same { "" } else { " DISAGREE" }, identity.faces);
+                }
+                (Some(_), Err(_)) => eprintln!("mass.moments_memo DISAGREE faces={} held a reading the fresh read refuses", identity.faces),
+                (None, _) => {}
+            }
+            solid.mass_properties_cache.full.set(fresh.as_ref().ok().map(|properties| (identity, caps, *properties)));
+            fresh
+        }
+    }
+}
+
+/// `BREP_MASS_MOMENTS_MEMO` (default on since 0.37.0, `=0` off; `=check` reads afresh every time,
+/// prints a `mass.moments_memo` line where the memo held this solid's
+/// reading, `DISAGREE` where it differs in any bit, and the fresh read
+/// decides): [`solid_mass_properties_full`] keeps its reading in the solid's
+/// [`MassPropertiesCache`] beside area and volume, under the same face-set
+/// content identity, read again on every call, so an edited solid misses.
+/// A caller asking for the centroid and then the inertia (the Info panel,
+/// a conformance adapter) read every moment twice.
+pub fn moments_memo_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_MASS_MOMENTS_MEMO", true)
+}
+
+/// The memo's route: this solid's held reading when its identity and the
+/// sphere caps route (read live) still match, otherwise a fresh read, kept
+/// when it succeeds (a failed read and an entry for other geometry are never
+/// kept). Where [`moments_memo_holds`] says no, a fresh read, kept nowhere.
+pub fn solid_mass_properties_full_memo(solid: &BrepSolid) -> Result<FullMassProperties, String> {
+    if !moments_memo_holds() {
+        return solid_mass_properties_full_read(solid);
+    }
+    let identity = face_set_identity(solid);
+    let caps = super::sphere_caps::sphere_caps_mode();
+    if let Some((held, route, properties)) = solid.mass_properties_cache.full.get() {
+        if held == identity && route == caps {
+            return Ok(properties);
+        }
+    }
+    solid.mass_properties_cache.full.set(None);
+    let properties = solid_mass_properties_full_read(solid)?;
+    solid.mass_properties_cache.full.set(Some((identity, caps, properties)));
+    Ok(properties)
+}
+
+/// Whether the moments memo may serve and keep a reading on this thread now.
+/// A process reads its switches once, so a held reading was taken under the
+/// switches a fresh read would see; not so while switches are read on every
+/// call (`BREP_ENV_READ_ONCE` off), inside a sign reading's scope (which
+/// changes what a face reads), or while a test forces a switch or a mass
+/// route on this thread. The memo then steps aside.
+fn moments_memo_holds() -> bool {
+    if !crate::env_read::read_once_enabled() || super::trimmed::sign_scope_open() {
+        return false;
+    }
+    true
+}
+
+/// The full reading, area and volume through their memo, the moments afresh.
+pub fn solid_mass_properties_full_read(solid: &BrepSolid) -> Result<FullMassProperties, String> {
+    if let Some(full) = full_one_read(solid) {
+        return Ok(full);
+    }
     let base = solid_mass_properties(solid)?;
     let token = super::profile::begin("solid_mass_properties_full.moments");
     let result = solid_mass_properties_full_moments(solid, base);
@@ -1484,6 +1693,22 @@ fn solid_mass_properties_full_moments(
     solid: &BrepSolid,
     base: MassProperties,
 ) -> Result<FullMassProperties, String> {
+    let (origin, kinds) = moment_kinds_for(solid)?;
+    let mut sums = MomentSums::default();
+    for shell in &solid.shells {
+        for face in &shell.faces {
+            let results = face_moments_full_route(face, &kinds)?;
+            sums.add(&results);
+        }
+    }
+    full_from_moment_sums(base, &sums, origin)
+}
+
+/// The nine moment integrands the full reading takes, and the point they are
+/// read about (`BREP_MASS_MOMENT_LOCAL_FRAME`: every moment about one point
+/// of the body, the first non-empty shell's volume reference, the point the
+/// volume is read about; the centroid is that point plus the local one).
+fn moment_kinds_for(solid: &BrepSolid) -> Result<(Option<Vec3>, [Integrand; 9]), String> {
     const MOMENT_KINDS: [Integrand; 9] = [
         Integrand::MomentX,
         Integrand::MomentY,
@@ -1495,15 +1720,12 @@ fn solid_mass_properties_full_moments(
         Integrand::ProductXZ,
         Integrand::ProductYZ,
     ];
-    // `BREP_MASS_MOMENT_LOCAL_FRAME`: every moment about one point of the
-    // body (the first non-empty shell's volume reference, the point the
-    // volume is read about), and the centroid that point plus the local one.
     let origin = if moment_local_frame_on() {
         solid.shells.iter().find(|shell| !shell.faces.is_empty()).map(shell_volume_reference).transpose()?
     } else {
         None
     };
-    let local_kinds = origin.map(|r| {
+    let kinds = origin.map_or(MOMENT_KINDS, |r| {
         [
             Integrand::MomentAbout(0, r),
             Integrand::MomentAbout(1, r),
@@ -1516,43 +1738,88 @@ fn solid_mass_properties_full_moments(
             Integrand::ProductAbout(2, r),
         ]
     });
-    let kinds: &[Integrand; 9] = local_kinds.as_ref().unwrap_or(&MOMENT_KINDS);
-    let mut moments = [0.0f64; 3];
-    let mut seconds = [0.0f64; 3];
-    let mut products = [0.0f64; 3];
-    for shell in &solid.shells {
-        for face in &shell.faces {
-            mass_profile(|p| p.faces += 1);
-            let band = if moment_band_route_on() {
-                biperiodic_band_integral(face, kinds)?
-            } else {
-                None
-            };
-            let results = if let Some(values) = band {
-                mass_profile(|p| p.route_biperiodic += 1);
-                values
-            } else if !is_affine(&face.surface)? && !is_untrimmed(face)? {
-                mass_profile(|p| p.trimmed_faces += 1);
-                // One cell decomposition, all nine moment integrands per
-                // station, instead of nine full passes per face.
-                integrate_trimmed_multi(face, kinds)?
-            } else {
-                kinds
+    Ok((origin, kinds))
+}
+
+/// The full reading's running sums, added face by face in shell and face
+/// order.
+#[derive(Default)]
+struct MomentSums {
+    moments: [f64; 3],
+    seconds: [f64; 3],
+    products: [f64; 3],
+}
+
+impl MomentSums {
+    fn add(&mut self, results: &[f64]) {
+        self.moments[0] += results[0];
+        self.moments[1] += results[1];
+        self.moments[2] += results[2];
+        self.seconds[0] += results[3];
+        self.seconds[1] += results[4];
+        self.seconds[2] += results[5];
+        self.products[0] += results[6];
+        self.products[1] += results[7];
+        self.products[2] += results[8];
+    }
+}
+
+/// One face's nine moments by the full reading's own route: the band route
+/// (`BREP_MASS_MOMENT_BAND_ROUTE`), one trimmed pass, or `face_moment` per
+/// kind (`BREP_MASS_MOMENTS_ONE_PASS`: in one pass).
+fn face_moments_full_route(face: &FaceRecord, kinds: &[Integrand; 9]) -> Result<Vec<f64>, String> {
+    mass_profile(|p| p.faces += 1);
+    let band = if moment_band_route_on() {
+        biperiodic_band_integral(face, kinds)?
+    } else {
+        None
+    };
+    Ok(if let Some(values) = band {
+        mass_profile(|p| p.route_biperiodic += 1);
+        values
+    } else if !is_affine(&face.surface)? && !is_untrimmed(face)? {
+        mass_profile(|p| p.trimmed_faces += 1);
+        // One cell decomposition, all nine moment integrands per
+        // station, instead of nine full passes per face.
+        integrate_trimmed_multi(face, kinds)?
+    } else {
+        match moments_one_pass_mode() {
+            crate::env_read::Mode::Off => kinds
+                .iter()
+                .map(|kind| face_moment(face, *kind))
+                .collect::<Result<Vec<_>, _>>()?,
+            crate::env_read::Mode::On => face_moments_one_pass(face, kinds)?,
+            crate::env_read::Mode::Check => {
+                let per_kind = kinds
                     .iter()
                     .map(|kind| face_moment(face, *kind))
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            moments[0] += results[0];
-            moments[1] += results[1];
-            moments[2] += results[2];
-            seconds[0] += results[3];
-            seconds[1] += results[4];
-            seconds[2] += results[5];
-            products[0] += results[6];
-            products[1] += results[7];
-            products[2] += results[8];
+                    .collect::<Result<Vec<_>, _>>();
+                let one_pass = face_moments_one_pass(face, kinds);
+                let same = match (&per_kind, &one_pass) {
+                    (Ok(a), Ok(b)) => a.len() == b.len()
+                        && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    (Err(a), Err(b)) => a == b,
+                    _ => false,
+                };
+                eprintln!(
+                    "mass.moments_one_pass {} affine={} {}",
+                    if same { "same" } else { "DIFFER" },
+                    is_affine(&face.surface).unwrap_or(false),
+                    if same { String::new() } else { format!("per_kind={per_kind:?} one_pass={one_pass:?}") },
+                );
+                per_kind?
+            }
         }
-    }
+    })
+}
+
+/// The full reading from the area and volume and the moment sums.
+fn full_from_moment_sums(
+    base: MassProperties,
+    sums: &MomentSums,
+    origin: Option<Vec3>,
+) -> Result<FullMassProperties, String> {
+    let (moments, seconds, products) = (sums.moments, sums.seconds, sums.products);
     let volume = base.volume;
     if volume.abs() <= 1e-30 {
         return Err("solid_mass_properties_full: non-positive volume".into());
@@ -1585,6 +1852,224 @@ fn solid_mass_properties_full_moments(
         principal_moments,
         principal_axes,
     })
+}
+
+/// `BREP_MASS_FULL_ONE_READ` (default off; `=1` on; `=check` reads both
+/// ways and prints one `mass.full_one_read same|DIFFER` line per cold full
+/// reading, keeping the separate readings): a full reading
+/// ([`solid_mass_properties_full`]) of a solid whose area and volume are not
+/// held yet reads area, volume and the nine moments in one pass per face
+/// ([`solid_mass_properties_inner_with_moments`]) and keeps both: the area
+/// and volume in the volume memo, the full reading in the moments memo (by
+/// [`solid_mass_properties_full_memo`]). Only where the moments memo may
+/// keep a reading (its switch on, `moments_memo_holds`), never with the sign
+/// terms oracle or the identity dump on (the volume entry runs those), and
+/// never when the volume memo already holds this solid (nothing to share).
+/// An area and volume read alone ([`solid_mass_properties`]) is untouched,
+/// so a caller that reads nothing else pays nothing. The kept area and
+/// volume are bit for bit [`solid_mass_properties_inner`]'s and the full
+/// reading bit for bit the two-pass reading's
+/// ([`solid_mass_properties_inner_with_moments`] says per route why); any
+/// failure in the one-pass read keeps nothing and reads the two passes.
+pub fn full_one_read_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_MASS_FULL_ONE_READ", false)
+}
+
+/// The full reading by [`full_one_read_mode`], or `None` for the two-pass
+/// reading: switch off, nothing may be kept, the volume memo already holds
+/// this solid, a volume-entry extra is on, or (`=check`) always, after the
+/// comparison.
+fn full_one_read(solid: &BrepSolid) -> Option<FullMassProperties> {
+    let mode = full_one_read_mode();
+    if matches!(mode, crate::env_read::Mode::Off)
+        || !moments_fill_allowed()
+        || sign_terms_oracle_enabled()
+        || super::profile::identity_dump().is_some()
+    {
+        return None;
+    }
+    let identity = face_set_identity(solid);
+    if matches!(solid.mass_properties_cache.entry.get(), Some((held, _)) if held == identity) {
+        return None;
+    }
+    match mode {
+        crate::env_read::Mode::Check => {
+            // Both memos bypassed: the cold area and volume pass, then the
+            // two-pass full reading on it.
+            let separate = solid_mass_properties_inner(solid);
+            let two_pass = separate.as_ref().ok().map(|base| solid_mass_properties_full_moments(solid, *base));
+            let fused = solid_mass_properties_inner_with_moments(solid);
+            let base_same = match (&separate, &fused) {
+                (Ok(a), Ok((b, _))) => a.volume.to_bits() == b.volume.to_bits()
+                    && a.surface_area.to_bits() == b.surface_area.to_bits(),
+                (Err(_), Err(_)) => true,
+                _ => false,
+            };
+            let full_same = match (&two_pass, &fused) {
+                (Some(Ok(a)), Ok((_, Ok(b)))) => full_bits_equal(a, b),
+                (Some(Err(_)), Ok((_, Err(_)))) | (None, Err(_)) => true,
+                _ => false,
+            };
+            eprintln!(
+                "mass.full_one_read {} faces={} base={} full={}{}",
+                if base_same && full_same { "same" } else { "DIFFER" },
+                identity.faces,
+                if base_same { "same" } else { "DIFFER" },
+                if full_same { "same" } else { "DIFFER" },
+                if base_same && full_same {
+                    String::new()
+                } else {
+                    format!(" separate={separate:?} two_pass={two_pass:?} fused={fused:?}")
+                },
+            );
+            None
+        }
+        _ => full_one_read_keep(solid, identity),
+    }
+}
+
+/// The one-pass reading, keeping its area and volume in the volume memo;
+/// `None` (nothing kept) on any failure.
+fn full_one_read_keep(solid: &BrepSolid, identity: FaceSetIdentity) -> Option<FullMassProperties> {
+    match solid_mass_properties_inner_with_moments(solid) {
+        Ok((properties, Ok(full))) => {
+            solid.mass_properties_cache.entry.set(Some((identity, properties)));
+            Some(full)
+        }
+        _ => None,
+    }
+}
+
+/// [`solid_mass_properties_inner`] reading the full reading's moments in the
+/// same per-face reads where it can, per face route:
+///
+/// - Band (area and volume read by `biperiodic_band_integral`): the moments
+///   by their own route, [`face_moments_full_route`], as the full reading
+///   reads them; nothing is shared.
+/// - Trimmed (neither affine nor untrimmed): no band answered the area and
+///   volume, and every band route decides on the face's geometry alone (the
+///   loop count, closed directions, rim levels), never on the kinds, so none
+///   answers the moments either; the full reading then takes one trimmed
+///   pass of the nine. Here ONE `integrate_trimmed_multi` carries the two
+///   and the nine: each slot accumulates on its own, the sphere caps and
+///   winding routes also decide on geometry alone, and the one
+///   kind-dependent step, the adaptive area re-read, takes the first `Area`
+///   slot, slot 0 as in the separate pass.
+/// - Affine: area and volume in closed form as before; the moments by
+///   [`face_moments_full_route`].
+/// - Untrimmed: ONE `integrate_untrimmed_multi` sweep carries the two and
+///   the nine; the full reading takes `face_moment` per kind there (no band
+///   route answers a one-loop face), which is `integrate_untrimmed_multi`
+///   of that kind alone, the same stations and per-slot sums.
+///
+/// The moments are added in shell and face order, as the full reading adds
+/// them, and the full reading is assembled by the same arithmetic
+/// ([`full_from_moment_sums`]). A failure on the moments side alone comes
+/// back as the second member's `Err`, beside area and volume read as the
+/// separate pass reads them (no moment read feeds them); a failure on a
+/// shared read is the outer `Err`, and the caller then reads the two
+/// passes for its own result or error.
+pub fn solid_mass_properties_inner_with_moments(
+    solid: &BrepSolid,
+) -> Result<(MassProperties, Result<FullMassProperties, String>), String> {
+    let (origin, moment_kinds) = moment_kinds_for(solid)?;
+    let mut sums = MomentSums::default();
+    let mut moments_failed: Option<String> = None;
+    let mut properties = MassProperties {
+        surface_area: 0.0,
+        volume: 0.0,
+    };
+    let mut volume_compensation = 0.0;
+    let face_lines = super::profile::face_lines_enabled();
+    for (shell_index, shell) in solid.shells.iter().enumerate() {
+        if shell.faces.is_empty() {
+            continue;
+        }
+        let reference = shell_volume_reference(shell)?;
+        let kinds = [Integrand::Area, Integrand::VolumeAbout(reference)];
+        let mut both = Vec::with_capacity(11);
+        both.extend_from_slice(&kinds);
+        both.extend_from_slice(&moment_kinds);
+        for (face_index, face) in shell.faces.iter().enumerate() {
+            mass_profile(|p| p.faces += 1);
+            let line_before = face_lines.then(super::profile::snapshot);
+            let line_started = face_lines.then(Instant::now);
+            let gate_started = super::profile::profile_started();
+            let mut moments: Option<Result<Vec<f64>, String>> = None;
+            let (area, volume) = if let Some(values) = biperiodic_band_integral(face, &kinds)? {
+                mass_profile(|p| {
+                    p.route_biperiodic += 1;
+                    p.gate_ms += super::profile::elapsed_ms(gate_started);
+                });
+                (values[0], values[1] / 3.0)
+            } else if !is_affine(&face.surface)? && !is_untrimmed(face)? {
+                mass_profile(|p| {
+                    p.trimmed_faces += 1;
+                    p.gate_ms += super::profile::elapsed_ms(gate_started);
+                });
+                let values = integrate_trimmed_multi(face, &both)?;
+                moments = Some(Ok(values[2..].to_vec()));
+                (values[0], values[1] / 3.0)
+            } else if is_affine(&face.surface)? {
+                mass_profile(|p| {
+                    p.route_affine += 1;
+                    p.gate_ms += super::profile::elapsed_ms(gate_started);
+                });
+                affine_area_and_volume_about(face, reference)?
+            } else {
+                mass_profile(|p| {
+                    p.route_untrimmed += 1;
+                    p.gate_ms += super::profile::elapsed_ms(gate_started);
+                });
+                let started = super::profile::profile_started();
+                let values = super::integration::integrate_untrimmed_multi(face, &both)?;
+                mass_profile(|p| p.untrimmed_ms += super::profile::elapsed_ms(started));
+                moments = Some(Ok(values[2..].to_vec()));
+                (values[0], values[1] / 3.0)
+            };
+            emit_face_line(
+                "solid_mass_properties",
+                shell_index,
+                face_index,
+                face,
+                line_before,
+                line_started,
+            );
+            properties.surface_area += area;
+            let next = properties.volume + volume;
+            if properties.volume.abs() >= volume.abs() {
+                volume_compensation += (properties.volume - next) + volume;
+            } else {
+                volume_compensation += (volume - next) + properties.volume;
+            }
+            properties.volume = next;
+            if moments_failed.is_none() {
+                let results = moments.unwrap_or_else(|| face_moments_full_route(face, &moment_kinds));
+                match results {
+                    Ok(results) => sums.add(&results),
+                    Err(error) => moments_failed = Some(error),
+                }
+            }
+        }
+    }
+    properties.volume += volume_compensation;
+    let full = match moments_failed {
+        Some(error) => Err(error),
+        None => full_from_moment_sums(properties, &sums, origin),
+    };
+    Ok((properties, full))
+}
+
+/// Every field of two full readings, bit for bit.
+fn full_bits_equal(a: &FullMassProperties, b: &FullMassProperties) -> bool {
+    let vec = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+    let rows = |m: [[f64; 3]; 3]| m.map(|row| row.map(f64::to_bits));
+    a.surface_area.to_bits() == b.surface_area.to_bits()
+        && a.volume.to_bits() == b.volume.to_bits()
+        && vec(a.centroid) == vec(b.centroid)
+        && rows(a.inertia) == rows(b.inertia)
+        && a.principal_moments.map(f64::to_bits) == b.principal_moments.map(f64::to_bits)
+        && rows(a.principal_axes) == rows(b.principal_axes)
 }
 
 

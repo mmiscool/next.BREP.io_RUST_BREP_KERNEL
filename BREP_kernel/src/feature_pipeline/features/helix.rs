@@ -264,6 +264,7 @@ pub fn schema() -> serde_json::Value {
         },
         "transform": {
             "type": "transform",
+            "appliesWhen": { "field": "placementMode", "isNot": ["axis"] },
             "default_value": {
                 "position": [
                     0,
@@ -291,6 +292,7 @@ pub fn schema() -> serde_json::Value {
             "multiple": false,
             "default_value": null,
             "label": "Axis",
+            "appliesWhen": { "field": "placementMode", "is": ["axis"] },
             "hint": "Select an edge to use as the helix axis"
         },
         "startPoint": {
@@ -301,6 +303,7 @@ pub fn schema() -> serde_json::Value {
             "multiple": false,
             "default_value": null,
             "label": "Start point",
+            "appliesWhen": { "field": "placementMode", "is": ["axis"] },
             "hint": "Optional start point; defaults to the axis start"
         },
         "radius": {
@@ -339,11 +342,13 @@ pub fn schema() -> serde_json::Value {
         },
         "turns": {
             "type": "number",
+            "appliesWhen": { "field": "mode", "isNot": ["pitch"] },
             "default_value": 3,
             "hint": "Number of turns (used in mode 'turns'; derived in mode 'pitch')"
         },
         "pitch": {
             "type": "number",
+            "appliesWhen": { "field": "mode", "is": ["pitch"] },
             "default_value": 5,
             "step": 1,
             "min": 0.001,

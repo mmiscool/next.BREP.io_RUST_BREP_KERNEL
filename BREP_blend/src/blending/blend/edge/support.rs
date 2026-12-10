@@ -90,6 +90,42 @@ pub struct OpenDenseCentres {
     /// was solved at `t_i + (t_{i+1} - t_i) · j / subdivisions` (never the
     /// wall's chord parameters).
     pub(in crate::blend) station_ts: Vec<f64>,
+    /// `=check` only ([`pole_interval_centres`]): the rows beside a pole,
+    /// solved, kept aside while `centres` holds them all `None` as off does,
+    /// so every reader sees what off sees and the check arm reads these
+    /// through [`OpenDenseCentres::with_pole_rows`]. Empty when on (the rows
+    /// are then in `centres`) and when off.
+    pub(in crate::blend) pole_rows: Vec<(usize, Vec<Option<Vec3>>)>,
+}
+
+impl OpenDenseCentres {
+    /// The check arm's centres: these with the solved pole rows put in.
+    pub(in crate::blend) fn with_pole_rows(&self) -> Self {
+        let mut filled = self.clone();
+        for (interval, row) in &self.pole_rows {
+            if let Some(slot) = filled.centres.get_mut(*interval) {
+                slot.clone_from(row);
+            }
+        }
+        filled.pole_rows.clear();
+        filled
+    }
+}
+
+/// `BREP_BLEND_POLE_INTERVAL_CENTRES` (default off; `=check` solves the rows
+/// and reports, but ships what off ships): the exact centres of an interval
+/// beside a POLE end are solved too. Off, such an interval's dense row is all
+/// `None`, so the wall reader can never read it, `worst_wall` is `None` at
+/// every rung, and the stripe climbs the whole station ladder to ship its top
+/// rung unaccepted although its rails pass at the first. The pole station
+/// itself stays unsolved by Newton (its tangency system is singular there);
+/// the interval's inner centres are regular points and are continued from
+/// the interval's NON-pole station toward the pole under the march's own
+/// branch guard, as every other interval's are from its left. A centre that
+/// does not solve stays `None`, so the interval stays unread: nothing is
+/// counted read that was not.
+pub(in crate::blend) fn pole_interval_centres() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_BLEND_POLE_INTERVAL_CENTRES", false)
 }
 
 /// The chord road's seed at `t`: the quadratic through the row's last three
@@ -246,6 +282,11 @@ fn pole_station_seed(
 thread_local! {
     /// Per edge id, the native-parameter reach `[low, high]` the refinement extends to.
     static OVERSHOOT_REACH: std::cell::RefCell<Option<rustc_hash::FxHashMap<u64, [f64; 2]>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether a refinement reach is in force on this thread now.
+pub(in crate::blend) fn overshoot_reach_set() -> bool {
+    OVERSHOOT_REACH.with(|cell| cell.borrow().is_some())
 }
 
 fn overshoot_reach(edge_id: u64) -> Option<[f64; 2]> {
@@ -862,15 +903,33 @@ pub fn march_open_stations_core(
     }
     // The exact centres between the final stations, when a wall verdict asks.
     let dense_timing = (dense > 1).then(|| crate::blend::BlendTimer::start("timing.march.dense_ms"));
-    let mut dense_centres = OpenDenseCentres { subdivisions: dense, centres: Vec::new(), station_ts: station_ts.clone() };
+    let mut dense_centres =
+        OpenDenseCentres { subdivisions: dense, centres: Vec::new(), station_ts: station_ts.clone(), pole_rows: Vec::new() };
+    let pole_mode = if dense > 1 { pole_interval_centres() } else { crate::env_read::Mode::Off };
+    let pole_rows_on = pole_mode != crate::env_read::Mode::Off;
     if dense > 1 {
         for interval in 0..station_ts.len().saturating_sub(1) {
-            if pole_index(interval) || pole_index(interval + 1) {
-                dense_centres.centres.push(vec![None; dense - 1]);
-                continue;
-            }
+            let (left_pole, right_pole) = (pole_index(interval), pole_index(interval + 1));
+            // Beside a pole the row is continued from the other end (both
+            // ends poles: nothing regular to start from).
+            let toward_pole = match (left_pole, right_pole) {
+                (false, false) => false,
+                (true, false) | (false, true) if pole_rows_on => true,
+                _ => {
+                    dense_centres.centres.push(vec![None; dense - 1]);
+                    continue;
+                }
+            };
             let (a, b) = (station_ts[interval], station_ts[interval + 1]);
-            let left = Continued { t: a, uv: solutions[interval], center: final_centers[interval] };
+            // The start: the interval's left station, or its right one when
+            // the left is the pole (the row then runs right to left and is
+            // stored left to right below).
+            let backward = toward_pole && left_pole;
+            let left = if backward {
+                Continued { t: b, uv: solutions[interval + 1], center: final_centers[interval + 1] }
+            } else {
+                Continued { t: a, uv: solutions[interval], center: final_centers[interval] }
+            };
             // CHAINED SEEDING (2026-10-17): each
             // centre is continued from the centre before it rather than from
             // the interval's start station, under the same hop guard. The
@@ -909,6 +968,7 @@ pub fn march_open_stations_core(
                 .map(|(uv, state)| (uv, state.center))
             };
             for step in 1..dense {
+                let step = if backward { dense - step } else { step };
                 let t = a + (b - a) * step as f64 / dense as f64;
                 let context = crate::blend::stations::NewtonContext {
                     phase: "open-dense",
@@ -923,6 +983,14 @@ pub fn march_open_stations_core(
                     history.borrow_mut().push((node.t, node.uv));
                 }
                 row.push(node.and_then(|node| node.center));
+            }
+            if backward {
+                row.reverse();
+            }
+            if toward_pole && pole_mode == crate::env_read::Mode::Check {
+                dense_centres.pole_rows.push((interval, row));
+                dense_centres.centres.push(vec![None; dense - 1]);
+                continue;
             }
             dense_centres.centres.push(row);
         }
@@ -3990,7 +4058,9 @@ impl SpokeCrossings {
         if !self.escalated {
             return Ok(result);
         }
-        let issues = result.validate();
+        // A face of no area (read only under `BREP_VALIDATE_ZERO_AREA_FACE`)
+        // is the group's to drop after the network (`drop_flush_end_faces`).
+        let issues: Vec<_> = result.validate().into_iter().filter(|issue| issue.kind != crate::IssueKind::ZeroAreaFace).collect();
         if issues.is_empty() {
             return Ok(result);
         }

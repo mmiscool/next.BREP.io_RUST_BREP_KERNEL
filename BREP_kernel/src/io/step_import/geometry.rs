@@ -429,11 +429,22 @@ pub(super) fn seam_crossing_parameter(
     // Distance of a coordinate from the seam locus (the shared d0 == d1
     // boundary of the periodic direction).
     let seam_distance = |c: f64| (c - d0).abs().min((d1 - c).abs());
-    const SAMPLES: usize = 32;
-    let mut ts = Vec::with_capacity(SAMPLES + 1);
-    let mut cs = Vec::with_capacity(SAMPLES + 1);
-    for index in 0..=SAMPLES {
-        let t = edge.t0 + (edge.t1 - edge.t0) * index as f64 / SAMPLES as f64;
+    // 32 stations, or 8 per knot span of the edge's curve within its range
+    // when 32 skip whole windings (`BREP_STEP_SEAM_SAMPLES_PER_SPAN`). A helix
+    // winding many turns round a cylinder, at 32 stations, moves about a whole
+    // period between stations and reads as never crossing the seam (ABC
+    // 00000778 6-32x1: a thread root of 32 turns advanced one turn a station,
+    // was never split, and its single trim met its neighbours 16 periods
+    // away; the loop was refused as open). The 3D polyline through the
+    // stations tells: 8 a span (a curve needs a few spans a turn) runs far
+    // longer than 32 stations when those skip turns, and as long when they do
+    // not, so only an edge whose 32 stations miss its windings is sampled
+    // densely and every other edge's split stays as it was.
+    let samples = dense_seam_samples(edge)?.unwrap_or(32);
+    let mut ts = Vec::with_capacity(samples + 1);
+    let mut cs = Vec::with_capacity(samples + 1);
+    for index in 0..=samples {
+        let t = edge.t0 + (edge.t1 - edge.t0) * index as f64 / samples as f64;
         ts.push(t);
         cs.push(coordinate(t)?);
     }
@@ -468,7 +479,7 @@ pub(super) fn seam_crossing_parameter(
             return Ok(None);
         }
     }
-    for index in 1..=SAMPLES {
+    for index in 1..=samples {
         if (cs[index] - cs[index - 1]).abs() <= 0.5 * span.abs() {
             continue;
         }
@@ -509,6 +520,33 @@ pub(super) fn seam_crossing_parameter(
         }
     }
     Ok(None)
+}
+
+/// Stations for `seam_crossing_parameter` when 32 skip the windings of
+/// `edge`: 8 per knot span within its range (32..=4096), when the 3D polyline
+/// through that many points is more than half as long again as the one
+/// through 32; else None.
+fn dense_seam_samples(edge: &EdgeRecord) -> Result<Option<usize>, String> {
+    if !switch!("BREP_STEP_SEAM_SAMPLES_PER_SPAN", true) {
+        return Ok(None);
+    }
+    let [lo_t, hi_t] = [edge.t0.min(edge.t1), edge.t0.max(edge.t1)];
+    let spans = edge.curve.knots.windows(2).filter(|pair| pair[1] > pair[0] && pair[1] > lo_t && pair[0] < hi_t).count();
+    let dense = (8 * spans).clamp(32, 4096);
+    if dense <= 32 {
+        return Ok(None);
+    }
+    let polyline = |count: usize| -> Result<f64, String> {
+        let mut previous = edge.curve.evaluate(edge.t0)?;
+        let mut length = 0.0;
+        for index in 1..=count {
+            let point = edge.curve.evaluate(edge.t0 + (edge.t1 - edge.t0) * index as f64 / count as f64)?;
+            length += point.sub(previous).length();
+            previous = point;
+        }
+        Ok(length)
+    };
+    Ok((polyline(dense)? > 1.5 * polyline(32)?).then_some(dense))
 }
 
 /// Match `NurbsCurve::split`'s absolute knot-identity exclusion at the ends of

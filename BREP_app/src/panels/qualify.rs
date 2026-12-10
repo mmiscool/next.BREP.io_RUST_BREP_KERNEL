@@ -368,7 +368,7 @@ impl QualifyPanel {
                     }
                     let add = ui
                         .add(crate::icon_text::icon_button(ui, &format!("{GLYPH_ADD} Add point")).small())
-                        .on_hover_text("Add a connection point to this group. It arrives at the part origin, facing +X; place it below.");
+                        .on_hover_text("Add a connection point to this group. It is placed nowhere until you pick the point or body it sits on below (or type its offset).");
                     self.hits.insert(format!("qualify:group:{gi}:add_point"), add.rect);
                     if add.clicked() {
                         edit = Some((Edit::AddPoint(gi), None));
@@ -1027,6 +1027,15 @@ impl QualifyPanel {
             || !optional_text(point, "directionRef").trim().is_empty()
             || !optional_text(point, "contactBody").trim().is_empty();
         let text = match engine.port_point_row(address) {
+            // Never placed: no marker on the model and no wire end until the
+            // point or body it sits on is picked (or an offset is typed).
+            Some(row) if row.unplaced && point.unset => {
+                "not placed: pick the point or the body it sits on (\u{2316}), or type its offset".to_string()
+            }
+            Some(row) if row.unplaced => "not placed: its seat did not resolve; pick it again".to_string(),
+            None if point.unset => {
+                "not placed: pick the point or the body it sits on (\u{2316}), or type its offset".to_string()
+            }
             Some(row) if seated => format!(
                 "seated at ({}), facing ({})",
                 triple(row.seat.origin),
@@ -1096,9 +1105,7 @@ impl QualifyPanel {
         // reason for a point that is about to arm perfectly well.
         let text = match (target, engine.port_point_gizmo_refusal(address)) {
             (Some(_), _) => "the move/rotate handles arm on the 3D surface".to_string(),
-            (None, Some(expression)) => format!(
-                "no handles: '{expression}' places this point, and a drag writes numbers"
-            ),
+            (None, Some(reason)) => format!("no handles: {reason}"),
             (None, None) => {
                 "the move/rotate handles are on it — a drag writes the offset above".to_string()
             }
@@ -1240,11 +1247,17 @@ impl QualifyPanel {
                 ui.label(egui::RichText::new("the model has not run yet").weak());
             }
             Some(report) => {
+                // A point not placed (unset, or its seat lost) is listed but
+                // has no wire end: it is not counted as resolved.
+                let placed = report.points.iter().filter(|row| !row.unplaced).count();
+                let count = if placed == report.points.len() {
+                    format!("{} point{} resolved", placed, if placed == 1 { "" } else { "s" })
+                } else {
+                    format!("{placed} of {} points placed", report.points.len())
+                };
                 ui.label(
                     egui::RichText::new(format!(
-                        "{} point{} resolved | {}",
-                        report.points.len(),
-                        if report.points.len() == 1 { "" } else { "s" },
+                        "{count} | {}",
                         if report.boundary {
                             "a boundary: a parent sees only what this document declares"
                         } else {
@@ -1328,10 +1341,10 @@ impl QualifyPanel {
             Edit::AddPoint(gi) => {
                 if let Some(points) = points_mut(&mut block, gi) {
                     let name = unique_point_name(points);
-                    points.push(serde_json::json!({
-                        "name": name,
-                        "transform": { "position": [0.0, 0.0, 0.0], "rotationEuler": [0.0, 0.0, 0.0] },
-                    }));
+                    // UNSET: placed nowhere (no marker, no wire end) until the
+                    // user picks the point or body it sits on, or types an
+                    // offset; never silently at the part origin.
+                    points.push(serde_json::json!({ "name": name, "unset": true }));
                 }
             }
             Edit::RemovePoint(gi, pi) => {

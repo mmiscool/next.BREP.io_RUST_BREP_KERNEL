@@ -187,6 +187,12 @@ pub(in crate::blend) fn restrict_third_faces(
                 mates.push(mate);
             }
         }
+        // A free end built THROUGH its end face's boundary into a boss
+        // (`edge/open.rs`, `rail_past_far_into_boss`) comes first: until its
+        // corner is trimmed back, the mate's loop runs through the boss.
+        if stripe.convex && boss_restriction_on() {
+            while restrict_boss_corner(result, take_id, stripe.blend_face, policy)? {}
+        }
         for mate in mates {
             for _ in 0..OBSTACLE_BUDGET {
                 let plan_timing = crate::blend::BlendTimer::start("timing.restriction.plan_ms");
@@ -374,7 +380,7 @@ fn outward_normal(face: &FaceRecord, u: f64, v: f64) -> Result<Vec3, KernelRefus
 /// The sign is read from the face's own orientation rather than assumed, so a
 /// bore (material outside the cylinder) and a boss (material inside it) are the
 /// same expression.
-fn material_side_distance(face: &FaceRecord, point: Vec3) -> Result<f64, KernelRefusal> {
+pub(in crate::blend) fn material_side_distance(face: &FaceRecord, point: Vec3) -> Result<f64, KernelRefusal> {
     let projection = project_point_to_surface(&face.surface, point).or_refuse(KernelStage::Refine, "project_point_to_surface")?;
     let normal = outward_normal(face, projection.u, projection.v)?;
     let offset = point.sub(projection.point);
@@ -734,6 +740,32 @@ fn plan_from_hits(
     let obstacle = face_of(solid, obstacle_face)
         .ok_or(KernelRefusal::internal(KernelStage::Refine, "obstacle_face", "blend restriction: the obstacle face is missing"))?;
 
+    // A BOSS (2026-12-08): the rail crosses
+    // a CONCAVE rim into a third face that stands out of the mate — a cylinder
+    // boss on the face the convex blend rides.  The rail inside the window then
+    // lies in the obstacle's MATERIAL, not over its void: the boss is kept and
+    // its face runs on along its own carrier down to the blend, so the trim is
+    // where the section LEAVES the boss's material.  The loops are rebuilt
+    // exactly as for a hole (the blend drops the run between rail and trim,
+    // the mate the eaten rim, the obstacle swaps that rim for the trim); the
+    // obstacle grows where a bore's wall shrinks.  Read on the rail's own
+    // midpoint between the crossings, and only for a convex stripe: a pad
+    // closing over a boss is not this shape.
+    let window_middle = rail
+        .curve
+        .evaluate(0.5 * (rail_parameters[0] + rail_parameters[1]))
+        .or_refuse(KernelStage::Refine, "evaluate")?;
+    // A boss RISES from the mate at an angle: a third face nearly tangent to
+    // the mate there (a crease, a tangent round) is not one, whatever side of
+    // it the rail reads on.
+    // A reading that fails is no boss: the old road then runs unchanged.
+    let boss = convex
+        && boss_restriction_on()
+        && matches!(material_side_distance(obstacle, window_middle), Ok(distance) if distance > 0.0)
+        && matches!(meets_at_an_angle(mate, obstacle, window_middle), Ok(true));
+    if boss && brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
+        eprintln!("boss sign: rail {} crosses into face {} on mate {}", rail.id, obstacle_face, mate.id);
+    }
     let (trim_curve, trim_on_blend, trim_on_obstacle, deviation) = solve_trim_curve(
         blend,
         obstacle,
@@ -741,6 +773,7 @@ fn plan_from_hits(
         rail_parameters,
         points,
         through_seam,
+        boss,
         policy,
     )?;
 
@@ -1255,6 +1288,7 @@ fn solve_trim_curve(
     rail_parameters: [f64; 2],
     points: [Vec3; 2],
     through_seam: bool,
+    boss: bool,
     policy: &KernelTolerances,
 ) -> Result<(NurbsCurve, NurbsCurve, NurbsCurve, f64), KernelRefusal> {
     // The rail on the BLEND is an isoparm of its carrier: one of the two
@@ -1324,13 +1358,17 @@ fn solve_trim_curve(
     }
 
     // Each section: one root of the obstacle's signed distance, and only one.
+    // Over a hole the rail lies on the obstacle's void side and the section
+    // enters its material; under a boss (`boss`) the rail lies in the
+    // material and the section leaves it.
     let root_on_section = |run_value: f64| -> Result<f64, KernelRefusal> {
         let mut previous = material_side_distance(obstacle, at(run_value, section0)?)?;
-        if previous >= 0.0 {
+        if (previous >= 0.0) != boss {
             return Err(KernelRefusal::internal(KernelStage::Refine, "crossing_window", format!(
-                "blend restriction: the blend's rail at run {run_value:.6} is already on the \
+                "blend restriction: the blend's rail at run {run_value:.6} is {} the \
                  material side of the obstacle, so the crossing window is not the region the \
-                 blend ate"
+                 blend ate",
+                if boss { "off" } else { "already on" }
             )));
         }
         let mut bracket: Option<[f64; 2]> = None;
@@ -1367,7 +1405,7 @@ fn solve_trim_curve(
         for _ in 0..80 {
             let middle = 0.5 * (low + high);
             let value = material_side_distance(obstacle, at(run_value, middle)?)?;
-            if value >= 0.0 {
+            if (value >= 0.0) != boss {
                 high = middle;
             } else {
                 low = middle;
@@ -3375,4 +3413,337 @@ fn check_loops_closed(result: &BrepSolid, face_id: u64) -> Result<(), KernelRefu
         }
     }
     Ok(())
+}
+
+/// `BREP_NO_BOSS_RESTRICT=1` (diagnostic, off by default) skips the BOSS
+/// classes — the boss sign of a rail crossing ([`plan_from_hits`]), the free
+/// end built through into a boss (`edge/open.rs`) and the boss corner
+/// ([`restrict_boss_corner`]) — so a selection can be compared against what it
+/// built before them.
+/// Whether `first` and `second` meet at an angle at the point nearest
+/// `point`: `|n_first · n_second| <= BOSS_RIM_MOST_COSINE`.
+pub(in crate::blend) fn meets_at_an_angle(first: &FaceRecord, second: &FaceRecord, point: Vec3) -> Result<bool, KernelRefusal> {
+    let normal = |face: &FaceRecord| -> Result<Vec3, KernelRefusal> {
+        let foot = project_point_to_surface(&face.surface, point).or_refuse(KernelStage::Refine, "project_point_to_surface")?;
+        outward_normal(face, foot.u, foot.v)
+    };
+    Ok(normal(first)?.dot(normal(second)?).abs() <= BOSS_RIM_MOST_COSINE)
+}
+
+/// The most `|n_face · n_boss|` at a boss's rim (about 2.6 degrees short of
+/// tangent): nearer tangent the neighbour is a crease or a round, not a boss.
+pub(in crate::blend) const BOSS_RIM_MOST_COSINE: f64 = 0.999;
+
+pub(in crate::blend) fn boss_restriction_on() -> bool {
+    brep_geometry::env_read::var("BREP_NO_BOSS_RESTRICT").is_err()
+}
+
+/// The faces using `edge_id`.
+fn faces_using(solid: &BrepSolid, edge_id: u64) -> Vec<u64> {
+    let mut faces: Vec<u64> = solid
+        .shells
+        .iter()
+        .flat_map(|shell| &shell.faces)
+        .filter(|face| face.loops.iter().any(|l| l.coedges.iter().any(|c| c.edge_id == edge_id)))
+        .map(|face| face.id)
+        .collect();
+    faces.sort_unstable();
+    faces.dedup();
+    faces
+}
+
+/// The one interior, transversal crossing of two edges, as (parameter on
+/// `first`, parameter on `second`, point).
+fn single_crossing(first: &EdgeRecord, second: &EdgeRecord, band: f64) -> Result<Option<(f64, f64, Vec3)>, KernelRefusal> {
+    let mut found = None;
+    for crossing in intersect_curves(&first.curve, &second.curve, band).or_refuse(KernelStage::Refine, "intersect_curves")? {
+        if crossing.tangential || !within(crossing.s, first.t0, first.t1) || !within(crossing.t, second.t0, second.t1) {
+            continue;
+        }
+        if found.is_some() {
+            return Ok(None);
+        }
+        found = Some((crossing.s, crossing.t, crossing.point));
+    }
+    Ok(found)
+}
+
+/// A BOSS CORNER (2026-12-08): one rim
+/// vertex `V` of a convex blend lies inside the material of a third face — a
+/// cylinder boss standing out of the mate — because the free end was built
+/// through its end face's boundary (`edge/open.rs`, which only does that when
+/// the rail crosses that boundary past its far vertex `W`, on the boss's
+/// rim, into the boss).  Around `V` the blend's rail `a` (on the mate) and
+/// end section `b` (on the end face) each cross a rim edge of the boss — `e1`
+/// on the mate, `e2` on the end face, meeting at `W` — and the run `V`–`W`
+/// between the mate and the end face (`s`) lies in the boss.  The boss is
+/// kept and its face runs on along its carrier to the blend, so the corner is
+/// trimmed by blend ∩ boss from `P1 = a ∩ e1` to `P2 = b ∩ e2`:
+///
+/// * `a`, `b` are trimmed to `P1`, `P2`, and the trim joins them in the blend's
+///   loop;
+/// * `e1`, `e2` are trimmed to `P1`, `P2`, and the trim joins them in the
+///   boss's loop (the opposite way round);
+/// * `s`, `V` and `W` go; the mate's loop now runs `a` → `e1`, the end
+///   face's `b` → `e2`.
+///
+/// The trim is TRACED by the surface/surface marcher, seeded on the blend
+/// between `V` and the side of the `P1`–`P2` chord away from it, cut at `P2`
+/// and committed exactly at both crossings. `Ok(false)` when the blend has no
+/// such corner; a corner that is half found refuses by name.
+fn restrict_boss_corner(
+    result: &mut BrepSolid,
+    take_id: &mut dyn FnMut() -> u64,
+    blend_face_id: u64,
+    policy: &KernelTolerances,
+) -> Result<bool, KernelRefusal> {
+    let refuse = |what: &str| {
+        KernelRefusal::unsupported(KernelStage::Refine, "boss_corner", format!("blend restriction: a blend corner inside a boss {what}; the corner is not restricted directly"))
+    };
+    let band = policy.pcurve_consistency;
+    let Some(blend) = face_of(result, blend_face_id) else {
+        return Ok(false);
+    };
+    // Find the corner: consecutive blend coedges meeting at a vertex that a
+    // third face's material holds, with an edge `s` off the blend there.
+    let mut found = None;
+    for loop_record in &blend.loops {
+        let count = loop_record.coedges.len();
+        for index in 0..count {
+            let (ci, cj) = (&loop_record.coedges[index], &loop_record.coedges[(index + 1) % count]);
+            let (Ok(vertex), Ok(next)) = (walk_vertex(result, ci, true), walk_vertex(result, cj, false)) else {
+                continue;
+            };
+            if next != vertex {
+                continue;
+            }
+            let others: Vec<&EdgeRecord> = result
+                .edges
+                .iter()
+                .filter(|edge| edge.id != ci.edge_id && edge.id != cj.edge_id)
+                .filter(|edge| edge.start_vertex_id == vertex || edge.end_vertex_id == vertex)
+                .collect();
+            let [spur] = others[..] else {
+                continue;
+            };
+            let mate_a: Vec<u64> = faces_using(result, ci.edge_id).into_iter().filter(|id| *id != blend.id).collect();
+            let mate_b: Vec<u64> = faces_using(result, cj.edge_id).into_iter().filter(|id| *id != blend.id).collect();
+            let ([mate_a], [mate_b]) = (&mate_a[..], &mate_b[..]) else {
+                continue;
+            };
+            if mate_a == mate_b || faces_using(result, spur.id) != { let mut both = vec![*mate_a, *mate_b]; both.sort_unstable(); both } {
+                continue;
+            }
+            let far = if spur.start_vertex_id == vertex { spur.end_vertex_id } else { spur.start_vertex_id };
+            let at_far: Vec<u64> = result.edges.iter().filter(|edge| edge.start_vertex_id == far || edge.end_vertex_id == far).map(|edge| edge.id).collect();
+            let mut bosses: Vec<u64> = at_far.iter().flat_map(|edge| faces_using(result, *edge)).filter(|id| id != mate_a && id != mate_b).collect();
+            bosses.sort_unstable();
+            bosses.dedup();
+            let [boss] = bosses[..] else {
+                continue;
+            };
+            let (Some(boss_face), Some(corner_point)) = (face_of(result, boss), result.vertices.iter().find(|v| v.id == vertex).map(|v| v.point)) else {
+                continue;
+            };
+            // Recognising the shape never refuses: a reading that fails, or a
+            // corner that is not exactly this shape, is left to the code that
+            // built it.
+            if !matches!(material_side_distance(boss_face, corner_point), Ok(distance) if distance > band) {
+                continue;
+            }
+            // The boss's rim edges at W on each side.
+            let rim_on = |mate: u64| -> Option<u64> {
+                let rims: Vec<u64> = at_far
+                    .iter()
+                    .copied()
+                    .filter(|edge| *edge != spur.id)
+                    .filter(|edge| {
+                        let faces = faces_using(result, *edge);
+                        faces.contains(&mate) && faces.contains(&boss)
+                    })
+                    .collect();
+                match rims[..] {
+                    [rim] => Some(rim),
+                    _ => None,
+                }
+            };
+            let (Some(e1), Some(e2)) = (rim_on(*mate_a), rim_on(*mate_b)) else {
+                continue;
+            };
+            let far_point = match result.vertices.iter().find(|v| v.id == far) {
+                Some(v) => v.point,
+                None => continue,
+            };
+            let angled = |mate: u64| face_of(result, mate).is_some_and(|mate| matches!(meets_at_an_angle(mate, boss_face, far_point), Ok(true)));
+            if !angled(*mate_a) || !angled(*mate_b) {
+                continue;
+            }
+            // It is a boss corner only when the rail and the end section
+            // both CROSS the boss's rim: an ordinary free end's trimmed
+            // boundary meets a third face at its far vertex too, and its
+            // corner lies on the material side of any plane the solid sits
+            // behind.
+            let (a, b) = (edge_of(result, ci.edge_id), edge_of(result, cj.edge_id));
+            let (rim1, rim2) = (edge_of(result, e1), edge_of(result, e2));
+            let (Some(a), Some(b), Some(rim1), Some(rim2)) = (a, b, rim1, rim2) else {
+                continue;
+            };
+            match (single_crossing(a, rim1, band), single_crossing(b, rim2, band)) {
+                (Ok(Some(first)), Ok(Some(second))) => {
+                    found = Some((ci.edge_id, cj.edge_id, spur.id, vertex, far, *mate_a, *mate_b, boss, e1, e2, corner_point, first, second));
+                }
+                _ => continue,
+            }
+            break;
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some((edge_a, edge_b, spur, vertex, far, _mate_a, _mate_b, boss, e1, e2, corner_point, (ta, t1, p1), (tb, t2, p2))) = found else {
+        return Ok(false);
+    };
+    let blend = face_of(result, blend_face_id).cloned().ok_or(KernelRefusal::internal(KernelStage::Refine, "blend_face", "blend restriction: the blend face is missing"))?;
+    let boss_face = face_of(result, boss).cloned().ok_or(KernelRefusal::internal(KernelStage::Refine, "boss_face", "blend restriction: the boss face is missing"))?;
+
+    // Seed: bisect the boss's signed distance on the blend, from V (inside the
+    // boss) toward the reflection of V across the P1–P2 chord in uv.
+    let uv = |point: Vec3| -> Result<[f64; 2], KernelRefusal> {
+        let foot = project_point_to_surface(&blend.surface, point).or_refuse(KernelStage::Refine, "project_point_to_surface")?;
+        Ok([foot.u, foot.v])
+    };
+    let (uv_v, uv1, uv2) = (uv(corner_point)?, uv(p1)?, uv(p2)?);
+    let middle = [0.5 * (uv1[0] + uv2[0]), 0.5 * (uv1[1] + uv2[1])];
+    let outside = [2.0 * middle[0] - uv_v[0], 2.0 * middle[1] - uv_v[1]];
+    let signed = |at: [f64; 2]| -> Result<f64, KernelRefusal> {
+        material_side_distance(&boss_face, blend.surface.evaluate(at[0], at[1]).or_refuse(KernelStage::Refine, "evaluate")?)
+    };
+    if !(signed(uv_v)? > 0.0) || !(signed(outside)? < 0.0) {
+        return Err(refuse("with no boss boundary between the corner and the far side of its crossings"));
+    }
+    let (mut low, mut high) = (0.0f64, 1.0f64);
+    let lerp = |f: f64| [uv_v[0] + (outside[0] - uv_v[0]) * f, uv_v[1] + (outside[1] - uv_v[1]) * f];
+    for _ in 0..80 {
+        let mid = 0.5 * (low + high);
+        if signed(lerp(mid))? > 0.0 { low = mid } else { high = mid }
+    }
+    let seed = lerp(0.5 * (low + high));
+    let seed_point = blend.surface.evaluate(seed[0], seed[1]).or_refuse(KernelStage::Refine, "evaluate")?;
+
+    let fit_band = policy.intersection_fit;
+    let mut step = p1.sub(p2).length().max(1e-3) / 32.0;
+    let mut committed = None;
+    for _pass in 0..REFINEMENTS {
+        let options = crate::SurfaceIntersectionOptions {
+            tolerance: fit_band,
+            seed_points: vec![seed_point],
+            seed_only: true,
+            maximum_step: Some(step),
+            maximum_steps: STATION_BUDGET,
+            ..Default::default()
+        };
+        let branches = crate::intersect_surfaces(&blend.surface, &boss_face.surface, &options).or_refuse(KernelStage::Refine, "intersect_surfaces")?;
+        let [branch] = &branches[..] else {
+            return Err(refuse("whose blend meets the boss in more than one branch"));
+        };
+        // The run of the branch between P1 and P2: the nearest station to each,
+        // the committed crossings put in their place.
+        let nearest = |target: Vec3| -> (usize, f64) {
+            branch.points.iter().enumerate().map(|(i, p)| (i, p.sub(target).length())).fold((0, f64::INFINITY), |best, item| if item.1 < best.1 { item } else { best })
+        };
+        let ((i1, d1), (i2, d2)) = (nearest(p1), nearest(p2));
+        if d1 > 2.0 * step || d2 > 2.0 * step || i1 == i2 {
+            return Err(refuse("whose traced intersection does not pass both rim crossings"));
+        }
+        let mut spatial: Vec<Vec3> = if i1 < i2 { branch.points[i1..=i2].to_vec() } else { branch.points[i2..=i1].iter().rev().copied().collect() };
+        let last = spatial.len() - 1;
+        spatial[0] = p1;
+        spatial[last] = p2;
+        spatial.dedup_by(|x, y| x.sub(*y).length() <= 1e-9);
+        if spatial.len() < 4 {
+            step *= 0.5;
+            continue;
+        }
+        let parameters = chord_parameters(&spatial)?;
+        let curve = interpolate_traced(&spatial, 3, &parameters, &blend, &boss_face)?;
+        let [c0, c1] = curve.domain().or_refuse(KernelStage::Refine, "domain")?;
+        let on_blend = build_pcurve_on_surface_range(&blend.surface, &curve, c0, c1, true, fit_band).or_refuse(KernelStage::Refine, "build_pcurve_on_surface_range")?;
+        let on_boss = build_pcurve_on_surface_range(&boss_face.surface, &curve, c0, c1, true, fit_band).or_refuse(KernelStage::Refine, "build_pcurve_on_surface_range")?;
+        let mut deviation: f64 = 0.0;
+        for index in 0..=VERIFY {
+            let point = curve.evaluate(c0 + (c1 - c0) * index as f64 / VERIFY as f64).or_refuse(KernelStage::Refine, "evaluate")?;
+            for surface in [&blend.surface, &boss_face.surface] {
+                deviation = deviation.max(project_point_to_surface(surface, point).or_refuse(KernelStage::Refine, "project_point_to_surface")?.distance);
+            }
+        }
+        if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
+            eprintln!("blend restriction: boss corner on face {blend_face_id} against boss {boss}: {} stations at step {step:.4}, off-carrier {deviation:.3e} (band {fit_band:.3e})", spatial.len());
+        }
+        if deviation <= fit_band {
+            committed = Some((curve, on_blend, on_boss, [c0, c1]));
+            break;
+        }
+        step *= 0.5;
+    }
+    let Some((curve, on_blend, on_boss, [c0, c1])) = committed else {
+        return Err(KernelRefusal::non_convergence(KernelStage::Refine, "boss_corner_fit", "blend restriction: the boss corner's trim curve could not be fitted to its carriers"));
+    };
+
+    // Topology.
+    let (v1, v2) = (take_id(), take_id());
+    result.vertices.push(VertexRecord { id: v1, point: p1 });
+    result.vertices.push(VertexRecord { id: v2, point: p2 });
+    trim_edge_at(result, edge_a, ta, vertex, v1)?;
+    trim_edge_at(result, edge_b, tb, vertex, v2)?;
+    trim_edge_at(result, e1, t1, far, v1)?;
+    trim_edge_at(result, e2, t2, far, v2)?;
+    let trim_id = take_id();
+    result.edges.push(EdgeRecord { id: trim_id, curve, t0: c0, t1: c1, start_vertex_id: v1, end_vertex_id: v2, degenerate: false, name: None });
+    result.edges.retain(|edge| edge.id != spur);
+    result.vertices.retain(|v| v.id != vertex && v.id != far);
+    let mut senses = Vec::with_capacity(2);
+    for face in result.shells.iter_mut().flat_map(|shell| &mut shell.faces) {
+        for loop_record in &mut face.loops {
+            loop_record.coedges.retain(|coedge| coedge.edge_id != spur);
+        }
+        let (from, to, pcurve) = if face.id == blend_face_id {
+            (edge_a, edge_b, &on_blend)
+        } else if face.id == boss {
+            (e1, e2, &on_boss)
+        } else {
+            continue;
+        };
+        let mut inserted = false;
+        for loop_record in &mut face.loops {
+            let count = loop_record.coedges.len();
+            for index in 0..count {
+                let (x, y) = (loop_record.coedges[index].edge_id, loop_record.coedges[(index + 1) % count].edge_id);
+                let forward = if (x, y) == (from, to) {
+                    true
+                } else if (x, y) == (to, from) {
+                    false
+                } else {
+                    continue;
+                };
+                let pcurve = if forward { pcurve.clone() } else { pcurve.reversed().or_refuse(KernelStage::Refine, "reversed")? };
+                loop_record.coedges.insert(index + 1, CoedgeRecord { id: take_id(), edge_id: trim_id, forward, pcurve });
+                senses.push(forward);
+                inserted = true;
+                break;
+            }
+            if inserted {
+                break;
+            }
+        }
+        if !inserted {
+            return Err(KernelRefusal::internal(KernelStage::Refine, "boss_corner_splice", format!("blend restriction: face {} has no slot for the boss corner's trim", face.id)));
+        }
+    }
+    if senses.len() != 2 || senses[0] == senses[1] {
+        return Err(KernelRefusal::internal(KernelStage::Refine, "boss_corner_sense", "blend restriction: the boss corner's trim is not used once each way by the blend and the boss"));
+    }
+    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
+        eprintln!("blend restriction: boss corner of face {blend_face_id} trimmed against boss {boss} (edges {edge_a}/{edge_b} to {e1}/{e2}, spur {spur} dropped)");
+    }
+    Ok(true)
 }

@@ -153,6 +153,32 @@ impl ArcballControls {
         true
     }
 
+    /// Two-finger TWIST: roll the view about the line of sight through the
+    /// focus-plane point under `at` (viewport pixels, the fingers' midpoint),
+    /// so the model turns with the fingers and the point between them stays
+    /// put. `angle` is the fingers' turn in radians as the screen shows it
+    /// (y down, so positive is clockwise); the model on screen turns by the
+    /// same angle. Returns true when the camera changed.
+    pub fn touch_roll(&mut self, camera: &mut ViewCamera, at: [f64; 2], angle: f64) -> bool {
+        if !self.enabled || !angle.is_finite() || angle == 0.0 || !at.into_iter().all(f64::is_finite) {
+            return false;
+        }
+        let wpp = camera.world_per_pixel();
+        let (right, up, forward) = camera.basis();
+        let pivot = add3(
+            camera.target,
+            add3(scale3(right, (at[0] - camera.width * 0.5) * wpp), scale3(up, -(at[1] - camera.height * 0.5) * wpp)),
+        );
+        // The screen's (x right, y down) plane turns positively about the
+        // FORWARD axis (right x down = forward), so the scene turning by
+        // +angle on screen is the camera turning by -angle about it.
+        let about = |p: [f64; 3]| add3(pivot, rotate3(sub3(p, pivot), forward, -angle));
+        camera.eye = about(camera.eye);
+        camera.target = about(camera.target);
+        camera.up = norm3(rotate3(camera.up, forward, -angle));
+        true
+    }
+
     /// Wheel zoom about the target. `delta_y` is in egui POINTS (see
     /// `ZOOM_PER_NOTCH`); negative = zoom in. Returns true when the camera
     /// changed.

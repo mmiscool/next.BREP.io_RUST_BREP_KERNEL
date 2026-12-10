@@ -16,6 +16,7 @@ pub(super) fn branch_follows_shared_boundary(
     first: TaggedFace<'_>,
     second: TaggedFace<'_>,
     edges: &HashMap<(u8, u64), &EdgeRecord>,
+    operand_faces: [&[TaggedFace<'_>]; 2],
     tolerance: f64,
     scale: f64,
 ) -> Result<bool, KernelRefusal> {
@@ -112,11 +113,116 @@ pub(super) fn branch_follows_shared_boundary(
                         face.face.id, best, limit, point.x, point.y, point.z
                     );
                 }
-                return Ok(false);
+                return branch_rides_edge_on_other_face(&samples, first, second, edges, operand_faces, tolerance, weld_limit);
             }
         }
     }
     Ok(true)
+}
+
+/// `BREP_SECTION_RIDES_EDGE_ON_OTHER_FACE` (default on, `=0` off): a marched
+/// section that runs, at every sampled station, within the weld of edges of ONE
+/// of its two faces, each of which itself lies on the OTHER face's carrier
+/// within the weld, is those edges: the arrangement already has them, so the
+/// section is not minted a second time. nist-ctc-02's cavity tub (bench
+/// 2026-12-02): the reflex fillet's stopped-end cap lies 1.8e-7 ..
+/// 7e-6 off the 3 mm prism's end plane, so the fillet meets that plane along a
+/// curve within 7e-6 of the fillet's own cap edge (129 control points). In the
+/// arrangement's model frame the marched copy was kept beside the edge (the
+/// both-faces test reads the prism face's own edges, 1e-3 away), the two
+/// crossed each other over 38 mm, the prism end face went to 733 three-edge
+/// fragments, validation refused (884 issues) and the same attempt was made
+/// again before the scaled frame passed: 188 s for the tub's last n-ary
+/// subtract, 5 s with this.
+///
+/// Only an edge whose OTHER face (in its own operand) is cosurface with the
+/// other face counts: that pair's overlay puts the edge on the other face, so
+/// the section is already there. An edge that merely lies in the other face's
+/// carrier with no coincident neighbour (the revolve pole's cap rims along the
+/// wedge's side planes, `coincident_side_planes_fixture`) is imprinted by
+/// nothing else, and dropping its section left the union's loops open.
+fn section_rides_edge_on_other_face_enabled() -> bool {
+    crate::switch!("BREP_SECTION_RIDES_EDGE_ON_OTHER_FACE", true)
+}
+
+fn branch_rides_edge_on_other_face(
+    samples: &[Vec3],
+    first: TaggedFace<'_>,
+    second: TaggedFace<'_>,
+    edges: &HashMap<(u8, u64), &EdgeRecord>,
+    operand_faces: [&[TaggedFace<'_>]; 2],
+    tolerance: f64,
+    weld_limit: f64,
+) -> Result<bool, KernelRefusal> {
+    if !section_rides_edge_on_other_face_enabled() {
+        return Ok(false);
+    }
+    for (own, other) in [(first, second), (second, first)] {
+        let mut riding = Vec::new();
+        for edge in face_edges(own, edges)? {
+            if edge.degenerate || !super::support::curve_lies_on_surface(&edge.curve, &other.face.surface, weld_limit)? {
+                continue;
+            }
+            // The edge's other face in its own operand, cosurface with `other`.
+            // Read as the driver reads a cosurface pair: the sampled
+            // classification, or the exact coincidence test.
+            let mut coincident_neighbour = false;
+            for neighbour in operand_faces.iter().flat_map(|faces| faces.iter()) {
+                if neighbour.operand != own.operand
+                    || neighbour.face.id == own.face.id
+                    || !neighbour.face.loops.iter().flat_map(|lp| &lp.coedges).any(|coedge| coedge.edge_id == edge.id)
+                {
+                    continue;
+                }
+                let classified = crate::classify_surface_pair(&neighbour.face.surface, &other.face.surface, tolerance, super::PAIR_ANGULAR_TOLERANCE)
+                    .is_ok_and(|reading| reading.relation == SurfacePairRelation::Cosurface);
+                if classified || super::support::cosurface_pair(&neighbour.face.surface, &other.face.surface, tolerance)? {
+                    coincident_neighbour = true;
+                    break;
+                }
+            }
+            if coincident_neighbour {
+                riding.push(edge);
+            }
+        }
+        if riding.is_empty() {
+            continue;
+        }
+        let mut every = true;
+        for point in samples {
+            let mut near = false;
+            for edge in &riding {
+                let projection = project_point_to_curve(&edge.curve, *point)
+                    .or_refuse(KernelStage::Intersect, "project_point_to_curve")?;
+                let on = edge
+                    .curve
+                    .evaluate(projection.u.clamp(edge.t0.min(edge.t1), edge.t0.max(edge.t1)))
+                    .or_refuse(KernelStage::Intersect, "evaluate")?;
+                if on.sub(*point).length() <= weld_limit {
+                    near = true;
+                    break;
+                }
+            }
+            if !near {
+                every = false;
+                break;
+            }
+        }
+        if every {
+            if brep_geometry::env_read::var("BREP_DEBUG_PAIRS").is_ok() || brep_geometry::env_read::var("BREP_DEBUG_SECTION_RIDE").is_ok() {
+                eprintln!(
+                    "pair {}x{}: run rides edges {:?} of face {} lying on face {}",
+                    first.face.id,
+                    second.face.id,
+                    riding.iter().map(|edge| edge.id).collect::<Vec<_>>(),
+                    own.face.id,
+                    other.face.id
+                );
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `BREP_MARCH_RIDES_EXCHANGED_SPAN` (default on, `=0` restores; `check`
@@ -377,6 +483,7 @@ fn overlap_hull_enabled() -> bool {
 }
 
 
+
 thread_local! {
     static OVERLAP_HULL_SKIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -410,7 +517,25 @@ pub(super) fn curve_overlaps_edge(curve: &NurbsCurve, edge: &EdgeRecord, limit: 
     let segment = if segment_overlap_enabled() { straight_segment(&edge.curve) } else { None };
     let [k0, k1] = edge.curve.domain().or_refuse(KernelStage::Intersect, "domain")?;
     let mut on = 0;
-    for fraction in [0.1, 0.3, 0.5, 0.7, 0.9] {
+    let (settle, check) = (overlap_settle_enabled(), overlap_settle_check());
+    // The answer once three samples are on, or once too few remain to reach
+    // three; `None` while it is open.
+    let mut settled: Option<bool> = None;
+    const FRACTIONS: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 0.9];
+    for (index, fraction) in FRACTIONS.into_iter().enumerate() {
+        if settled.is_none() && (settle || check) && index > 0 {
+            let remaining = FRACTIONS.len() - index;
+            if on >= 3 {
+                settled = Some(true);
+            } else if on + remaining < 3 {
+                settled = Some(false);
+            }
+        }
+        if let Some(answer) = settled {
+            if !check {
+                return Ok(answer);
+            }
+        }
         let point = curve.evaluate(c0 + (c1 - c0) * fraction).or_refuse(KernelStage::Intersect, "evaluate")?;
         if let Some(segment) = &segment {
             if segment.length_squared > 0.0 && k1 > k0 {
@@ -435,7 +560,32 @@ pub(super) fn curve_overlaps_edge(curve: &NurbsCurve, edge: &EdgeRecord, limit: 
             on += 1;
         }
     }
+    if check {
+        if let Some(answer) = settled {
+            // One write per line: worker processes share the stream.
+            let line = format!("OVERLAP_SETTLE settled={answer} full={} disagree={} applied={settle}\n", on >= 3, answer != (on >= 3));
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+        }
+    }
     Ok(on >= 3)
+}
+
+/// OVERLAP SETTLE (`BREP_IMPRINT_OVERLAP_SETTLE`, default on since 0.37.0, `=0` restores the old path):
+/// [`curve_overlaps_edge`] answers as soon as its count is settled: three of
+/// its five samples on the edge, or too few samples left to reach three. The
+/// samples it no longer reads could not change the count's verdict; only a
+/// sample that would have refused (an unreadable projection) differs, the
+/// settled answer being given instead. On knurled-cap-threaded-inside the
+/// test's projections cost 0.2 s over 36,221 calls.
+fn overlap_settle_enabled() -> bool {
+    crate::switch!("BREP_IMPRINT_OVERLAP_SETTLE", true)
+}
+
+/// `BREP_IMPRINT_OVERLAP_SETTLE_CHECK=1`: read all five samples as before and
+/// print `OVERLAP_SETTLE settled= full= disagree= applied=` for every call
+/// whose count settled early.
+fn overlap_settle_check() -> bool {
+    crate::switch!("BREP_IMPRINT_OVERLAP_SETTLE_CHECK", false)
 }
 
 /// Worst distance from any sample of `a` to the curve `b` (a one-sided Hausdorff

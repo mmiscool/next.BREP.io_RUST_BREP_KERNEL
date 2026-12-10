@@ -118,6 +118,7 @@ impl FileDialog {
             .and_then(|p| p.destination.clone());
         let taken = self.component_part.as_ref().and_then(|p| p.taken.clone());
         let modal = egui::Modal::new(egui::Id::new("brep-create-component-part")).show(ctx, |ui| {
+            ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ui.ctx(), 420.0));
             ui.heading("Create part file?");
             ui.label("The component has no available source file. Save its embedded part definition and open it in its own tab.");
             if let Some(key) = source {
@@ -373,7 +374,10 @@ fn ensure_absent(store: &dyn ModelStore, identity: &str) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let path = std::path::PathBuf::from(store.canonical_identity(identity));
+        // A removal still on its way: the store's answer (absent) is the one
+        // that will hold, whatever the disk shows for a moment.
         if path.is_absolute()
+            && !crate::store::write_pending(&path)
             && path
                 .try_exists()
                 .map_err(|e| format!("cannot check destination: {e}"))?

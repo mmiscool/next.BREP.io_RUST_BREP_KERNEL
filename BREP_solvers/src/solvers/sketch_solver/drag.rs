@@ -21,6 +21,10 @@ const DRAG_MAX_ITER: usize = 40;
 /// A frame counts as solved when every row is within this of zero, relative to the
 /// sketch scale: the exactness polish's own target, so the frame needs no polish.
 const DRAG_ACCEPT_REL_TOL: f64 = 1e-11;
+/// The most a held drag frame that slides its dragged points towards an
+/// unreachable cursor may move any other point, as a fraction of the sketch's
+/// size; a frame that would move one farther is solved from scratch instead.
+const SLIDE_MAX_MOVE: f64 = 0.1;
 /// Above this many free coordinates the dense solve is too slow for a frame.
 const DRAG_MAX_FREE_COORDS: usize = 1200;
 /// Weight of a kept line's length change: the soft terms only choose among the
@@ -89,6 +93,93 @@ impl Engine {
         self.fix_only(&grounded);
         if !solved {
             restore(self);
+        }
+        Ok(solved)
+    }
+
+    /// One held drag frame (`BREP_SKETCH_DRAG_HOLD`): the exact polish from where
+    /// the points stand (the previous frame's solution), the dragged points held at
+    /// the cursor, or, where the rows cannot reach the cursor, drawn towards it.
+    /// Returns whether it met every row without closing an arc that was open or
+    /// flipping a rigid orientation (see `continuation.rs`); on `false` the
+    /// coordinates are as they were.
+    ///
+    /// A drag is path tracking: every frame starts next to the last one's
+    /// solution, so the nearest solution is the one the user is on. Relaxation
+    /// re-decides every branch from scratch, and on a closed loop of tangent arcs
+    /// and lines it never settles: the dragged
+    /// joint ran off the cursor and the small arc flipped. It also ran to its
+    /// iteration cap on every frame of that sketch, which the polish alone does
+    /// not.
+    pub(super) fn held_drag_step(&mut self) -> Result<bool, String> {
+        let pinned: Vec<bool> = self.points.iter().map(|p| p.fixed).collect();
+        for point in &mut self.points {
+            point.fixed = false;
+        }
+        self.process_constraints_of_type(&Filter::Type(CType::Ground, "⏚"))?;
+        let grounded: Vec<bool> = self.points.iter().map(|p| p.fixed).collect();
+        if !pinned.iter().zip(&grounded).any(|(&pin, &ground)| pin && !ground) {
+            // Nothing dragged: a release or settle frame solves as usual.
+            return Ok(false);
+        }
+        let before: Vec<(f64, f64)> = self.points.iter().map(|p| (p.x, p.y)).collect();
+        if before.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
+            return Ok(false);
+        }
+        for (point, &pin) in self.points.iter_mut().zip(&pinned) {
+            point.fixed |= pin;
+        }
+        let polished = self.newton_polish();
+        // Grounds only again BEFORE the check: the residual model leaves out a row
+        // with no free point, so a held point would hide its own rows.
+        self.fix_only(&grounded);
+        // A frame may turn a corner or swing an arc past a half turn, but a
+        // tangent never changes side and a tangent line never reverses at its
+        // joint: those take a jump, not a drag.
+        let kept_shape = |engine: &Engine| {
+            engine.every_row_met() && !engine.collapses_an_open_arc(&before) && {
+                let after: Vec<(f64, f64)> = engine.points.iter().map(|p| (p.x, p.y)).collect();
+                engine.same_orientations_of(&before, &after, true)
+            }
+        };
+        let mut solved = polished && kept_shape(self);
+        if !solved {
+            // A cursor the rows cannot reach (a point on a circle of fixed radius
+            // dragged off it, a point on a line dragged across it): the dragged
+            // points go free and are only drawn towards the cursor, the rows held
+            // exactly and every other point drawn back to where it stood, so the
+            // point slides to the nearest place the rows allow and the rest moves
+            // least. Relaxation answered these frames before, 30 to 95 ms each on
+            // a keyhole sketch.
+            for (point, &(x, y)) in self.points.iter_mut().zip(&before) {
+                point.x = x;
+                point.y = y;
+            }
+            let targets: Vec<(usize, f64, f64)> = (0..self.points.len())
+                .filter(|&i| pinned[i] && !grounded[i])
+                .map(|i| (i, before[i].0, before[i].1))
+                .collect();
+            // ... unless the slide carries other geometry across the sketch in one
+            // frame: dragging the keyhole's tangent joint off its circle swung the
+            // small arc's centre 6.9 in a frame, where the solve from scratch
+            // moves it less than 2 over the whole drag.
+            let size = before
+                .iter()
+                .filter(|p| p.0.is_finite() && p.1.is_finite())
+                .fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |b, p| (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1)));
+            let size = (size.2 - size.0).max(size.3 - size.1).max(1e-9);
+            solved = self.least_motion_step(&[], &targets) && {
+                let far = self.points.iter().zip(&before).enumerate().any(|(i, (point, &(x, y)))| {
+                    !(pinned[i] && !grounded[i]) && (point.x - x).hypot(point.y - y) > SLIDE_MAX_MOVE * size
+                });
+                !far
+            } && kept_shape(self);
+        }
+        if !solved {
+            for (point, &(x, y)) in self.points.iter_mut().zip(&before) {
+                point.x = x;
+                point.y = y;
+            }
         }
         Ok(solved)
     }
@@ -294,7 +385,7 @@ impl Engine {
 
     /// Whether every constraint row (including the engine's implied ones) is within
     /// the drag frame's acceptance at the current coordinates.
-    fn every_row_met(&self) -> bool {
+    pub(super) fn every_row_met(&self) -> bool {
         let (point_cols, _free, coords, scale) = self.build_free_layout(true);
         let residuals = self.build_dof_residuals(&coords, &point_cols, true);
         let accept = DRAG_ACCEPT_REL_TOL * scale.max(1.0);

@@ -34,7 +34,10 @@
 //!   * `BREP_NO_THIRD_FACE_TRIM=1` skips the network's own restriction against
 //!     a third face (`blend/restrict.rs`), so a selection can be compared
 //!     against the cutter fallback it used to take, and so the restriction's
-//!     own cost can be measured against a run without it.
+//!     own cost can be measured against a run without it;
+//!   * `BREP_NO_BOSS_RESTRICT=1` skips the restriction's BOSS classes (a
+//!     convex blend running into a boss standing out of its mate), for the
+//!     same comparison.
 
 pub use crate::topology::{BrepSolid, EdgeRecord, FaceRecord};
 pub use crate::{
@@ -45,6 +48,8 @@ pub use crate::{KernelRefusal, KernelStage, OrRefuse, RefusalClass};
 
 #[path = "fillet/analyze.rs"]
 pub mod analyze;
+#[path = "fillet/arc_carrier.rs"]
+mod arc_carrier;
 #[path = "fillet/g2_prism.rs"]
 mod g2_prism;
 #[path = "fillet/faces.rs"]
@@ -84,6 +89,17 @@ mod outline_extend;
 mod vanishing;
 #[path = "fillet/g1_support.rs"]
 mod g1_support;
+#[path = "fillet/revolved_support.rs"]
+mod revolved_support;
+#[path = "fillet/spanned_sliver.rs"]
+mod spanned_sliver;
+#[path = "fillet/apex_split.rs"]
+mod apex_split;
+#[path = "fillet/periodic_reseam.rs"]
+mod periodic_reseam;
+#[path = "fillet/consumed_edge_trim.rs"]
+mod consumed_edge_trim;
+pub use periodic_reseam::{wrap_reseam_on, wrapped_round_reseamed};
 #[path = "fillet/pinned_ball.rs"]
 mod pinned_ball;
 #[path = "fillet/spine_first.rs"]

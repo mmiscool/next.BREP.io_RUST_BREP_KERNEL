@@ -56,6 +56,68 @@ pub fn patched_view(entry: &Value, merged: &Value, patch: &Value) -> Value {
     Value::Object(out)
 }
 
+/// A patch's dotted keys (`transform.position`, `boolean.operation`) as the
+/// nested objects `merge_params` merges one level down: `{transform:
+/// {position}}`. Only one dot is read, as only one level merges; a key with
+/// more dots, or whose head the patch already sets to a non-object, is kept
+/// as given so the validator names it.
+pub fn expand_dotted(patch: &Value) -> Value {
+    let Some(given) = patch.as_object() else {
+        return patch.clone();
+    };
+    let mut out = Map::new();
+    let mut dotted = Vec::new();
+    for (k, v) in given {
+        match k.split_once('.') {
+            Some((head, tail)) if !head.is_empty() && !tail.is_empty() && !tail.contains('.') => {
+                dotted.push((k, head, tail, v));
+            }
+            _ => {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    for (k, head, tail, v) in dotted {
+        match out.entry(head.to_string()).or_insert_with(|| Value::Object(Map::new())) {
+            Value::Object(nested) => {
+                nested.insert(tail.to_string(), v.clone());
+            }
+            _ => {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// Validate a `feature_set_params` patch merged into `merged`: a key the
+/// patch names refuses when it is wrong; a stored value the patch leaves
+/// alone (a legacy single-name `path` on a multiple-reference field, say) is
+/// the document's, so it is reported as a warning and never blocks the edit.
+pub fn validate_patch(
+    entry: &Value,
+    merged: &Value,
+    patch: &Value,
+    known_names: Option<&HashSet<String>>,
+) -> Validation {
+    let checked = patched_view(entry, merged, patch);
+    let (named, stored): (Map<String, Value>, Map<String, Value>) = checked
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .partition(|(k, _)| patch.get(k).is_some());
+    let mut v = validate_entry(entry, &Value::Object(named), known_names);
+    let left = validate_entry(entry, &Value::Object(stored), known_names);
+    v.warnings.extend(
+        left.errors
+            .into_iter()
+            .map(|e| format!("{e} (a stored value this patch leaves as it is)")),
+    );
+    v.warnings.extend(left.warnings);
+    v
+}
+
 /// Validate `params` (a full `inputParams` object) against the catalogue entry
 /// for `feature_type`. `known_names`, when given, is the set of reference
 /// names that exist in the scene; a reference outside it is a warning.

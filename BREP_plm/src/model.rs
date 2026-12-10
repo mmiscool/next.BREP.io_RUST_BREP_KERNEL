@@ -1322,6 +1322,21 @@ pub struct Settings {
     /// failure). Off, a workspace is its owner's alone; an administrator can
     /// still read any, to support a user.
     pub workspaces_browsable: bool,
+    /// Hosted project workspaces ([`crate::project_workspaces`]): each
+    /// project's shared canvas, run on the server. Off by default: a room's
+    /// agents run commands as the server's own account. Needs the program,
+    /// which only the command line names; the command line can also force
+    /// this on or off ([`crate::project_workspaces::effective`]).
+    pub project_workspaces_enabled: bool,
+    /// Workspaces running at once, all projects (at least 1).
+    pub project_workspaces_total: u64,
+    /// A workspace nobody uses this many minutes stops (at least 1).
+    pub project_workspaces_idle_minutes: u64,
+    /// A workspace's host above this much resident memory stops (at least
+    /// 256 MB).
+    pub project_workspaces_memory_mb: u64,
+    /// The hosts' nice level, 0 to 19.
+    pub project_workspaces_nice: u64,
 }
 
 impl Default for Settings {
@@ -1338,6 +1353,11 @@ impl Default for Settings {
             review_rule: ReviewRule::default(),
             review_overrides: Vec::new(),
             workspaces_browsable: true,
+            project_workspaces_enabled: false,
+            project_workspaces_total: 8,
+            project_workspaces_idle_minutes: 60,
+            project_workspaces_memory_mb: 8192,
+            project_workspaces_nice: 10,
         }
     }
 }
@@ -1505,5 +1525,128 @@ impl AttributeKind {
             AttributeKind::Enum { .. } => "enum",
         }
     }
+}
+
+// ===========================================================================
+// Projects — shared work with a hosted canvas workspace (crate::projects)
+// ===========================================================================
+
+/// A project: a named piece of shared work, "like a folder but stored in the
+/// PLM". It has one owner, members who edit or only view, links to PLM
+/// records (parts, pinned revisions, workspace entries, attachments), and a
+/// canvas workspace folder on the server that every member opens together
+/// ([`crate::project_workspaces`]).
+///
+/// Projects are never deleted: the canvas folder is their working record,
+/// and the audit log names them. A project is **archived** instead: it
+/// leaves everyone's default list, its hosted workspace stops and will not
+/// start, and nothing about it can change except un-archiving it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    /// Unique among all projects, archived ones included, ignoring ASCII case.
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// The user who manages it (with any administrator).
+    pub owner: String,
+    #[serde(default)]
+    pub members: Vec<ProjectMember>,
+    #[serde(default)]
+    pub links: Vec<ProjectLink>,
+    #[serde(default)]
+    pub archived: bool,
+    pub created_by: String,
+    pub created_at: Timestamp,
+    #[serde(default)]
+    pub modified_at: Timestamp,
+}
+
+impl Project {
+    /// `user`'s role here: the owner, a member's role, or `None`.
+    pub fn role_of(&self, user: &str) -> Option<ProjectRole> {
+        if self.owner == user {
+            return Some(ProjectRole::Owner);
+        }
+        self.members.iter().find(|m| m.user == user).map(|m| m.role)
+    }
+}
+
+/// One member of a project. The owner is not listed here: they are the owner.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectMember {
+    /// A user id.
+    pub user: String,
+    pub role: ProjectRole,
+}
+
+/// What someone may do in a project. Only `Editor` and `Viewer` are stored
+/// on a member; `Owner` is what [`Project::role_of`] answers for the owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectRole {
+    Viewer,
+    Editor,
+    Owner,
+}
+
+impl ProjectRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProjectRole::Viewer => "viewer",
+            ProjectRole::Editor => "editor",
+            ProjectRole::Owner => "owner",
+        }
+    }
+}
+
+/// What a project link points at. Held by id, as a workspace link is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectLinkKind {
+    /// A part, following its newest revision (drafts included).
+    Part,
+    /// One revision of a part, pinned.
+    Revision,
+    /// A workspace folder or file (or a link entry), by its entry id.
+    WorkspaceEntry,
+    /// An attachment of a part or of one of its revisions.
+    Attachment,
+}
+
+impl ProjectLinkKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProjectLinkKind::Part => "part",
+            ProjectLinkKind::Revision => "revision",
+            ProjectLinkKind::WorkspaceEntry => "workspace_entry",
+            ProjectLinkKind::Attachment => "attachment",
+        }
+    }
+}
+
+/// One link of a project to a PLM record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectLink {
+    pub id: String,
+    pub kind: ProjectLinkKind,
+    /// The part (a part, revision or attachment link).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub part_id: String,
+    /// The pinned revision; for an attachment link, the revision it hangs on
+    /// (empty for a part's own attachment).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revision_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub entry_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub attachment_id: String,
+    /// What the project calls it; empty shows the target's own name.
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub note: String,
+    pub added_by: String,
+    pub added_at: Timestamp,
 }
 

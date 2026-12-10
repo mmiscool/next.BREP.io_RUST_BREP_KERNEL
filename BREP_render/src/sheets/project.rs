@@ -161,6 +161,12 @@ pub struct ViewDrawing {
     pub line_art: Option<LineArtLayer>,
     /// Every enabled, resolved annotation of the saved view, projected.
     pub annotations: Vec<AnnotationDrawing>,
+    /// Every enabled annotation of the saved view that did NOT resolve (a
+    /// leader whose target point is not on the model any more, say), with the
+    /// kernel's message: such a row draws nothing, and this says so rather
+    /// than letting it vanish from the sheet without a word.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub undrawn: Vec<UndrawnAnnotation>,
     /// Every point of this projection a SHEET dimension can be anchored to —
     /// each named vertex, each named edge's two ends and its midpoint, and the
     /// centre of each circular edge. The anchor space is the MODEL's topology,
@@ -247,6 +253,7 @@ impl ViewDrawing {
             highlighted: Vec::new(),
             line_art: None,
             annotations: Vec::new(),
+            undrawn: Vec::new(),
             anchors: Vec::new(),
             text_mm: 0.0,
             section: None,
@@ -402,6 +409,14 @@ pub struct AnnotationDrawing {
     /// what the first sheets slice did with every non-parallel plane.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
+}
+
+/// An annotation of the placed view that draws nothing because it did not
+/// resolve: its id and the kernel's message.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct UndrawnAnnotation {
+    pub id: String,
+    pub message: String,
 }
 
 /// One point of a placement's projection a sheet dimension can anchor to.
@@ -760,6 +775,7 @@ pub fn project_view_through(
                 None => mesh_lines_for(scene, unposed, view, report, &frame, placed, LinesClip::Whole, None).runs,
             };
             out.annotations = annotations(report, view, &frame, placed);
+            out.undrawn = undrawn(report);
             out.tolerances = tolerance_sources(report, view, &frame, placed, model.env);
         }
         Some(Derived::Detail(setup)) => {
@@ -772,6 +788,13 @@ pub fn project_view_through(
                 None => mesh_lines_for(scene, unposed, view, report, &frame, placed, clip, None).runs,
             };
             out.edges = clip_to_circle(lines, placed.position, radius_mm);
+            // The view's annotations that lie WHOLLY inside the circle: one
+            // the rim would cut is left out whole, never drawn in half.
+            out.annotations = annotations(report, view, &frame, placed)
+                .into_iter()
+                .filter(|annotation| inside_circle(annotation, placed.position, radius_mm))
+                .collect();
+            out.undrawn = undrawn(report);
             out.detail = Some(DetailDrawing {
                 label: setup.label.clone(),
                 centre: placed.position,
@@ -811,6 +834,7 @@ pub fn project_view_through(
     }
     if saved_section {
         out.annotations = annotations(report, view, &frame, placed);
+        out.undrawn = undrawn(report);
         out.tolerances = tolerance_sources(report, view, &frame, placed, model.env);
     }
     out.anchors = anchor_points(scene, unposed, view, report, &frame, placed);
@@ -1349,6 +1373,31 @@ fn circle_polyline(centre: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
 /// boundary a reader sees rather than a stroke short of it. A segment lying
 /// wholly inside keeps its own two ends, so a straight edge inside the circle
 /// comes back as the two points it went in as.
+/// Whether every line point and the whole box of every text run of an
+/// annotation lie inside a detail's circle. A run is centred on its anchor
+/// (as the PDF and SVG writers set it), `right` and `up` give its reading
+/// direction, and its width is Helvetica's advance at its cap height.
+fn inside_circle(annotation: &AnnotationDrawing, centre: [f64; 2], radius: f64) -> bool {
+    let reach = radius * (1.0 + 1e-9) + 1e-9;
+    let inside = |p: [f64; 2]| ((p[0] - centre[0]).powi(2) + (p[1] - centre[1]).powi(2)).sqrt() <= reach;
+    let unit = |v: [f64; 2]| {
+        let length = (v[0] * v[0] + v[1] * v[1]).sqrt();
+        if length > 1e-12 { [v[0] / length, v[1] / length] } else { [0.0, 0.0] }
+    };
+    annotation.lines.iter().flatten().all(|p| inside(*p))
+        && annotation.texts.iter().all(|run| {
+            let half_width = super::pdf::text_width(&run.text) * run.height / super::svg::CAP_PER_EM * 0.5;
+            let half_height = run.height * 0.5;
+            let (right, up) = (unit(run.right), unit(run.up));
+            [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].iter().all(|&(along, across): &(f64, f64)| {
+                inside([
+                    run.anchor[0] + right[0] * half_width * along + up[0] * half_height * across,
+                    run.anchor[1] + right[1] * half_width * along + up[1] * half_height * across,
+                ])
+            })
+        })
+}
+
 fn clip_to_circle(lines: Vec<Vec<[f64; 2]>>, centre: [f64; 2], radius: f64) -> Vec<Vec<[f64; 2]>> {
     let mut out: Vec<Vec<[f64; 2]>> = Vec::new();
     let flush = |current: &mut Vec<[f64; 2]>, out: &mut Vec<Vec<[f64; 2]>>| {
@@ -2888,6 +2937,20 @@ fn tolerance_sources(
         out.push(ToleranceSource { id: row.id.clone(), measures, block, reference });
     }
     out
+}
+
+/// The enabled rows of the view that did not resolve, with their messages.
+fn undrawn(report: Option<&PmiViewReport>) -> Vec<UndrawnAnnotation> {
+    report
+        .map(|report| {
+            report
+                .annotations
+                .iter()
+                .filter(|row| row.enabled && row.status != PmiStatus::Ok)
+                .map(|row| UndrawnAnnotation { id: row.id.clone(), message: row.message.clone() })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn annotations(

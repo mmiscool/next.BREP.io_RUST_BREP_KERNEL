@@ -1118,6 +1118,24 @@ impl EngineState {
         }
     }
 
+    /// Go from a view placed on a sheet to the PMI view it draws, in 3D: the
+    /// Modeling workbench, the sheet closed, that PMI view active. Refuses a
+    /// placement whose PMI view no longer exists.
+    pub fn sheet_show_pmi_view(&mut self, placement: &str) -> Result<(), String> {
+        let view = self
+            .sheet_state()
+            .sheets
+            .iter()
+            .find_map(|sheet| sheet.find_view(placement))
+            .map(|placed| placed.view.clone())
+            .ok_or_else(|| format!("no view '{placement}' on a sheet"))?;
+        if self.pmi_state().find_view(&view).is_none() {
+            return Err(format!("the PMI view '{view}' that {placement} draws no longer exists"));
+        }
+        self.settings.workbench = "modeling".into();
+        self.pmi_activate_view(&view)
+    }
+
     /// Open a sheet or placed view's form in the Sheets pane (`None` closes).
     /// An open COUNTS (`Self::open_sheet_object`) — including a re-open of
     /// the object already open, which is a click on the same dimension on the

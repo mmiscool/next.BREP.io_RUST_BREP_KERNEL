@@ -13,7 +13,7 @@
 //! read-only [`SketchDiagnostics`] the overlay coloring + DOF readout consume.
 
 use super::doc::{SketchDiagnostics, SketchDoc};
-use brep_kernel::{solve_sketch, solve_sketch_min_change, SolveSketchRequest};
+use brep_kernel::{solve_sketch, solve_sketch_drag, solve_sketch_min_change, SolveSketchRequest};
 
 /// Whether a drag frame solves for the least motion from the previous frame
 /// (`BREP_SKETCH_DRAG_MIN_CHANGE=1`; OFF by default). The frame meets every
@@ -74,7 +74,19 @@ pub fn solve_with(
     doc: &SketchDoc,
     settings: &SketchSolverSettings,
 ) -> Result<(SketchDoc, SketchDiagnostics), String> {
-    solve_entry(doc, settings, false)
+    solve_entry(doc, settings, &[], Entry::Plain)
+}
+
+/// Like [`solve_with`], for one interactive drag frame: the points the caller pinned
+/// (`pins`, for this solve only) stay at the cursor while the rest solves around them
+/// ([`solve_sketch_drag`]); a cursor the constraints cannot reach draws the dragged
+/// points as near it as they allow.
+pub fn solve_held_drag_with(
+    doc: &SketchDoc,
+    settings: &SketchSolverSettings,
+    pins: &[serde_json::Value],
+) -> Result<(SketchDoc, SketchDiagnostics), String> {
+    solve_entry(doc, settings, pins, Entry::HeldDrag)
 }
 
 /// Like [`solve_with`], for one interactive drag frame: the kernel's
@@ -83,17 +95,26 @@ pub fn solve_with(
 pub fn solve_drag_with(
     doc: &SketchDoc,
     settings: &SketchSolverSettings,
+    pins: &[serde_json::Value],
 ) -> Result<(SketchDoc, SketchDiagnostics), String> {
-    solve_entry(doc, settings, true)
+    solve_entry(doc, settings, pins, Entry::MinChange)
+}
+
+#[derive(Clone, Copy)]
+enum Entry {
+    Plain,
+    HeldDrag,
+    MinChange,
 }
 
 fn solve_entry(
     doc: &SketchDoc,
     settings: &SketchSolverSettings,
-    min_change: bool,
+    pins: &[serde_json::Value],
+    entry: Entry,
 ) -> Result<(SketchDoc, SketchDiagnostics), String> {
     let sketch = serde_json::to_value(doc).map_err(|e| format!("sketch serialize: {e}"))?;
-    let request = SolveSketchRequest {
+    let request = SolveSketchRequest { pins: pins.to_vec(),
         sketch,
         iterations: settings.iterations,
         remove_implied_duplicates: false,
@@ -104,10 +125,10 @@ fn solve_entry(
         polish: None,
     };
 
-    let response = if min_change {
-        solve_sketch_min_change(&request)?
-    } else {
-        solve_sketch(&request)?
+    let response = match entry {
+        Entry::Plain => solve_sketch(&request)?,
+        Entry::HeldDrag => solve_sketch_drag(&request)?,
+        Entry::MinChange => solve_sketch_min_change(&request)?,
     };
     let solved = response
         .get("sketch")

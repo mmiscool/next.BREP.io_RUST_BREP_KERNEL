@@ -19,7 +19,7 @@ impl EngineState {
             .map_err(|error| format!("history request parse: {error}"))?;
         let report = self.run_plugin_scene(&request)?;
         self.dirty = true;
-        Ok(with_auto_targets(with_approximations(
+        Ok(with_suppressed(with_auto_targets(with_approximations(
             with_refusals(
                 serde_json::json!({
                     "featureErrors": report.feature_errors,
@@ -31,7 +31,7 @@ impl EngineState {
                 &report,
             ),
             &report,
-        ), &report)
+        ), &report), &report)
         .to_string())
     }
 
@@ -666,10 +666,14 @@ impl EngineState {
             imported_colors,
             weld_colors,
             part_colors,
+            copy_sources,
+            copy_tags,
             consumed,
             assembly,
             stale_parts,
         } = output;
+        self.copy_sources = copy_sources.into_iter().collect();
+        self.copy_tags = copy_tags.into_iter().collect();
         // Parts shown from a stale snapshot: the pump rebuilds them next. A
         // run that showed none ends any rebuild in progress.
         if stale_parts.is_empty() {
@@ -847,12 +851,32 @@ impl EngineState {
         // ...and every path chain, so a sketch whose geometry closes NO region (an
         // open chain — the reported single line) still has something to draw.
         self.sketch_paths = report.paths.clone();
+        // A wire whose set length holds a spline lies on the SOLVED shape the
+        // harness tail published (`WireHarness:{spline}:Wire`): the spline draws
+        // that, so moving an end visibly re-solves the route, bundles or not.
+        let held: Vec<(String, Vec<brep_kernel::NurbsCurve>)> = self
+            .sketch_paths
+            .iter()
+            .filter_map(|(name, chain)| {
+                brep_kernel::held_path_segment(name).map(|segment| (segment.to_string(), chain.clone()))
+            })
+            .collect();
+        for (segment, chain) in held {
+            let edge = format!("{segment}:SplineEdge");
+            for (name, curves) in self.sketch_paths.iter_mut() {
+                if *name == edge {
+                    *curves = chain.clone();
+                }
+            }
+        }
         // ...and every published point, so a sketch holding ONLY points (a
         // hole-placement sketch) still has something to draw.
         self.sketch_points = report.points.clone();
         // Keep every axis line the run published so the angle gizmo can resolve a
         // revolve `axis` reference to a world line without re-running.
         self.sketch_axes = report.axes.clone();
+        // ...and every face sketch's chart, for the editor.
+        self.sketch_face_charts = report.face_charts.clone();
         // ...and the wire-harness routing report, for the harness panel.
         self.wire_harness_report = report.wire_harness.clone();
         // ...and the ports tail's report, for the Qualify panel: the tail is not
@@ -860,6 +884,8 @@ impl EngineState {
         self.ports_report = report.ports.clone();
         // ...and the PMI report (every view's resolved annotations).
         self.pmi_report = report.pmi.clone();
+        // ...and who owns each body, for Group by feature.
+        self.feature_live_outputs = report.feature_live_outputs.clone();
         self.fold_plugin_annotation_data();
         // Fold the per-feature timing / output-name pairs into id-keyed maps so the
         // history-tree UI can look them up by feature id.
@@ -873,7 +899,12 @@ impl EngineState {
             .iter()
             .map(|(id, names)| (id.clone(), serde_json::json!(names)))
             .collect();
-        let report_json = with_auto_targets(with_approximations(
+        let live_outputs: serde_json::Map<String, serde_json::Value> = report
+            .feature_live_outputs
+            .iter()
+            .map(|(id, names)| (id.clone(), serde_json::json!(names)))
+            .collect();
+        let report_json = with_suppressed(with_auto_targets(with_approximations(
             with_refusals(
                 serde_json::json!({
                     "featureErrors": report.feature_errors,
@@ -883,11 +914,12 @@ impl EngineState {
                     "displayErrors": report.display_errors,
                     "featureTimings": timings,
                     "featureOutputs": outputs,
+                    "featureLiveOutputs": live_outputs,
                 }),
                 &report,
             ),
             &report,
-        ), &report)
+        ), &report), &report)
         .to_string();
         self.release_unresolved_sketch_links(&report.unresolved);
         self.finish_apply(report_json);
@@ -1405,8 +1437,99 @@ impl EngineState {
             .ok_or_else(|| format!("no feature with id '{id}'"))?;
         brep_kernel::feature_pipeline::validate_literal_feature_params(&self.feature_type_at(index).unwrap_or_default(), &params)?;
         self.stamp_face_transform_pivot(index, &mut params);
+        self.stamp_tube_whole_sketch(index, &mut params, false);
+        let face_map = self.sketch_face_map_edit(index, &params);
         self.history.set_feature_params(index, params);
+        if let Some(face_map) = face_map {
+            // Same coalesce key as the param write: one undo step for both.
+            self.history.set_feature_persistent_field_coalesced(index, "faceMap", face_map, Some(&format!("param:{index}")));
+        }
         Ok(self.rerun_history())
+    }
+
+    /// Owner 2026-12-07: a sketch placed DIRECTLY on a curved face is drawn on
+    /// the face's unrolled chart (or refused when the face cannot be unrolled);
+    /// a sketch tangent to a curved face needs a Plane placed tangent to it.
+    /// The kernel dispatches on `persistentData.faceMap` alone, so the mark is
+    /// written here, when a sketch's `sketchPlane` is SET: `{"mode":
+    /// "unrolled"}` for a non-planar display face, cleared (`null`) for a
+    /// planar face or a datum. A sketch whose plane is not being changed is
+    /// never touched, so a saved document keeps its bytes and an older sketch
+    /// on a cylinder keeps its tangent plane.
+    fn sketch_face_map_for(&self, plane: Option<&serde_json::Value>, current: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+        let name = brep_kernel::reference_names(plane).into_iter().next();
+        let curved = name.as_deref().is_some_and(|name| {
+            self.scene.solids().iter().any(|solid| solid.faces.iter().any(|face| face.name == name))
+                && !self.scene.face_is_planar(name)
+        });
+        let marked = current.is_some_and(serde_json::Value::is_object);
+        match (curved, marked) {
+            (true, false) => Some(serde_json::json!({ "mode": "unrolled" })),
+            (false, true) => Some(serde_json::Value::Null),
+            _ => None,
+        }
+    }
+
+    /// [`Self::sketch_face_map_for`] for an edit of the feature at `index`:
+    /// only when it is a sketch and the edit changes its `sketchPlane`.
+    pub(super) fn sketch_face_map_edit(&self, index: usize, params: &serde_json::Value) -> Option<serde_json::Value> {
+        self.sketch_face_map_edit_in(&self.history, index, params)
+    }
+
+    /// [`Self::sketch_face_map_edit`] against `history`, which may be a staged
+    /// copy (a plugin's document commands run on one).
+    pub(super) fn sketch_face_map_edit_in(&self, history: &crate::history::History, index: usize, params: &serde_json::Value) -> Option<serde_json::Value> {
+        if history.feature_type(index).as_deref() != Some("S") {
+            return None;
+        }
+        let previous = history.feature_params(index);
+        let plane = params.get("sketchPlane");
+        if previous.as_ref().and_then(|p| p.get("sketchPlane")) == plane {
+            return None;
+        }
+        let persistent = history.feature_persistent_data(index);
+        self.sketch_face_map_for(plane, persistent.as_ref().and_then(|p| p.get("faceMap")))
+    }
+
+    /// Screen a feature coming IN (automation, plugins, generators) for the
+    /// retired 3D point flag `fixed: true` ([`brep_kernel::ground_incoming_fixed_flags`]):
+    /// a ground on an unconstrained point, else dropped with a warning notice.
+    pub(super) fn screen_incoming_fixed_flags(&mut self, feature: &mut serde_json::Value) {
+        let ty = feature.get("type").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+        let id = feature.pointer("/inputParams/id").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+        let key = if ty == brep_kernel::SKETCH3D_FEATURE_TYPE { "sketch3d" } else { "sketch" };
+        let Some(value) = feature.get_mut("persistentData").and_then(|p| p.get_mut(key)) else { return };
+        self.screen_incoming_persistent(&id, &ty, key, value);
+    }
+
+    /// The same screen for one `persistentData` key arriving on its own (the
+    /// automation `feature_set_persistent`): a 3D sketch's `sketch3d`
+    /// ([`brep_kernel::ground_incoming_fixed_flags`]) or a planar sketch's
+    /// `sketch` ([`brep_kernel::ground_incoming_sketch_fixed_flags`]).
+    pub fn screen_incoming_persistent(&mut self, id: &str, feature_type: &str, key: &str, value: &mut serde_json::Value) {
+        let notices = match (feature_type, key) {
+            (t, "sketch3d") if t == brep_kernel::SKETCH3D_FEATURE_TYPE => brep_kernel::ground_incoming_fixed_flags(value),
+            ("S", "sketch") => brep_kernel::ground_incoming_sketch_fixed_flags(value),
+            _ => return,
+        };
+        for notice in notices {
+            self.push_notice_as(super::NoticeSeverity::Warning, format!("{id}: {notice}"));
+        }
+    }
+
+    /// [`Self::sketch_face_map_for`] for a sketch being appended.
+    pub(super) fn stamp_new_sketch_face_map(&self, feature: &mut serde_json::Value) {
+        if feature.get("type").and_then(serde_json::Value::as_str) != Some("S") {
+            return;
+        }
+        let plane = feature.get("inputParams").and_then(|p| p.get("sketchPlane")).cloned();
+        let current = feature.get("persistentData").and_then(|p| p.get("faceMap")).cloned();
+        if let Some(face_map) = self.sketch_face_map_for(plane.as_ref(), current.as_ref()) {
+            if !feature.get("persistentData").is_some_and(serde_json::Value::is_object) {
+                feature["persistentData"] = serde_json::json!({});
+            }
+            feature["persistentData"]["faceMap"] = face_map;
+        }
     }
 
     /// The pattern instance `name` (a copy solid, or a face/edge of one)
@@ -1493,16 +1616,25 @@ impl EngineState {
             self.stamp_face_transform_pivot(index, &mut params);
             resolved.push((index, params));
         }
+        let face_maps: Vec<(usize, serde_json::Value)> = resolved
+            .iter()
+            .filter_map(|(index, params)| self.sketch_face_map_edit(*index, params).map(|map| (*index, map)))
+            .collect();
         self.history.set_many_feature_params(&resolved);
+        for (index, face_map) in face_maps {
+            self.history.set_feature_persistent_field_coalesced(index, "faceMap", face_map, Some("faceMap:batch"));
+        }
         Ok(self.rerun_history())
     }
 
     /// Append a feature (a full `{type, inputParams, …}` descriptor) and roll to
     /// it. The caller assigns a unique `id` (see [`Self::next_feature_id`]).
     pub fn add_feature(&mut self, feature_json: &str) -> Result<String, String> {
-        let feature: serde_json::Value =
+        let mut feature: serde_json::Value =
             serde_json::from_str(feature_json).map_err(|e| format!("feature parse: {e}"))?;
         brep_kernel::feature_pipeline::validate_literal_feature_params(feature["type"].as_str().unwrap_or_default(), &feature["inputParams"])?;
+        self.stamp_new_sketch_face_map(&mut feature);
+        self.screen_incoming_fixed_flags(&mut feature);
         self.refuse_duplicate_ids(std::slice::from_ref(&feature))?;
         if !self.append_plugin_features(std::slice::from_ref(&feature))? {
             self.history.push_feature(feature);
@@ -1539,6 +1671,12 @@ impl EngineState {
         if let Err(error) = self.refuse_duplicate_ids(features) {
             return serde_json::json!({"error":error}).to_string();
         }
+        let mut features = features.to_vec();
+        for feature in &mut features {
+            self.stamp_new_sketch_face_map(feature);
+            self.screen_incoming_fixed_flags(feature);
+        }
+        let features = &features[..];
         match self.append_plugin_features(features) {
             Ok(true) => {},
             Ok(false) => self.history.push_features(features.to_vec()),
@@ -1893,6 +2031,25 @@ fn with_approximations(
 /// solid's name. Absent otherwise, so a report with no implicit target is
 /// byte-for-byte what it was before this key existed (the `featureRefusals`
 /// contract). The feature panel labels the boolean's target field with it.
+/// The run report's `featureSuppressed` object: feature id -> the FIRST
+/// suppressed feature that made it make nothing (itself, when its own
+/// `suppress` field holds). Absent when nothing is suppressed, so such a
+/// report is byte-for-byte what it was before this key existed.
+fn with_suppressed(mut value: serde_json::Value, report: &crate::pipeline::SceneBuildReport) -> serde_json::Value {
+    if report.feature_suppressed.is_empty() {
+        return value;
+    }
+    let causes: serde_json::Map<String, serde_json::Value> = report
+        .feature_suppressed
+        .iter()
+        .map(|(id, cause)| (id.clone(), serde_json::Value::String(cause.clone())))
+        .collect();
+    if let serde_json::Value::Object(object) = &mut value {
+        object.insert("featureSuppressed".into(), serde_json::Value::Object(causes));
+    }
+    value
+}
+
 fn with_auto_targets(
     mut value: serde_json::Value,
     report: &crate::pipeline::SceneBuildReport,

@@ -190,6 +190,8 @@ pub fn service_entries(catalogue: &super::catalogue::Catalogue) -> Vec<ServiceEn
             destructive: d.effect_classes.contains(&"document_lifecycle"),
         });
     }
+    // This caller's own finished programs (MCP-049): the page lists the same.
+    entries.extend(crate::session_log::entries());
     entries
 }
 
@@ -260,7 +262,7 @@ pub const LEGACY: &[Legacy] = &[
 /// that write. A program that fails after such a call does not claim that
 /// nothing happened.
 pub fn effects_possible(method: &str) -> bool {
-    !matches!(method, "document.list" | "document.get" | "document.bind" | "artifacts.read" | "operations.issueKey" | "operations.status" | "operations.result" | "operations.cancel" | "commands.query" | "inputs.exportOptions" | "model.inspect")
+    !matches!(method, "document.list" | "document.get" | "document.bind" | "artifacts.read" | "operations.issueKey" | "operations.status" | "operations.result" | "operations.cancel" | "commands.query" | "inputs.exportOptions" | "model.inspect" | "runs.list" | "runs.read" | "runs.search")
 }
 
 /// [`effects_possible`], under the name the worker's host first called it by.
@@ -411,6 +413,15 @@ impl CadService {
         self.surface(guard.as_deref().unwrap_or(&empty), None).get(method).is_some_and(|entry| entry.grants().iter().all(|g| caller.grants.has(g)))
     }
 
+    /// Whether `method` can change something (it is not read-only): what
+    /// the session log's ledger marks as a write. `None` for an unknown name.
+    pub async fn script_writes(&self, method: &str) -> Option<bool> {
+        let state = self.server_state();
+        let empty = ToolSet::default();
+        let guard = match &state { Some(state) => Some(state.tools.read().await), None => None };
+        self.surface(guard.as_deref().unwrap_or(&empty), None).get(method).map(|entry| !entry.read_only())
+    }
+
     /// One script call: `method` is `<namespace>.<action>` (as
     /// [`Self::script_names`] lists it), `body` its one argument. A registry
     /// tool runs its own handler; a service function runs here. A name the
@@ -538,6 +549,7 @@ impl CadService {
         }
         let req = &req;
         match method {
+            "runs.list" | "runs.read" | "runs.search" => self.code.runs(caller, &method["runs.".len()..], req),
             "cad.inputs.exportOptions" => self.code.export_options(caller, req).await,
             "cad.documents.list" => {
                 only(req, &[])?;

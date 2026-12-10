@@ -436,7 +436,6 @@ fn create_point(doc: &mut SketchDoc, x: f64, y: f64) -> Value {
         id: id.clone(),
         x,
         y,
-        fixed: false,
         construction: false,
         external_reference: false,
     });

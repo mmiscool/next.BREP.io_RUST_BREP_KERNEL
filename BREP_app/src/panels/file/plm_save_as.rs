@@ -345,6 +345,7 @@ impl FileDialog {
         // is told before it fills anything in, and nothing is offered.
         let viewer = client.can_author() == Some(false);
         let modal = egui::Modal::new(egui::Id::new("brep-file-saveas")).show(ctx, |ui| {
+            ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ui.ctx(), 420.0));
             ui.heading("Save as");
             if viewer {
                 let note = ui.colored_label(

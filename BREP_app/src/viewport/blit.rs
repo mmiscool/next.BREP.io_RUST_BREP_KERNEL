@@ -128,6 +128,7 @@ impl Viewport {
             dim_dragging: None,
             box_drag: None,
             held_filter_key: None,
+            held_group_key: false,
             sketch_dragging: false,
             sketch3d_dragging: false,
             sketch_handdrawing: false,
@@ -204,6 +205,11 @@ impl Viewport {
             });
         self.offscreen = Some(Offscreen { view, w, h });
         self.force_render = true;
+    }
+
+    /// Whether this pass is a clean capture's (no ViewCube, no notices).
+    pub(crate) fn capture_hides_viewcube(&self) -> bool {
+        self.capture_hides_viewcube
     }
 
     /// Leave the ViewCube out of the 3D render while `hide`. Only the cube's own pass is dropped from

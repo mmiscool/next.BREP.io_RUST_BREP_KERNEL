@@ -188,6 +188,10 @@ use crate::{
 };
 use std::collections::{HashMap, HashSet};
 
+/// The rectangular section's lane (`section: "Rectangle"`).
+#[path = "tube_rect.rs"]
+mod rect;
+
 /// Segment / dedup tolerance.
 const EPS: f64 = 1e-8;
 
@@ -245,6 +249,35 @@ impl Segment {
 }
 
 pub fn execute(ctx: &FeatureContext) -> FeatureResult {
+    let mut result = execute_section(ctx);
+    // `consumePathSketch`, Extrude's `consumeProfileSketch` for the path: a
+    // built tube takes its path SKETCH off show (a later feature still resolves
+    // the path, so a second tube on it builds). ABSENT keeps the sketch — what
+    // every Tube did before the switch, so a saved document is unchanged; a
+    // new Tube is seeded with the schema's `true`, Extrude's default.
+    if result.error.is_none() && matches!(ctx.param("consumePathSketch"), Some(serde_json::Value::Bool(true))) {
+        let names = common::reference_names(ctx.param("path"));
+        common::consume_path_sketches_ungated(ctx, &names, &mut result);
+    }
+    result.notes.extend(unused_sketch_geometry_notes(ctx));
+    result
+}
+
+fn execute_section(ctx: &FeatureContext) -> FeatureResult {
+    // `section` picks the lane. A missing value, and `Round`, is the circular
+    // tube this module documents, untouched; `Rectangle` is [`rect`].
+    match ctx.param("section").and_then(serde_json::Value::as_str).map(str::trim) {
+        None | Some("") => {}
+        Some(value) if value.eq_ignore_ascii_case(rect::SECTION_ROUND) => {}
+        Some(value) if value.eq_ignore_ascii_case(rect::SECTION_RECTANGLE) => return rect::execute(ctx),
+        Some(value) => {
+            return ctx.fail(format!(
+                "tube: `section` must be {} or {}, found \"{value}\"",
+                rect::SECTION_ROUND,
+                rect::SECTION_RECTANGLE
+            ))
+        }
+    }
     match build(ctx) {
         Ok(result) => result,
         Err(error) => ctx.fail(error),
@@ -2141,18 +2174,89 @@ fn name_faces(solid: &mut BrepSolid, names: &[String]) {
 ///   and records the subrange in `t0`/`t1`, so a tube built from the untrimmed
 ///   curve runs past the edge the user picked.
 fn resolve_path_edges(ctx: &FeatureContext) -> Result<Vec<NurbsCurve>, String> {
+    Ok(resolve_path_picks(ctx)?.0)
+}
+
+/// Whether a sketch picked as the path is ALL of its geometry: `pathWholeSketch`
+/// true, which every new Tube is seeded with and every path pick writes (the
+/// engine's `stamp_tube_whole_sketch`). A Tube saved before the marker has no
+/// value and keeps the old resolution (the sketch's longest run), so it builds
+/// on load exactly as it was saved, with a note naming what it leaves out and
+/// that picking the sketch again uses all of it
+/// ([`unused_sketch_geometry_notes`]). The marker is stored, never a form
+/// control ([`hidden_params`]); master's ruling, 2026-12-07.
+fn takes_whole_sketch(ctx: &FeatureContext) -> bool {
+    matches!(ctx.param("pathWholeSketch"), Some(serde_json::Value::Bool(true)))
+}
+
+/// The form fields a Tube never shows: `pathWholeSketch` is a stored marker
+/// (owner 2026-12-07: a checkbox for it only confused), in every state.
+pub fn hidden_params(_values: &serde_json::Value) -> Vec<&'static str> {
+    vec!["pathWholeSketch"]
+}
+
+/// For a Tube on the old resolution: one note per picked sketch whose chain
+/// leaves geometry out, naming the geometry the tube is not using.
+fn unused_sketch_geometry_notes(ctx: &FeatureContext) -> Vec<String> {
+    if takes_whole_sketch(ctx) {
+        return Vec::new();
+    }
+    let mut notes = Vec::new();
+    for name in common::reference_names(ctx.param("path")) {
+        let (Some(_), Some(geometry)) = (ctx.scene.resolve_path(&name), ctx.scene.resolve_sketch_geometry_paths(&name)) else {
+            continue;
+        };
+        let used: HashSet<String> = ctx
+            .scene
+            .resolve_path_segment_names(&name)
+            .map(|names| names.iter().flatten().cloned().collect())
+            .unwrap_or_default();
+        let unused: Vec<&str> = geometry.iter().map(|(key, _)| *key).filter(|key| !used.contains(*key)).collect();
+        if !unused.is_empty() {
+            notes.push(format!(
+                "{}: the sketch `{name}` picked as the path builds only its longest run; {} not used ({}). Pick the sketch as the path again to use all of it.",
+                ctx.id,
+                if unused.len() == 1 { "1 geometry is".to_string() } else { format!("{} geometries are", unused.len()) },
+                unused.join(", ")
+            ));
+        }
+    }
+    notes
+}
+
+/// [`resolve_path_edges`] with the SKETCH picks named: a whole sketch picked
+/// as the path (owner 2026-12-07: "allowing tube to select a sketch instead of
+/// just a set of edges") is ALL of its non-construction geometry, with
+/// `pathWholeSketch` on ([`takes_whole_sketch`]). When the
+/// sketch's published chain already holds every geometry (one simple run) the
+/// chain is taken, so that pick builds as it always did; when the sketch has
+/// geometry the chain leaves out (a T, a gap, a second piece) every
+/// `{sketch}:G{gid}` curve is taken instead, where the chain silently built
+/// only its longest run. The second list names those sketches, for the
+/// rectangle's plain-words refusal of a sketch that is not one path.
+pub(super) fn resolve_path_picks(ctx: &FeatureContext) -> Result<(Vec<NurbsCurve>, Vec<String>), String> {
     let names = common::reference_names(ctx.param("path"));
     if names.is_empty() {
         return Err("Tube requires at least one EDGE selection for the path.".into());
     }
+    let whole_sketch = takes_whole_sketch(ctx);
     let mut curves: Vec<NurbsCurve> = Vec::new();
+    let mut whole_sketches: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for name in &names {
         if !seen.insert(name.clone()) {
             continue;
         }
         if let Some(path) = ctx.scene.resolve_path(name) {
-            curves.extend(path.iter().cloned());
+            match ctx.scene.resolve_sketch_geometry_paths(name) {
+                Some(geometry) if whole_sketch && geometry.iter().map(|(_, curves)| curves.len()).sum::<usize>() > path.len() => {
+                    for (_, geometry_curves) in geometry {
+                        curves.extend(geometry_curves.iter().cloned());
+                    }
+                    whole_sketches.push(name.clone());
+                }
+                _ => curves.extend(path.iter().cloned()),
+            }
             continue;
         }
         if let Some(edge) = ctx.scene.resolve_edge(name) {
@@ -2163,7 +2267,7 @@ fn resolve_path_edges(ctx: &FeatureContext) -> Result<Vec<NurbsCurve>, String> {
             "tube: path '{name}' not found (no sketch path or resident edge)"
         ).into());
     }
-    Ok(curves)
+    Ok((curves, whole_sketches))
 }
 
 /// Classify one path edge into its lane and pick up its end vertices.
@@ -2367,27 +2471,104 @@ pub fn schema() -> serde_json::Value {
         "path": {
             "type": "reference_selection",
             "selectionFilter": [
+                "SKETCH",
                 "EDGE"
             ],
             "timestampDependency": "selection",
             "multiple": true,
             "default_value": null,
-            "hint": "Select one or more edges (straight or curved — an arc, spline or helix edge is swept). Each edge becomes one tube segment; connected edges are joined with a sphere at every junction; disconnected groups become separate tubes."
+            "hint": "Select a sketch (all of its geometry is the path) or one or more edges (straight or curved — an arc, spline or helix edge is swept). Each edge becomes one tube segment; connected edges are joined with a sphere at every junction; disconnected groups become separate tubes. A Rectangle needs one simple path: a sketch with a branch, a gap or a closed loop is refused."
+        },
+        "consumePathSketch": {
+            "type": "boolean",
+            "default_value": true,
+            "hint": "Remove the path's sketch after creating the tube. Turn off to keep it in the scene (to build a second tube on the same path, for example)."
+        },
+        "pathWholeSketch": {
+            "type": "boolean",
+            "default_value": true,
+            "hint": "Stored marker, never shown in the form: true means a sketch picked as the path is all of its geometry. Every new Tube is seeded with true, and picking or changing the path writes true. A Tube saved before the marker has none and keeps building from the sketch's longest run, with a note naming the unused geometry; picking the sketch as the path again uses all of it."
+        },
+        "section": {
+            "help": "Round: a circular tube. Rectangle: a flat strip along a planar path.",
+            "type": "options",
+            "options": [rect::SECTION_ROUND, rect::SECTION_RECTANGLE],
+            "default_value": rect::SECTION_ROUND,
+            "label": "Section",
+            "hint": "Round: a circle of the radius below. Rectangle: a strip of width by thickness that follows a planar path of lines and arcs, with exact bends (a lead, a busbar, a strap)."
         },
         "radius": {
+            "appliesWhen": { "field": "section", "is": [rect::SECTION_ROUND] },
             "type": "number",
             "default_value": 5,
-            "hint": "Outer radius of the tube"
+            "hint": "Outer radius of the tube (Round)"
         },
+        "width": {
+            "appliesWhen": { "field": "section", "is": [rect::SECTION_RECTANGLE] },
+            "type": "number",
+            "default_value": 2,
+            "label": "Width",
+            "hint": "Rectangle: the section's size along the path plane's normal (out of the plane the path bends in)."
+        },
+        "thickness": {
+            "appliesWhen": { "field": "section", "is": [rect::SECTION_RECTANGLE] },
+            "type": "number",
+            "default_value": 0.5,
+            "label": "Thickness",
+            "hint": "Rectangle: the section's size in the path plane, across the path; a bend bends across the thickness."
+        },
+        "cornerRadius": {
+            "help": "Rounds the strip's four edges; 0 keeps them square.",
+            "appliesWhen": { "field": "section", "is": [rect::SECTION_RECTANGLE] },
+            "type": "number",
+            "default_value": 0,
+            "label": "Section corner radius",
+            "hint": "Rectangle: rounds the four corners of the rectangle itself (the cross-section), not the path's corners; 0 = square, under half the smaller side, square for a sharp mitre. A box tube is a second, smaller Tube on the same path subtracted from this one."
+        },
+        "anchorInPlane": {
+            "appliesWhen": { "field": "section", "is": [rect::SECTION_RECTANGLE] },
+            "type": "options",
+            "options": rect::IN_PLANE_ANCHORS,
+            "default_value": "Centre",
+            "label": "Path in plane",
+            "hint": "Rectangle: where the strip lies across the path, seen looking down the plane normal along the direction of travel (the path as drawn: the first selected edge, start to end; the viewport shows the section and the direction while the feature is edited). Left of path: the strip is on the left and the path runs along its right face (so a path drawn on a seating plane puts that face on it)."
+        },
+        "anchorNormal": {
+            "appliesWhen": { "field": "section", "is": [rect::SECTION_RECTANGLE] },
+            "type": "options",
+            "options": rect::NORMAL_ANCHORS,
+            "default_value": "Centre",
+            "label": "Path along normal",
+            "hint": "Rectangle: where the strip lies along the plane normal: centred on the path, above it or below it."
+        },
+        "offsetInPlane": {
+            "appliesWhen": { "field": "section", "is": [rect::SECTION_RECTANGLE] },
+            "type": "number",
+            "default_value": 0,
+            "label": "Offset in plane",
+            "hint": "Rectangle: moves the section toward the left of the path (negative: right), after the anchor."
+        },
+        "offsetNormal": {
+            "appliesWhen": { "field": "section", "is": [rect::SECTION_RECTANGLE] },
+            "type": "number",
+            "default_value": 0,
+            "label": "Offset along normal",
+            "hint": "Rectangle: moves the section along the plane normal (negative: down), after the anchor."
+        },
+
         "innerRadius": {
+            "help": "0 for a solid tube; under the radius for a hollow one.",
+            "appliesWhen": { "field": "section", "is": [rect::SECTION_ROUND] },
             "type": "number",
             "default_value": 0,
             "hint": "Optional inner radius for hollow tubes (0 for solid)"
         },
         "bendRadius": {
+            "help": "Rounds each corner of the path; 0 joins straight runs sharply.",
             "type": "number",
             "default_value": 0,
-            "hint": "Round every corner where two straight edges meet into a bend of this radius, swept as one tangent-continuous body (0 joins them with a sphere instead). Must exceed the tube radius."
+            "label": "Path bend radius",
+            "hint": "Rounds the corners of the PATH (not of the section): each corner where two straight edges meet becomes a bend of this radius, swept as one tangent-continuous body, and with a Rectangle also a corner where an arc meets at an angle. A path that already has arcs at its turns (sketch fillets, tangent arcs) is followed as drawn and needs nothing here. 0 joins straight edges with a sphere (Round) or a sharp mitre (Rectangle). Round: must exceed the tube radius. Rectangle: the radius of the path; each bend's inner radius follows from the side the strip lies on."
         },
         "boolean": {
             "type": "boolean_operation",

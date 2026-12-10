@@ -145,6 +145,7 @@ fn stem(path: &str) -> String {
 
 /// The variables KiCad names its footprint folder by, newest first.
 const FOOTPRINT_VARS: &[&str] = &[
+    "KICAD10_FOOTPRINT_DIR",
     "KICAD9_FOOTPRINT_DIR",
     "KICAD8_FOOTPRINT_DIR",
     "KICAD7_FOOTPRINT_DIR",
@@ -153,6 +154,7 @@ const FOOTPRINT_VARS: &[&str] = &[
 /// The variables KiCad names its 3D-model folder by, newest first.
 /// `KISYS3DMOD` is the name before KiCad 6.
 const MODEL_VARS: &[&str] = &[
+    "KICAD10_3DMODEL_DIR",
     "KICAD9_3DMODEL_DIR",
     "KICAD8_3DMODEL_DIR",
     "KICAD7_3DMODEL_DIR",
@@ -160,28 +162,65 @@ const MODEL_VARS: &[&str] = &[
     "KISYS3DMOD",
 ];
 
+/// Where the Windows installer puts KiCad: one folder per version under it,
+/// `10.0`, `9.0` and so on, each with `share\kicad` inside.
+const WINDOWS_KICAD_ROOT: &str = r"C:\Program Files\KiCad";
+
+/// The version folder names among `names` (`10.0`, `9.0`, `8.0`: numbers
+/// joined by dots), newest first by number, so `10.0` comes before `9.0`.
+/// Anything else in the folder is left out.
+fn version_folders_newest_first(names: &[String]) -> Vec<String> {
+    let mut versions: Vec<(Vec<u32>, String)> = names
+        .iter()
+        .filter_map(|name| {
+            let parts: Option<Vec<u32>> = name.split('.').map(|part| part.parse().ok()).collect();
+            parts.map(|parts| (parts, name.clone()))
+        })
+        .collect();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    versions.dedup_by(|a, b| a.1 == b.1);
+    versions.into_iter().map(|(_, name)| name).collect()
+}
+
+/// The Windows install folders, `(footprints, 3D models)`: every version
+/// folder under [`WINDOWS_KICAD_ROOT`], newest first. With none there, the
+/// 10.0 and 9.0 folders, so a message names the newest place it looked.
+fn windows_defaults(files: &dyn KicadFiles) -> Vec<(String, String)> {
+    let mut versions = version_folders_newest_first(&files.list(WINDOWS_KICAD_ROOT));
+    if versions.is_empty() {
+        versions = vec!["10.0".into(), "9.0".into()];
+    }
+    versions
+        .iter()
+        .map(|version| {
+            let share = format!(r"{WINDOWS_KICAD_ROOT}\{version}\share\kicad");
+            (format!(r"{share}\footprints"), format!(r"{share}\3dmodels"))
+        })
+        .collect()
+}
+
 /// Where a KiCad install keeps its libraries, `(footprints, 3D models)`, for
 /// this platform. The first is also what a message names when none exists.
-fn install_defaults() -> &'static [(&'static str, &'static str)] {
+fn install_defaults(files: &dyn KicadFiles) -> Vec<(String, String)> {
+    let fixed = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs.iter().map(|(footprints, models)| ((*footprints).into(), (*models).into())).collect()
+    };
     if cfg!(target_os = "windows") {
-        &[(
-            r"C:\Program Files\KiCad\9.0\share\kicad\footprints",
-            r"C:\Program Files\KiCad\9.0\share\kicad\3dmodels",
-        )]
+        windows_defaults(files)
     } else if cfg!(target_os = "macos") {
-        &[(
+        fixed(&[(
             "/Applications/KiCad/KiCad.app/Contents/SharedSupport/footprints",
             "/Applications/KiCad/KiCad.app/Contents/SharedSupport/3dmodels",
-        )]
+        )])
     } else {
-        &[
+        fixed(&[
             ("/usr/share/kicad/footprints", "/usr/share/kicad/3dmodels"),
             ("/usr/local/share/kicad/footprints", "/usr/local/share/kicad/3dmodels"),
             (
                 "/var/lib/flatpak/app/org.kicad.KiCad/current/active/files/share/kicad/footprints",
                 "/var/lib/flatpak/app/org.kicad.KiCad/current/active/files/share/kicad/3dmodels",
             ),
-        ]
+        ])
     }
 }
 
@@ -205,17 +244,17 @@ impl KicadLibrary {
     /// folder, else the first install default that exists, else the first
     /// install default (so a message can name where it looked).
     pub fn seeded(env: &dyn Fn(&str) -> Option<String>, files: &dyn KicadFiles) -> Self {
-        let seed = |vars: &[&str], pick: fn(&(&'static str, &'static str)) -> &'static str| -> Folder {
+        let defaults = install_defaults(files);
+        let seed = |vars: &[&str], pick: fn(&(String, String)) -> &String| -> Folder {
             for var in vars {
                 if let Some(path) = env(var).filter(|path| files.is_dir(path)) {
                     return Folder { path, from: format!("from {var}") };
                 }
             }
-            let defaults = install_defaults();
             match defaults.iter().map(pick).find(|path| files.is_dir(path)) {
-                Some(path) => Folder { path: path.into(), from: "KiCad's install folder".into() },
+                Some(path) => Folder { path: path.clone(), from: "KiCad's install folder".into() },
                 None => Folder {
-                    path: pick(&defaults[0]).into(),
+                    path: pick(&defaults[0]).clone(),
                     from: format!("not found: {} unset, and no KiCad install here", vars.join(", ")),
                 },
             }

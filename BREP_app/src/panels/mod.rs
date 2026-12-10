@@ -66,6 +66,7 @@ pub mod context_bar;
 pub mod dock;
 pub mod document_tabs;
 pub mod mode_bar;
+pub mod mobile_bar;
 pub mod expressions;
 pub mod fabrication_export;
 pub mod ecad_parts;
@@ -79,6 +80,7 @@ pub mod interference;
 /// The Draft Analysis window (Modeling > Blend > Draft Analysis).
 pub mod draft_analysis;
 pub mod kicad_import;
+pub mod part_library_picker;
 // Native only: the `--kicad-library` window and the bulk sweep it runs. Both
 // are `#![cfg(not(target_arch = "wasm32"))]` inside, so the wasm build compiles
 // them away to nothing.

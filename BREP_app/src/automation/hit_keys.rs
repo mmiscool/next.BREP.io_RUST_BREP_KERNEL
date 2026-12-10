@@ -36,6 +36,7 @@ pub fn hit_key_docs() -> Vec<&'static HitKeyDoc> {
         crate::palette::HIT_KEYS,
         crate::panels::toolbar::HIT_KEYS,
         crate::panels::toolbar::HELP_NOTICE_HIT_KEYS,
+        crate::panels::toolbar::TOUCH_HIT_KEYS,
         crate::panels::workbench_toolbar::HIT_KEYS,
         crate::panels::file::HIT_KEYS,
         crate::panels::file_explorer::HIT_KEYS,

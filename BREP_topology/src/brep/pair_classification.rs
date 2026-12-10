@@ -335,9 +335,14 @@ fn sampled_classification(
     let mut singular_close_sample = false;
     for (source_data, target, target_bounds) in [(first_data, second, second_data.bounds), (second_data, first, first_data.bounds)] {
         let hull_holds = cull && controls_bound_the_surface(target);
+        let spans = if hull_holds && classify_span_cull_enabled() { target.span_boxes() } else { None };
         for &(_, _, point, source_normal) in &source_data.samples {
             if hull_holds {
                 if let Some(reach) = provably_beyond(point, target_bounds, contact) {
+                    minimum_separation = minimum_separation.min(reach);
+                    continue;
+                }
+                if let Some(reach) = spans.and_then(|spans| spans.beyond(point, contact)) {
                     minimum_separation = minimum_separation.min(reach);
                     continue;
                 }
@@ -411,6 +416,18 @@ fn provably_beyond(point: Vec3, bounds: Bounds, contact: f64) -> Option<f64> {
 /// ([`sampled_classification`]); every field the kernel reads is the same.
 pub fn classify_sample_cull_enabled() -> bool {
     crate::switch!("BREP_CLASSIFY_SAMPLE_CULL", true)
+}
+
+/// `BREP_CLASSIFY_SPAN_CULL` (default on; =0 bounds a sample by the whole
+/// control box only): a sample the whole box keeps is also bounded by the
+/// target's knot spans' local control boxes
+/// ([`brep_geometry::spatial::SurfaceSpanBoxes`]). A long ruled or
+/// swept carrier's whole box holds most of the other face; its span boxes
+/// hug the surface. Culled samples are beyond the contact band, so, as with
+/// the whole box, only a `Candidate` pair's `minimum_separation` can read
+/// lower; a pair with a close sample reads the same.
+pub fn classify_span_cull_enabled() -> bool {
+    crate::switch!("BREP_CLASSIFY_SPAN_CULL", true)
 }
 
 /// `BREP_CLASSIFY_SAMPLE_CULL_CHECK=1`: classify both ways and stop on any

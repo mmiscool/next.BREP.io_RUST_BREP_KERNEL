@@ -62,9 +62,13 @@ pub enum Integrand {
 /// A bounded, per-solid memo for exact area and volume. Geometry edits are
 /// detected by the face-set content identity; callers never invalidate it.
 /// The contents are private so external code cannot supply a fabricated result.
+/// `full` holds the moments too (`BREP_MASS_MOMENTS_MEMO`), under the same
+/// identity and the sphere caps route it was read under: one entry each, so
+/// a solid holds at most two readings.
 #[derive(Clone, Debug, Default)]
 pub struct MassPropertiesCache {
     pub entry: std::cell::Cell<Option<(FaceSetIdentity, MassProperties)>>,
+    pub full: std::cell::Cell<Option<(FaceSetIdentity, crate::env_read::Mode, FullMassProperties)>>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -218,7 +222,7 @@ pub use measures::{
 };
 pub use solid_props::{
     solid_mass_properties, solid_mass_properties_full, signed_volume_against, solid_signed_volume, solid_signed_volume_for_sign,
-    solid_sign_coarse_certificate, sign_coarse_thin_enabled, CoarseSign, COARSE_SIGN_DEPTH,
+    solid_sign_coarse_certificate, solid_sign_coarse_certificate_exact_declined, sign_coarse_thin_enabled, CoarseSign, COARSE_SIGN_DEPTH,
 };
 pub use solid_props::shell_signed_volume;
 pub use polygons::trim_polygons;

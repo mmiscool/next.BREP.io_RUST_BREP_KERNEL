@@ -32,6 +32,8 @@ pub mod player;
 pub mod tools;
 pub mod parts;
 pub mod preferences;
+pub mod projects;
+mod proxy;
 pub mod review;
 pub mod scripts;
 pub mod credentials;
@@ -53,7 +55,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::{any, delete, get, patch, post, put};
 use axum::Router;
 
 use crate::db::{self, Db};
@@ -94,6 +96,21 @@ pub fn router(db: Shared) -> Router {
         .route("/cad/s/:id/ws", get(cad_sessions::ws))
         .route("/cad/s/:id/uploads/:n", post(cad_sessions::upload))
         .route("/cad/s/:id/downloads/:n", get(cad_sessions::download))
+        // -- projects, their hosted workspaces, and the workspaces' proxy --
+        .route("/api/projects", get(projects::list).post(projects::create))
+        .route("/api/projects/:id", get(projects::get).patch(projects::update))
+        .route("/api/projects/:id/members", post(projects::set_member))
+        .route("/api/projects/:id/members/:user", delete(projects::remove_member))
+        .route("/api/projects/:id/links", post(projects::add_link))
+        .route("/api/projects/:id/links/:link", delete(projects::remove_link))
+        .route(
+            "/api/projects/:id/workspace",
+            get(projects::workspace_status).post(projects::workspace_start).delete(projects::workspace_stop),
+        )
+        .route("/api/admin/project-workspaces", get(projects::admin_overview))
+        .route("/projects/:id/workspace", get(projects::room_redirect))
+        .route("/projects/:id/workspace/", any(projects::room_root))
+        .route("/projects/:id/workspace/*rest", any(projects::room))
         .route("/api/setup/import", post(setup::import))
         .route("/api/setup/kicad-libraries", get(setup::kicad_libraries))
         .route("/api/setup/kicad-folders", post(setup::kicad_folders))
@@ -354,9 +371,11 @@ fn identify_session(db: &Db, token: &str) -> Result<Identity, Error> {
     let Some((last_seen, expired, user)) = outcome else {
         return Err(Error::unauthorized("session has expired"));
     };
+    // The bookkeeping below is skipped while another change waits on the disk
+    // (`mutate_unless_busy`): a request must never wait for someone else's commit.
     if expired {
         let token = token.to_string();
-        let _ = db.mutate(move |state| {
+        let _ = db.mutate_unless_busy(move |state| {
             state.sessions.retain(|s| s.token != token);
             Ok(())
         });
@@ -367,7 +386,7 @@ fn identify_session(db: &Db, token: &str) -> Result<Identity, Error> {
     }
     if now.saturating_sub(last_seen) > 60 {
         let token = token.to_string();
-        let _ = db.mutate(move |state| {
+        let _ = db.mutate_unless_busy(move |state| {
             if let Some(session) = state.sessions.get_mut(&token) {
                 session.last_seen = now;
             }
@@ -396,7 +415,7 @@ fn identify_token(db: &Db, secret: &str) -> Result<Identity, Error> {
     }
     if token.last_used_at.is_none_or(|at| now.saturating_sub(at) > 60) {
         let id = token.id.clone();
-        let _ = db.mutate(move |state| {
+        let _ = db.mutate_unless_busy(move |state| {
             if let Some(t) = state.api_tokens.iter_mut().find(|t| t.id == id) {
                 t.last_used_at = Some(now);
             }
@@ -460,6 +479,15 @@ pub async fn guard(State(db): State<Shared>, request: Request, next: Next) -> Re
     } else {
         None
     };
+    // A project room ([`projects`]) answers with the workspace host's own
+    // policy (or, when it sent none, the one the host uses); it may be framed
+    // by this origin (`--embed-same-origin`), not by another.
+    let room = projects::is_room_path(&path);
+    let own_policy = if room {
+        Some(response.headers_mut().remove(header::CONTENT_SECURITY_POLICY).unwrap_or_else(|| axum::http::HeaderValue::from_static(ROOM_POLICY)))
+    } else {
+        own_policy
+    };
     let inline_document = response.status().is_success()
         && (path.starts_with("/api/attachments/") || path.starts_with("/api/workspace/entries/"))
         && response.headers().get(header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("inline;"))
@@ -472,8 +500,16 @@ pub async fn guard(State(db): State<Shared>, request: Request, next: Next) -> Re
     if let Some(policy) = own_policy {
         response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, policy);
     }
+    if room {
+        response.headers_mut().insert("x-frame-options", axum::http::HeaderValue::from_static("SAMEORIGIN"));
+    }
     response
 }
+
+/// A project room's policy when its host sent none: the workspace host's own
+/// (BREP_workspace's browser host) with same-origin framing.
+const ROOM_POLICY: &str = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; \
+script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'";
 
 /// Who a request is, for the audit log: read-only, and without the expiry
 /// checks — the handler still decides whether the credential is good, and a

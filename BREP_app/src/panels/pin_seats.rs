@@ -60,9 +60,10 @@ pub(crate) fn pin_seats(engine: &EngineState) -> Vec<PinSeat> {
     let Ok(mount) = engine.history.mount_block().map(brep_render::brep_kernel::mount_from_block).transpose() else {
         return Vec::new();
     };
+    let ports = expanded_ports(engine);
     check(&PartView {
         pads: engine.history.pads_block(),
-        ports: engine.history.ports_block(),
+        ports: ports.as_ref(),
         report: engine.ports_report(),
         solids: engine.scene.solids(),
         mount,
@@ -98,9 +99,14 @@ pub(crate) fn part_pin_seats(document: &serde_json::Value) -> std::rc::Rc<Result
             .into_iter()
             .map(|(name, payload)| brep_render::scene::solid_display_from_payload(&name, payload))
             .collect();
+        let ports = brep_render::brep_kernel::expand_ports_block(
+            &document["ports"],
+            document["expressions"].as_str().unwrap_or(""),
+            &document["configurator"],
+        );
         check(&PartView {
             pads: Some(&document["pads"]),
-            ports: Some(&document["ports"]),
+            ports: Some(&ports),
             report: geometry.ports.as_ref(),
             solids: &solids,
             mount,
@@ -174,7 +180,7 @@ pub(crate) fn align_to_footprint(engine: &EngineState) -> Result<brep_render::br
         .and_then(|v| serde_json::from_value::<Footprint>(v.clone()).ok())
         .ok_or("the part has no footprint to align to")?;
     let report = engine.ports_report().ok_or("the part's connection points have not been resolved yet")?;
-    let groups = engine.history.ports_block().map(declared_groups).unwrap_or_default();
+    let groups = expanded_ports(engine).as_ref().map(declared_groups).unwrap_or_default();
     let mut seats = Vec::new();
     for (group, points) in groups.iter().filter(|(group, _)| group.purpose.trim() == "pcb") {
         for point in points {
@@ -211,6 +217,16 @@ pub(crate) fn align_to_footprint(engine: &EngineState) -> Result<brep_render::br
         })
         .collect();
     brep_render::brep_kernel::mount_aligned_to_footprint(mount.as_ref(), &seats, &pads)
+}
+
+/// The open part's `ports` block with its range points written out
+/// (`{ "name": "{n}", "contactBody": "Pin {n}", "count": "64" }` as points `1`
+/// to `64`), as the ports run reads it: the checks pair each point with its
+/// row in the run's report by address.
+fn expanded_ports(engine: &EngineState) -> Option<serde_json::Value> {
+    engine.history.ports_block().map(|block| {
+        brep_render::brep_kernel::expand_ports_block(block, &engine.history.expressions(), &engine.history.configurator())
+    })
 }
 
 /// The block's groups with their points, read one point at a time: a point

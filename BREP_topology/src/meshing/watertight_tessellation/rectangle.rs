@@ -314,7 +314,7 @@ fn curvature_grid(
                     let sv = perp(d[0][2], d[0][1]).length();
                     let count = |width: f64, second: f64, turn: f64| {
                         (width * (second / (8. * chord * SAG_SIZING_FRACTION)).sqrt())
-                            .max(width * turn / (ANGULAR_TOL * SAG_SIZING_FRACTION))
+                            .max(width * turn / (angular_tol() * SAG_SIZING_FRACTION))
                             .ceil() as usize
                     };
                     nu[i] = nu[i].max(count(du, su, turn_u));
@@ -365,7 +365,7 @@ fn curvature_grid(
                             );
                             worst = worst
                                 .max((sag / (chord * SAG_SIZING_FRACTION)).sqrt())
-                                .max(turn / (ANGULAR_TOL * SAG_SIZING_FRACTION));
+                                .max(turn / (angular_tol() * SAG_SIZING_FRACTION));
                         }
                     }
                     if worst > 1.0 {
@@ -547,13 +547,13 @@ pub fn within_tolerance(
             let sag = deflection_to_chord(p, vertices[i].position, vertices[j].position);
             let cos = normals[i].dot(normals[j]);
             let angular = (i >= boundary_count || j >= boundary_count)
-                && sag >= ANGULAR_SAG_FLOOR * chord
-                && cos < ANGULAR_TOL.cos();
+                && sag >= angular_sag_floor() * chord
+                && cos < angular_tol().cos();
             if sag > chord || angular {
                 if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
                     eprintln!("[nurbs-rectangle] edge failure: {:?} -> {:?}, sag={sag}, chord={chord}, cos={cos}", vertices[i].uv, vertices[j].uv);
                 }
-                let turn = if angular { cos.clamp(-1., 1.).acos() / ANGULAR_TOL } else { 1. };
+                let turn = if angular { cos.clamp(-1., 1.).acos() / angular_tol() } else { 1. };
                 return Ok(failure((sag / chord).sqrt().max(turn)));
             }
         }

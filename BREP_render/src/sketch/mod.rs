@@ -11,6 +11,7 @@ pub mod external_ref;
 pub mod freedom;
 pub mod handdraw;
 pub mod infer;
+pub mod point_exprs;
 pub mod session;
 pub mod solve;
 pub mod spline;

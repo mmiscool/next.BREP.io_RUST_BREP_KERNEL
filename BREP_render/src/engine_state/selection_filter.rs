@@ -199,10 +199,12 @@ impl EngineState {
     /// Start the HELD-LETTER override: while the key is held only `kind`
     /// (`SOLID`, `FACE`, `EDGE`, `VERTEX`, `COMPONENT`, `PLANE`) is
     /// pickable — for hover, clicks and box drags alike — and the bottom
-    /// filter comes back untouched by [`Self::end_filter_override`]. Refused
-    /// (false) while a reference field is picking (the field sets the kinds)
-    /// or for an unknown kind; a second letter while one is held replaces
-    /// the override, keeping the bottom filter it saved.
+    /// filter comes back untouched by [`Self::end_filter_override`]. While a
+    /// reference field is picking, the letter narrows the field's kinds to
+    /// its own when the field admits it, and is recorded but changes nothing
+    /// when it does not ([`Self::filter_override_refused`]). Refused (false)
+    /// only for an unknown kind; a second letter while one is held replaces
+    /// the override, keeping the filter it saved.
     pub fn begin_filter_override(&mut self, kind: &str) -> bool {
         let kind: &'static str = match kind.to_ascii_uppercase().as_str() {
             "SOLID" => "SOLID",
@@ -214,7 +216,29 @@ impl EngineState {
             _ => return false,
         };
         if self.ref_select_active() {
-            return false;
+            // A reference field sets the kinds: a held letter NARROWS the pick
+            // to its kind when the field admits it (reach through a body to a
+            // plane: hold P in a faces+planes field), and changes nothing when
+            // it does not (the badge says so). Release restores the field's.
+            let field_kinds: Vec<String> = self.ref_select.as_ref().map(|state| state.filter.clone()).unwrap_or_default();
+            let narrowed: Vec<String> = field_kinds
+                .iter()
+                .filter(|field_kind| super::feature_group::field_kind_matches(field_kind, kind))
+                .cloned()
+                .collect();
+            let admitted = field_kinds.is_empty() || !narrowed.is_empty();
+            let saved = self.filter_override.map_or(self.selection_filter, |(_, saved)| saved);
+            self.selection_filter = if !admitted {
+                saved
+            } else if narrowed.is_empty() {
+                SelectionFilter::from_ref_filter(&[kind.to_string()])
+            } else {
+                SelectionFilter::from_ref_filter(&narrowed)
+            };
+            self.filter_override = Some((kind, saved));
+            self.filter_override_field = Some(admitted);
+            self.dirty = true;
+            return true;
         }
         let saved = self.filter_override.map_or(self.selection_filter, |(_, saved)| saved);
         let mut only = SelectionFilter {
@@ -233,6 +257,7 @@ impl EngineState {
         }
         self.selection_filter = only;
         self.filter_override = Some((kind, saved));
+        self.filter_override_field = None;
         self.dirty = true;
         true
     }
@@ -240,9 +265,12 @@ impl EngineState {
     /// End the held-letter override: the bottom filter it replaced is back.
     pub fn end_filter_override(&mut self) {
         if let Some((_, saved)) = self.filter_override.take() {
-            // A reference field that began meanwhile set its own kinds and
-            // restores the default when it ends; leave those alone.
-            if !self.ref_select_active() {
+            let in_field = self.filter_override_field.take().is_some();
+            // A hold that began in a field gives the field its kinds back
+            // (if the field is still picking). A reference field that began
+            // during a plain hold set its own kinds and restores the default
+            // when it ends; leave those alone.
+            if self.ref_select_active() == in_field {
                 self.selection_filter = saved;
             }
             self.dirty = true;
@@ -252,6 +280,32 @@ impl EngineState {
     /// The kind the held-letter override admits, if one is held.
     pub fn filter_override(&self) -> Option<&'static str> {
         self.filter_override.map(|(kind, _)| kind)
+    }
+
+    /// Whether the held letter is one the picking reference field does not
+    /// admit: nothing changed, and the badge says the kind is not in this field.
+    pub fn filter_override_refused(&self) -> bool {
+        self.filter_override.is_some() && self.filter_override_field == Some(false)
+    }
+
+    /// A picking field's kind strings as the held letter narrows them (the
+    /// field's own spellings), for the click and the pick list; the field's
+    /// own kinds when no admitted letter is held.
+    pub(crate) fn ref_select_effective_filter(&self, filter: &[String]) -> Vec<String> {
+        match (self.filter_override, self.filter_override_field) {
+            (Some((kind, _)), Some(true)) => {
+                if filter.is_empty() {
+                    return vec![kind.to_string()];
+                }
+                let narrowed: Vec<String> = filter
+                    .iter()
+                    .filter(|field_kind| super::feature_group::field_kind_matches(field_kind, kind))
+                    .cloned()
+                    .collect();
+                if narrowed.is_empty() { filter.to_vec() } else { narrowed }
+            }
+            _ => filter.to_vec(),
+        }
     }
 
     /// The bottom filter as the user set it (the saved one while a held
@@ -311,7 +365,7 @@ impl EngineState {
     /// the current selection. A miss — or a click while the filter
     /// admits nothing — clears the selection. Returns whether something selected.
     pub fn select_filtered_at(&mut self, x: f64, y: f64) -> bool {
-        let kinds = self.selection_filter.enabled_kinds();
+        let kinds = self.viewport_pick_kinds();
         let component_on = self.selection_filter.component;
         if kinds.is_empty() && !component_on {
             // The filter admits no kind → a click selects nothing (and clears).
@@ -393,7 +447,10 @@ impl EngineState {
                 } else {
                     candidate.solid.clone()
                 };
-                self.emphasis.selected_solids.insert(name);
+                // Group by feature: the whole group of the feature owning it.
+                for member in self.grouped_solids(&name) {
+                    self.emphasis.selected_solids.insert(member);
+                }
             }
             PickKind::Face => {
                 self.emphasis.selected_faces.insert(candidate.name.clone());

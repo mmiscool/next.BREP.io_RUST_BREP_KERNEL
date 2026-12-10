@@ -405,6 +405,19 @@ fn stamp_imported_names(solids: &mut [BrepSolid], feature_name: &str) -> Vec<Str
                 face_index += 1;
             }
         }
+        // A face whose only loop is two edges on one curve bounds no area:
+        // the file carries a face nothing can measure, and export_step would
+        // refuse the body. It is folded as at a boolean's end (the face goes,
+        // its two edges become one), AFTER the names: a face is named by its
+        // place, so folding first would hand the names after it to their
+        // neighbours and move every saved reference to them.
+        // `BREP_IMPORT_ZERO_AREA_FACE_FOLD` (default on; `0` keeps the faces).
+        if crate::switch!("BREP_IMPORT_ZERO_AREA_FACE_FOLD", true) {
+            let folded = brep_boolean::boolean::fold_zero_area_faces(solid);
+            if folded > 0 && brep_geometry::env_read::var("BREP_DEBUG_ZERO_AREA_FACE").is_ok() {
+                eprintln!("import3d: folded {folded} faces with no area in {body_name}");
+            }
+        }
         chosen.push(body_name);
     }
     chosen

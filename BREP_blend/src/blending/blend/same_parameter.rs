@@ -62,6 +62,43 @@ pub(crate) fn same_parameter_on() -> bool {
     crate::switch!(live "BREP_BLEND_SAME_PARAMETER", true)
 }
 
+/// `BREP_BLEND_SAME_PARAMETER_ROW_GUARD` (default off; `check` keeps the old
+/// verdict and prints): a rebuilt trim that lies on the old trim's own row
+/// (same iso direction, same coordinate) is kept when its geometric gap reads
+/// at most [`ROW_GUARD_NOISE`] times the old one, not only at most the old one
+/// plus 1e-10 x diagonal. The two read one point set, the row, at different
+/// stations. On the sphere-cylinder report's wrapped canal corners (the row
+/// 4.5e-7 to 1.1e-6 off the rim from r 1.8) the rebuild read 3% to 4% above
+/// the old trim and was thrown away, and the straight iso trim shipped with a
+/// parameter-matched gap of 0.52 to 0.76, past validate's limit from r 1.9
+/// (2026-12-09). `validate` has no geometric trim bar to borrow:
+/// it reads only the matched gap, against max(4e-3, 2.5% of the diagonal).
+pub(crate) fn row_guard_mode() -> crate::env_read::Mode {
+    crate::mode_switch!(live "BREP_BLEND_SAME_PARAMETER_ROW_GUARD", false)
+}
+
+/// How far a same-row rebuild's geometric gap may read over the old trim's
+/// under [`row_guard_mode`]: sampling noise on one row, not a moved trim.
+const ROW_GUARD_NOISE: f64 = 1.25;
+/// The fraction counts both trims are read at for the guard's decision. Two
+/// trims on one row cover the same surface points, so their true largest
+/// departure from the edge is the same; only where the samples fall differs.
+/// 64 alone sits on a 64-interval patch's station rows (the r 2.5 wrap corner
+/// read 3.5e-12 for a row 4e-7 off between them) and 64 with 97 still read
+/// 2.7e-7, so a dense prime count is added.
+const ROW_GUARD_COUNTS: [usize; 3] = [64, 97, 509];
+
+/// Whether `rebuilt` runs on `old`'s row: both iso lines in the same direction
+/// at the same coordinate (to the 1e-12 `iso_line` reads rows to).
+fn on_same_row(old: &NurbsCurve, rebuilt: &NurbsCurve) -> bool {
+    match (iso_line(old), iso_line(rebuilt)) {
+        (Some((along_u, at, _, _)), Some((rebuilt_along_u, rebuilt_at, _, _))) => {
+            along_u == rebuilt_along_u && (at - rebuilt_at).abs() <= 1e-12 * (1.0 + at.abs())
+        }
+        _ => false,
+    }
+}
+
 /// Rebuild the iso-line trims on the faces this operation touched (a face
 /// with a coedge on an edge `input` does not have) whose matched gap is above
 /// the trigger. Returns how many trims were rebuilt. No-op with the switch
@@ -147,7 +184,42 @@ fn same_parameter_trims_unread(input: &BrepSolid, result: &mut BrepSolid) -> usi
                         return Err(format!("no better: {matched:.3e} against {old:.3e}"));
                     }
                     if geometric > old_geometric + 1e-10 * diagonal {
-                        return Err(format!("trim moved: geometric {geometric:.3e} against {old_geometric:.3e}"));
+                        let mode = row_guard_mode();
+                        // Both trims read at `ROW_GUARD_COUNTS`, not at the
+                        // one count the verdict above used.
+                        let read_dense = |trim: &NurbsCurve| {
+                            let mut most = 0.0_f64;
+                            for count in ROW_GUARD_COUNTS {
+                                most = most.max(geometric_gap_at(&surface, trim, curve, *t0, *t1, count)?);
+                            }
+                            Some(most)
+                        };
+                        let noise = if mode != crate::env_read::Mode::Off && on_same_row(&coedge.pcurve, &pcurve) {
+                            match (read_dense(&coedge.pcurve), read_dense(&pcurve)) {
+                                (Some(before), Some(after)) => Some((before, after, after <= ROW_GUARD_NOISE * before)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let row_read = match noise {
+                            Some((before, after, _)) => format!(" (row guard read {before:.3e} -> {after:.3e})"),
+                            None => String::new(),
+                        };
+                        let noise = match noise {
+                            Some((before, after, true)) => {
+                                eprintln!(
+                                    "SAME_PARAMETER_ROW_GUARD {} edge {} face {}: geometric {before:.3e} -> {after:.3e} (x{:.4}; one-count read {old_geometric:.3e} -> {geometric:.3e}), matched {old:.3e} -> {matched:.3e}",
+                                    if mode == crate::env_read::Mode::On { "accepted" } else { "would accept" },
+                                    coedge.edge_id, face.id, after / before,
+                                );
+                                true
+                            }
+                            _ => false,
+                        };
+                        if !(noise && mode == crate::env_read::Mode::On) {
+                            return Err(format!("trim moved: geometric {geometric:.3e} against {old_geometric:.3e}{row_read}"));
+                        }
                     }
                     Ok(pcurve)
                 });
@@ -591,10 +663,15 @@ fn matched_gap(surface: &NurbsSurface, pcurve: &NurbsCurve, edge: &NurbsCurve, t
 /// The trim's distance from its edge as POINT SETS: each lifted pcurve point
 /// against the edge's curve on its own range `[t0, t1]`, at 65 fractions.
 fn geometric_gap(surface: &NurbsSurface, pcurve: &NurbsCurve, edge: &NurbsCurve, t0: f64, t1: f64) -> Option<f64> {
+    geometric_gap_at(surface, pcurve, edge, t0, t1, 64)
+}
+
+/// [`geometric_gap`] at `count` even fractions of the pcurve's domain.
+fn geometric_gap_at(surface: &NurbsSurface, pcurve: &NurbsCurve, edge: &NurbsCurve, t0: f64, t1: f64, count: usize) -> Option<f64> {
     let [q0, q1] = pcurve.domain().ok()?;
     let mut worst = 0.0f64;
-    for k in 0..=64 {
-        let uv = pcurve.evaluate(q0 + (q1 - q0) * k as f64 / 64.0).ok()?;
+    for k in 0..=count {
+        let uv = pcurve.evaluate(q0 + (q1 - q0) * k as f64 / count as f64).ok()?;
         let point = surface.evaluate_extended(uv.x, uv.y).ok()?;
         worst = worst.max(distance_to_range(edge, t0, t1, point)?);
     }

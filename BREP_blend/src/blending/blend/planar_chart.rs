@@ -327,12 +327,30 @@ pub fn fit_planar_charts_to_trims(
             // rebuilt one against the edge it claims rather than against the
             // fit's own samples.
             let [p0, p1] = coedge.pcurve.domain().or_refuse(KernelStage::Sew, "domain")?;
+            // The trim lives IN the plane and the edge only within `band` of
+            // it (the bar it passed above): the cut of a fitted blend wall by
+            // this plane stands off it by the fit (1.532e-7 on nist-ctc-05's
+            // crown fillet at inch size, where the flat top's plane cuts the
+            // wall), and no trim in the plane follows such an edge closer
+            // than that. So the trim is held to the floor ALONG the plane and
+            // the edge to the band across it (`BREP_BLEND_CHART_MISS_IN_PLANE`,
+            // default on; `=0` holds the whole distance to the floor).
+            let in_plane = crate::switch!("BREP_BLEND_CHART_MISS_IN_PLANE", true);
             let mut miss = 0.0_f64;
             for step in 0..=VERIFY_SAMPLES {
                 let t = p0 + (p1 - p0) * step as f64 / VERIFY_SAMPLES as f64;
                 let uv = coedge.pcurve.evaluate(t).or_refuse(KernelStage::Sew, "evaluate")?;
                 let point = plane.evaluate(uv.x, uv.y).or_refuse(KernelStage::Sew, "evaluate")?;
-                miss = miss.max(crate::project_point_to_curve(curve, point).or_refuse(KernelStage::Sew, "project_point_to_curve")?.distance);
+                let foot = crate::project_point_to_curve(curve, point).or_refuse(KernelStage::Sew, "project_point_to_curve")?;
+                let mut distance = foot.distance;
+                if in_plane && distance > PCURVE_REFINEMENT_TOLERANCE {
+                    let away = foot.point.sub(point);
+                    let height = away.dot(after);
+                    if height.abs() <= band {
+                        distance = away.sub(after.scale(height)).length();
+                    }
+                }
+                miss = miss.max(distance);
             }
             if miss > PCURVE_REFINEMENT_TOLERANCE {
                 return Err(KernelRefusal::unsupported(KernelStage::Sew, PLANAR_CHART_WIDEN_WHAT, format!(
@@ -391,6 +409,163 @@ pub(in crate::blend) fn ruled_chart_analytic_on() -> bool {
 
 /// Samples per coedge when measuring whether its pcurve follows its edge.
 const RULED_MISS_SAMPLES: usize = 32;
+
+/// `BREP_BLEND_RULED_SUPPORT_REFIT` (2026-12-07, `=0` off): a support rail
+/// that runs past an exactly ruled carrier's domain ALONG the ruled direction
+/// is refitted on the carrier re-spanned to hold it
+/// ([`ruled_support_respan`]), not on the clamped chart.
+///
+/// The 2026-12-05 sphere-cylinder report (a cylinder unioned with a sphere
+/// through its bottom rim), filleted on its three concave edges with "Wrap
+/// sharp corners" off: each corner is a miter, two concave blends over the
+/// convex rim, and the side blend's contact on the cylinder runs 0.251 below
+/// the rim to the seam where it meets the bottom blend. The cylinder is ruled
+/// (degree one along its axis), so that contact lies on its exact
+/// continuation (1.04e-7 off it), but the open surgery's support refit
+/// projected the rail onto the clamped chart: the track folded at the rim
+/// and the fit missed it by 1.898e-5 there, against the 1e-7 floor. The
+/// network refused and a free-end fallback grew the cylinder's wall 0.763
+/// below its rim, leaving two slivers of the bottom face. On the re-spanned
+/// carrier (the same parameterisation, as [`fit_ruled_charts_to_trims`]
+/// builds it after the operation) the track does not fold, and the trim the
+/// refit ships is read at the floor there.
+pub(in crate::blend) fn ruled_support_refit_on() -> bool {
+    switch!(live "BREP_BLEND_RULED_SUPPORT_REFIT", true)
+}
+
+/// `surface` re-spanned along its exactly ruled direction to hold the curve
+/// `at` over `[t0, t1]`, when that curve runs more than `band` past the
+/// domain along that direction and lies on the carrier's continuation (within
+/// the kernel's pcurve contract) and not past it across the other direction;
+/// `None` otherwise (off the continuation by more than `on_bar`, not exactly ruled, closed along the ruled direction, a
+/// plane — the planar pass's — or nothing to hold). The re-span keeps the
+/// parameterisation: extrapolating the two control rows linearly is the
+/// carrier's own exact continuation, so a pcurve fitted on it means the same
+/// on the face after [`fit_ruled_charts_to_trims`] re-spans the face.
+pub(in crate::blend) fn ruled_support_respan(
+    surface: &crate::NurbsSurface,
+    at: &dyn Fn(f64) -> Result<Vec3, String>,
+    t0: f64,
+    t1: f64,
+    band: f64,
+    on_bar: f64,
+) -> Result<Option<crate::NurbsSurface>, KernelRefusal> {
+    match surface.analytic() {
+        None => {}
+        Some(AnalyticSurface::Plane { .. }) => return Ok(None),
+        Some(_) if !ruled_chart_analytic_on() => return Ok(None),
+        Some(_) => {}
+    }
+    let Some(along_u) = exact_ruled_direction(surface) else { return Ok(None) };
+    let (closed_u, closed_v) = surface.closed_directions().or_refuse(KernelStage::Refine, "closed_directions")?;
+    let (closed_ruled, closed_other) = if along_u { (closed_u, closed_v) } else { (closed_v, closed_u) };
+    if closed_ruled {
+        return Ok(None);
+    }
+    let [u0, u1] = surface.domain_u().or_refuse(KernelStage::Refine, "domain_u")?;
+    let [v0, v1] = surface.domain_v().or_refuse(KernelStage::Refine, "domain_v")?;
+    let ((low_d, high_d), (low_o, high_o)) = if along_u { ((u0, u1), (v0, v1)) } else { ((v0, v1), (u0, u1)) };
+    let point_at = |d: f64, o: f64| if along_u { surface.evaluate(d, o) } else { surface.evaluate(o, d) };
+    let mid_o = 0.5 * (low_o + high_o);
+    let speed = point_at(high_d, mid_o).or_refuse(KernelStage::Refine, "evaluate")?
+        .sub(point_at(low_d, mid_o).or_refuse(KernelStage::Refine, "evaluate")?)
+        .length() / (high_d - low_d);
+    let mid_d = 0.5 * (low_d + high_d);
+    let speed_o = point_at(mid_d, high_o).or_refuse(KernelStage::Refine, "evaluate")?
+        .sub(point_at(mid_d, low_o).or_refuse(KernelStage::Refine, "evaluate")?)
+        .length() / (high_o - low_o);
+    let (mut low, mut high) = (low_d, high_d);
+    let (mut off_surface, mut across) = (0.0_f64, 0.0_f64);
+    // Feet on the continuation, walked out from the sample nearest the chart
+    // (its clamped foot is its own), each seeded from its neighbour's, with
+    // the closed direction wrapped back into its period: the Newton on the
+    // extension would otherwise run a periodic coordinate out of its domain,
+    // where the extension is the end span's extrapolation, not the carrier.
+    let points: Vec<Vec3> = (0..=CHART_SAMPLES)
+        .map(|step| at(t0 + (t1 - t0) * step as f64 / CHART_SAMPLES as f64))
+        .collect::<Result<_, _>>()
+        .or_refuse(KernelStage::Refine, "evaluate")?;
+    let mut clamped = Vec::with_capacity(points.len());
+    for point in &points {
+        let foot = crate::project_point_to_surface(surface, *point).or_refuse(KernelStage::Refine, "project_point_to_surface")?;
+        let image = surface.evaluate(foot.u, foot.v).or_refuse(KernelStage::Refine, "evaluate")?;
+        clamped.push(([foot.u, foot.v], image.sub(*point).length()));
+    }
+    let start = (0..clamped.len()).min_by(|&a, &b| clamped[a].1.total_cmp(&clamped[b].1)).unwrap_or(0);
+    let period_o = high_o - low_o;
+    let wrap = |mut uv: [f64; 2]| {
+        let index = if along_u { 1 } else { 0 };
+        if closed_other {
+            uv[index] = low_o + (uv[index] - low_o).rem_euclid(period_o);
+        }
+        uv
+    };
+    let mut feet = vec![[0.0_f64; 3]; points.len()];
+    let solve = |index: usize, seed: [f64; 2]| -> Result<[f64; 3], KernelRefusal> {
+        let (u, v, _) = extended_foot_from(surface, points[index], seed)?;
+        let [u, v] = wrap([u, v]);
+        let (u, v, distance) = extended_foot_from(surface, points[index], [u, v])?;
+        let [u, v] = wrap([u, v]);
+        Ok([u, v, distance])
+    };
+    feet[start] = solve(start, clamped[start].0)?;
+    for index in (start + 1)..points.len() {
+        feet[index] = solve(index, [feet[index - 1][0], feet[index - 1][1]])?;
+    }
+    for index in (0..start).rev() {
+        feet[index] = solve(index, [feet[index + 1][0], feet[index + 1][1]])?;
+    }
+    if brep_geometry::env_read::var("BREP_DEBUG_RULED_CHART").is_ok() {
+        if let Some((index, foot)) = feet.iter().enumerate().max_by(|a, b| a.1[2].total_cmp(&b.1[2])) {
+            eprintln!("ruled support: worst foot sample {index} of {} at {:?}: uv ({:.9}, {:.9}) off {:.3e}; walked from sample {start}", feet.len(), points[index], foot[0], foot[1], foot[2]);
+            if foot[2] > 1e-6 {
+                let row: Vec<String> = feet.iter().enumerate().filter(|(_, f)| f[2] > 1e-7).map(|(i, f)| format!("{i}:{:.4}:{:.1e}", f[1], f[2])).collect();
+                eprintln!("ruled support: off profile (sample:v:off) {}", row.join(" "));
+            }
+        }
+    }
+    for [u, v, distance] in feet {
+        let (d, o) = if along_u { (u, v) } else { (v, u) };
+        low = low.min(d);
+        high = high.max(d);
+        off_surface = off_surface.max(distance);
+        if !closed_other {
+            across = across.max((low_o - o) * speed_o).max((o - high_o) * speed_o);
+        }
+    }
+    let excursion = (low_d - low).max(high - high_d) * speed;
+    // The rail must lie ON the continuation, within `on_bar`: the bar the
+    // march itself holds its rails to off their carriers' extension.
+    if excursion <= band || across > band || off_surface > on_bar {
+        if brep_geometry::env_read::var("BREP_DEBUG_RULED_CHART").is_ok() && excursion > band {
+            eprintln!("ruled support: declined: a rail {excursion:.3e} past the domain, {across:.3e} across it, {off_surface:.3e} off the continuation (band {band:.3e})");
+        }
+        return Ok(None);
+    }
+    let pad = (1e-6 * (1.0 + (high_d - low_d))).max(band / speed.max(1e-300));
+    let (new_low, new_high) = ((low - pad).min(low_d), (high + pad).max(high_d));
+    let extrapolate = |a: &crate::Vec4, b: &crate::Vec4, s: f64| -> crate::Vec4 {
+        let f = (s - low_d) / (high_d - low_d);
+        crate::Vec4 { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f, z: a.z + (b.z - a.z) * f, w: a.w + (b.w - a.w) * f }
+    };
+    let respanned = if along_u {
+        let rows = &surface.control_points;
+        let row_at = |s: f64| -> Vec<crate::Vec4> { rows[0].iter().zip(&rows[1]).map(|(a, b)| extrapolate(a, b, s)).collect() };
+        crate::NurbsSurface::new(1, surface.degree_v, vec![new_low, new_low, new_high, new_high], surface.knots_v.clone(), vec![row_at(new_low), row_at(new_high)])
+    } else {
+        let rows: Vec<Vec<crate::Vec4>> = surface
+            .control_points
+            .iter()
+            .map(|row| vec![extrapolate(&row[0], &row[1], new_low), extrapolate(&row[0], &row[1], new_high)])
+            .collect();
+        crate::NurbsSurface::new(surface.degree_u, 1, surface.knots_u.clone(), vec![new_low, new_low, new_high, new_high], rows)
+    }
+    .or_refuse(KernelStage::Refine, "NurbsSurface::new")?;
+    if brep_geometry::env_read::var("BREP_DEBUG_RULED_CHART").is_ok() {
+        eprintln!("ruled support: re-spanned along {} to [{new_low:.6}, {new_high:.6}] of [{low_d}, {high_d}] for a rail {excursion:.3e} past it, {off_surface:.3e} off the continuation", if along_u { "u" } else { "v" });
+    }
+    Ok(Some(respanned))
+}
 
 /// Newton steps for a foot on a surface's extension.
 const EXTENDED_FOOT_ITERATIONS: usize = 50;

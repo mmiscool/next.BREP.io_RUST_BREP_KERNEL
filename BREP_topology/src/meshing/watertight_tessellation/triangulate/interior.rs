@@ -484,7 +484,7 @@ pub(in crate::watertight_tessellation) fn refine_interior(
                 // means shared/seam edges are never touched, so watertightness
                 // is preserved. The sag floor bounds how far below the chord
                 // target angular refinement may cascade.
-                let angular_gated = chord_sag < ANGULAR_SAG_FLOOR * chord_tolerance || {
+                let angular_gated = chord_sag < angular_sag_floor() * chord_tolerance || {
                     let _timer = stage_timer(Stage::AngleGate);
                     tess_profile(|p| p.angle_gate_tests += 1);
                     interior_edge_within_angle_memo(face, vertices, a, b, periodic, &mut memo)
@@ -628,9 +628,19 @@ fn refine_interior_bounded(
     periodic: bool,
     seed_fixed_point: bool,
 ) -> Result<bool, String> {
-    use crate::watertight_tessellation::scan_mesh::{reaches_apex, triangle_bound};
+    use crate::watertight_tessellation::scan_mesh::{apex_census, apex_exempt_applies, reaches_apex, triangle_bound, triangle_bound_apex};
+    // `BREP_SCAN_MESH_APEX_EXEMPT` (`scan_mesh::apex_exempt_mode`): a face
+    // whose carrier cannot fold keeps the bounded refinement, read by the
+    // apex bound (`triangle_bound_apex`), and a triangle over its bound with
+    // no splittable edge sends the face back rather than standing.
+    let mut apex_exempt = false;
     if reaches_apex(bound, vertices.iter().map(|vertex| vertex.position), 4.0 * chord_tolerance) {
-        return Ok(false);
+        let exempt = apex_exempt_applies(face);
+        apex_census(face, bound, exempt);
+        if !exempt {
+            return Ok(false);
+        }
+        apex_exempt = true;
     }
     if seed_fixed_point {
         report_seed_reuse(triangles.len());
@@ -645,7 +655,8 @@ fn refine_interior_bounded(
     let mut bound_of = |vertices: &[FaceVertex], corners: [usize; 3]| -> Result<Option<f64>, String> {
         use crate::watertight_tessellation::scan_mesh::FaceBound;
         let FaceBound::Spline(spline) = bound else {
-            return Ok(triangle_bound(bound, corners.map(|index| vertices[index].position)));
+            let t = corners.map(|index| vertices[index].position);
+            return Ok(if apex_exempt { triangle_bound_apex(bound, t) } else { triangle_bound(bound, t) });
         };
         if residuals.len() < vertices.len() {
             residuals.resize(vertices.len(), None);
@@ -759,6 +770,8 @@ fn refine_interior_bounded(
             if let Some((_, edge)) = longest {
                 worst_over = worst_over.max(deviation);
                 chosen.push(edge);
+            } else if apex_exempt {
+                return Ok(false);
             }
         }
         if chosen.is_empty() {
@@ -845,7 +858,7 @@ fn refine_interior_bounded(
     Ok(false)
 }
 
-/// True when the unit surface normal swings by at most [`ANGULAR_TOL`] between
+/// True when the unit surface normal swings by at most [`angular_tol`] between
 /// the two endpoints of an INTERIOR edge — the curvature-adaptive refinement
 /// gate. Returns `true` (do not force an angular split) when either normal is
 /// indeterminate (e.g. a degenerate Su×Sv at a pole), leaving such edges to the
@@ -866,7 +879,7 @@ fn interior_edge_within_angle_memo(
     else {
         return true;
     };
-    na.dot(nb) >= ANGULAR_TOL.cos()
+    na.dot(nb) >= angular_tol().cos()
 }
 
 

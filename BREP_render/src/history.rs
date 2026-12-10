@@ -768,8 +768,22 @@ impl History {
 
     fn restore(&mut self, snap: Snapshot) {
         self.edit_serial = next_revision();
-        *self.document_mut() = snap.request;
-        self.parts_library = snap.parts_library;
+        // A lock is permanent (crate::attribute_locks): stepping back past it,
+        // or past an edit it refused, keeps the locked values as they are now.
+        let mut request = snap.request;
+        crate::attribute_locks::carry_exact(self.document(), &mut request);
+        let mut library = snap.parts_library;
+        let locked_library = self.parts_library.as_object().is_some_and(|entries| {
+            entries.values().any(|entry| entry.get("document").is_some_and(crate::attribute_locks::holds_locks))
+        });
+        if locked_library {
+            let mut value = (*library).clone();
+            if crate::attribute_locks::carry_library(&self.parts_library, &mut value) {
+                library = std::rc::Rc::new(value);
+            }
+        }
+        *self.document_mut() = request;
+        self.parts_library = library;
         // A snapshot holds both sides as they stood together, so whatever the
         // last pin or port edit held is no longer on screen.
         self.pin_port_hold = None;
@@ -966,6 +980,9 @@ impl History {
                 obj.insert("features".into(), Value::Array(Vec::new()));
             }
         }
+        // Attributes the part's source locked stay as they were
+        // (crate::attribute_locks): a script's or a fold's document cannot drop them.
+        crate::attribute_locks::carry(self.document(), &mut document);
         *self.document_mut() = document;
         // A replaced document is not the one a pin or port edit was held on.
         self.pin_port_hold = None;
@@ -1007,10 +1024,11 @@ impl History {
     /// The block is held in the `parts_library` FIELD rather than on
     /// `self.document`; [`Self::request_json`] folds it back into the saved
     /// document. The on-disk shape is unchanged.
-    pub fn set_parts_library(&mut self, library: Value) {
+    pub fn set_parts_library(&mut self, mut library: Value) {
         if self.refuse() {
             return;
         }
+        crate::attribute_locks::carry_library(&self.parts_library, &mut library);
         let empty = library.as_object().map(|m| m.is_empty()).unwrap_or(true);
         self.parts_library = std::rc::Rc::new(if empty { Value::Null } else { library });
         // The block is part of the saved document, so this is a document
@@ -1027,10 +1045,11 @@ impl History {
     /// here: a part-attribute edit is authored on this side and the runner has
     /// never seen it. `coalesce_key` follows the `param:{index}` rule so a run
     /// of keystrokes into one attribute is one undo entry.
-    pub fn set_parts_library_edited(&mut self, library: Value, coalesce_key: Option<&str>) {
+    pub fn set_parts_library_edited(&mut self, mut library: Value, coalesce_key: Option<&str>) {
         if self.refuse_user() {
             return;
         }
+        crate::attribute_locks::carry_library(&self.parts_library, &mut library);
         self.checkpoint(coalesce_key);
         let empty = library.as_object().map(|m| m.is_empty()).unwrap_or(true);
         self.parts_library = std::rc::Rc::new(if empty { Value::Null } else { library });
@@ -1254,6 +1273,16 @@ impl History {
 // ============================================================================
 impl History {
     /// The document's own `partAttributes` record, if any.
+    /// The attribute keys the document's source locked (crate::attribute_locks).
+    pub fn part_attribute_locks(&self) -> Vec<String> {
+        crate::attribute_locks::locks(self.document())
+    }
+
+    /// Lock `keys` on the document's own attributes. Adds only: nothing unlocks.
+    pub fn lock_part_attributes(&mut self, keys: &[&str]) {
+        crate::attribute_locks::lock(self.document_mut(), keys);
+    }
+
     pub fn part_attributes_block(&self) -> Option<&Value> {
         self.document().get(crate::engine_state::PART_ATTRIBUTES)
     }
@@ -1263,6 +1292,17 @@ impl History {
     /// of edits to ONE field (a typing run in the Properties dialog) into a
     /// single undo entry, exactly as the PMI block's does.
     pub fn set_part_attributes_block(&mut self, block: Option<Value>, coalesce_key: Option<&str>) {
+        // A locked attribute keeps its value whatever the new block says.
+        let mut block = block;
+        let locked = crate::attribute_locks::locks(self.document());
+        if !locked.is_empty() {
+            let mut proposed = serde_json::json!({});
+            if let Some(block) = block.take() {
+                proposed[crate::engine_state::PART_ATTRIBUTES] = block;
+            }
+            crate::attribute_locks::carry(self.document(), &mut proposed);
+            block = proposed.as_object_mut().and_then(|o| o.remove(crate::engine_state::PART_ATTRIBUTES));
+        }
         self.checkpoint(coalesce_key);
         if let Some(object) = self.document_mut().as_object_mut() {
             match block {
@@ -1311,6 +1351,7 @@ impl History {
                 Value::String(expressions.to_string()),
             );
         }
+        self.follow_expressions();
     }
 
     /// The `configurator` object (typed named inputs), or `{}` when absent —
@@ -1636,7 +1677,10 @@ impl History {
     /// Replace (or, with `None`, remove) the `ports` block as a USER edit, and
     /// follow it to the part's pins in the same undo step (see
     /// `Self::follow_ports`).
-    pub fn set_ports_block(&mut self, block: Option<Value>, coalesce_key: Option<&str>) {
+    pub fn set_ports_block(&mut self, mut block: Option<Value>, coalesce_key: Option<&str>) {
+        if let Some(block) = block.as_mut() {
+            settle_unset_points(block);
+        }
         self.set_ecad_block(PORTS, block, coalesce_key);
         self.follow_ports();
         self.ports_followed = true;
@@ -1766,6 +1810,33 @@ impl History {
         self.settle(outcome, document);
     }
 
+    /// Carry an expressions edit to the pins and pads: a range point whose count
+    /// (or numbering) reads an expression stands for other points now, and the
+    /// pins follow them (`brep_kernel::follow_expression_edit`). The symbol is
+    /// replayed from the run base on every keystroke, so typing `64` over `48`
+    /// through `6` ends with 64 pins; a keystroke that leaves a range unreadable
+    /// is held. A keystroke that only puts back what the base had reports no
+    /// change but still rewrites the symbol.
+    fn follow_expressions(&mut self) {
+        // Most parts declare no range: nothing an expression says moves a pin.
+        if self.symbol_block().is_none()
+            || !(brep_kernel::declares_range_point(self.document())
+                || brep_kernel::declares_range_point(self.run_base()))
+        {
+            return;
+        }
+        let mut document = self.document().clone();
+        let outcome = brep_kernel::follow_expression_edit(self.run_base(), &mut document);
+        if matches!(&outcome, Ok(changes) if changes.is_empty()) {
+            self.pin_port_hold = None;
+            if document != *self.document() {
+                *self.document_mut() = document;
+            }
+            return;
+        }
+        self.settle(outcome, document);
+    }
+
     /// Adopt a follow's result, or record why it was held. The write goes
     /// through `document_mut`, not a checkpoint: it belongs to the step the
     /// user's own write just took. The rolled-to step keeps its meaning: a
@@ -1855,3 +1926,30 @@ impl History {
     }
 }
 
+
+/// A connection point added UNSET (`"unset": true`: nothing picked yet, see
+/// `brep_kernel::PortPoint::unset`) stops being unset the moment it is given a
+/// place: a point or body to sit on, a point it maps to, or a typed offset.
+/// The flag is dropped then, so the document says only what is true of it.
+fn settle_unset_points(block: &mut Value) {
+    let named = |point: &Value, key: &str| {
+        point.get(key).is_some_and(|value| match value {
+            Value::String(text) => !text.trim().is_empty(),
+            Value::Null => false,
+            _ => true,
+        })
+    };
+    let Some(groups) = block.as_array_mut() else { return };
+    for group in groups {
+        let Some(points) = group.get_mut("points").and_then(Value::as_array_mut) else { continue };
+        for point in points {
+            let placed = ["pointRef", "contactBody", "mapsTo"].iter().any(|key| named(point, key))
+                || point.get("transform").and_then(|transform| transform.get("position")).is_some();
+            if placed {
+                if let Some(object) = point.as_object_mut() {
+                    object.shift_remove("unset");
+                }
+            }
+        }
+    }
+}

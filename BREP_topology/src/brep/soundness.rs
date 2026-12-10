@@ -483,6 +483,26 @@ fn fold_analytic_exempt_enabled() -> bool {
     crate::switch!("BREP_FOLD_ANALYTIC_EXEMPT", true)
 }
 
+/// Whether [`confirm_fold`] rejects every same-face candidate on a face with
+/// this carrier before reading the mesh: `BREP_FOLD_ANALYTIC_EXEMPT` is on and
+/// the recognized carrier is one to one on its period (a plane, a sphere, a
+/// cylinder or a cone not crossing its axis, including a cone ending exactly at
+/// its apex, a ring torus); see ANALYTIC CARRIERS DO NOT FOLD in
+/// [`confirm_fold`]. The scan mesh's apex exemption
+/// (`scan_mesh::apex_exempt_applies`) reads the same predicate.
+pub fn carrier_cannot_fold(surface: &NurbsSurface) -> bool {
+    fold_analytic_exempt_enabled() && surface.analytic().is_some_and(carrier_one_to_one)
+}
+
+fn carrier_one_to_one(carrier: &crate::AnalyticSurface) -> bool {
+    match carrier {
+        crate::AnalyticSurface::Plane { .. } | crate::AnalyticSurface::Sphere { .. } => true,
+        crate::AnalyticSurface::RuledRevolution { rho0, rho1, .. } => rho0 * rho1 > 0.0 || (*rho0 == 0.0) != (*rho1 == 0.0),
+        crate::AnalyticSurface::Torus { major_radius, minor_radius, .. } => minor_radius.abs() < major_radius.abs(),
+        _ => false,
+    }
+}
+
 /// The least share of their joining arc two feet on ONE sheet keep as 3D
 /// distance: see ONE SHEET BENT INSIDE THE BAND in [`confirm_fold`].
 const FOLD_SHEET_CHORD_FRACTION: f64 = 0.5;
@@ -1125,7 +1145,16 @@ pub fn solid_self_intersections_with_pair_certificates(
     {
         return spline_check_scan(solid, options, collect_census, certify_pairs);
     }
-    let key = if collect_census || fold_trace_enabled() || pierce_trace_enabled() {
+    if crate::watertight_tessellation::scan_mesh::apex_force().is_none()
+        && crate::watertight_tessellation::scan_mesh::apex_exempt_mode() == crate::env_read::Mode::Check
+    {
+        return apex_check_scan(solid, options, collect_census, certify_pairs);
+    }
+    // A forced apex run (`apex_check_scan`, tests) is never served from or
+    // stored in the memo: its key does not carry the force.
+    let key = if collect_census || fold_trace_enabled() || pierce_trace_enabled()
+        || crate::watertight_tessellation::scan_mesh::apex_force().is_some()
+    {
         None
     } else {
         network_acceptance_memo::scan_key(solid, options, certify_pairs)
@@ -1187,6 +1216,74 @@ fn spline_check_scan(
             );
         }
         Err(message) => eprintln!("soundness.spline_check DIFFER on_failed={message:?}"),
+    }
+    Ok(off)
+}
+
+/// `BREP_SCAN_MESH_APEX_EXEMPT=check` (`scan_mesh::apex_exempt_mode`): the
+/// scan with the apex exemption forced off, then on, neither served from nor
+/// stored in a memo, compared on what the acceptance reads. The forced-off
+/// report is returned. `DIFFER unsafe` marks the direction that may never
+/// occur: the exempt run reads sound where the fallback run does not.
+fn apex_check_scan(
+    solid: &BrepSolid,
+    options: SelfIntersectionOptions,
+    collect_census: bool,
+    certify_pairs: bool,
+) -> Result<SelfIntersectionReport, String> {
+    use crate::watertight_tessellation::scan_mesh::{peek_counts, ApexForceScope};
+    let off = {
+        let _force = ApexForceScope::set(Some(false));
+        solid_self_intersections_uncached(solid, options, collect_census, certify_pairs)?
+    };
+    let before = peek_counts();
+    let on = {
+        let _force = ApexForceScope::set(Some(true));
+        solid_self_intersections_uncached(solid, options, collect_census, certify_pairs)
+    };
+    let after = peek_counts();
+    let (bounded, fallback) = (after.0.saturating_sub(before.0), after.1.saturating_sub(before.1));
+    let summary = |report: &SelfIntersectionReport| {
+        (report.is_flagged(), report.confirmed.len(), report.folds.len(), report.undecided, report.fold_undecided, report.truncated)
+    };
+    let sound = |report: &SelfIntersectionReport| {
+        !report.is_flagged() && report.undecided == 0 && report.fold_undecided == 0 && !report.truncated
+    };
+    let line = match on {
+        Ok(on) => {
+            let verdict = if summary(&off) == summary(&on) {
+                ""
+            } else if sound(&on) && !sound(&off) {
+                " DIFFER unsafe"
+            } else {
+                " DIFFER"
+            };
+            format!(
+                "soundness.apex_check{verdict} flagged={}/{} confirmed={}/{} folds={}/{} undecided={}/{} fold_undecided={}/{} truncated={}/{} triangles={}/{} bounded_faces={bounded} fallback_faces={fallback}\n",
+                off.is_flagged(), on.is_flagged(),
+                off.confirmed.len(), on.confirmed.len(),
+                off.folds.len(), on.folds.len(),
+                off.undecided, on.undecided,
+                off.fold_undecided, on.fold_undecided,
+                off.truncated, on.truncated,
+                off.triangles, on.triangles,
+            )
+        }
+        Err(message) => format!("soundness.apex_check DIFFER on_failed={message:?}\n"),
+    };
+    // One write per line: to the census file when named, else stderr.
+    use std::io::Write;
+    let label = brep_geometry::env_read::var("BREP_CENSUS_LABEL").unwrap_or_default();
+    let line = format!("label {label} {line}");
+    match brep_geometry::env_read::var("BREP_SCAN_MESH_APEX_CENSUS") {
+        Ok(path) => {
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+        Err(_) => {
+            let _ = std::io::stderr().write_all(line.as_bytes());
+        }
     }
     Ok(off)
 }
@@ -1291,7 +1388,8 @@ fn solid_self_intersections_uncached(
     // A check mode's forced run (`spline_check_scan`) reads every pair
     // itself, so the two runs it compares stay independent.
     let pair_memo = pair_memo::enabled() && !collect_census && face_keys.len() == faces.len()
-        && crate::watertight_tessellation::scan_mesh::spline_force().is_none();
+        && crate::watertight_tessellation::scan_mesh::spline_force().is_none()
+        && crate::watertight_tessellation::scan_mesh::apex_force().is_none();
     let pair_options = pair_memo::options_key(options.chord_tolerance, options.weld, options.min_crossing_length);
     // Per unordered face pair: 0 untouched, 1 swept clean so far, 2 served
     // from the memo, 3 crossed in the mesh.
@@ -1864,13 +1962,7 @@ pub fn confirm_fold(
     // on one wall pass it: a rod of radius 5.9e-3 through a 9 mm box, cut
     // obliquely, had its wall read as a face folding through itself (feet 30
     // degrees round the wall, 2.9e-3 apart, band 1.4e-2).
-    let one_to_one = |carrier: &crate::AnalyticSurface| match carrier {
-        crate::AnalyticSurface::Plane { .. } | crate::AnalyticSurface::Sphere { .. } => true,
-        crate::AnalyticSurface::RuledRevolution { rho0, rho1, .. } => rho0 * rho1 > 0.0 || (*rho0 == 0.0) != (*rho1 == 0.0),
-        crate::AnalyticSurface::Torus { major_radius, minor_radius, .. } => minor_radius.abs() < major_radius.abs(),
-        _ => false,
-    };
-    if fold_analytic_exempt_enabled() && surface.analytic().is_some_and(one_to_one) {
+    if carrier_cannot_fold(surface) {
         fold_trace!("fold face {}: an analytic carrier, one to one on its period: not a fold", face.id);
         return FoldVerdict::Rejected;
     }
@@ -3802,6 +3894,162 @@ fn loop_self_crossings_lifted(solid: &BrepSolid, point_once: bool) -> LoopCrossi
         }
     }
     report
+}
+
+// ---------------------------------------------------------------------------
+// Loop nesting — a face's loops against EACH OTHER
+// ---------------------------------------------------------------------------
+
+/// Two trim loops of one face that do not bound a face together.
+#[derive(Clone, Debug, Serialize)]
+pub struct LoopNestingFault {
+    pub face: u64,
+    pub face_name: Option<String>,
+    /// `"overlap"`: the two loops lie partly inside each other (between a
+    /// twentieth and nineteen twentieths of one loop's samples inside the
+    /// other: a touch at a point, read at the fit's noise, is neither). `"inverted"`:
+    /// `loop_a` runs the wrong way for where it sits (an outer boundary lying
+    /// inside a hole's loop, or a hole's loop with nothing around it);
+    /// `loop_b` is then a loop around it, or `loop_a` again.
+    pub kind: &'static str,
+    pub loop_a: u64,
+    pub loop_b: u64,
+    /// One edge of each loop, to name them by.
+    pub edge_a: u64,
+    pub edge_b: u64,
+    /// A point of `loop_a` on the surface.
+    pub point: Vec3,
+}
+
+/// Samples of a loop read against another loop's polygon.
+const NESTING_SAMPLES: usize = 256;
+
+/// Do the trim loops of each face in `faces` nest: every loop outside or
+/// inside each other one, and running the way its depth asks (material on
+/// its left about the face's own normal: counter-clockwise in the parameter
+/// plane at an even depth on a `same_sense` face)?
+///
+/// [`loop_self_crossings`] reads one loop against itself and `validate()`
+/// reads incidence; neither reads one loop against another. A fillet whose
+/// contact rail ran past a hole in its support came back with the rail loop
+/// INSIDE the hole's loop (2026-12-04, a bore's ledge 1 wide rounded at
+/// radius 1 and over): every coedge chains, no loop crosses itself, and the
+/// face's signed area is negative, which the volume reads as 50 mm3 of metal.
+///
+/// A face with a loop that winds a seam, or one whose loops cannot be lifted,
+/// is not judged (no fault is reported for it).
+pub fn loop_nesting_faults(solid: &BrepSolid, faces: &[u64]) -> Vec<LoopNestingFault> {
+    let mut faults = Vec::new();
+    for face in solid.shells.iter().flat_map(|shell| &shell.faces) {
+        if face.loops.len() < 2 || !faces.contains(&face.id) {
+            continue;
+        }
+        let Ok((closed_u, closed_v)) = face.surface.closed_directions() else { continue };
+        let (Ok(domain_u), Ok(domain_v)) = (face.surface.domain_u(), face.surface.domain_v()) else { continue };
+        let span_u = domain_u[1] - domain_u[0];
+        let span_v = domain_v[1] - domain_v[0];
+        let period = [closed_u.then_some(span_u), closed_v.then_some(span_v)];
+        let Ok(chains) = face.loops.iter().map(|record| lift_loop(record, period, true)).collect::<Result<Vec<Chain>, String>>() else { continue };
+        let floor = 1e-9 * (span_u.abs() + span_v.abs()).max(1.0);
+        if chains.iter().any(|chain| chain.points.len() < 4 || chain.wind.x.abs() > floor || chain.wind.y.abs() > floor) {
+            continue;
+        }
+        let area = |chain: &Chain| -> f64 {
+            chain.points.windows(2).map(|pair| pair[0].x * pair[1].y - pair[1].x * pair[0].y).sum::<f64>() * 0.5
+        };
+        let boxed = |chain: &Chain| -> [f64; 4] {
+            chain.points.iter().fold([f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY], |b, p| {
+                [b[0].min(p.x), b[1].max(p.x), b[2].min(p.y), b[3].max(p.y)]
+            })
+        };
+        let boxes: Vec<[f64; 4]> = chains.iter().map(boxed).collect();
+        let areas: Vec<f64> = chains.iter().map(area).collect();
+        if areas.iter().any(|a| a.abs() <= floor * floor) {
+            continue;
+        }
+        // Even-odd: is `point` inside the polygon of `chain`?
+        let inside = |chain: &Chain, point: Vec2| -> bool {
+            let mut odd = false;
+            for pair in chain.points.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if (a.y > point.y) != (b.y > point.y) && point.x < a.x + (point.y - a.y) / (b.y - a.y) * (b.x - a.x) {
+                    odd = !odd;
+                }
+            }
+            odd
+        };
+        // The share of loop `inner`'s samples inside loop `outer`, the two
+        // lifts brought together by the whole periods that overlap them most.
+        let share = |inner: usize, outer: usize| -> f64 {
+            let steps = |period: Option<f64>| -> Vec<f64> {
+                match period {
+                    Some(period) if period > 0.0 => vec![-period, 0.0, period],
+                    _ => vec![0.0],
+                }
+            };
+            let points = &chains[inner].points[..chains[inner].points.len() - 1];
+            let stride = (points.len() / NESTING_SAMPLES).max(1);
+            let mut best = 0.0_f64;
+            for shift_u in steps(period[0]) {
+                for shift_v in steps(period[1]) {
+                    let (a, b) = (boxes[inner], boxes[outer]);
+                    if a[0] + shift_u > b[1] || a[1] + shift_u < b[0] || a[2] + shift_v > b[3] || a[3] + shift_v < b[2] {
+                        continue;
+                    }
+                    let (mut within, mut read) = (0usize, 0usize);
+                    for point in points.iter().step_by(stride) {
+                        read += 1;
+                        if inside(&chains[outer], Vec2 { x: point.x + shift_u, y: point.y + shift_v }) {
+                            within += 1;
+                        }
+                    }
+                    best = best.max(within as f64 / read.max(1) as f64);
+                }
+            }
+            best
+        };
+        let count = chains.len();
+        let mut depth = vec![0usize; count];
+        let mut around: Vec<Option<usize>> = vec![None; count];
+        let mut overlap: Option<(usize, usize)> = None;
+        for inner in 0..count {
+            for outer in 0..count {
+                if inner == outer {
+                    continue;
+                }
+                let share = share(inner, outer);
+                if share > 0.95 {
+                    depth[inner] += 1;
+                    around[inner] = Some(outer);
+                } else if share >= 0.05 && overlap.is_none() {
+                    overlap = Some((inner, outer));
+                }
+            }
+        }
+        let sense = if face.same_sense { 1.0 } else { -1.0 };
+        let fault = overlap.map(|(a, b)| ("overlap", a, b)).or_else(|| {
+            (0..count).find(|&index| areas[index] * sense * if depth[index] % 2 == 0 { 1.0 } else { -1.0 } < 0.0).map(|index| ("inverted", index, around[index].unwrap_or(index)))
+        });
+        let Some((kind, a, b)) = fault else { continue };
+        let wrap = |value: f64, domain: [f64; 2], period: Option<f64>| match period {
+            Some(period) if period > 0.0 => domain[0] + (value - domain[0]).rem_euclid(period),
+            _ => value.clamp(domain[0], domain[1]),
+        };
+        let first = chains[a].points[0];
+        let Ok(point) = face.surface.evaluate(wrap(first.x, domain_u, period[0]), wrap(first.y, domain_v, period[1])) else { continue };
+        let edge = |index: usize| face.loops[index].coedges.first().map_or(0, |coedge| coedge.edge_id);
+        faults.push(LoopNestingFault {
+            face: face.id,
+            face_name: face.name.clone(),
+            kind,
+            loop_a: face.loops[a].id,
+            loop_b: face.loops[b].id,
+            edge_a: edge(a),
+            edge_b: edge(b),
+            point,
+        });
+    }
+    faults
 }
 
 // ---------------------------------------------------------------------------

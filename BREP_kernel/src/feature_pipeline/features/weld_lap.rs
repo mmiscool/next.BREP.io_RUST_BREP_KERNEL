@@ -38,7 +38,7 @@ fn common_fields() -> serde_json::Value {
         "generateSolid": {"type": "boolean", "label": "Generate weld solid", "default_value": true,
             "hint": "On by default: build the weld metal as a separate solid. Off keeps the weld and its callout."},
         "weldColor": {"type": "color", "label": "Weld colour", "default_value": "#d9822b",
-            "hint": "Colour of the weld solid in the 3D view and exports."},
+            "appliesWhen": {"field": "generateSolid", "is": [true]}, "hint": "Colour of the weld solid in the 3D view and exports."},
         "process": {"type": "string", "label": "Process / specification", "default_value": "", "hint": "Optional process or specification shown in linked weld callouts."}
     })
 }
@@ -387,7 +387,7 @@ pub fn spot_context_applicable(probe: &SelectionProbe) -> bool {
 }
 
 pub fn spot_schema() -> serde_json::Value {
-    serde_json::json!({
+    let mut schema = serde_json::json!({
         "type": "WELD.SPOT", "shortName": "SPOT", "longName": "Spot weld",
         "ribbonPath": "Welding/Sheet metal and lap/Spot weld", "commandSize": "Compact", "displayBuilder": true,
         "inputParamsSchema": with_common(serde_json::json!({
@@ -398,10 +398,17 @@ pub fn spot_schema() -> serde_json::Value {
             "pitch": {"type": "number", "label": "Pitch", "default_value": 25, "hint": "Centre-to-centre distance of the spots along the line."},
             "endDistance": {"type": "number", "label": "End distance", "default_value": 10, "hint": "Distance of the first and last spot from the line's ends; the spots between are centred."},
             "inset": {"type": "number", "label": "Inset", "default_value": 0, "hint": "Move the spots this far off the line onto the face (for a line along the sheet's edge)."},
-            "penetration": {"type": "number", "label": "Penetration", "default_value": 0.8, "hint": "How far the nugget reaches into each sheet, as a fraction of its thickness (less than 1)."},
+            "penetration": {"type": "number", "label": "Penetration", "default_value": 0.8, "appliesWhen": [{"field": "generateSolid", "is": [true]}, {"field": "marksOnly", "is": [false]}], "hint": "How far the nugget reaches into each sheet, as a fraction of its thickness (less than 1)."},
             "marksOnly": {"type": "boolean", "label": "Marks only", "default_value": false, "hint": "Place the spots as marks (points and callout) without nugget solids."}
         }))
-    })
+    });
+    // Marks only places no nugget: Generate weld solid has nothing to do, and
+    // the colour only colours a nugget that is built.
+    let fields = &mut schema["inputParamsSchema"];
+    fields["generateSolid"]["appliesWhen"] = serde_json::json!({"field": "marksOnly", "is": [false]});
+    fields["weldColor"]["appliesWhen"] =
+        serde_json::json!([{"field": "generateSolid", "is": [true]}, {"field": "marksOnly", "is": [false]}]);
+    schema
 }
 
 pub fn execute_spot(ctx: &FeatureContext) -> FeatureResult {
@@ -490,7 +497,7 @@ pub fn seam_schema() -> serde_json::Value {
                 "hint": "Select the line the seam runs along (edges or a sketch on the top sheet's outer face) and that face."},
             "width": {"type": "number", "label": "Width", "default_value": 5, "hint": "Width of the continuous nugget across the line, in model units."},
             "inset": {"type": "number", "label": "Inset", "default_value": 0, "hint": "Move a straight seam this far off the line onto the face (for a line along the sheet's edge)."},
-            "penetration": {"type": "number", "label": "Penetration", "default_value": 0.8, "hint": "How far the nugget reaches into each sheet, as a fraction of its thickness (less than 1)."}
+            "penetration": {"type": "number", "label": "Penetration", "default_value": 0.8, "appliesWhen": {"field": "generateSolid", "is": [true]}, "hint": "How far the nugget reaches into each sheet, as a fraction of its thickness (less than 1)."}
         }))
     })
 }

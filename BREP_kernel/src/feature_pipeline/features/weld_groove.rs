@@ -68,6 +68,14 @@ pub fn hidden_params(values: &serde_json::Value) -> Vec<&'static str> {
     if values.get("double").and_then(serde_json::Value::as_bool).unwrap_or(false) {
         hidden.push("rootReinforcement");
     }
+    // The slope shapes a TAPER only when the joint is prepared (the taper is
+    // cut), and a WELD_SLOPE only when the weld solid is built (the slope is
+    // weld metal).
+    let flag = |key: &str| values.get(key).and_then(serde_json::Value::as_bool).unwrap_or(true);
+    let taper = values.get("transition").and_then(serde_json::Value::as_str) != Some("WELD_SLOPE");
+    if !(if taper { flag("prepare") } else { flag("generateSolid") }) {
+        hidden.push("transitionSlope");
+    }
     hidden
 }
 
@@ -98,11 +106,11 @@ pub fn schema() -> serde_json::Value {
             "bevelFace": {"type": "options", "label": "Bevelled face", "options": ["FIRST", "SECOND"], "default_value": "FIRST",
                 "hint": "Which joint face a BEVEL or J groove prepares."},
             "reinforcement": {"type": "number", "label": "Reinforcement", "default_value": 1,
-                "hint": "Height of the cap above the face the groove opens to (both faces for a double groove), in model units. 0 = flush."},
+                "appliesWhen": {"field": "generateSolid", "is": [true]}, "hint": "Height of the cap above the face the groove opens to (both faces for a double groove), in model units. 0 = flush."},
             "rootReinforcement": {"type": "number", "label": "Root reinforcement", "default_value": 0,
-                "hint": "Height of the root bead below the other face, in model units. 0 = none."},
+                "appliesWhen": {"field": "generateSolid", "is": [true]}, "hint": "Height of the root bead below the other face, in model units. 0 = none."},
             "capOverlap": {"type": "number", "label": "Cap overlap", "default_value": 1,
-                "hint": "How far a cap or root bead runs onto each part's face past the groove's edge, in model units."},
+                "appliesWhen": {"field": "generateSolid", "is": [true]}, "hint": "How far a cap or root bead runs onto each part's face past the groove's edge, in model units."},
             "transition": {"type": "options", "label": "Thickness transition", "options": ["TAPER", "WELD_SLOPE"], "default_value": "TAPER",
                 "hint": "For parts of unequal thickness: TAPER cuts the thicker part down to the thinner at the slope below (Prepare joint on; in an assembly the cut is the assembly's, never the part's); WELD_SLOPE cuts no taper and builds the slope out of weld metal from the thicker part's edge down onto the thinner part (a step that must stay). Parts of equal thickness ignore it."},
             "transitionSlope": {"type": "number", "label": "Transition slope (1 in)", "default_value": 2.5,
@@ -112,7 +120,7 @@ pub fn schema() -> serde_json::Value {
             "generateSolid": {"type": "boolean", "label": "Generate weld solid", "default_value": true,
                 "hint": "On by default: build the filled groove as a separate solid. Off keeps the weld, its preparation and its callout."},
             "weldColor": {"type": "color", "label": "Weld colour", "default_value": "#d9822b",
-                "hint": "Colour of the bead solid in the 3D view and exports."},
+                "appliesWhen": {"field": "generateSolid", "is": [true]}, "hint": "Colour of the bead solid in the 3D view and exports."},
             "process": {"type": "string", "label": "Process / specification", "default_value": "", "hint": "Optional process or specification shown in linked weld callouts."}
         }
     })

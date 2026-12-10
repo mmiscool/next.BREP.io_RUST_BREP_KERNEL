@@ -338,6 +338,19 @@ pub trait Depth {
     fn planes(&self) -> Option<(&[Vec3], &[f64])> {
         None
     }
+    /// Whether [`Depth::depth`] is the exact signed distance to the tool's
+    /// boundary everywhere, outside as well (so it never reads above the
+    /// ball's clearance, a negative depth included): the competitor scan's
+    /// anchor floor (`BREP_SWEEP_SCAN_ANCHOR_FLOOR`) may then be negative.
+    fn exact_distance(&self) -> bool {
+        false
+    }
+    /// The tool as a ring torus, when it is one: the basin walk's jump over
+    /// poses the depth is shown to fall through then reads the ring's own
+    /// bound (`BREP_SWEEP_RING_BASIN_JUMP`).
+    fn as_ring(&self) -> Option<Torus> {
+        None
+    }
 }
 
 impl Depth for Convex {
@@ -394,6 +407,12 @@ impl Depth for Torus {
     }
     fn centre_and_reach(&self) -> (Vec3, f64) {
         (self.centre, self.major + self.minor)
+    }
+    fn exact_distance(&self) -> bool {
+        true
+    }
+    fn as_ring(&self) -> Option<Torus> {
+        Some(*self)
     }
 }
 
@@ -603,6 +622,97 @@ impl PoseGrid {
         true
     }
 
+    /// Whether the ring's depth of `y` is shown to fall at every step from
+    /// pose `i` to pose `j` (either way), by more than rounding: the walk
+    /// would pass every pose between ([`PoseGrid::falls_through`] for a ring).
+    ///
+    /// The depth is `minor − D(x)`, D the distance of x (y's preimage) from
+    /// the ring's centre circle. Where D > 0 and x is off the axis (its
+    /// distance a > 0 from it), D is smooth, |∇D| = 1 and its Hessian's
+    /// eigenvalues are 0, 1/D and (a − major)/(a·D), so its norm is at most
+    /// max(1/D, 1/a). Along the run |x'| = |v| is at most V, the least of the
+    /// grid's speed bound at y and |v| at i plus M·Δ (M the turns' bend, which
+    /// bounds |x''|), so x moves at most V·Δ and D and a stay above their
+    /// values at i less V·Δ, and `|D''| <= |x''| + |x'|²·max(1/D, 1/a) <= M + V²·max(…)`
+    /// (M the turns' bend). D's slope at i in the walk's direction is
+    /// `−R∇D·v` (x' = −Rᵀv); when it less that bound on |D''| times Δ is at
+    /// least 2ρ/h, D grows by
+    /// more than twice the rounding ρ at every step and each read depth is
+    /// below the one before.
+    #[doc(hidden)]
+    pub fn ring_falls_through(&self, ring: &Torus, y: Vec3, i: usize, j: usize) -> bool {
+        self.ring_walk(y).is_some_and(|walk| self.ring_falls_with(ring, &walk, y, i, j))
+    }
+
+    /// The terms of [`PoseGrid::ring_falls_through`] that depend on `y`
+    /// alone, read once for a walk; none without the grid's speed bound.
+    fn ring_walk(&self, y: Vec3) -> Option<RingWalk> {
+        let speed = self.speed_bound?;
+        let m = &self.motion;
+        Some(RingWalk {
+            bend: turns_bend(m, y),
+            fastest: (speed.0 * y.sub(speed.1).length() + speed.2) * (1.0 + 1e-12),
+            absolute: y.length() + m.points[0].length() + m.points[1].length(),
+            arm: y.sub(m.points[1]).length() + m.points[1].sub(m.points[0]).length(),
+        })
+    }
+
+    /// [`PoseGrid::ring_falls_through`] with `y`'s own terms read.
+    fn ring_falls_with(&self, ring: &Torus, walk: &RingWalk, y: Vec3, i: usize, j: usize) -> bool {
+        let (ti, tj) = (self.times[i], self.times[j]);
+        let delta = (tj - ti).abs();
+        let steps = i.abs_diff(j) as f64;
+        if !(delta > 0.0 && steps >= 1.0) {
+            return false;
+        }
+        let h = delta / steps;
+        let q = y.sub(self.centres[i]);
+        let v = match self.seconds.get(i) {
+            // `TwoTurnMotion::velocity` at the pose's time, its second turn read once.
+            Some(second) => {
+                let m = &self.motion;
+                let z = second.invert(y);
+                let inner = m.directions[0].cross(z.sub(m.points[0])).scale(m.rates[0]);
+                m.directions[1].cross(y.sub(m.points[1])).scale(m.rates[1]).add(second.rotate(inner))
+            }
+            None => self.motion.velocity(ti, y),
+        };
+        // Along the walk in time (a grid may run backwards in t).
+        let v = if tj > ti { v } else { v.scale(-1.0) };
+        let bend = walk.bend;
+        // The preimage and its distances, read as the ring's depth reads them.
+        let pose = &self.poses[i];
+        let d = pose.invert(y).sub(ring.centre);
+        let along = d.dot(ring.axis);
+        let radial = d.sub(ring.axis.scale(along));
+        let across = radial.length();
+        let distance = (across - ring.major).hypot(along);
+        // The rounding of a read, as the face table's bound takes it: of the
+        // tool's and the offset's sizes, of the absolute coordinates the
+        // poses are placed at, and of the poses' angles times their arm.
+        let absolute = walk.absolute + self.centres[i].length();
+        let [r0, r1] = self.motion.rates;
+        let arm = self.reach + q.length() + walk.arm;
+        let angles = (r0.abs() + r1.abs()) * (ti.abs() + tj.abs()) * arm;
+        // |x'| over the run: |v| at i (read to its rounding) grown by the bend.
+        let near = (v.length() * (1.0 + 1e-12) + 64.0 * f64::EPSILON * (r0.abs() + r1.abs()) * arm + bend * delta) * (1.0 + 1e-12);
+        let fastest = walk.fastest.min(near);
+        let moved = fastest * delta;
+        let rho = 64.0 * f64::EPSILON * (self.reach + q.length() + absolute + angles + distance + across + moved);
+        let (least_distance, least_across) = (distance - moved - 4.0 * rho, across - moved - 4.0 * rho);
+        if !(bend.is_finite() && rho.is_finite() && rho > 0.0 && least_distance > 0.0 && least_across > 0.0) {
+            return false;
+        }
+        let curve = (1.0 / least_distance).max(1.0 / least_across);
+        let most = (bend + fastest * fastest * curve) * (1.0 + 1e-9);
+        // ∇D at x: the unit vector from the circle's nearest point.
+        let gradient = radial.scale((across - ring.major) / (across * distance)).add(ring.axis.scale(along / distance));
+        let slope = -pose.rotate(gradient).dot(v);
+        // The slope's own rounding: the gradient read to about ρ/D.
+        let grows = slope - 4.0 * rho * v.length() / least_distance - most * delta;
+        grows.is_finite() && grows * h > 2.0 * rho
+    }
+
     fn table_depth(&self, table: &PoseTable, i: usize, y: Vec3) -> f64 {
         let faces = table.faces.len();
         let q = y.sub(self.centres[i]);
@@ -646,11 +756,44 @@ impl PoseGrid {
     /// `floor`, a side's walk also ends at the first pose read no deeper than
     /// it (a pose still inside the basin).
     fn basin<T: Depth>(&self, table: Option<&PoseTable>, tool: &T, y: Vec3, own: usize, side: i32, floor: Option<f64>) -> (usize, usize, bool) {
+        // (`BREP_SWEEP_RING_BASIN_JUMP`) A ring's walk passes runs its own
+        // bound shows the depth falls through, as the pose table's does; not
+        // with a floor (the clear test's walk stops at the first pose under
+        // it, which a run passed would not see).
+        let ring = if floor.is_none() { tool.as_ring() } else { None };
+        let Some(ring) = ring else {
+            return self.basin_walk(table, tool, y, own, side, floor, None);
+        };
+        use crate::env_read::Mode;
+        match ring_basin_jump_mode() {
+            Mode::Off => self.basin_walk(table, tool, y, own, side, floor, None),
+            Mode::On => self.basin_walk(table, tool, y, own, side, floor, Some(&ring)),
+            Mode::Check => {
+                let old = self.basin_walk(table, tool, y, own, side, floor, None);
+                let new = self.basin_walk(table, tool, y, own, side, floor, Some(&ring));
+                RING_BASIN_JUMP_TALLY[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if old != new {
+                    RING_BASIN_JUMP_TALLY[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("trim.ring_basin_jump DISAGREE own={own} side={side} y={y:?} walked={old:?} jumped={new:?}");
+                }
+                old
+            }
+        }
+    }
+
+    /// [`PoseGrid::basin`]'s walk; `ring`: the tool as a ring whose bound
+    /// passes runs ([`PoseGrid::ring_falls_through`]).
+    #[allow(clippy::too_many_arguments)]
+    fn basin_walk<T: Depth>(&self, table: Option<&PoseTable>, tool: &T, y: Vec3, own: usize, side: i32, floor: Option<f64>, ring: Option<&Torus>) -> (usize, usize, bool) {
         let n = self.times.len();
         // The basin on each side: [lo, hi] excluded.
         let mut lo = own;
         let mut hi = own;
         let mut fold = false;
+        // y's own terms of the ring's test, read once (none: no jump).
+        let ring = ring.and_then(|r| self.ring_walk(y).map(|w| (r, w)));
+        // Tests tried, passed, poses passed and walked, for the check report.
+        let mut counts = [0u64; 4];
         for sign in [1i64, -1] {
             if side != 0 && sign != side as i64 {
                 if sign > 0 {
@@ -682,10 +825,22 @@ impl PoseGrid {
                 }
                 // A run of poses the depth is shown to fall through, step by
                 // step beyond rounding, is passed at once (`basin_jump`).
-                if let Some(t) = jump {
+                if jump.is_some() || ring.is_some() {
                     if quiet == 0 {
                         let target = if sign > 0 { (i + run).min(n - 1) } else { i.saturating_sub(run) };
-                        if target != i && self.falls_through(t, y, i, target, previous) {
+                        let passes = |target: usize| match (jump, &ring) {
+                            (Some(t), _) => self.falls_through(t, y, i, target, previous),
+                            (None, Some((r, w))) => self.ring_falls_with(r, w, y, i, target),
+                            (None, None) => false,
+                        };
+                        let tried = target != i;
+                        let passed = tried && passes(target);
+                        counts[0] += tried as u64;
+                        if passed {
+                            counts[1] += 1;
+                            counts[2] += target.abs_diff(i) as u64;
+                        }
+                        if passed {
                             i = target;
                             previous = self.depth_with(table, tool, i, y);
                             // A run passed: try one twice as long next.
@@ -707,6 +862,7 @@ impl PoseGrid {
                     break;
                 };
                 let value = self.depth_with(table, tool, next, y);
+                counts[3] += 1;
                 if value > previous + 1e-15 {
                     last = i;
                     break;
@@ -718,6 +874,11 @@ impl PoseGrid {
                 hi = last;
             } else {
                 lo = last;
+            }
+        }
+        if ring.is_some() && matches!(ring_basin_jump_mode(), crate::env_read::Mode::Check) {
+            for (k, c) in counts.into_iter().enumerate() {
+                RING_BASIN_JUMP_TALLY[2 + k].fetch_add(c, std::sync::atomic::Ordering::Relaxed);
             }
         }
         (lo, hi, fold)
@@ -812,13 +973,72 @@ impl PoseGrid {
     }
 
     fn deepest_with<T: Depth>(&self, table: Option<&PoseTable>, tool: &T, y: Vec3, speed: (f64, Vec3, f64), own: usize, ranges: [(usize, usize); 2]) -> (f64, usize) {
+        match scan_anchor_floor_mode() {
+            crate::env_read::Mode::Off => self.deepest_scan(table, tool, y, speed, own, ranges, false),
+            crate::env_read::Mode::On => self.deepest_scan(table, tool, y, speed, own, ranges, true),
+            crate::env_read::Mode::Check => {
+                let old = self.deepest_scan(table, tool, y, speed, own, ranges, false);
+                let new = self.deepest_scan(table, tool, y, speed, own, ranges, true);
+                let same = old.0.to_bits() == new.0.to_bits() && old.1 == new.1;
+                SCAN_ANCHOR_FLOOR_TALLY[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if !same {
+                    SCAN_ANCHOR_FLOOR_TALLY[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("trim.scan_anchor_floor DISAGREE own={own} best={:e}/{:e} at={}/{}", old.0, new.0, old.1, new.1);
+                }
+                old
+            }
+        }
+    }
+
+    /// [`PoseGrid::deepest_with`]'s scan. With `anchor_floor`
+    /// (`BREP_SWEEP_SCAN_ANCHOR_FLOOR`), the poses every run reads anyway
+    /// (each range's first pose and every `RUN`th after, and its last) are
+    /// read first, and the deepest of them is a floor: a run whose bound is
+    /// under the floor, or a pose whose ball is (by more than the rounding
+    /// slack), holds no pose as deep as that anchor, so none that the scan
+    /// would keep; it is passed. The scan then keeps the same deepest pose,
+    /// the first in scan order (a pose as deep as the floor is still read:
+    /// the tests are strict). The ball holds the depth only where it is not
+    /// negative, or everywhere for a tool whose depth is the exact distance
+    /// ([`Depth::exact_distance`]); a negative floor is used only for such a
+    /// tool, and under any other the scan is the old one, the anchors'
+    /// reads reused.
+    #[allow(clippy::too_many_arguments)]
+    fn deepest_scan<T: Depth>(&self, table: Option<&PoseTable>, tool: &T, y: Vec3, speed: (f64, Vec3, f64), own: usize, ranges: [(usize, usize); 2], anchor_floor: bool) -> (f64, usize) {
         const RUN: usize = 16;
         let (rate, slack) = self.scan_slack(y, speed);
         let mut best = f64::NEG_INFINITY;
         let mut at = own;
+        // Each range's anchors and their depths, read once, in scan order.
+        let mut anchors: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        let mut floor = f64::NEG_INFINITY;
+        if anchor_floor {
+            for (k, &(start, end)) in ranges.iter().enumerate() {
+                if start >= end {
+                    continue;
+                }
+                let mut a = start;
+                anchors[k].push(self.depth_with(table, tool, a, y));
+                while a + 1 < end {
+                    let b = (a + RUN).min(end - 1);
+                    anchors[k].push(self.depth_with(table, tool, b, y));
+                    a = b;
+                }
+            }
+            floor = anchors.iter().flatten().fold(f64::NEG_INFINITY, |m, &d| m.max(d));
+            // The ball holds a depth only where the depth is not negative (y
+            // in the tool), unless the tool's depth is the exact distance: a
+            // convex tool's faces read a point outside nearer than the ball
+            // does, so a pose or run under a negative floor may still be the
+            // one the scan keeps. No floor then.
+            if !(floor >= 0.0 || tool.exact_distance()) {
+                floor = f64::NEG_INFINITY;
+            }
+        }
         // The pose-by-pose rule, `value` the pose's depth when already known.
         let step = |i: usize, value: Option<f64>, best: &mut f64, at: &mut usize| {
-            if self.reach - y.sub(self.centres[i]).length() <= *best {
+            let ball = self.reach - y.sub(self.centres[i]).length();
+            if ball <= *best || ball < floor - slack {
                 return;
             }
             let value = value.unwrap_or_else(|| self.depth_with(table, tool, i, y));
@@ -827,18 +1047,20 @@ impl PoseGrid {
                 *at = i;
             }
         };
-        for (start, end) in ranges {
+        for (k, (start, end)) in ranges.into_iter().enumerate() {
             if start >= end {
                 continue;
             }
+            let mut read = anchors[k].iter().copied();
+            let mut depth = |i: usize| if anchor_floor { read.next().expect("an anchor read for each") } else { self.depth_with(table, tool, i, y) };
             let mut a = start;
-            let mut da = self.depth_with(table, tool, a, y);
+            let mut da = depth(a);
             step(a, Some(da), &mut best, &mut at);
             while a + 1 < end {
                 let b = (a + RUN).min(end - 1);
-                let db = self.depth_with(table, tool, b, y);
+                let db = depth(b);
                 let bound = 0.5 * (da + db) + 0.5 * rate * (self.times[b] - self.times[a]).abs() + slack;
-                if bound > best {
+                if bound > best && !(bound < floor) {
                     for i in a + 1..b {
                         step(i, None, &mut best, &mut at);
                     }
@@ -959,6 +1181,32 @@ fn basin_jump_on() -> bool {
     crate::switch!("BREP_SWEEP_BASIN_JUMP", true)
 }
 
+/// `BREP_SWEEP_RING_BASIN_JUMP` (default off; `=check` walks both ways and
+/// prints a `trim.ring_basin_jump DISAGREE` line where the basins differ, the
+/// walk pose by pose deciding): a ring tool's basin walk (no face table, so no
+/// `BREP_SWEEP_BASIN_JUMP`) passes runs of poses its own bound shows the
+/// depth falls through ([`PoseGrid::ring_falls_through`]); the same basin.
+fn ring_basin_jump_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_SWEEP_RING_BASIN_JUMP", false)
+}
+
+/// Check mode's tally for `BREP_SWEEP_RING_BASIN_JUMP`: walks compared, and
+/// how many disagreed (printed with each sheet's segments).
+/// The terms of a ring's jump test that depend on the point alone
+/// ([`PoseGrid::ring_walk`]).
+struct RingWalk {
+    /// The turns' bound on |x''| at the point.
+    bend: f64,
+    /// The grid's speed bound at the point.
+    fastest: f64,
+    /// The point's and the turns' points' sizes.
+    absolute: f64,
+    /// The point's arm about the second turn and the turns' separation.
+    arm: f64,
+}
+
+static RING_BASIN_JUMP_TALLY: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
 /// Whether the pose grid tests a point against each pose's faces as world
 /// planes (on unless BREP_SWEEP_POSE_TABLE=0; the same depths to rounding).
 fn pose_table_on() -> bool {
@@ -968,6 +1216,18 @@ fn pose_table_on() -> bool {
 /// Whether the trim engine's competitor search passes runs of poses its
 /// speed bound shows cannot hold a point deeper (on unless
 /// BREP_SWEEP_POSE_BOUND=0; the same answer either way, only faster).
+/// `BREP_SWEEP_SCAN_ANCHOR_FLOOR` (default on since 0.37.0, `=0` off; `=check` runs both scans and
+/// prints a `trim.scan_anchor_floor DISAGREE` line where they differ, the
+/// old one deciding): the competitor scan reads its anchor poses first and
+/// passes every run and pose shown shallower than the deepest of them.
+fn scan_anchor_floor_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_SWEEP_SCAN_ANCHOR_FLOOR", true)
+}
+
+/// Check mode's tally for `BREP_SWEEP_SCAN_ANCHOR_FLOOR`: scans compared, and
+/// how many disagreed (printed with each sheet's segments).
+static SCAN_ANCHOR_FLOOR_TALLY: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
 fn pose_bound_on() -> bool {
     crate::switch!("BREP_SWEEP_POSE_BOUND", true)
 }
@@ -1795,6 +2055,14 @@ impl<'a> ConvexSweep<'a> {
             v
         };
         let (along_r, along_c) = (graded(nr), graded(nc));
+        if matches!(scan_anchor_floor_mode(), crate::env_read::Mode::Check) {
+            let tally = |k: usize| SCAN_ANCHOR_FLOOR_TALLY[k].load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!("trim.scan_anchor_floor sheet={sheet:?} compared={} disagree={}", tally(0), tally(1));
+        }
+        if matches!(ring_basin_jump_mode(), crate::env_read::Mode::Check) {
+            let tally = |k: usize| RING_BASIN_JUMP_TALLY[k].load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!("trim.ring_basin_jump sheet={sheet:?} compared={} disagree={} tried={} passed={} poses_passed={} poses_walked={}", tally(0), tally(1), tally(2), tally(3), tally(4), tally(5));
+        }
         let (nr, nc) = (along_r.len(), along_c.len());
         let param = |i: usize, j: usize| -> [f64; 2] {
             if sheet.is_cap() { [along_r[i], along_c[j]] } else { [along_c[j], along_r[i]] }

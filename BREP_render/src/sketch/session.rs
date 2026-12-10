@@ -42,6 +42,9 @@ pub struct SketchSession {
     /// Why the last fillet or chamfer click changed nothing (a refusal), shown
     /// in the tool's options panel; cleared by the next edit that succeeds.
     pub corner_message: Option<String>,
+    /// Points held where they are by the drag solves only (a drag's grabbed
+    /// points), never saved: a lasting hold is a `⏚` ground.
+    pub pins: Vec<Value>,
 }
 
 /// A sketch session's selection set and hover — ONE implementation for the
@@ -91,6 +94,7 @@ impl SketchSession {
             solver_settings: solve::SketchSolverSettings::default(),
             corner_options: super::corner::CornerOptions::default(),
             corner_message: None,
+            pins: Vec::new(),
         })
     }
 
@@ -105,20 +109,24 @@ impl SketchSession {
 
     /// Re-solve one interactive drag frame: with `BREP_SKETCH_DRAG_MIN_CHANGE` on,
     /// the smallest change from the current coordinates
-    /// ([`resolve_min_change`](Self::resolve_min_change)); otherwise a plain
-    /// [`resolve`](Self::resolve).
+    /// ([`resolve_min_change`](Self::resolve_min_change)); otherwise a solve that
+    /// keeps the pinned (dragged) points at the cursor
+    /// ([`solve::solve_held_drag_with`]).
     pub fn resolve_drag(&mut self) -> Result<(), String> {
         if solve::drag_min_change() {
             self.resolve_min_change()
         } else {
-            self.resolve()
+            let (solved, diagnostics) = solve::solve_held_drag_with(&self.doc, &self.solver_settings, &self.pins)?;
+            self.doc = solved;
+            self.diagnostics = diagnostics;
+            Ok(())
         }
     }
 
     /// Re-solve by the smallest change of the free coordinates that meets every
     /// constraint ([`solve::solve_drag_with`]), relaxing only when that fails.
     pub fn resolve_min_change(&mut self) -> Result<(), String> {
-        let (solved, diagnostics) = solve::solve_drag_with(&self.doc, &self.solver_settings)?;
+        let (solved, diagnostics) = solve::solve_drag_with(&self.doc, &self.solver_settings, &self.pins)?;
         self.doc = solved;
         self.diagnostics = diagnostics;
         Ok(())
@@ -437,14 +445,14 @@ impl SketchSession {
         best.map(|(_, id)| constraint_ref(id))
     }
 
-    /// The nearest DRAGGABLE point to `(u, v)` within `radius` (its id + authored
-    /// `fixed` flag), or `None`. A point is draggable only if the solver reports it
+    /// The nearest DRAGGABLE point to `(u, v)` within `radius` (its id + whether a
+    /// `⏚` ground holds it), or `None`. A point is draggable only if the solver reports it
     /// movable (a locked / grounded point has no free coordinates to drag), so a
     /// drag on a fully-constrained point falls through to a camera orbit.
     pub fn pick_draggable_point(&self, u: f64, v: f64, radius: f64) -> Option<(Value, bool)> {
         let mut best: Option<(f64, &super::doc::SketchPoint)> = None;
         for p in &self.doc.points {
-            let movable = self.diagnostics.point_movable(&p.id).unwrap_or(!p.fixed);
+            let movable = self.diagnostics.point_movable(&p.id).unwrap_or(!self.doc.is_grounded(&p.id));
             if !movable {
                 continue;
             }
@@ -453,7 +461,7 @@ impl SketchSession {
                 best = Some((d, p));
             }
         }
-        best.map(|(_, p)| (p.id.clone(), p.fixed))
+        best.map(|(_, p)| (p.id.clone(), self.doc.is_grounded(&p.id)))
     }
 
     /// The point-set to DRAG for a hovered entity ref (`{"kind","id"}`) — the grab
@@ -461,7 +469,7 @@ impl SketchSession {
     /// offset drag-start position. A `"point"` ref → that point iff it is MOVABLE;
     /// a `"geometry"` ref → its movable (deduped) points. Free geometry
     /// translates rigidly; locked endpoints stay anchored during the solve.
-    /// Each entry is `(id, orig_x, orig_y, orig_fixed)`. `None`
+    /// Each entry is `(id, orig_x, orig_y, grounded)`. `None`
     /// for a locked point, a fully-locked geometry, or a stale/unknown ref (the
     /// caller then falls through to a camera gesture — it never drags something the
     /// user is not pointing at).
@@ -471,8 +479,8 @@ impl SketchSession {
         match kind {
             "point" => {
                 let p = self.doc.point(id)?;
-                let movable = self.diagnostics.point_movable(&p.id).unwrap_or(!p.fixed);
-                movable.then(|| vec![(p.id.clone(), p.x, p.y, p.fixed)])
+                let movable = self.diagnostics.point_movable(&p.id).unwrap_or(!self.doc.is_grounded(&p.id));
+                movable.then(|| vec![(p.id.clone(), p.x, p.y, self.doc.is_grounded(&p.id))])
             }
             "geometry" => {
                 // Raw doc ids compare via `id_key` (numeric identity) — NOT
@@ -494,8 +502,8 @@ impl SketchSession {
                         // Ground constraints anchor the coordinates supplied to the
                         // solver. Moving a locked endpoint here would re-ground it
                         // at the drag target (including the sketch origin).
-                        if self.diagnostics.point_movable(&p.id).unwrap_or(!p.fixed) {
-                            out.push((p.id.clone(), p.x, p.y, p.fixed));
+                        if self.diagnostics.point_movable(&p.id).unwrap_or(!self.doc.is_grounded(&p.id)) {
+                            out.push((p.id.clone(), p.x, p.y, self.doc.is_grounded(&p.id)));
                         }
                     }
                 }

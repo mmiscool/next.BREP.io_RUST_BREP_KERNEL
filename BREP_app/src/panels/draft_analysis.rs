@@ -127,6 +127,7 @@ impl DraftAnalysisWindow {
             subtitle: Some("Display only: nothing is added to the model."),
             fields: &fields,
             hidden: None,
+            help: None,
             banner: error.as_deref().map(|text| crate::form_view::FormBanner::note(text, banner_color)),
             trailing: None,
             extra: None,

@@ -85,6 +85,18 @@ pub const WIRE_HARNESS_FEATURE_ID: &str = "WireHarness";
 pub const WIRE_HARNESS_FEATURE_TYPE: &str = "WH";
 /// The prefix of every bundle solid name (`WireHarness:{spline id}`).
 pub const BUNDLE_SOLID_PREFIX: &str = "WireHarness:";
+/// The suffix of a held segment's published path (`WireHarness:{spline}:Wire`).
+pub const HELD_PATH_SUFFIX: &str = ":Wire";
+
+/// The published path name of a held segment's solved shape.
+pub fn held_path_name(segment: &str) -> String {
+    format!("{BUNDLE_SOLID_PREFIX}{segment}{HELD_PATH_SUFFIX}")
+}
+
+/// The spline id a held path name belongs to (`WireHarness:SP1:Wire` → `SP1`).
+pub fn held_path_segment(name: &str) -> Option<&str> {
+    name.strip_prefix(BUNDLE_SOLID_PREFIX)?.strip_suffix(HELD_PATH_SUFFIX)
+}
 
 /// Bundle packing efficiency (the fraction of the bundle cross-section the
 /// wires fill).
@@ -228,7 +240,8 @@ impl WireHarnessState {
     }
 }
 
-/// One wire: its id, display name, endpoint PORT ids and diameter.
+/// One wire: its id, display name, endpoint PORT ids and diameter, and
+/// optionally a set length (see `wire_harness_length.rs`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireHarnessConnection {
     pub id: String,
@@ -240,6 +253,16 @@ pub struct WireHarnessConnection {
     pub to: String,
     #[serde(default = "default_diameter")]
     pub diameter: f64,
+    /// The set (fixed) wire length: a number or an expression string against
+    /// the document's expressions. Unset (absent, `null` or empty) routes the
+    /// wire free, at the length of the splines as drawn. Omitted when unset,
+    /// so a document without one saves as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<serde_json::Value>,
+    /// The wire's minimum bend radius when it holds a set length (number or
+    /// expression). Unset: the bundle's own radius is the floor.
+    #[serde(default, rename = "bendRadius", skip_serializing_if = "Option::is_none")]
+    pub bend_radius: Option<serde_json::Value>,
 }
 
 fn default_true() -> bool {
@@ -308,7 +331,12 @@ pub struct WireHarnessSegment {
     pub first_side: PortSide,
     pub second_port: String,
     pub second_side: PortSide,
+    /// The arc length of the segment as the wire lies: the held (sagged)
+    /// shape when a set length holds it, else the spline as drawn.
     pub length: f64,
+    /// The connection whose set length shaped this segment, when one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
 }
 
 /// Why a connection is or is not routed.
@@ -329,6 +357,18 @@ pub enum RouteStatus {
     NoRoute,
     /// Every path joining the two ports passes through one port twice.
     PortReuse,
+    /// The route as drawn is longer than the set length: the ends are too far
+    /// apart for the wire. The message names the shortfall in mm.
+    LengthShort,
+    /// The slack has no spline to go to: every spline on the route is already
+    /// held by an earlier wire's set length (or none has a curved span).
+    LengthConflict,
+    /// Taking up the slack would bend the wire tighter than its minimum bend
+    /// radius.
+    LengthBend,
+    /// The set length or the minimum bend radius cannot be read, or is not
+    /// positive.
+    LengthInvalid,
 }
 
 impl RouteStatus {
@@ -342,6 +382,10 @@ impl RouteStatus {
             RouteStatus::NoSegments => "no-segments",
             RouteStatus::NoRoute => "no-route",
             RouteStatus::PortReuse => "port-reuse",
+            RouteStatus::LengthShort => "length-short",
+            RouteStatus::LengthConflict => "length-conflict",
+            RouteStatus::LengthBend => "length-bend",
+            RouteStatus::LengthInvalid => "length-invalid",
         }
     }
 }
@@ -354,7 +398,9 @@ pub struct RouteResult {
     pub status: RouteStatus,
     /// Human text for the status column (empty when routed).
     pub message: String,
-    /// Route length (the sum of the crossed segments' arc lengths).
+    /// Route length: the sum of the crossed segments' arc lengths, measured
+    /// off the curves the wire lies on (held segments as solved), never copied
+    /// from a set length. A length refusal keeps the route as drawn here.
     pub length: Option<f64>,
     /// The crossed segments (spline ids) in travel order.
     pub segment_ids: Vec<String>,
@@ -365,6 +411,17 @@ pub struct RouteResult {
     pub node_path: Vec<String>,
     /// The ports visited, start to end.
     pub port_ids: Vec<String>,
+    /// The evaluated set length, when the connection sets one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_length: Option<f64>,
+    /// The route's length before this wire's slack was taken up (the splines
+    /// as drawn, or as an earlier held wire left them), when it sets a length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taut_length: Option<f64>,
+    /// `set_length − taut_length`: the slack the wire takes up (negative when
+    /// the wire is short).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slack: Option<f64>,
 }
 
 /// Why a segment's bundle solid is or is not there.
@@ -455,9 +512,9 @@ pub(crate) struct HarnessOutcome {
 pub(crate) fn finish_history_run(
     request: &HistoryRequest,
     scene: &SceneMap,
-    _env: &Env,
+    env: &Env,
 ) -> HarnessOutcome {
-    let network = build_network(request, scene);
+    let mut network = build_network(request, scene);
     let Some(state) = request.wire_harness.as_ref() else {
         // No block: nothing to route and nothing to keep resident.
         clear_cache();
@@ -473,7 +530,20 @@ pub(crate) fn finish_history_run(
         };
     };
 
-    let fingerprint = harness_fingerprint(state, &network);
+    let specs: Vec<length::LengthSpec> = state
+        .connections
+        .iter()
+        .map(|connection| length::LengthSpec::evaluate(connection, env))
+        .collect();
+    let fingerprint = {
+        use std::hash::Hasher;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        hasher.write_u64(harness_fingerprint(state, &network));
+        for spec in &specs {
+            spec.hash_into(&mut hasher);
+        }
+        hasher.finish()
+    };
     let cached = HARNESS_CACHE.with(|cache| {
         cache.borrow().as_ref().and_then(|entry| {
             (entry.fingerprint == fingerprint).then(|| (entry.result.clone(), entry.report.clone()))
@@ -491,15 +561,49 @@ pub(crate) fn finish_history_run(
 
     let mut report = WireHarnessReport {
         endpoints: network.endpoints(),
-        segments: network.segment_rows(),
         segment_problems: network.problems.clone(),
         ..Default::default()
     };
+    // Route on the splines as drawn, so a set length never changes which path
+    // wins; then hold the set lengths on the routed segments.
     let graph = SidedGraph::build(&network);
+    // The points this document declares, published or not: an end on one
+    // that is declared but not placed yet is told apart from one that is gone.
+    let declared: std::collections::BTreeSet<String> = request
+        .ports
+        .iter()
+        .flat_map(|port| {
+            port.points
+                .iter()
+                .map(move |point| super::ports::address(port.name.trim(), point.name.trim()))
+        })
+        .collect();
     for connection in &state.connections {
-        report.routes.push(route_connection(&network, &graph, connection));
+        report.routes.push(route_connection(&network, &graph, connection, &declared));
     }
+    {
+        let mut held: Vec<length::HeldSegment<'_>> = network
+            .segments
+            .iter_mut()
+            .map(|segment| length::HeldSegment {
+                id: segment.id.as_str(),
+                chain: &mut segment.chain,
+                length: &mut segment.length,
+                held_by: &mut segment.held_by,
+            })
+            .collect();
+        length::hold_lengths(&state.connections, &specs, &mut report.routes, &mut held);
+    }
+    report.segments = network.segment_rows();
     let mut result = FeatureResult::empty(WIRE_HARNESS_FEATURE_ID, WIRE_HARNESS_FEATURE_TYPE);
+    // A held segment's solved shape is published as `WireHarness:{spline}:Wire`,
+    // so the display draws the spline where the wire lies (with or without
+    // bundle solids).
+    for segment in network.segments.iter().filter(|segment| segment.held_by.is_some()) {
+        result
+            .paths
+            .push((held_path_name(&segment.id), segment.chain.clone()));
+    }
     report.bundles = build_bundles(&network, state, &report.routes, &mut result);
 
     HARNESS_CACHE.with(|cache| {
@@ -606,6 +710,9 @@ struct Segment {
     second_side: PortSide,
     length: f64,
     chain: Vec<NurbsCurve>,
+    /// The connection whose set length shaped `chain` (the drawn chain then
+    /// replaced by the held one).
+    held_by: Option<String>,
 }
 
 struct Network {
@@ -643,6 +750,7 @@ impl Network {
                 second_port: segment.second_port.clone(),
                 second_side: segment.second_side,
                 length: segment.length,
+                held_by: segment.held_by.clone(),
             })
             .collect()
     }
@@ -741,6 +849,7 @@ fn build_network(request: &HistoryRequest, scene: &SceneMap) -> Network {
             second_side,
             length,
             chain,
+            held_by: None,
         });
     }
     Network {
@@ -1094,6 +1203,7 @@ fn route_connection(
     network: &Network,
     graph: &SidedGraph,
     connection: &WireHarnessConnection,
+    declared: &std::collections::BTreeSet<String>,
 ) -> RouteResult {
     let unrouted = |status: RouteStatus, message: String| RouteResult {
         connection_id: connection.id.clone(),
@@ -1104,6 +1214,9 @@ fn route_connection(
         segment_ids: Vec::new(),
         node_path: Vec::new(),
         port_ids: Vec::new(),
+        set_length: None,
+        taut_length: None,
+        slack: None,
     };
     let from = connection.from.trim();
     let to = connection.to.trim();
@@ -1112,6 +1225,12 @@ fn route_connection(
             return unrouted(RouteStatus::MissingEndpoint, format!("no {label} port"));
         }
         let Some(port) = network.ports.get(id) else {
+            if declared.contains(id) {
+                return unrouted(
+                    RouteStatus::MissingEndpoint,
+                    format!("{label} port '{id}' is not placed yet: pick the point or the body it sits on"),
+                );
+            }
             return unrouted(
                 RouteStatus::MissingEndpoint,
                 format!("{label} port '{id}' is not in the model"),
@@ -1200,6 +1319,9 @@ fn route_connection(
             .iter()
             .map(|&node| graph.ports[graph.port_of[node]].clone())
             .collect(),
+        set_length: None,
+        taut_length: None,
+        slack: None,
     }
 }
 
@@ -1348,4 +1470,8 @@ fn sweep_bundle(
     }
     Ok(crate::SweptChain { solid, report })
 }
+
+#[path = "wire_harness_length.rs"]
+mod length;
+pub use length::LENGTH_TOLERANCE;
 

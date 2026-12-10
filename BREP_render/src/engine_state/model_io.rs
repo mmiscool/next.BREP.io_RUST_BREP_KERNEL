@@ -297,7 +297,7 @@ impl EngineState {
                     colors.set(&format!("{BOARD_OCCURRENCE}:{name}"), *rgb);
                 }
             }
-            for (name, rgb) in self.persisted_export_colors() {
+            for (name, rgb) in self.export_colors() {
                 if name.starts_with(super::board_geometry::BOARD_SOLID_PREFIX) {
                     colors.set(&format!("{BOARD_OCCURRENCE}:{name}"), rgb);
                 }
@@ -384,10 +384,10 @@ impl EngineState {
         // The same colours `step_export_colors` keyed, keyed again under the
         // new label: the persisted ones, and the name-hash look's.
         let hashed = self.settings.face_color_mode == crate::style::FaceColorMode::HashedBySolid;
-        let mut keyed: Vec<(String, [u8; 3])> = self.persisted_export_colors();
+        let mut keyed: Vec<(String, [u8; 3])> = self.export_colors();
         if hashed {
             for (name, _) in named {
-                if self.metadata.attribute(name, brep_kernel::COLOR_METADATA_KEY).is_none() {
+                if self.shown_color_of(name).is_none() {
                     keyed.push((name.clone(), srgb_bytes(crate::color::solid_color_srgb(name))));
                 }
             }
@@ -429,12 +429,12 @@ impl EngineState {
     /// no per-face colour to match.
     fn step_export_colors(&self, named: &[(String, u32)]) -> brep_kernel::StepColors {
         let mut colors = brep_kernel::StepColors::new();
-        for (name, rgb) in self.persisted_export_colors() {
+        for (name, rgb) in self.export_colors() {
             colors.set(&name, rgb);
         }
         if self.settings.face_color_mode == crate::style::FaceColorMode::HashedBySolid {
             for (name, _) in named {
-                if self.metadata.attribute(name, brep_kernel::COLOR_METADATA_KEY).is_none() {
+                if self.shown_color_of(name).is_none() {
                     colors.set(name, srgb_bytes(crate::color::solid_color_srgb(name)));
                 }
             }
@@ -722,8 +722,35 @@ impl EngineState {
     /// solid). STL is a triangle-soup format with no multi-body concept, so all
     /// solids fold into a single `solid brep … endsolid brep`. String-shaped so it
     /// crosses the same string `ModelStore` seam the STEP lane uses. Errs when the
-    /// scene has no triangles.
+    /// scene has no triangles. The Export dialog's default STL is the BINARY
+    /// file ([`Self::export_stl_bytes`]); this is its "STL ASCII" choice.
     pub fn export_stl_text(&self) -> Result<String, String> {
+        Ok(brep_kernel::write_ascii_stl("brep", self.stl_facets()?))
+    }
+
+    /// Export the CURRENT display scene as BINARY STL: the same triangles, in
+    /// the same order and with the same `f32` corners, as
+    /// [`Self::export_stl_text`], each with the unit normal computed from its
+    /// corners (zero for a degenerate one). The default STL export: what
+    /// slicers expect, a fifth of the size, and no text for a reader to refuse.
+    /// Errs when the scene has no
+    /// triangles.
+    pub fn export_stl_bytes(&self) -> Result<Vec<u8>, String> {
+        let facets = self.stl_facets()?;
+        let mut mesh = brep_kernel::Mesh::default();
+        for (_, corners) in &facets {
+            for corner in corners {
+                mesh.positions.extend(corner.iter().map(|value| f64::from(*value)));
+                mesh.normals.extend([0.0; 3]);
+            }
+        }
+        mesh.indices = (0..(facets.len() * 3) as u32).collect();
+        brep_kernel::write_binary_stl(&mesh, "brep")
+    }
+
+    /// Every displayed triangle as `(normal, corners)`, the facets both STL
+    /// encodings write. Errs when the scene has no triangles.
+    fn stl_facets(&self) -> Result<Vec<([f32; 3], [[f32; 3]; 3])>, String> {
         self.plugin_export_ready()?;
         let mut facets = Vec::new();
         for solid in self.scene.solids() {
@@ -738,7 +765,7 @@ impl EngineState {
         if facets.is_empty() {
             return Err("nothing to export: the scene has no triangles".into());
         }
-        Ok(brep_kernel::write_ascii_stl("brep", facets))
+        Ok(facets)
     }
 
     /// Export the CURRENT display scene as Wavefront OBJ text — the same
@@ -763,23 +790,40 @@ impl EngineState {
         brep_kernel::write_obj(&mesh, "brep")
     }
 
-    /// Every `color` attribute the document persists, as 8-bit sRGB keyed by
+    /// The colour every name is SHOWN in, as 8-bit sRGB keyed by name: every
+    /// `color` attribute the document persists, and the colour a copy shows
+    /// through its source. Keyed by
     /// scene name. The METADATA STORE is the authority for BOTH export lanes —
     /// the STEP writer's styles ([`Self::step_export_colors`]) and the GLB
     /// writer's materials ([`Self::export_glb_bytes`]) — so a colour the Info
     /// window's Metadata tab shows is the colour either file carries. Spellings
     /// are read through [`crate::style::parse_css_hex`], the one parser the
     /// display itself uses.
-    fn persisted_export_colors(&self) -> Vec<(String, [u8; 3])> {
-        self.metadata
+    ///
+    /// Every name of the scene (each solid, face and edge) is written in the
+    /// colour it SHOWS ([`Self::shown_color_of`]): a Pattern or Mirror copy
+    /// with no colour of its own carries its source's, as it does in the view,
+    /// rather than exporting uncoloured while the viewport shows it coloured.
+    /// A persisted entry for a name the scene does not hold is kept as it is.
+    fn export_colors(&self) -> Vec<(String, [u8; 3])> {
+        let rgb_of = |value: &str| crate::style::parse_css_hex(value).map(|rgb| srgb_bytes(rgb.map(f64::from)));
+        let mut colors: std::collections::BTreeMap<String, [u8; 3]> = self
+            .metadata
             .all()
             .iter()
-            .filter_map(|(name, record)| {
-                let value = record.get(brep_kernel::COLOR_METADATA_KEY)?;
-                let rgb = crate::style::parse_css_hex(value)?;
-                Some((name.clone(), srgb_bytes(rgb.map(f64::from))))
-            })
-            .collect()
+            .filter_map(|(name, record)| Some((name.clone(), rgb_of(record.get(brep_kernel::COLOR_METADATA_KEY)?)?)))
+            .collect();
+        for solid in self.scene.solids() {
+            let names = std::iter::once(solid.name.as_str())
+                .chain(solid.faces.iter().map(|face| face.name.as_str()))
+                .chain(solid.edges.iter().map(|edge| edge.name.as_str()));
+            for name in names.filter(|name| !name.is_empty()) {
+                if let Some(rgb) = self.shown_color_of(name).and_then(rgb_of) {
+                    colors.insert(name.to_string(), rgb);
+                }
+            }
+        }
+        colors.into_iter().collect()
     }
 
     /// The colour the VIEWPORT is showing a body with no persisted colour of
@@ -823,7 +867,7 @@ impl EngineState {
     pub fn export_glb_bytes(&self, document_name: &str) -> Result<Vec<u8>, String> {
         self.plugin_export_ready()?;
         let colors: std::collections::BTreeMap<String, [u8; 3]> =
-            self.persisted_export_colors().into_iter().collect();
+            self.export_colors().into_iter().collect();
         let solids: Vec<brep_kernel::GlbSolid> = self
             .scene
             .solids()
@@ -906,7 +950,7 @@ impl EngineState {
     /// [`Self::export_3mf_bytes`] documents.
     fn three_mf_solids(&self) -> Vec<brep_kernel::ThreeMfSolid> {
         let colors: std::collections::BTreeMap<String, [u8; 3]> =
-            self.persisted_export_colors().into_iter().collect();
+            self.export_colors().into_iter().collect();
         let hashed = self.settings.face_color_mode == crate::style::FaceColorMode::HashedBySolid;
         self.scene
             .solids()
@@ -943,7 +987,7 @@ impl EngineState {
     /// its real edges (not the auxiliary or centre-line display edges).
     pub fn pdf3d_bodies(&self) -> Vec<crate::sheets::pdf3d::Body> {
         let colors: std::collections::BTreeMap<String, [u8; 3]> =
-            self.persisted_export_colors().into_iter().collect();
+            self.export_colors().into_iter().collect();
         self.scene
             .solids()
             .iter()

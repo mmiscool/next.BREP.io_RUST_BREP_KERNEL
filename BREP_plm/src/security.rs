@@ -70,6 +70,11 @@ pub struct ServerConfig {
     /// Server-side CAD sessions ([`crate::cad_sessions`]); `None` (the
     /// default) is off.
     pub cad_sessions: Option<crate::cad_sessions::Config>,
+    /// Hosted project workspaces ([`crate::project_workspaces`]): what the
+    /// command line gives. Whether they are on also depends on the
+    /// administrator's setting ([`crate::project_workspaces::effective`]); the
+    /// default (no executable) keeps them off.
+    pub project_workspaces: crate::project_workspaces::Host,
     /// Native worker pinned by the server operator, controlled by admins.
     pub bake_worker: Option<crate::bake_worker::Config>,
     pub secure_cookies: CookieSecurity,

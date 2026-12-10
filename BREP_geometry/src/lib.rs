@@ -258,6 +258,9 @@ pub use analytic_surface::{
     intersect_analytic_pair_with, ruled_gate, ExactRevolutionFoot,
     ruled_gate_census, RuledGate,
 };
+#[path = "geometry/face_map.rs"]
+pub mod face_map;
+pub use face_map::{ChartFrame, ChartPeriod, CurveOnFace, FaceMap, FaceMapAnchor, FaceMapKind};
 #[path = "geometry/sphere_chart.rs"]
 #[doc(hidden)]
 pub mod sphere_chart;

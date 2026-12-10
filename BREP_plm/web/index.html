@@ -38,10 +38,14 @@
   <header class="application-header">
     <div class="titlebar"><strong><span class="app-mark" aria-hidden="true">B</span> BREP PLM</strong>
     <nav class="top-nav" aria-label="PLM navigation">
-      <a href="#/workspace">Home</a><a href="#/parts">Parts</a><a href="#/reviews">Inbox <span id="inbox-badge" class="count" hidden></span></a><a href="#/workflows">Workflows</a><a href="#/jobs">Jobs</a>
+      <a href="#/workspace">Home</a><a href="#/projects">Projects</a><a href="#/parts">Parts</a><a href="#/reviews">Inbox <span id="inbox-badge" class="count" hidden></span></a><a href="#/workflows">Workflows</a><a href="#/jobs">Jobs</a>
       <details class="command-menu"><summary>More</summary><div><a href="#/native-import" class="author-only">Import native files</a><button id="menu-new-part" class="author-only">New part…</button><a href="#/catalog">Classification</a><a href="#/sourcing">Sourcing</a><a href="#/tools">Tools library</a><a href="#/bake">Bake queue</a><a href="#/bom-columns">BOM column configurations</a></div></details>
       <span class="spacer"></span><button id="shell-back" class="ghost" aria-label="Go back">←</button><button id="shell-refresh" class="ghost" aria-label="Refresh current view">↻</button>
     </nav>
+    <details class="command-menu cad-session-menu" id="cad-session-menu" hidden>
+      <summary id="cad-session-summary" title="Your CAD session on the server"><span class="cad-session-dot" aria-hidden="true"></span><span class="cad-session-text" id="cad-session-text">CAD session running</span><span class="cad-session-short" aria-hidden="true">CAD</span><span id="cad-session-count" class="count" hidden></span></summary>
+      <div class="cad-session-panel" id="cad-session-panel" role="region" aria-label="Your CAD sessions on the server"></div>
+    </details>
 <details class="command-menu user-menu" id="user-menu">
       <summary id="user-menu-trigger" aria-label="User account menu" title="Account and administration">
         <span class="user-avatar" aria-hidden="true"><svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="8" r="3.5"/><path d="M5 21v-2a7 7 0 0 1 14 0v2"/></svg></span><span class="user-chevron" aria-hidden="true">⌄</span>
@@ -737,6 +741,67 @@
     </form>
   </main>
 
+  <!-- Projects: shared work, each with a canvas workspace hosted on the server (projects.js). -->
+  <main id="view-projects" class="view" hidden>
+    <section id="projects-list-view">
+      <div class="toolbar"><h1>Projects</h1><span class="spacer"></span>
+        <label><input type="checkbox" id="projects-archived"> Show archived</label></div>
+      <p class="muted">A project gathers people, links to parts, revisions, files and attachments, and a shared canvas
+        workspace everyone in it opens together.</p>
+      <form id="project-add" class="toolbar author-only">
+        <input name="name" placeholder="Project name" aria-label="Project name" required maxlength="120">
+        <input name="description" placeholder="Description (optional)" aria-label="Project description">
+        <button type="submit">New project</button>
+      </form>
+      <div class="table-wrap"><table><thead><tr><th>Project</th><th>Owner</th><th>Your role</th><th>Members</th><th>Links</th><th>Changed</th></tr></thead>
+        <tbody id="projects-rows"></tbody></table></div>
+      <p class="empty" id="projects-empty" hidden>No projects yet.</p>
+    </section>
+    <section id="project-detail" hidden>
+      <div class="toolbar"><h1 id="project-title"></h1><span id="project-archived-badge" class="badge" hidden>archived</span>
+        <span class="spacer"></span>
+        <button type="button" id="project-open-workspace">Open workspace</button>
+        <button type="button" id="project-stop-workspace" class="ghost" hidden>Stop workspace</button>
+        <button type="button" id="project-edit" class="ghost" hidden>Rename / describe…</button>
+        <button type="button" id="project-owner" class="ghost" hidden>Change owner…</button>
+        <button type="button" id="project-archive" class="ghost" hidden>Archive</button>
+        <a href="#/projects" class="button-link">All projects</a></div>
+      <p id="project-description"></p>
+      <p id="project-meta" class="muted"></p>
+      <p id="project-workspace-status" class="muted" role="status"></p>
+      <section class="card">
+        <h2>Members</h2>
+        <div class="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th></th></tr></thead><tbody id="project-members"></tbody></table></div>
+        <form id="project-member-add" class="toolbar" hidden>
+          <input name="user" placeholder="Username" aria-label="Username of the new member" required>
+          <select name="role" aria-label="Role"><option value="editor">Editor</option><option value="viewer">Viewer</option></select>
+          <button type="submit">Add member</button>
+        </form>
+      </section>
+      <section class="card">
+        <h2>Links</h2>
+        <div class="table-wrap"><table><thead><tr><th>Link</th><th>Kind</th><th>Note</th><th>Added by</th><th></th></tr></thead><tbody id="project-links"></tbody></table></div>
+        <p class="empty" id="project-links-empty" hidden>Nothing linked yet.</p>
+        <form id="project-link-add" class="toolbar" hidden>
+          <select name="kind" aria-label="What to link">
+            <option value="part">Part (follows its newest revision)</option>
+            <option value="revision">Revision (pinned)</option>
+            <option value="attachment">Attachment</option>
+            <option value="workspace_entry">Workspace folder or file</option>
+          </select>
+          <input type="search" name="search" placeholder="Search parts by number or name" aria-label="Search parts" autocomplete="off">
+          <select name="revision" aria-label="Revision" hidden></select>
+          <select name="attachment" aria-label="Attachment" hidden></select>
+          <select name="entry" aria-label="Workspace folder or file" hidden></select>
+          <input name="note" placeholder="Note (optional)" aria-label="Link note">
+          <button type="submit">Add link</button>
+        </form>
+        <ul id="project-link-results" class="plain results"></ul>
+        <p id="project-link-picked" class="muted"></p>
+      </section>
+    </section>
+  </main>
+
   <main id="view-jobs" class="view" hidden>
     <h1>Jobs</h1>
     <p class="muted">The floor queue: each job builds one unit from released manufacturing instructions. Steps are
@@ -895,14 +960,63 @@
     <section id="cad-sessions-card" class="card settings">
       <h2>CAD sessions on the server</h2>
       <p id="cad-sessions-state" class="muted"></p>
-      <p class="warn">A CAD session on the server runs as this server's own operating-system
-        account, until sessions run in a sandbox. Its user reaches the PLM only with their own
-        rights, and its file dialogs stay inside the session's own folder, but the CAD
-        application itself runs with the server's account. Allow it only for people you trust
-        with the server.</p>
+      <p id="cad-sessions-sandboxed" class="muted" hidden>Each CAD session runs in a sandbox: it can
+        read only the system's programs and libraries, write only its own folder, connect only
+        to this server, and cannot signal or inspect other processes. Its user reaches the PLM
+        only with their own rights. It still runs as this server's operating-system account
+        (this host offers no separate account for it), so allow it for people you trust.</p>
+      <p id="cad-sessions-unsandboxed" class="warn" hidden>CAD sessions on this server run WITHOUT a
+        sandbox (<code>--cad-sessions-unsandboxed</code>), as this server's own operating-system
+        account. Its user reaches the PLM only with their own rights, and its file dialogs stay
+        inside the session's own folder, but the CAD application itself can do anything the
+        server's account can. Allow it only for people you trust with the server.</p>
+      <p id="cad-sessions-software" class="warn" hidden></p>
       <p class="muted">Who may start one: administrators, and the users an administrator adds
-        to the <code>cad-session</code> group (Users).</p>
-      <table id="cad-sessions-table" class="list"><thead><tr><th>User</th><th>Part</th><th>Started</th><th>Browsers</th><th>Memory</th><th></th></tr></thead><tbody></tbody></table>
+        to the <code>cad-session</code> group (Users). Each person has at most one session:
+        opening another part opens it in that same session, beside the parts already open.</p>
+      <table id="cad-sessions-table" class="list"><thead><tr><th>User</th><th>Parts open</th><th>Started</th><th>Browsers</th><th>Memory</th><th>Graphics</th><th></th></tr></thead><tbody></tbody></table>
+    </section>
+    <section id="project-workspaces-card" class="card settings">
+      <h2>Project workspaces</h2>
+      <p class="muted">Each project's shared canvas, run on this server. A project's people open it
+        from the project's page and work on one board together, with its notes, models and agents.
+        Its files are kept in the server's data folder and are in every backup.</p>
+      <p class="warn">Project workspaces are NOT sandboxed. An agent a member runs in a workspace can
+        run commands as this server's own operating-system account: it can read the PLM's data folder
+        and anything else that account can read. Turn them on only for people you trust with the server,
+        and run the server in its container (the <code>docker</code> folder of the PLM download bundle) so that the account holds
+        nothing else.</p>
+      <p id="pw-client" hidden></p>
+      <label class="check">
+        <input type="checkbox" id="pw-enabled">
+        <span><strong>Turn on project workspaces</strong><br>
+          <span class="muted" id="pw-enabled-note"></span></span>
+      </label>
+      <div class="row2">
+        <label>Running at once (all projects)
+          <input type="number" id="pw-total" min="1" step="1" required></label>
+        <label>Stop after this many idle minutes
+          <input type="number" id="pw-idle" min="1" step="1" required></label>
+      </div>
+      <div class="row2">
+        <label>Stop above this memory (MB)
+          <input type="number" id="pw-memory" min="256" step="1" required></label>
+        <label>Nice level (0 normal, 19 lowest)
+          <input type="number" id="pw-nice" min="0" max="19" step="1" required></label>
+      </div>
+      <p class="muted" id="pw-limits-note" hidden>These limits were set on the server's command line, so
+        they are read-only here.</p>
+      <div id="pw-confirm" class="warn" hidden>
+        <p id="pw-confirm-text"></p>
+        <p><button type="button" id="pw-confirm-yes">Turn off and stop them</button>
+          <button type="button" id="pw-confirm-no" class="ghost">Keep them on</button></p>
+      </div>
+      <div class="toolbar">
+        <button type="button" id="pw-save">Save project workspace settings</button>
+        <span class="muted" id="pw-status"></span>
+      </div>
+      <h3>Running now</h3>
+      <table id="pw-table" class="list"><thead><tr><th>Project</th><th>Members connected</th><th>Since</th><th>Memory</th><th></th></tr></thead><tbody></tbody></table>
     </section>
   </main>
 
@@ -1436,6 +1550,7 @@
 <script src="/workflow-flowchart.js"></script>
 <script src="/workflows.js"></script>
 <script src="/app.js"></script>
+<script src="/projects.js"></script>
 <!-- After app.js: the tools call its api() and read its page state. -->
 <script src="/webmcp.js"></script>
 

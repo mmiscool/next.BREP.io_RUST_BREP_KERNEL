@@ -123,6 +123,10 @@ pub struct SettingsPanel {
     /// expired): the tab reads not connected, with this reason, until the
     /// person signs in again.
     signed_out: Option<String>,
+    /// The Part libraries section's tag and server fields, seeded from the
+    /// store and committed on focus loss; and what the last commit said.
+    part_library_buf: Option<(String, String)>,
+    part_library_outcome: String,
 }
 
 impl SettingsPanel {
@@ -183,6 +187,8 @@ impl SettingsPanel {
             reconnecting: false,
             reconnect_request: None,
             signed_out: None,
+            part_library_buf: None,
+            part_library_outcome: String::new(),
         }
     }
 
@@ -287,13 +293,89 @@ impl SettingsPanel {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 match tab {
                     Tab::Display => self.settings_section(ui, state, store),
-                    Tab::Assemblies => self.assemblies_section(ui, state, store),
+                    Tab::Assemblies => {
+                        self.assemblies_section(ui, state, store);
+                        ui.add_space(8.0);
+                        self.part_library_section(ui, store);
+                    }
                     Tab::Plm => {
                         self.plm_url_section(ui, store);
                         self.plm_section(ui);
                     }
                 }
             });
+    }
+
+    /// Part libraries: the KiCad libraries tag and server the online source of
+    /// Insert component reads, the cache it keeps, and the license. Each field
+    /// commits on focus loss (Enter included), the Server URL field's rule.
+    fn part_library_section(&mut self, ui: &mut egui::Ui, store: &dyn ModelStore) {
+        use crate::part_library::kicad_online::{self as online, Settings};
+        ui.label(egui::RichText::new("Part libraries").strong());
+        ui.label(
+            egui::RichText::new(
+                "Insert component's KiCad libraries (online) source fetches each part you pick from \
+                 KiCad's own repositories at this release tag. Nothing is bundled or mirrored.",
+            )
+            .weak(),
+        );
+        let stored = Settings::load(store);
+        let (tag, server) = self.part_library_buf.get_or_insert_with(|| (stored.tag.clone(), stored.server.clone()));
+        let mut commit = false;
+        ui.horizontal(|ui| {
+            ui.label("KiCad libraries tag");
+            let field = crate::form::text_input(ui, tag, 120.0);
+            self.hits.insert("part-library:tag".into(), field.rect);
+            commit |= field.lost_focus();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Server");
+            let field = crate::form::text_input(ui, server, ui.available_width().min(320.0));
+            self.hits.insert("part-library:server".into(), field.rect);
+            commit |= field.lost_focus();
+        });
+        if commit {
+            let (tag, server) = self.part_library_buf.clone().expect("seeded above");
+            let mut next = stored.clone();
+            self.part_library_outcome = if !online::valid_tag(tag.trim()) {
+                format!("'{}' is not a release tag (letters, digits, '.', '-', '_'); kept {}", tag.trim(), stored.tag)
+            } else if let Err(error) = if server.trim().is_empty() { Ok(()) } else { online::valid_server(&server) } {
+                format!("{error}; kept {}", stored.server)
+            } else {
+                next.tag = tag.trim().to_owned();
+                next.server = if server.trim().is_empty() {
+                    online::DEFAULT_SERVER.to_owned()
+                } else {
+                    server.trim().trim_end_matches('/').to_owned()
+                };
+                if next == stored {
+                    String::new()
+                } else {
+                    match next.save(store) {
+                        Ok(()) => format!("saved: KiCad libraries {} from {}", next.tag, next.server),
+                        Err(error) => format!("not saved: {error}"),
+                    }
+                }
+            };
+            self.part_library_buf = None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(format!("Cache: {}", online::cache_root(store).display()));
+            let clear = ui.small_button("Clear cache");
+            self.hits.insert("part-library:clear-cache".into(), clear.rect);
+            if clear.clicked() {
+                self.part_library_outcome = online::clear_cache(store).unwrap_or_else(|error| error);
+            }
+        });
+        if !self.part_library_outcome.is_empty() {
+            let outcome = ui.weak(&self.part_library_outcome);
+            self.hits.insert("part-library:outcome".into(), outcome.rect);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(online::LICENSE_LINE);
+            ui.hyperlink_to("license", online::LICENSE_URL);
+        });
     }
 
     /// The `__brepPlm` state. Read from the store whether or not the window is
@@ -1026,5 +1108,6 @@ pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "settings", prefix: "plm:", meaning: "the PLM tab: url (the Server URL field, committed on Enter or focus loss into plm.json), url-source, url-outcome; status, check, outcome; hosted account; desktop token, use-token, username, password, sign-in, forget", command: None },
     HitKeyDoc { panel: "settings", prefix: "box:", meaning: "expand/collapse a section", command: None },
     HitKeyDoc { panel: "settings", prefix: "bom-columns:reset", meaning: "reset the BOM columns", command: None },
+    HitKeyDoc { panel: "settings", prefix: "part-library:", meaning: "the Assemblies tab's Part libraries: part-library:tag and part-library:server (committed on Enter or focus loss), part-library:clear-cache, part-library:outcome", command: Some("part_library_settings") },
     HitKeyDoc { panel: "settings", prefix: "panel:clip", meaning: "the visible region of the window", command: None },
 ];

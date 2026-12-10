@@ -262,6 +262,33 @@ fn sampled_seeds(curve: &NurbsCurve, surface: &NurbsSurface, tolerance: f64) -> 
         let t = t0 + (t1 - t0) * index as f64 / sample_count as f64;
         samples.push((t, curve.evaluate(t)?));
     }
+    let (cached, check) = (sampled_seeds_span_cache_enabled(), sampled_seeds_span_cache_check());
+    if !(cached || check) {
+        return seeds_from_span_bounds(&samples, surface, surface_box, tolerance);
+    }
+    let Some(spans) = surface.span_boxes() else {
+        return seeds_from_span_bounds(&samples, surface, surface_box, tolerance);
+    };
+    let read = seeds_from_span_cache(&samples, spans, surface_box, tolerance);
+    if !check {
+        return Ok(read);
+    }
+    let built = seeds_from_span_bounds(&samples, surface, surface_box, tolerance)?;
+    let bits = |seeds: &[f64]| seeds.iter().map(|seed| seed.to_bits()).collect::<Vec<_>>();
+    // One write per line: worker processes share the stream.
+    let line = format!("SAMPLED_SEEDS_SPAN_CACHE seeds={} disagree={} applied={cached}\n", built.len(), bits(&built) != bits(&read));
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    Ok(if cached { read } else { built })
+}
+
+/// [`sampled_seeds`]' filter over the span boxes [`span_bounds`] builds on
+/// every call.
+fn seeds_from_span_bounds(
+    samples: &[(f64, Vec3)],
+    surface: &NurbsSurface,
+    surface_box: Bounds,
+    tolerance: f64,
+) -> Result<Vec<f64>, String> {
     let span_boxes = span_bounds(surface)?;
     let mut seeds = Vec::new();
     for pair in samples.windows(2) {
@@ -273,6 +300,56 @@ fn sampled_seeds(curve: &NurbsCurve, surface: &NurbsSurface, tolerance: f64) -> 
         }
     }
     Ok(seeds)
+}
+
+/// The same filter over the surface's held span boxes
+/// ([`NurbsSurface::span_boxes`]): built by [`crate::spatial::SurfaceSpanBoxes::of`]
+/// from the same controls with the same `min`/`max` in the same order, they are
+/// [`span_bounds`]' boxes bit for bit wherever it gives them (finite controls,
+/// positive weights, a valid layout; elsewhere the caller builds them). A run's
+/// box holds each member's, and subtracting or adding the same pad keeps the
+/// order of the bounds, so a segment box that misses a run's padded box misses
+/// every member's: skipping that run keeps the answer.
+fn seeds_from_span_cache(
+    samples: &[(f64, Vec3)],
+    spans: &crate::spatial::SurfaceSpanBoxes,
+    surface_box: Bounds,
+    tolerance: f64,
+) -> Vec<f64> {
+    let pad = tolerance * 10.0;
+    let boxes = spans.boxes();
+    let meets = |segment_box: Bounds| {
+        spans.runs().iter().enumerate().any(|(run, run_box)| {
+            segment_box.intersects_exact(run_box.expanded(pad))
+                && boxes[run * crate::spatial::SPAN_RUN..]
+                    .iter()
+                    .take(crate::spatial::SPAN_RUN)
+                    .any(|span_box| segment_box.intersects_exact(span_box.expanded(pad)))
+        })
+    };
+    let mut seeds = Vec::new();
+    for pair in samples.windows(2) {
+        let segment_box = Bounds::from_points([pair[0].1, pair[1].1]).expanded(pad);
+        if segment_box.intersects_exact(surface_box) && meets(segment_box) {
+            seeds.push((pair[0].0 + pair[1].0) * 0.5);
+        }
+    }
+    seeds
+}
+
+/// `BREP_SAMPLED_SEEDS_SPAN_CACHE` (default on since 0.37.0, `=0` restores the old path): the general search's seed
+/// filter reads the surface's held span boxes, pruned by their runs, instead
+/// of building the span boxes on every call. Same seeds
+/// ([`seeds_from_span_cache`]).
+fn sampled_seeds_span_cache_enabled() -> bool {
+    switch!("BREP_SAMPLED_SEEDS_SPAN_CACHE", true)
+}
+
+/// `BREP_SAMPLED_SEEDS_SPAN_CACHE_CHECK=1`: both filters run and one
+/// `SAMPLED_SEEDS_SPAN_CACHE` line per call compares the seeds bit for bit;
+/// the answer is the one `BREP_SAMPLED_SEEDS_SPAN_CACHE` selects.
+fn sampled_seeds_span_cache_check() -> bool {
+    switch!("BREP_SAMPLED_SEEDS_SPAN_CACHE_CHECK", false)
 }
 
 /// [`intersect_curve_surface`] from the caller's own Newton seeds (curve
@@ -347,12 +424,42 @@ fn ray_hull_seeds_check() -> bool {
 /// `None` when the curve is not a straight segment or the patches cannot be
 /// read, and every seed stays.
 fn hull_seeds(curve: &NurbsCurve, surface: &NurbsSurface, tolerance: f64, seeds: &[f64]) -> Option<Vec<f64>> {
+    let (flat, check) = (ray_hull_flat_enabled(), ray_hull_flat_check());
+    if !check {
+        return hull_seeds_with(curve, surface, tolerance, seeds, flat);
+    }
+    let (nested, read) = (hull_seeds_with(curve, surface, tolerance, seeds, false), hull_seeds_with(curve, surface, tolerance, seeds, true));
+    let bits = |kept: &Option<Vec<f64>>| kept.as_ref().map(|kept| kept.iter().map(|seed| seed.to_bits()).collect::<Vec<_>>());
+    // One write per line: worker processes share the stream.
+    let line = format!("RAY_HULL_FLAT kept={} disagree={} applied={flat}\n", nested.as_ref().map_or(-1, |kept| kept.len() as i64), bits(&nested) != bits(&read));
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    if flat { read } else { nested }
+}
+
+/// `BREP_RAY_HULL_FLAT` (default on since 0.37.0, `=0` restores the old path): [`hull_seeds`] reads its piece boxes
+/// through one [`crate::curve_clear::PatchPieceReader`] (no allocation per
+/// piece) instead of [`crate::curve_clear::patch_piece_box`]; every box is
+/// the same, so the kept seeds are.
+fn ray_hull_flat_enabled() -> bool {
+    switch!("BREP_RAY_HULL_FLAT", true)
+}
+
+/// `BREP_RAY_HULL_FLAT_CHECK=1`: both readings run and one `RAY_HULL_FLAT`
+/// line per ray compares the kept seeds bit for bit; the answer is the one
+/// `BREP_RAY_HULL_FLAT` selects.
+fn ray_hull_flat_check() -> bool {
+    switch!("BREP_RAY_HULL_FLAT_CHECK", false)
+}
+
+fn hull_seeds_with(curve: &NurbsCurve, surface: &NurbsSurface, tolerance: f64, seeds: &[f64], flat: bool) -> Option<Vec<f64>> {
     if seeds.is_empty() || curve.degree != 1 || curve.control_points.len() != 2 {
         return None;
     }
     let [t0, t1] = curve.domain().ok()?;
     let (start, end) = (curve.control_points[0].point().ok()?, curve.control_points[1].point().ok()?);
     let (spans_u, spans_v) = crate::curve_clear::patch_span_counts(surface)?;
+    // The span counts read the patches, so the reader finds them too.
+    let mut reader = if flat { Some(crate::curve_clear::PatchPieceReader::new(surface)?) } else { None };
     // The seed segments of `sampled_seeds`, in the ray's own parameter s in [0, 1].
     let sample_count = 32usize.max((interior_knot_count(&curve.knots, curve.degree) + 1) * (curve.degree + 1) * 4);
     let step = 1.0 / sample_count as f64;
@@ -389,7 +496,10 @@ fn hull_seeds(curve: &NurbsCurve, surface: &NurbsSurface, tolerance: f64, seeds:
         if visits > 4096 {
             return None;
         }
-        let (lo, hi) = crate::curve_clear::patch_piece_box(surface, i, j, range_u, range_v)?;
+        let (lo, hi) = match reader.as_mut() {
+            Some(reader) => reader.piece_box(i, j, range_u, range_v)?,
+            None => crate::curve_clear::patch_piece_box(surface, i, j, range_u, range_v)?,
+        };
         let Some(along) = stretch(lo, hi) else {
             continue;
         };

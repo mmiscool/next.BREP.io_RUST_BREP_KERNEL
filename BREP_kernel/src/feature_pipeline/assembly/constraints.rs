@@ -150,11 +150,17 @@ pub(super) fn apply_limit(
 /// The constraint-form params to HIDE for the current `values` (the feature
 /// dialogs' `feature_hidden_params` hook): a Distance or Angle shows its
 /// `minimum`/`maximum` only with `limit` on, and its single target only with
-/// `limit` off (the target is ignored while the range rules).
+/// `limit` off (the target is ignored while the range rules). A Path or Slot
+/// reads its `along` position and the end it is measured from (`reverse`)
+/// only with `pinAlong` on.
 pub fn constraint_hidden_params(type_id: &str, values: &serde_json::Value) -> Vec<&'static str> {
     let target = match type_id {
         "distance" => "distance",
         "angle" => "angle",
+        "path" | "slot" => {
+            let pinned = values.get("pinAlong").and_then(|pin| pin.as_bool()).unwrap_or(false);
+            return if pinned { Vec::new() } else { vec!["along", "reverse"] };
+        }
         _ => return Vec::new(),
     };
     if values.get("limit").and_then(|limit| limit.as_bool()).unwrap_or(false) {

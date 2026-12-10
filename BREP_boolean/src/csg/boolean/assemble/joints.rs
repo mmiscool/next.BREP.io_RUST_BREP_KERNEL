@@ -102,10 +102,36 @@ fn image_distance(
     curve: &NurbsCurve,
     target: Vec3,
 ) -> Result<f64, KernelRefusal> {
+    image_distance_held(surface, curve, target, &mut None)
+}
+
+/// The station images of `curve` that [`image_distance`] scans, in its order:
+/// a pure function of the trim and its carrier.
+fn station_images(surface: &NurbsSurface, curve: &NurbsCurve) -> Result<Vec<(f64, Vec3)>, KernelRefusal> {
+    let [lo, hi] = curve.domain().or_refuse(KernelStage::Sew, "domain")?;
+    super::edges::carrier_stations(curve, lo, hi)
+        .into_iter()
+        .map(|t| Ok((t, image(surface, curve, t)?)))
+        .collect()
+}
+
+/// [`image_distance`] with the station images of `curve` read once into
+/// `held` and kept for later targets on the same trim (`BREP_JOINT_HELD_STATIONS`,
+/// default on, `=0` reads them per call): the same evaluations, the same
+/// scan, the same answer.
+fn image_distance_held(
+    surface: &NurbsSurface,
+    curve: &NurbsCurve,
+    target: Vec3,
+    held: &mut Option<Vec<(f64, Vec3)>>,
+) -> Result<f64, KernelRefusal> {
     let [lo, hi] = curve.domain().or_refuse(KernelStage::Sew, "domain")?;
     let mut best = (f64::INFINITY, lo);
-    for t in super::edges::carrier_stations(curve, lo, hi) {
-        let distance = image(surface, curve, t)?.sub(target).length();
+    if held.is_none() {
+        *held = Some(station_images(surface, curve)?);
+    }
+    for &(t, point) in held.as_deref().unwrap_or(&[]) {
+        let distance = point.sub(target).length();
         if distance < best.0 {
             best = (distance, t);
         }
@@ -680,6 +706,44 @@ fn isoparametric_image_bound(
     }
 }
 
+/// `BREP_JOINT_REGION_SCOPE` (default on since 0.37.0, `=0` restores the old path): the rebuild phase of
+/// [`close_trim_loop_joints_once`] opens a
+/// [`super::clearance::face_region_scope`] over every face, so each clearance
+/// sweep reads a face's carrier region once instead of once per candidate
+/// trim. A region is a pure function of its face, and the phase does not
+/// change the solid, so every sweep reads the same region: same answers.
+fn joint_region_scope_enabled() -> bool {
+    crate::switch!("BREP_JOINT_REGION_SCOPE", true)
+}
+
+/// `BREP_JOINT_REGION_SCOPE_CHECK=1`: the scope is open and every clearance
+/// sweep of the phase also runs outside it; one `JOINT_REGION_SCOPE` line per
+/// sweep compares the two. The answer is the one `BREP_JOINT_REGION_SCOPE`
+/// selects.
+fn joint_region_scope_check() -> bool {
+    crate::switch!("BREP_JOINT_REGION_SCOPE_CHECK", false)
+}
+
+/// [`super::clearance::motion_clear`] for the rebuild phase, with
+/// `BREP_JOINT_REGION_SCOPE_CHECK`'s comparison.
+fn joint_motion_clear(
+    old: &crate::topology::EdgeRecord,
+    curve: &NurbsCurve,
+    faces: &[&crate::FaceRecord],
+    edges: &[crate::topology::EdgeRecord],
+) -> bool {
+    let read = super::clearance::motion_clear(old, curve, faces, edges);
+    if !joint_region_scope_check() {
+        return read;
+    }
+    let applied = joint_region_scope_enabled();
+    let fresh = super::clearance::without_face_region_scope(|| super::clearance::motion_clear(old, curve, faces, edges));
+    // One write per line: worker processes share the stream.
+    let line = format!("JOINT_REGION_SCOPE clear={fresh} disagree={} applied={applied}\n", read != fresh);
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    if applied { read } else { fresh }
+}
+
 fn close_trim_loop_joints_once(
     solid: &mut BrepSolid,
     tolerance: f64,
@@ -833,6 +897,14 @@ fn close_trim_loop_joints_once(
     let mut accepted = Vec::<(End, NurbsCurve)>::new();
     let mut ends: Vec<End> = candidates.into_values().collect();
     ends.sort_by_key(|end| (end.face, end.loop_index, end.coedge));
+    // This phase only reads the solid: under `BREP_JOINT_REGION_SCOPE` every
+    // clearance sweep below reads each face's carrier region once.
+    let held_faces: Vec<&crate::FaceRecord> = if joint_region_scope_enabled() || joint_region_scope_check() {
+        solid.shells.iter().flat_map(|s| &s.faces).collect()
+    } else {
+        Vec::new()
+    };
+    let regions = (!held_faces.is_empty()).then(|| super::clearance::face_region_scope(&held_faces));
     for end in ends {
         let (surface, old, forward, edge_id) = {
             let face = face_at(&solid.shells, end.face);
@@ -1005,9 +1077,14 @@ fn close_trim_loop_joints_once(
         // each new sample to the old image, sampled densely.
         let mut displacement = 0.0f64;
         let mut carrier_residual = 0.0f64;
+        let hold_stations = crate::switch!("BREP_JOINT_HELD_STATIONS", true);
+        let mut old_stations = None;
         for t in super::edges::carrier_stations(&rebuilt, r0, r1) {
             let new_point = image(&surface, &rebuilt, t)?;
-            displacement = displacement.max(image_distance(&surface, &old, new_point)?);
+            if !hold_stations {
+                old_stations = None;
+            }
+            displacement = displacement.max(image_distance_held(&surface, &old, new_point, &mut old_stations)?);
             for &other in edge_faces
                 .get(&edge_id)
                 .map(|v| v.as_slice())
@@ -1047,7 +1124,7 @@ fn close_trim_loop_joints_once(
                 .domain()
                 .or_refuse(KernelStage::Sew, "domain")?;
             let faces: Vec<_> = solid.shells.iter().flat_map(|s| &s.faces).collect();
-            if !super::clearance::motion_clear(
+            if !joint_motion_clear(
                 &previous_edge,
                 &candidate_image,
                 &faces,
@@ -1067,7 +1144,7 @@ fn close_trim_loop_joints_once(
             enclosing_edge.t0 = a;
             enclosing_edge.t1 = b;
             let all_faces: Vec<_> = solid.shells.iter().flat_map(|s| &s.faces).collect();
-            if !super::clearance::motion_clear(&enclosing_edge, &bound, &all_faces, &solid.edges) {
+            if !joint_motion_clear(&enclosing_edge, &bound, &all_faces, &solid.edges) {
                 declined.push(format!("edge {edge_id}: complete isoparametric trim hull cannot exclude a nonincident face"));
                 continue;
             }
@@ -1080,6 +1157,9 @@ fn close_trim_loop_joints_once(
         }
         accepted.push((end, rebuilt));
     }
+
+    drop(regions);
+    drop(held_faces);
 
     // 3. Apply only where no joint can get worse: a rebuilt trim's ends
     //    land on the vertices, so every joint it touches must have its other

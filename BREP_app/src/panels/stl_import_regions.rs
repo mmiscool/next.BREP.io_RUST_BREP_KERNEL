@@ -804,6 +804,7 @@ impl RegionView {
             subtitle: Some(&subtitle),
             fields: &fields,
             hidden: None,
+            help: None,
             banner: Some(crate::form_view::FormBanner::note(&proposal, banner_colour)),
             trailing: Some(&trailing),
             extra: None,

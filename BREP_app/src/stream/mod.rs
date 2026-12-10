@@ -14,6 +14,7 @@
 pub mod encode;
 pub mod input;
 pub mod server;
+pub mod mirror;
 
 use crate::app::BrepApp;
 use eframe::egui_wgpu;
@@ -25,6 +26,9 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_PORT: u16 = 8770;
 /// Passes run at most this often (input arriving faster is batched).
 const PACE: Duration = Duration::from_millis(16);
+/// How long an export written behind may take to land before its download
+/// offer is dropped (a disk that slow has already reported its failure).
+const OFFER_WAIT: Duration = Duration::from_secs(120);
 /// The surface before any page has said its size (CSS pixels).
 const DEFAULT_SURFACE: (f32, f32, f32) = (1400.0, 900.0, 1.0);
 
@@ -153,6 +157,23 @@ pub struct Serve {
     /// or exited. A host that embeds the app (`BREP_stream_client`) uses it so
     /// the app never outlives it.
     pub until_stdin_closes: bool,
+    /// Sent a [`Stop`] once the server accepts connections, so another thread
+    /// can end the session. A program that runs the session on a thread of
+    /// its own (the remote-stream test) stops it and joins that thread
+    /// before it exits: a session still drawing while the process exits reads
+    /// a mapped frame the graphics driver's exit teardown has unmapped.
+    pub stop_to: Option<std::sync::mpsc::Sender<Stop>>,
+}
+
+/// Ends a running session from another thread, as a closed app does: [`run`]
+/// returns once the pass in progress is done.
+#[derive(Clone)]
+pub struct Stop(Arc<server::Hub>);
+
+impl Stop {
+    pub fn stop(&self) {
+        self.0.stop();
+    }
 }
 
 /// The line a launching program waits for on standard output, once the app
@@ -160,11 +181,21 @@ pub struct Serve {
 /// JSON object (`v`, `addr`, `url`, `ws`, `token_file`). One line, flushed.
 pub const READY_PREFIX: &str = "BREP-STREAM-READY ";
 
+/// The line on standard error that names the graphics adapter the session
+/// renders with, once it is chosen: `BREP-STREAM-ADAPTER` and a JSON object
+/// (`name`, `type`, `backend`, `driver`, `driverInfo`, `software`). A host
+/// that launches sessions (the PLM) shows it, so a session rendering on the
+/// CPU is visible.
+pub const ADAPTER_PREFIX: &str = "BREP-STREAM-ADAPTER ";
+
 /// Run the app headless and serve it until it is closed (or, with
 /// [`Serve::until_stdin_closes`], until standard input ends).
 /// `create` is main.rs's app construction, shared with the desktop loop.
 pub fn run(serve: Serve, create: crate::desktop_loop::Create<'_>) -> Result<(), String> {
-    let Serve { listener, token, token_file, origins, until_stdin_closes } = serve;
+    let Serve { listener, token, token_file, origins, until_stdin_closes, stop_to } = serve;
+    // The window is a remote page: an OS dialog would open on this machine,
+    // where nobody answers it, so the choosers stay in-app.
+    crate::native_dialog::suppress();
     let addr = listener.local_addr().map_err(|e| format!("listener: {e}"))?;
     let signal = Arc::new(Signal::default());
     let waker: crate::desktop_loop::Waker = {
@@ -172,6 +203,18 @@ pub fn run(serve: Serve, create: crate::desktop_loop::Create<'_>) -> Result<(), 
         Arc::new(move || signal.wake())
     };
     let render = headless_render_state()?;
+    {
+        let info = render.adapter.get_info();
+        let line = serde_json::json!({
+            "name": info.name,
+            "type": format!("{:?}", info.device_type),
+            "backend": format!("{:?}", info.backend),
+            "driver": info.driver,
+            "driverInfo": info.driver_info,
+            "software": info.device_type == egui_wgpu::wgpu::DeviceType::Cpu,
+        });
+        eprintln!("{ADAPTER_PREFIX}{line}");
+    }
     let ctx = egui::Context::default();
     {
         let signal = signal.clone();
@@ -188,6 +231,9 @@ pub fn run(serve: Serve, create: crate::desktop_loop::Create<'_>) -> Result<(), 
 
     let hub = server::Hub::new(token, origins, waker);
     let _server = server::start(listener, hub.clone())?;
+    if let Some(tx) = stop_to {
+        let _ = tx.send(Stop(hub.clone()));
+    }
     if until_stdin_closes {
         let hub = hub.clone();
         std::thread::Builder::new()
@@ -249,6 +295,8 @@ struct Host {
     send_owed: bool,
     cursor: Option<egui::CursorIcon>,
     ime_area: Option<egui::Rect>,
+    /// The controlling page asked for the touch (compact) layout.
+    touch: bool,
     /// The last pass's frame, drawn but not yet read back: it is finished
     /// after the next pass is submitted (so the rasteriser draws one frame
     /// while the host runs the next pass and encodes this one), or when no
@@ -298,12 +346,13 @@ impl Host {
             send_owed: false,
             cursor: None,
             ime_area: None,
+            touch: false,
             pending: None,
             told: Told::default(),
         }
     }
 
-    fn run(&mut self, app: &mut BrepApp, ctx: &egui::Context, render: &egui_wgpu::RenderState, hub: &server::Hub, signal: &Signal) -> Result<(), String> {
+    fn run(&mut self, app: &mut BrepApp, ctx: &egui::Context, render: &egui_wgpu::RenderState, hub: &Arc<server::Hub>, signal: &Signal) -> Result<(), String> {
         let queue = app.automation().clone();
         loop {
             let mut until = self.next_pass;
@@ -342,9 +391,23 @@ impl Host {
                     self.next_pass = Some(now);
                 }
             }
+            // A phone's page asks for the compact layout at connect and on
+            // every resize (rotation, a desktop page taking control).
+            if let Some(touch) = inbox.touch.filter(|touch| *touch != self.touch) {
+                self.touch = touch;
+                crate::set_touch_layout(ctx, touch);
+                queue.mark_layout_dirty();
+                self.next_pass = Some(now);
+                // Every page learns which layout the session now draws.
+                hub.to_all(serde_json::json!({"t": "layout", "compact": touch}));
+            }
             let zoom = ctx.zoom_factor();
             for msg in &inbox.input {
                 self.input.events(msg, zoom, &mut self.events);
+            }
+            // A stylus seen on the page: the pen draws, a finger navigates (B6).
+            if let Some(pen) = self.input.pointer_pen.take() {
+                crate::viewport::touch::note_pointer(ctx, pen);
             }
             if inbox.joined || inbox.acked {
                 self.send_owed = true;
@@ -355,6 +418,16 @@ impl Host {
             }
             for path in &inbox.uploaded {
                 app.open_uploaded_file(path);
+                self.next_pass = Some(now);
+            }
+            // The PLM asks this session to open one more revision (one
+            // session per user): the open runs in the passes, the answer
+            // goes back to the waiting request.
+            for open in inbox.opens {
+                let reply = open.reply;
+                app.request_plm_open(open.key, Box::new(move |answer| {
+                    let _ = reply.send(answer);
+                }));
                 self.next_pass = Some(now);
             }
             let serviced = self.busy || queue.has_frameless_work();
@@ -399,15 +472,28 @@ impl Host {
     /// the document and the selection. The document's key is a few integers;
     /// the selection is rebuilt only after a pass with input or automation
     /// work (what can change it), or for a page that just joined.
-    fn tell(&mut self, app: &mut BrepApp, hub: &server::Hub, input: bool) {
+    fn tell(&mut self, app: &mut BrepApp, hub: &Arc<server::Hub>, input: bool) {
         for path in app.take_offered_downloads() {
-            hub.offer(path);
+            // An export is written behind the pass that made it: offer it
+            // once it is on disk (the offer reads its size, the download its
+            // bytes), waiting off this loop so the frames keep coming.
+            if crate::store::write_pending(&path) {
+                let hub = Arc::clone(hub);
+                std::thread::spawn(move || {
+                    if crate::store::wait_for_write(&path, OFFER_WAIT) {
+                        hub.offer(path);
+                    }
+                });
+            } else {
+                hub.offer(path);
+            }
         }
         let key = app.stream_doc_key();
         let doc_moved = self.told.doc != Some(key);
         if doc_moved {
             self.told.doc = Some(key);
             let mut doc = app.stream_doc();
+            hub.lock().documents = doc.clone();
             doc["t"] = "doc".into();
             hub.to_all(doc);
         }
@@ -572,62 +658,10 @@ impl Host {
         *hub.surface.lock().unwrap() = (w, h, ppp);
     }
 
-    /// Plan each client's frame, encode the tiles they need (once each,
-    /// shared), and hand the frames to the sockets.
+    /// Send each client the tiles it is owed ([`send_round`]).
     fn send_round(&mut self, hub: &server::Hub) {
         self.send_owed = false;
-        if !self.screen.has_frame() {
-            return;
-        }
-        let now = Instant::now();
-        let mut plans = Vec::new();
-        {
-            let mut inner = hub.lock();
-            for (id, client) in inner.clients.iter_mut() {
-                if !client.can_take_frame() {
-                    // Skipped: its ack wakes the loop for the next round.
-                    continue;
-                }
-                let (keyframe, tiles) = client.held.plan(&self.screen, now, client.slow());
-                if tiles.is_empty() {
-                    continue;
-                }
-                client.sent_seq = client.sent_seq.wrapping_add(1);
-                plans.push((*id, client.sent_seq, keyframe, client.quality(), tiles));
-            }
-        }
-        if plans.is_empty() {
-            return;
-        }
-        let mut wanted: Vec<(usize, u8, u8)> = plans.iter().flat_map(|p| p.4.iter().map(move |(i, c)| (*i, *c, if *c == encode::CODEC_JPEG { p.3 } else { 0 }))).collect();
-        wanted.sort_unstable();
-        wanted.dedup();
-        let planned = now.elapsed();
-        let encoded = encode_all(&self.screen, &wanted);
-        let encoded_at = now.elapsed();
-        let mut inner = hub.lock();
-        for (id, seq, keyframe, quality, tiles) in plans {
-            let Some(client) = inner.clients.get_mut(&id) else { continue };
-            let parts: Vec<(usize, u8, Arc<Vec<u8>>)> = tiles
-                .iter()
-                .filter_map(|(i, c)| {
-                    let q = if *c == encode::CODEC_JPEG { quality } else { 0 };
-                    encoded.get(&(*i, *c, q)).map(|b| (*i, *c, b.clone()))
-                })
-                .collect();
-            client.send_frame(encode::frame_message(&self.screen, seq, keyframe, &parts));
-        }
-        if trace_on() {
-            let bytes: usize = encoded.values().map(|b| b.len()).sum();
-            eprintln!(
-                "[stream] {} tiles, {} bytes; plan {} ms, encode {} ms, total {} ms",
-                encoded.len(),
-                bytes,
-                planned.as_millis(),
-                (encoded_at - planned).as_millis(),
-                now.elapsed().as_millis()
-            );
-        }
+        send_round(&self.screen, hub);
     }
 
     fn platform(&mut self, output: egui::PlatformOutput, ctx: &egui::Context, hub: &server::Hub) {
@@ -652,6 +686,63 @@ impl Host {
             };
             hub.to_controller(value);
         }
+    }
+}
+
+/// Plan each client's frame, encode the tiles they need (once each,
+/// shared), and hand the frames to the sockets.
+fn send_round(screen: &encode::Screen, hub: &server::Hub) {
+    if !screen.has_frame() {
+        return;
+    }
+    let now = Instant::now();
+    let mut plans = Vec::new();
+    {
+        let mut inner = hub.lock();
+        for (id, client) in inner.clients.iter_mut() {
+            if !client.can_take_frame() {
+                // Skipped: its ack wakes the loop for the next round.
+                continue;
+            }
+            let (keyframe, tiles) = client.held.plan(screen, now, client.slow());
+            if tiles.is_empty() {
+                continue;
+            }
+            client.sent_seq = client.sent_seq.wrapping_add(1);
+            plans.push((*id, client.sent_seq, keyframe, client.quality(), tiles));
+        }
+    }
+    if plans.is_empty() {
+        return;
+    }
+    let mut wanted: Vec<(usize, u8, u8)> = plans.iter().flat_map(|p| p.4.iter().map(move |(i, c)| (*i, *c, if *c == encode::CODEC_JPEG { p.3 } else { 0 }))).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let planned = now.elapsed();
+    let encoded = encode_all(screen, &wanted);
+    let encoded_at = now.elapsed();
+    let mut inner = hub.lock();
+    for (id, seq, keyframe, quality, tiles) in plans {
+        let Some(client) = inner.clients.get_mut(&id) else { continue };
+        let parts: Vec<(usize, u8, Arc<Vec<u8>>)> = tiles
+            .iter()
+            .filter_map(|(i, c)| {
+                let q = if *c == encode::CODEC_JPEG { quality } else { 0 };
+                encoded.get(&(*i, *c, q)).map(|b| (*i, *c, b.clone()))
+            })
+            .collect();
+        client.send_frame(encode::frame_message(screen, seq, keyframe, &parts));
+    }
+    if trace_on() {
+        let bytes: usize = encoded.values().map(|b| b.len()).sum();
+        eprintln!(
+            "[stream] {} tiles, {} bytes; plan {} ms, encode {} ms, total {} ms",
+            encoded.len(),
+            bytes,
+            planned.as_millis(),
+            (encoded_at - planned).as_millis(),
+            now.elapsed().as_millis()
+        );
     }
 }
 

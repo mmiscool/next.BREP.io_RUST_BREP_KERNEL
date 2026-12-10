@@ -245,7 +245,6 @@ fn add_point(doc: &mut SketchDoc, at: [f64; 2]) -> Value {
         id: id.clone(),
         x: at[0],
         y: at[1],
-        fixed: false,
         construction: false,
         external_reference: false,
     });

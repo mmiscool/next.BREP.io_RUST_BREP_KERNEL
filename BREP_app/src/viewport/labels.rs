@@ -165,6 +165,77 @@ fn select_all_text_edit(ctx: &egui::Context, id: egui::Id, char_count: usize) {
     }
 }
 
+/// Whether a press on a dimension label chip opens its value editor: a
+/// DOUBLE-click with a mouse, a single TAP with a finger. The ONE rule both the
+/// sketch-dimension and the feature-dimension labels follow, so a finger never
+/// has to double-tap a feature dimension where it single-taps a sketch one.
+fn label_opens_editor(resp: &egui::Response, finger: bool) -> bool {
+    resp.double_clicked() || (finger && resp.clicked())
+}
+
+/// What an open dimension-value editor asked for this frame.
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+struct EditorIntent {
+    apply: bool,
+    cancel: bool,
+}
+
+/// The ONE inline value editor body of a dimension label (sketch and feature
+/// dimensions both): the scaled [`label_text_edit`], focused and all-selected
+/// on its first frame, Enter applies, Esc or leaving it cancels. With a finger
+/// it also draws Apply and Cancel buttons at the 44 pt target (the browser's
+/// keypad opens for the focused field), and records the field and the two
+/// buttons in `touch_rects` as `input:` / `apply:` / `cancel:` + `key`, the
+/// rectangles a touch script taps. `decorate` adds only non-sizing styling
+/// (text color, frame); under touch the caller must keep a frame, because egui
+/// ignores the margin that gives the field its 44 pt height when the frame is
+/// `Frame::NONE`.
+#[allow(clippy::too_many_arguments)]
+fn label_value_editor(
+    ui: &mut egui::Ui,
+    buf: &mut String,
+    font: &egui::FontId,
+    scale: f32,
+    fresh: bool,
+    finger: bool,
+    key: &str,
+    touch_rects: &mut Vec<(String, egui::Rect)>,
+    decorate: impl FnOnce(egui::TextEdit<'_>) -> egui::TextEdit<'_>,
+) -> EditorIntent {
+    let mut intent = EditorIntent::default();
+    let editor = decorate(label_text_edit(ui, buf, font, scale));
+    let resp = ui.add(editor);
+    if finger {
+        touch_rects.push((format!("input:{key}"), resp.rect));
+    }
+    if fresh {
+        resp.request_focus();
+        select_all_text_edit(ui.ctx(), resp.id, buf.chars().count());
+    }
+    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if resp.lost_focus() {
+        if enter {
+            intent.apply = true;
+        } else if !fresh {
+            intent.cancel = true;
+        }
+    }
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        intent.cancel = true;
+    }
+    if finger {
+        ui.horizontal(|ui| {
+            let ok = ui.add(crate::ui_kit::Button::new("Apply"));
+            let no = ui.add(crate::ui_kit::Button::new("Cancel"));
+            touch_rects.push((format!("apply:{key}"), ok.rect));
+            touch_rects.push((format!("cancel:{key}"), no.rect));
+            intent.apply |= ok.clicked();
+            intent.cancel |= no.clicked();
+        });
+    }
+    intent
+}
+
 impl Viewport {
     /// Draw the editable dimension labels (S5) over the viewport while in sketch
     /// mode. For each dimensional constraint the engine reports a label anchor in
@@ -184,7 +255,7 @@ impl Viewport {
     ) {
         let finger = super::touch::enabled(ctx);
         let mut touch_rects: Vec<(String, egui::Rect)> = Vec::new();
-        #[cfg(all(feature = "automation", target_arch = "wasm32"))]
+        #[cfg(feature = "automation")]
         crate::automation::registry::publish("__brepTouchSketchDimensions", "touch sketch dimension label/input/apply/cancel rectangles", "{}");
         // The 3D sketch publishes the same label shape; its labels have no
         // draggable leader, and its values apply through its own setter.
@@ -299,35 +370,9 @@ impl Viewport {
                             }
                             if is_editing {
                                 let buf = &mut editing.as_mut().expect("editing buffer").1;
-                                let editor = label_text_edit(ui, buf, &font, label_scale);
-                                let resp = ui.add(editor);
-                                if finger { touch_rects.push((format!("input:{cid_key}"), resp.rect)); }
-                                if fresh {
-                                    resp.request_focus();
-                                    select_all_text_edit(ui.ctx(), resp.id, buf.chars().count());
-                                }
-                                let enter =
-                                    ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if resp.lost_focus() {
-                                    if enter {
-                                        apply = true;
-                                    } else if !fresh {
-                                        cancel = true;
-                                    }
-                                }
-                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                    cancel = true;
-                                }
-                                if finger {
-                                    ui.horizontal(|ui| {
-                                        let ok = ui.add(crate::ui_kit::Button::new("Apply"));
-                                        let no = ui.add(crate::ui_kit::Button::new("Cancel"));
-                                        touch_rects.push((format!("apply:{cid_key}"), ok.rect));
-                                        touch_rects.push((format!("cancel:{cid_key}"), no.rect));
-                                        apply |= ok.clicked();
-                                        cancel |= no.clicked();
-                                    });
-                                }
+                                let intent = label_value_editor(ui, buf, &font, label_scale, fresh, finger, &cid_key, &mut touch_rects, |editor| editor);
+                                apply |= intent.apply;
+                                cancel |= intent.cancel;
                             } else {
                                 let text = label["text"].as_str().unwrap_or("").to_string();
                                 let color = if label["conflicting"].as_bool() == Some(true) {
@@ -347,7 +392,7 @@ impl Viewport {
                                     .min_size(super::touch::target_size(ctx, egui::Vec2::ZERO)),
                                 );
                                 if finger { touch_rects.push((format!("label:{cid_key}"), resp.rect)); }
-                                if resp.double_clicked() || (finger && resp.clicked()) {
+                                if label_opens_editor(&resp, finger) {
                                     start_edit = Some(cid.clone());
                                 }
                                 if resp.dragged() {
@@ -367,7 +412,7 @@ impl Viewport {
                 });
         }
 
-        #[cfg(all(feature = "automation", target_arch = "wasm32"))]
+        #[cfg(feature = "automation")]
         crate::automation::registry::publish("__brepTouchSketchDimensions", "touch sketch dimension label/input/apply/cancel rectangles",
             &crate::automation::hit_rects::hits_json(touch_rects.iter().map(|(key, rect)| (key, rect))));
 
@@ -435,8 +480,10 @@ impl Viewport {
     /// Draw the editable FEATURE-dimension labels (FD-1) over the viewport while
     /// the ◎ is in DIMENSION mode. For each linear param dim the engine reports a
     /// leader midpoint (world) + its value; we project it to screen and draw a
-    /// small `"{label} {value}"` chip. DOUBLE-clicking opens an inline `TextEdit`
-    /// seeded from the value with all text selected; Enter applies via
+    /// small `"{label} {value}"` chip. DOUBLE-clicking (a single TAP with a
+    /// finger, as for a sketch dimension: [`label_opens_editor`]) opens the
+    /// shared inline editor ([`label_value_editor`], with Apply and Cancel under
+    /// touch) seeded from the value with all text selected; Enter applies via
     /// [`EngineState::feature_dimension_set_value`]
     /// (numeric literal OR live expression), Esc cancels. Dragging the chip drives
     /// [`EngineState::feature_dimension_drag`] (the dim resizes the param live).
@@ -448,6 +495,10 @@ impl Viewport {
         rect: egui::Rect,
         state: &mut EngineState,
     ) {
+        let finger = super::touch::enabled(ctx);
+        let mut touch_rects: Vec<(String, egui::Rect)> = Vec::new();
+        #[cfg(feature = "automation")]
+        crate::automation::registry::publish("__brepTouchFeatureDimensions", "touch feature dimension label/input/apply/cancel rectangles, keyed by field", "{}");
         if state.gizmo_mode() != "dimension" {
             self.editing_feature_dim = None;
             return;
@@ -532,7 +583,13 @@ impl Viewport {
             // An angular dim (torus `arc`, revolve `angle`) shows its value in
             // DEGREES with a trailing `°`; the edit seed stays the bare number.
             let is_angular = annotation["kind"].as_str() == Some("angular");
-            let pos = egui::pos2(rect.min.x + scr[0] as f32, rect.min.y + scr[1] as f32);
+            // The engine's offset in screen points (non-zero for handles a
+            // selection shows: the chip stands past the arrow, off the face).
+            let offset = egui::vec2(
+                annotation["labelOffset"][0].as_f64().unwrap_or(0.0) as f32,
+                annotation["labelOffset"][1].as_f64().unwrap_or(0.0) as f32,
+            );
+            let pos = egui::pos2(rect.min.x + scr[0] as f32, rect.min.y + scr[1] as f32) + offset;
             let is_editing = editing_key.as_deref() == Some(field.as_str());
 
             let area_id = egui::Id::new(("brep-feature-dim", feature.clone(), field.clone()));
@@ -562,27 +619,21 @@ impl Viewport {
                             // ignore the `TextEdit`'s own text margin entirely, so
                             // there is nothing to scale there.)
                             scale_label_spacing(ui, label_scale);
+                            if finger {
+                                ui.spacing_mut().interact_size = ui.spacing().interact_size.max(egui::Vec2::splat(super::touch::TARGET));
+                            }
                             if is_editing {
                                 let buf = &mut editing.as_mut().expect("editing buffer").2;
-                                let editor = label_text_edit(ui, buf, &font, label_scale)
-                                    .text_color(orange)
-                                    .frame(egui::Frame::NONE);
-                                let resp = ui.add(editor);
-                                if fresh {
-                                    resp.request_focus();
-                                    select_all_text_edit(ui.ctx(), resp.id, buf.chars().count());
-                                }
-                                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if resp.lost_focus() {
-                                    if enter {
-                                        apply = true;
-                                    } else if !fresh {
-                                        cancel = true;
-                                    }
-                                }
-                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                    cancel = true;
-                                }
+                                // With a mouse the field is frameless inside the
+                                // orange chip. Under touch it keeps egui's frame:
+                                // `Frame::NONE` drops the margin that gives the
+                                // field its 44 pt height.
+                                let intent = label_value_editor(ui, buf, &font, label_scale, fresh, finger, &field, &mut touch_rects, |editor| {
+                                    let editor = editor.text_color(orange);
+                                    if finger { editor } else { editor.frame(egui::Frame::NONE) }
+                                });
+                                apply |= intent.apply;
+                                cancel |= intent.cancel;
                             } else {
                                 let text = if is_angular {
                                     format!("{prefix} {}\u{00b0}", fmt_dim_value(value))
@@ -598,9 +649,11 @@ impl Viewport {
                                     .frame(false)
                                     // Never wrap/clip the chip — extend to fit its text.
                                     .wrap_mode(egui::TextWrapMode::Extend)
-                                    .sense(egui::Sense::click_and_drag()),
+                                    .sense(egui::Sense::click_and_drag())
+                                    .min_size(super::touch::target_size(ctx, egui::Vec2::ZERO)),
                                 );
-                                if resp.double_clicked() {
+                                if finger { touch_rects.push((format!("label:{field}"), resp.rect)); }
+                                if label_opens_editor(&resp, finger) {
                                     start_edit = Some((field.clone(), fmt_dim_value(value)));
                                 }
                                 if resp.dragged() {
@@ -626,6 +679,10 @@ impl Viewport {
                         });
                 });
         }
+
+        #[cfg(feature = "automation")]
+        crate::automation::registry::publish("__brepTouchFeatureDimensions", "touch feature dimension label/input/apply/cancel rectangles, keyed by field",
+            &crate::automation::hit_rects::hits_json(touch_rects.iter().map(|(key, rect)| (key, rect))));
 
         // --- apply deferred actions (state free to borrow again) -----------------
         if apply {

@@ -1120,12 +1120,29 @@ impl<'a> Resolver<'a> {
                         && p_end.sub(curve.evaluate(last)?).length() <= super::geometry::VENDOR_ENDPOINT_HEAL_CEILING
                 };
                 let in_sense = if same_sense { t_start.u < t_end.u } else { t_start.u > t_end.u };
+                // A spline that overruns its edge at one end only: one vertex
+                // holds the curve's own end, the other sits a little off the
+                // curve well inside it (ABC 00009842 Quartz Clock Movement
+                // ID_2: a 12-turn helix whose end vertex lies 1.7 mm back
+                // along it and 7e-4 mm off it, against the file's 4.4e-3 mm).
+                // The end vertex is at distance 0 from that end, so
+                // `near_interior` cannot hold for it, and the whole 12 turns
+                // were kept.
+                let at_own_end = |projection: &crate::CurveProjection| {
+                    projection.distance <= super::geometry::VENDOR_ENDPOINT_HEAL_CEILING
+                        && (projection.u <= dom0 + span_tol || projection.u >= dom1 - span_tol)
+                };
+                let one_end_overrun = switch!("BREP_STEP_TRIM_ONE_END_OVERRUN", true);
+                let vertex_names_range = |projection: &crate::CurveProjection, point: Vec3| -> Result<bool, String> {
+                    Ok(near_interior(projection, point)? || (one_end_overrun && at_own_end(projection)))
+                };
                 let on_curve = (t_start.distance <= 1e-5 * scale && t_end.distance <= 1e-5 * scale)
                     || (switch!("BREP_STEP_TRIM_NEAR_VERTICES", true)
                         && !whole_healable
                         && in_sense
-                        && near_interior(&t_start, p_start)?
-                        && near_interior(&t_end, p_end)?);
+                        && vertex_names_range(&t_start, p_start)?
+                        && vertex_names_range(&t_end, p_end)?
+                        && (near_interior(&t_start, p_start)? || near_interior(&t_end, p_end)?));
                 if on_curve
                     && (interior(t_start.u) || interior(t_end.u))
                     && (t_start.u - t_end.u).abs() > span_tol

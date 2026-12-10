@@ -247,6 +247,12 @@ pub struct Sql {
     writer: Mutex<Connection>,
     reader: Mutex<Connection>,
     checkpointer: Option<Checkpointer>,
+    /// Tests only ([`Sql::delay_commits`]): every change's commit waits this
+    /// many milliseconds first, as it does on a disk whose journal is slow.
+    commit_delay_ms: std::sync::atomic::AtomicU64,
+    /// Tests only ([`Sql::fail_commits`]): every change's commit fails, as on
+    /// a full disk.
+    commit_fails: std::sync::atomic::AtomicBool,
 }
 
 /// Folds the write-ahead log back into the main file, off the request path.
@@ -346,11 +352,40 @@ impl Sql {
         let reader = Connection::open(&path)?;
         configure(&reader, durability)?;
         let checkpointer = Some(Checkpointer::start(&path, durability)?);
-        Ok(Sql { path, writer: Mutex::new(writer), reader: Mutex::new(reader), checkpointer })
+        Ok(Sql {
+            path,
+            writer: Mutex::new(writer),
+            reader: Mutex::new(reader),
+            checkpointer,
+            commit_delay_ms: std::sync::atomic::AtomicU64::new(0),
+            commit_fails: std::sync::atomic::AtomicBool::new(false),
+        })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Tests only: make every change's commit take `delay` longer, the way a
+    /// busy disk's journal does (the 8088 freeze of 2026-12-03 waited 40 s to
+    /// over 2 min in `jbd2_log_wait_commit`). Zero turns it off.
+    #[doc(hidden)]
+    pub fn delay_commits(&self, delay: std::time::Duration) {
+        self.commit_delay_ms.store(delay.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Tests only: make every change's commit fail (an I/O error) until
+    /// turned off again.
+    #[doc(hidden)]
+    pub fn fail_commits(&self, fail: bool) {
+        self.commit_fails.store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn slow_disk(&self) {
+        let ms = self.commit_delay_ms.load(std::sync::atomic::Ordering::Relaxed);
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
     }
 
     /// The writer connection's `PRAGMA synchronous`: 2 is FULL, 1 NORMAL.
@@ -443,28 +478,115 @@ impl Sql {
     /// events. Either all of it is on disk when this returns `Ok`, or none of
     /// it is. The events come back numbered.
     pub fn write(&self, change: &Change<'_>, events: Vec<AuditEvent>) -> rusqlite::Result<Vec<AuditEvent>> {
-        let mut conn = self.writer();
-        let tx = conn.transaction()?;
-        write_small(&tx, change.before, change.after)?;
-        for (position, part) in &change.parts {
-            write_part(&tx, *position, part, change.categories)?;
-        }
-        for &position in &change.reindex {
-            index_part(&tx, position, &change.all_parts[position], change.categories)?;
-        }
-        for (id, entry) in &change.workspace {
-            write_entry(&tx, id, *entry)?;
-        }
-        for (token, session) in &change.sessions {
-            write_session(&tx, token, *session)?;
-        }
-        for (id, job) in &change.jobs {
-            write_job(&tx, id, *job)?;
-        }
-        let events = insert_events(&tx, events)?;
-        tx.commit()?;
+        let mut writer = self.begin_change();
+        let events = writer.stage(change, events)?;
+        writer.commit()?;
         Ok(events)
     }
+
+    /// The writer connection for one change, from before the change is made
+    /// in memory until its commit is on disk ([`crate::db::Db::mutate`]).
+    /// Changes queue here, in the order they will reach the disk.
+    pub(crate) fn begin_change(&self) -> Writer<'_> {
+        Writer { conn: self.writer(), sql: self, open: false }
+    }
+
+    /// [`Sql::begin_change`], or `None` while another change holds the writer
+    /// (its commit may be waiting on the disk).
+    pub(crate) fn try_begin_change(&self) -> Option<Writer<'_>> {
+        let conn = match self.writer.try_lock() {
+            Ok(conn) => conn,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(Writer { conn, sql: self, open: false })
+    }
+}
+
+/// The writer connection held for one change ([`Sql::begin_change`]): the
+/// change's rows are staged in an open transaction, then committed. Dropped
+/// without [`Writer::commit`], the transaction is rolled back.
+pub(crate) struct Writer<'a> {
+    conn: std::sync::MutexGuard<'a, Connection>,
+    sql: &'a Sql,
+    open: bool,
+}
+
+impl Writer<'_> {
+    /// Write the change and its audit events into a transaction left open:
+    /// nothing is on disk until [`Writer::commit`]. Staging touches only the
+    /// page cache (or the log without a sync), so it is quick whatever the disk.
+    pub(crate) fn stage(&mut self, change: &Change<'_>, events: Vec<AuditEvent>) -> rusqlite::Result<Vec<AuditEvent>> {
+        let mut tx = self.conn.transaction()?;
+        tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
+        self.open = true;
+        let staged = stage_rows(&tx, change, events);
+        drop(tx);
+        if staged.is_err() {
+            self.rollback();
+        }
+        staged
+    }
+
+    /// Commit what [`Writer::stage`] wrote: the wait on the disk (the sync of
+    /// the log) happens here.
+    pub(crate) fn commit(mut self) -> rusqlite::Result<()> {
+        self.sql.slow_disk();
+        let committed = if self.sql.commit_fails.load(std::sync::atomic::Ordering::Relaxed) {
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                Some("commit failed (test)".into()),
+            ))
+        } else {
+            self.conn.execute_batch("COMMIT")
+        };
+        if committed.is_err() {
+            self.rollback();
+        }
+        self.open = false;
+        committed
+    }
+
+    fn rollback(&mut self) {
+        if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+        self.open = false;
+    }
+}
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            self.rollback();
+        }
+    }
+}
+
+/// The rows of one change, inside `tx` ([`Writer::stage`]).
+fn stage_rows(tx: &Transaction<'_>, change: &Change<'_>, events: Vec<AuditEvent>) -> rusqlite::Result<Vec<AuditEvent>> {
+    {
+        write_small(tx, change.before, change.after)?;
+        for (position, part) in &change.parts {
+            write_part(tx, *position, part, change.categories)?;
+        }
+        for &position in &change.reindex {
+            index_part(tx, position, &change.all_parts[position], change.categories)?;
+        }
+        for (id, entry) in &change.workspace {
+            write_entry(tx, id, *entry)?;
+        }
+        for (token, session) in &change.sessions {
+            write_session(tx, token, *session)?;
+        }
+        for (id, job) in &change.jobs {
+            write_job(tx, id, *job)?;
+        }
+        insert_events(tx, events)
+    }
+}
+
+impl Sql {
 
     /// Every part whose number, name, description, category, tags,
     /// attribute values, MPNs or SPNs contain `needle` as a substring (at

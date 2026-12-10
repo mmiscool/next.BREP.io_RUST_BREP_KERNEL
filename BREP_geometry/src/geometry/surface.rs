@@ -90,14 +90,16 @@ pub struct NurbsSurface {
     #[serde(skip, default)]
     closed_directions: std::cell::OnceCell<(bool, bool)>,
     /// Cached Newton seed grid for general point projection (see
-    /// `projection.rs`) — (u, v, point) samples over the knot spans.
+    /// `projection.rs`) — (u, v, point) samples over the knot spans. Held
+    /// behind an `Arc` so a clone of the surface (every solid copy clones
+    /// each face's) shares the grid instead of copying it.
     #[serde(skip, default)]
-    pub projection_grid: std::cell::OnceCell<crate::projection::SampleGrid>,
+    pub projection_grid: std::cell::OnceCell<std::sync::Arc<crate::projection::SampleGrid>>,
     /// Cached dense fallback grid for degenerate general projection
     /// (`projection.rs`) — (u, v, point) samples at fixed per-surface
     /// parameters, so the ~1.7M-call metre-mm fallback reuses the evals.
     #[serde(skip, default)]
-    pub projection_dense_grid: std::cell::OnceCell<crate::projection::SampleGrid>,
+    pub projection_dense_grid: std::cell::OnceCell<std::sync::Arc<crate::projection::SampleGrid>>,
     /// Cached boundary-ring sample points for the degenerate projection
     /// fallback (`projection.rs`), flattened as 4 sides × 22 exponents ×
     /// 33 indices of evaluated surface points at fixed per-surface params.
@@ -117,11 +119,21 @@ pub struct NurbsSurface {
     /// (`projection.rs`, `BREP_SURFACE_PROJECTION_MEMO`).
     #[serde(skip, default)]
     content_key: std::cell::OnceCell<[u64; 2]>,
+    /// Cached span control boxes ([`crate::spatial::SurfaceSpanBoxes`]),
+    /// shared by clones.
+    #[serde(skip, default)]
+    span_boxes: std::cell::OnceCell<Option<std::sync::Arc<crate::spatial::SurfaceSpanBoxes>>>,
 }
 
 impl NurbsSurface {
     /// The net's content hash ([`crate::identity_hash::hash_surface`]),
     /// computed once per value and carried by its clones.
+    /// The knot spans' control boxes, built on first use and carried by
+    /// clones; `None` where the hull property does not hold.
+    pub fn span_boxes(&self) -> Option<&crate::spatial::SurfaceSpanBoxes> {
+        self.span_boxes.get_or_init(|| crate::spatial::SurfaceSpanBoxes::of(self).map(std::sync::Arc::new)).as_deref()
+    }
+
     pub fn content_key(&self) -> [u64; 2] {
         *self.content_key.get_or_init(|| {
             let mut lane = crate::identity_hash::TwoLane::new();
@@ -156,6 +168,7 @@ impl NurbsSurface {
             projection_cells: std::cell::OnceCell::new(),
             bezier_patches: std::cell::OnceCell::new(),
             content_key: std::cell::OnceCell::new(),
+            span_boxes: std::cell::OnceCell::new(),
         };
         surface.ensure_valid()?;
         Ok(surface)
@@ -328,6 +341,7 @@ impl NurbsSurface {
             ("ring", self.projection_ring_grid.get().is_some()),
             ("cells", self.projection_cells.get().is_some()),
             ("bezier", self.bezier_patches.get().is_some()),
+            ("span_boxes", self.span_boxes.get().is_some()),
         ];
         for (name, held) in cells {
             if held {
@@ -376,6 +390,9 @@ impl NurbsSurface {
         }
         if wants("bezier") {
             self.bezier_patches = from.map(|f| f.bezier_patches.clone()).unwrap_or_default();
+        }
+        if wants("span_boxes") {
+            self.span_boxes = from.map(|f| f.span_boxes.clone()).unwrap_or_default();
         }
     }
 

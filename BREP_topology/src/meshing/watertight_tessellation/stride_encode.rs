@@ -170,9 +170,11 @@ pub(super) fn tessellate_faces_stride_keyed(
     }
     let scan_mesh = super::scan_mesh::active();
     let spline_force = super::scan_mesh::spline_force();
+    let apex_force = super::scan_mesh::apex_force();
     let mesh_one = |index: usize, face_id: u32, face: &FaceRecord| -> Result<Mesh, String> {
         let _scan_mesh = super::scan_mesh::ScanMeshScope::set(scan_mesh);
         let _spline_force = super::scan_mesh::SplineForceScope::set(spline_force);
+        let _apex_force = super::scan_mesh::ApexForceScope::set(apex_force);
         // The content memo (`face_memo.rs`): a face meshed before under the
         // same carrier, trims, shared samples and chord is served its stored
         // fragment, restamped. A miss meshes as before and stores the result.

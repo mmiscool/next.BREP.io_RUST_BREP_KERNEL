@@ -361,14 +361,19 @@ impl InfoPanel {
     fn licences_section(&mut self, ui: &mut egui::Ui) {
         ui.heading("Licences");
         ui.add_space(4.0);
-        let project = egui::CollapsingHeader::new("Project licence (LICENSE.md)")
+        // Short headers: egui lays a collapsing header's text out on one line
+        // (TextWrapMode::Extend), so the file names, which made the notices
+        // header 336 pt wide in the touch layout, are in the hover text.
+        let project = egui::CollapsingHeader::new("Project licence")
             .id_salt("brep-info-licence-project")
             .show(ui, |ui| licence_text(ui, PROJECT_LICENCE));
         self.hit("licence:project", &project.header_response);
-        let notices = egui::CollapsingHeader::new("Third-party notices (THIRD-PARTY-NOTICES.md)")
+        project.header_response.on_hover_text("LICENSE.md");
+        let notices = egui::CollapsingHeader::new("Third-party notices")
             .id_salt("brep-info-licence-notices")
             .show(ui, |ui| licence_text(ui, THIRD_PARTY_NOTICES));
         self.hit("licence:notices", &notices.header_response);
+        notices.header_response.on_hover_text("THIRD-PARTY-NOTICES.md");
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(

@@ -67,6 +67,7 @@ mod chain;
 mod project;
 mod loop_ids;
 mod regions;
+mod face;
 mod pipeline;
 
 pub use loop_ids::assign_sketch_loop_ids;

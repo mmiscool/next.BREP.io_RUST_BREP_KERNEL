@@ -725,6 +725,26 @@ th { text-transform: none; letter-spacing: normal; }
 }
 
 
+/* The user's own running CAD session (owner 2026-12-07): beside the user menu. */
+.titlebar .cad-session-menu { flex: none; }
+.cad-session-menu > summary { display: flex; align-items: center; gap: 6px; padding: 4px 10px; border: 1px solid var(--accent); border-radius: 999px; color: var(--accent); font-size: 12px; white-space: nowrap; }
+.cad-session-dot { width: 8px; height: 8px; border-radius: 50%; background: #2ea043; flex: none; }
+.cad-session-short { display: none; }
+.cad-session-menu > .cad-session-panel { left: auto; right: 0; top: calc(100% + 9px); width: 300px; max-width: calc(100vw - 24px); padding: 6px; border-radius: var(--radius); }
+.cad-session-row { display: grid; gap: 4px; padding: 8px 10px; overflow-wrap: anywhere; }
+.cad-session-row + .cad-session-row { border-top: 1px solid var(--line); }
+.cad-session-row .muted { font-size: 12px; }
+.cad-session-confirm { margin: 4px 0 0; font-size: 12px; }
+.cad-session-actions { display: flex; gap: 6px; margin-top: 4px; }
+.cad-session-panel .cad-session-actions button { display: inline-block; width: auto; text-align: center; padding: 4px 12px; border: 1px solid var(--line); border-radius: 4px; }
+@media (max-width: 600px) {
+  .cad-session-text { display: none; }
+  .cad-session-short { display: inline; }
+  .cad-session-menu > summary { padding: 3px 8px; }
+  /* The pill sits mid-bar on a phone: the panel spans the screen under it. */
+  .cad-session-menu > .cad-session-panel { position: fixed; left: 12px; right: 12px; top: auto; width: auto; max-width: none; }
+}
+
 /* Account and administration are accessed from the user avatar. */
 .titlebar .user-menu { flex: none; }
 .user-menu > summary { display: flex; align-items: center; gap: 5px; padding: 0; border-radius: 999px; }

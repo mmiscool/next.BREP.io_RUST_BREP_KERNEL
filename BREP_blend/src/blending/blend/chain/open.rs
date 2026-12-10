@@ -25,7 +25,125 @@ struct OpenChainRows {
 /// the single open-edge path (boundary_edge_at_vertex / end_face_id /
 /// support_crossing / transverse_curve); interior junctions are trimmed with
 /// spokes exactly like the closed chain.
+/// An open chain's ladder that tops out answers the same refusal for the same
+/// body, chain and radius, and one fillet asks it again and again: the
+/// network's general lane, the cutter composition's per-edge last rung, the
+/// sequential build, the spine-first stages and the subset search each blend
+/// the same open chain on bodies that are often identical. On a cylinder with
+/// a sphere through its bottom cap (two bug reports, app 0.38.0, fillet of the
+/// three edges round the cap at r 1) the same ladder climbed to 768 stations
+/// per segment six times, about 4 s each, on two distinct bodies.
+///
+/// Unlike the closed chain's memo (`closed.rs`), whose ladder reads only the
+/// chain, the open chain's ends read the faces and edges round its free ends.
+/// So the key here is the chain's own key (`ladder_memo_key`) for the lookup,
+/// confirmed by a digest of the WHOLE body, plus the radius, chamfer flag,
+/// bar (and the operation's name with `BREP_OPEN_CHAIN_LADDER_NAME_FREE=0`); and the memo answers only in the plain context: no side or
+/// setback law, no supplied signed radii, no open-pad network, no radius relief
+/// build and no overshoot reach in force (each of those changes what the
+/// ladder computes without changing the body). Only the
+/// `open_chain_ladder_top` refusal is kept, a hit returns it unchanged, and the
+/// memo is emptied when an outermost blend operation starts
+/// ([`clear_open_ladder_memo`]). `BREP_OPEN_CHAIN_LADDER_MEMO=0` turns it off;
+/// `=verify` recomputes every hit and panics unless the recomputed answer is
+/// the cached refusal, byte for byte.
 pub(super) fn blend_open_smooth_chain(
+    solid: &BrepSolid,
+    chain: &SmoothChain<'_>,
+    radius: f64,
+    chamfer: bool,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
+    let mode = brep_geometry::env_read::var("BREP_OPEN_CHAIN_LADDER_MEMO");
+    let (memo_on, verify) = match mode.as_deref() {
+        Ok("0") | Ok("off") | Ok("false") => (false, false),
+        Ok("verify") => (true, true),
+        _ => (true, false),
+    };
+    if !memo_on || !crate::blend::plain_ladder_context() {
+        return blend_open_smooth_chain_unmemoized(solid, chain, radius, chamfer, name);
+    }
+    let bar = crate::blend::setback::chain_bar(solid, crate::KernelTolerances::for_solid(solid, 1e-7).intersection_fit);
+    let mut key = super::closed::ladder_memo_key(&chain.segments, radius, chamfer, bar, None);
+    key.extend([chain.start_vertex, chain.end_vertex, 0x6f70_656e]);
+    // The operation's name only names the faces a passing rung builds: no
+    // rung's measure and no refusal reads it. Without it in the key, one
+    // chain the same selection asks for under two names (a corner's and a
+    // foot's blend, on the same body) climbs once.
+    if !open_ladder_name_free_on() {
+        key.extend(name.unwrap_or_default().bytes().map(u64::from));
+    }
+    // The body digest is read only where the chain's key already matches a
+    // stored refusal (and when a new refusal is stored): a fillet that builds
+    // never pays for it.
+    let candidates: Vec<(u64, KernelRefusal)> = OPEN_LADDER_MEMO.with(|memo| {
+        memo.borrow().iter().filter(|(stored, _, _)| *stored == key).map(|(_, digest, refusal)| (*digest, refusal.clone())).collect()
+    });
+    let digest = (!candidates.is_empty()).then(|| body_digest(solid));
+    let cached = digest.and_then(|digest| candidates.into_iter().find(|(stored, _)| *stored == digest).map(|(_, refusal)| refusal));
+    crate::blend::carve::carve_trace(format_args!(
+        "blend open chain ladder memo: {} for segments {:?}",
+        if cached.is_some() { "hit" } else { "miss" },
+        chain.segments.iter().map(|segment| (segment.edge.id, segment.forward, segment.first.face.id, segment.second.face.id)).collect::<Vec<_>>()
+    ));
+    if let (Some(refusal), false) = (&cached, verify) {
+        crate::blend::record_count("count.open_chain_ladder_memo.hit", 1);
+        return Err(refusal.clone());
+    }
+    let result = blend_open_smooth_chain_unmemoized(solid, chain, radius, chamfer, name);
+    if let Some(refusal) = cached {
+        let same = matches!(&result, Err(again) if *again == refusal && format!("{again:?}") == format!("{refusal:?}"));
+        assert!(same, "open chain ladder memo mismatch: cached {refusal:?}, recomputed {:?}", result.as_ref().err());
+        crate::blend::record_count("count.open_chain_ladder_memo.verified", 1);
+        return result;
+    }
+    if let (Err(refusal), false) = (&result, crate::blend::network::seam_ball_stopped()) {
+        if matches!(&refusal.class, crate::RefusalClass::NonConvergence { what } if what == "open_chain_ladder_top") {
+            let digest = digest.unwrap_or_else(|| body_digest(solid));
+            OPEN_LADDER_MEMO.with(|memo| {
+                let mut memo = memo.borrow_mut();
+                if memo.len() >= OPEN_LADDER_MEMO_CAPACITY {
+                    memo.remove(0);
+                }
+                memo.push((key, digest, refusal.clone()));
+            });
+        }
+    }
+    result
+}
+
+/// How many topped-out open ladders the memo keeps (oldest dropped first).
+const OPEN_LADDER_MEMO_CAPACITY: usize = 32;
+
+thread_local! {
+    /// Topped-out open-chain ladders: the chain's key, the body digest and the refusal.
+    static OPEN_LADDER_MEMO: std::cell::RefCell<Vec<(Vec<u64>, u64, KernelRefusal)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Empty the open-chain ladder memo (an outermost blend operation starts).
+pub(crate) fn clear_open_ladder_memo() {
+    OPEN_LADDER_MEMO.with(|memo| memo.borrow_mut().clear());
+}
+
+/// Whether the open ladder memo's key leaves out the operation's name: ON
+/// unless `BREP_OPEN_CHAIN_LADDER_NAME_FREE=0`.
+fn open_ladder_name_free_on() -> bool {
+    switch!(live "BREP_OPEN_CHAIN_LADDER_NAME_FREE", true)
+}
+
+/// FNV-1a over the serialised body: every vertex, edge, face and loop, bit for bit.
+pub(super) fn body_digest(solid: &BrepSolid) -> u64 {
+    let _timer = crate::blend::BlendTimer::start("timing.open_chain.memo_digest_ms");
+    let bytes = serde_json::to_vec(solid).unwrap_or_default();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn blend_open_smooth_chain_unmemoized(
     solid: &BrepSolid,
     chain: &SmoothChain<'_>,
     radius: f64,
@@ -47,6 +165,7 @@ pub(super) fn blend_open_smooth_chain(
     let mut budget = ChainBudget::for_chain(&chain.segments, CHAIN_PER_SEGMENT)?;
     // Every too-coarse rung's reading, for the refusal at the top.
     let mut trend: Vec<(usize, f64)> = Vec::new();
+    let mut census = super::march::ClimbCensus::new("open", bar);
     loop {
         let per_segment = budget.rung;
         crate::blend::record_count("count.open_chain.rungs", 1);
@@ -58,7 +177,10 @@ pub(super) fn blend_open_smooth_chain(
         let outcome = open_chain_rung(solid, chain, radius, chamfer, name, &budget, bar, samples, 0, &deepest)?;
         rung.stop();
         match outcome {
-            OpenRung::Built(built) => return Ok(built),
+            OpenRung::Built(built) => {
+                super::march::ClimbCensus::end(&mut census, format!("built@{per_segment}/{}", budget.largest()));
+                return Ok(built);
+            }
             OpenRung::TooCoarse { deviation } => {
                 crate::blend::carve::carve_trace(format_args!(
                     "blend open chain: {} leaves the blend {deviation:.6e} \
@@ -66,7 +188,9 @@ pub(super) fn blend_open_smooth_chain(
                     budget.describe()
                 ));
                 trend.push((per_segment, deviation));
-                if budget.largest() * 2 > CHAIN_CARVE_MAX_PER_SEGMENT {
+                super::march::ClimbCensus::rung(&mut census, per_segment, deviation);
+                if super::march::plain_ladder_topped(&budget) {
+                    super::march::ClimbCensus::end(&mut census, format!("top@{per_segment}/{}", budget.largest()));
                     let (best_rung, best, listing) = ladder_trend(&trend);
                     return Err(KernelRefusal::non_convergence(KernelStage::Refine, "open_chain_ladder_top", format!(
                         "blend: the chain's ladder reached its top, {per_segment} stations per segment, \

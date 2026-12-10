@@ -165,6 +165,13 @@ struct Translator<'a> {
     edge_end_tolerances: Vec<(Vec3, f64)>,
     /// Whether the edge being written is one of a two-edge loop's edges.
     edge_in_digon: bool,
+    /// The end points of the last B-curve written (`BREP_DEBUG_XT_EDGES`).
+    last_nurbs_ends: Option<(Vec3, Vec3)>,
+    /// The last B-curve written, kept only under `BREP_DEBUG_XT_EDGES`.
+    last_nurbs: Option<NurbsCurve>,
+    /// Whether the trimmed curve being read states its trim backwards
+    /// (`parm_1 > parm_2`): on a curve closed in space, a wrap round it.
+    trim_backwards: bool,
     anchor: Option<(Vec3, Vec3)>,
     /// Where each ring edge written so far closes (mm): the vertex STEP
     /// gives it.
@@ -197,6 +204,9 @@ pub fn body_to_step(file: &XtFile, body: &Node, tag: usize) -> Result<BodyStep, 
         edge_ends: None,
         edge_end_tolerances: Vec::new(),
         edge_in_digon: false,
+        last_nurbs_ends: None,
+        last_nurbs: None,
+        trim_backwards: false,
         anchor: None,
         ring_points: HashMap::default(),
         spines: HashMap::default(),
@@ -1733,8 +1743,41 @@ impl<'a> Translator<'a> {
             forward != 0 && forward != fin.index && self.file.node(forward).is_some_and(|f| f.ptr("forward") == fin.index)
         };
         self.edge_in_digon = in_digon(positive) || in_digon(negative);
+        (self.last_nurbs_ends, self.last_nurbs) = (None, None);
         let written = self.edge_curve(edge, positive);
         self.edge_in_digon = false;
+        // Where the written curve's ends stand from the edge's vertices.
+        if brep_geometry::env_read::var("BREP_DEBUG_XT_EDGES").is_ok() {
+            if let (Ok((_, same_sense, _)), Some((first, last)), Some((start, end))) = (&written, self.last_nurbs_ends, self.edge_ends) {
+                let (a, b) = if *same_sense { (start, end) } else { (end, start) };
+                let gaps = (first.sub(a).length(), last.sub(b).length());
+                // How far each vertex stands off the curve itself: a curve
+                // may run on past its vertices, which the STEP lane trims.
+                let off = |p: Vec3| {
+                    self.last_nurbs.as_ref().and_then(|c| crate::project_point_to_curve(c, p).ok()).map_or(f64::NAN, |f| c_dist(self.last_nurbs.as_ref(), f.u, p))
+                };
+                let offs = (off(start), off(end));
+                if gaps.0.max(gaps.1) > WHOLE_SNAP_FLOOR_MM {
+                    eprintln!("EDGEOFF {edge_id} vertices off curve {:.4} {:.4}", offs.0, offs.1);
+                    let mut kind = String::new();
+                    let mut node = self.file.follow(edge, "curve").or_else(|| self.file.follow(positive, "curve"));
+                    for _ in 0..4 {
+                        let Some(n) = node else { break };
+                        kind.push_str(n.type_name());
+                        kind.push('>');
+                        node = self.file.follow(n, "basis_curve");
+                    }
+                    let tolerances: Vec<f64> = self.edge_end_tolerances.iter().map(|(_, t)| *t).collect();
+                    let own = edge.real("tolerance").filter(|t| t.is_finite()).map(|t| t * MM_PER_METRE);
+                    eprintln!(
+                        "EDGE {edge_id} kind {kind} gaps {:.4} {:.4} vertex tolerances {tolerances:?} edge tolerance {own:?} edge curve {}",
+                        gaps.0,
+                        gaps.1,
+                        self.file.follow(edge, "curve").is_some()
+                    );
+                }
+            }
+        }
         (self.edge_ends, self.anchor) = (None, None);
         self.edge_end_tolerances.clear();
         let (curve, same_sense, closed_point) = written.map_err(|e| format!("edge {edge_id}: {e}"))?;
@@ -2028,7 +2071,10 @@ impl<'a> Translator<'a> {
                     (Some(a), Some(b)) => Some([a.min(b), a.max(b)]),
                     _ => None,
                 };
-                let (id, basis_closing) = self.curve_at(basis, depth + 1, trim)?;
+                self.trim_backwards = matches!((node.real("parm_1"), node.real("parm_2")), (Some(a), Some(b)) if a > b);
+                let read = self.curve_at(basis, depth + 1, trim);
+                self.trim_backwards = false;
+                let (id, basis_closing) = read?;
                 Ok((id, closing.or(basis_closing)))
             }
             "INTERSECTION" => {
@@ -2153,6 +2199,26 @@ impl<'a> Translator<'a> {
                 };
                 let [t0, t1] = uv.domain()?;
                 let open = uv.evaluate(t0)?.sub(uv.evaluate(t1)?).length() > 1e-9;
+                // A trim past a straight 2D curve's own knots: Parasolid runs
+                // the line on to it (`BREP_XT_SP_TRIM_PAST_LINE`, default on,
+                // =0 restores the clamp). Clamped, the edge stopped short of
+                // its vertex by the overrun (ABC 00007876 Yoke_00: trim
+                // 0.892..1.108 on a line of knots 0..1, its vertex 3.6 mm past
+                // the clamped end). 60 of the 183 files refused as open loops
+                // beyond or without a vertex tolerance trim past a 2D curve's
+                // knots, 2 of 2,000 verified files do. Only a trim stated
+                // forwards: one stated backwards on a line round a whole
+                // period wraps round it, and read as its two values in order
+                // and run on, it took the long way round (ABC 00006341 Apple
+                // Watch Stand, trim 0.2396..-0.7392: a closed solid of 210,330
+                // mm³ against its twin's 130,783).
+                let uv = match trim {
+                    Some([a, b]) if open && !self.trim_backwards && (a < t0 || b > t1) && crate::switch!("BREP_XT_SP_TRIM_PAST_LINE", true) => {
+                        extend_line_to(&uv, [a, b]).unwrap_or(uv)
+                    }
+                    _ => uv,
+                };
+                let [t0, t1] = uv.domain()?;
                 let range = trim
                     .filter(|_| open)
                     .map(|[a, b]| [a.max(t0), b.min(t1)])
@@ -2181,6 +2247,55 @@ impl<'a> Translator<'a> {
                 // may wrap through its seam.
                 let [t0, t1] = uv.domain()?;
                 let open = uv.evaluate(t0)?.sub(uv.evaluate(t1)?).length() > 1e-9;
+                // A trim past a straight 2D curve's own knots: Parasolid runs
+                // the line on to it (`BREP_XT_SP_TRIM_PAST_LINE`, default on,
+                // =0 restores the clamp). Clamped, the edge stopped short of
+                // its vertex by the overrun (ABC 00007876 Yoke_00: trim
+                // 0.892..1.108 on a line of knots 0..1, its vertex 3.6 mm past
+                // the clamped end). 60 of the 183 files refused as open loops
+                // beyond or without a vertex tolerance trim past a 2D curve's
+                // knots, 2 of 2,000 verified files do. Only a trim stated
+                // forwards: one stated backwards on a line round a whole
+                // period wraps round it, and read as its two values in order
+                // and run on, it took the long way round (ABC 00006341 Apple
+                // Watch Stand, trim 0.2396..-0.7392: a closed solid of 210,330
+                // mm³ against its twin's 130,783).
+                let ran_on = match trim {
+                    Some([a, b]) if open && !self.trim_backwards && (a < t0 || b > t1) && crate::switch!("BREP_XT_SP_TRIM_PAST_LINE", true) => extend_line_to(&uv, [a, b]),
+                    _ => None,
+                };
+                // A trim past a 2D curve that runs once round a closed
+                // direction of its surface (its ends a whole period apart)
+                // goes on round it: the curve again, a period on
+                // (`BREP_XT_SP_TRIM_ROUND_CLOSED`, default on, =0 restores
+                // the clamp). ABC 00002123 Wristband: trim 0.4996..1.4996 on
+                // a degree-2 curve of knots 0..1 from v = 0 to v = −6.0242,
+                // the surface's period in v. Clamped, the edge was half the
+                // loop and the face's loop open by half a period.
+                let ran_on = ran_on.or_else(|| match trim {
+                    Some([a, b]) if open && !self.trim_backwards && (a < t0 || b > t1) && crate::switch!("BREP_XT_SP_TRIM_ROUND_CLOSED", true) => {
+                        wrap_closed_to(&uv, [a, b], closed_directions(&surface))
+                    }
+                    _ => None,
+                });
+                // Run on past a B-surface's seam, the line goes round it: the
+                // surface is clamped to one period, so its parameters are
+                // wrapped into it (Yoke_00's line runs 0.0087 past the end of
+                // a period of 0.0798 in v).
+                let wraps = if ran_on.is_some() { closed_directions(&surface) } else { [None, None] };
+                // A 2D curve that lies past a closed B-surface's parameter
+                // range goes round it as well, run on or not
+                // (`BREP_XT_SP_CURVE_ROUND_CLOSED`, default on, =0 restores
+                // the clamp). ABC 00009446 Dumie hand: a band face's two
+                // circles are 2D lines once round v, one from v = 4.712 to
+                // 10.996 on a surface clamped to 0..2π; clamped at 2π, the
+                // edge was a quarter turn and the loop open by three.
+                let wraps = match ran_on {
+                    None if crate::switch!("BREP_XT_SP_CURVE_ROUND_CLOSED", true) => leaves_closed(&uv, closed_directions(&surface)),
+                    _ => wraps,
+                };
+                let uv = ran_on.unwrap_or(uv);
+                let [t0, t1] = uv.domain()?;
                 let range = trim
                     .filter(|_| open)
                     .map(|[a, b]| [a.max(t0), b.min(t1)])
@@ -2222,8 +2337,13 @@ impl<'a> Translator<'a> {
                     None => [0.0; 2],
                 };
                 let extended = extend.iter().any(|&d| d > 0.0);
-                let fitted = fit_sp_curve(&surface, &uv, range, extend)
-                    .map_err(|e| format!("SP-curve {}: {e}", node.int("node_id").unwrap_or(node.index as i64)))?;
+                let fitted = if wraps.iter().any(Option::is_some) {
+                    let wrap = |t: f64, period: Option<[f64; 2]>| period.map_or(t, |[a, b]| a + (t - a).rem_euclid(b - a));
+                    fit_sp_curve_by(&|u, v| surface.point(wrap(u, wraps[0]), wrap(v, wraps[1])), &uv, range, &surface_creases(&surface), extend)
+                } else {
+                    fit_sp_curve(&surface, &uv, range, extend)
+                }
+                .map_err(|e| format!("SP-curve {}: {e}", node.int("node_id").unwrap_or(node.index as i64)))?;
                 // A trimmed SP-curve ends at its trim parameters, which a
                 // tolerant edge's vertices stand off by up to their
                 // tolerance: move its ends onto them, so the edge runs
@@ -2266,7 +2386,13 @@ impl<'a> Translator<'a> {
                     _ => fitted,
                 };
                 self.fitted_curves += 1;
-                let closing = sp_curve_points(&surface, &uv, 1, range)?.first().copied();
+                let closing = if wraps.iter().any(Option::is_some) {
+                    let wrap = |t: f64, period: Option<[f64; 2]>| period.map_or(t, |[a, b]| a + (t - a).rem_euclid(b - a));
+                    let start = uv.evaluate(range[0])?;
+                    Some(surface.point(wrap(start.x, wraps[0]), wrap(start.y, wraps[1]))?)
+                } else {
+                    sp_curve_points(&surface, &uv, 1, range)?.first().copied()
+                };
                 Ok((self.emit_curve(&Curve::Nurbs(fitted))?, closing))
             }
             other => Err(format!(
@@ -2426,6 +2552,11 @@ impl<'a> Translator<'a> {
     }
 
     fn emit_nurbs_curve(&mut self, curve: &NurbsCurve) -> usize {
+        let end_point = |c: &crate::Vec4| Vec3::new(c.x / c.w, c.y / c.w, c.z / c.w);
+        self.last_nurbs_ends = curve.control_points.first().zip(curve.control_points.last()).map(|(a, b)| (end_point(a), end_point(b)));
+        if brep_geometry::env_read::var("BREP_DEBUG_XT_EDGES").is_ok() {
+            self.last_nurbs = Some(curve.clone());
+        }
         let points: Vec<String> = curve
             .control_points
             .iter()
@@ -4168,6 +4299,140 @@ fn curve_chain(file: &XtFile, curve: &Node) -> String {
         node = basis;
     }
     out.join(">")
+}
+
+/// The parameter ranges, in u and in v, over which a B-surface closes on
+/// itself: its first and last rows of points coincide (to 1e-6 mm at five
+/// stations across). None for a direction that does not, and for any other
+/// surface.
+fn closed_directions(surface: &Surface) -> [Option<[f64; 2]>; 2] {
+    let Surface::Nurbs(nurbs) = surface else { return [None, None] };
+    let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) = (nurbs.knots_u.first(), nurbs.knots_u.last(), nurbs.knots_v.first(), nurbs.knots_v.last()) else {
+        return [None, None];
+    };
+    let closes = |at: &dyn Fn(f64) -> Option<(Vec3, Vec3)>| {
+        (0..5).all(|k| at(k as f64 / 4.0).is_some_and(|(p, q)| p.sub(q).length() <= 1e-6))
+    };
+    let in_u = closes(&|s| {
+        let v = v0 + (v1 - v0) * s;
+        Some((nurbs.evaluate(u0, v).ok()?, nurbs.evaluate(u1, v).ok()?))
+    });
+    let in_v = closes(&|s| {
+        let u = u0 + (u1 - u0) * s;
+        Some((nurbs.evaluate(u, v0).ok()?, nurbs.evaluate(u, v1).ok()?))
+    });
+    [in_u.then_some([u0, u1]), in_v.then_some([v0, v1])]
+}
+
+/// The closed directions (`periods`, as [`closed_directions`] gives them)
+/// out of whose parameter range a 2D curve's control points stand: there
+/// the surface is evaluated a whole number of periods back.
+fn leaves_closed(curve: &NurbsCurve, periods: [Option<[f64; 2]>; 2]) -> [Option<[f64; 2]>; 2] {
+    let leaves = |period: Option<[f64; 2]>, at: fn(&crate::Vec4) -> f64| {
+        period.filter(|&[a, b]| {
+            let slack = 1e-9 * (b - a);
+            curve.control_points.iter().any(|c| {
+                let t = at(c);
+                t < a - slack || t > b + slack
+            })
+        })
+    };
+    [leaves(periods[0], |c| c.x), leaves(periods[1], |c| c.y)]
+}
+
+/// A degree-1 polynomial curve run on past its first and last knots to
+/// cover `[a, b]`: its end spans extended along their own lines, keeping
+/// the parameterisation. None for any other curve, or when `[a, b]` is
+/// already inside its knots.
+fn extend_line_to(curve: &NurbsCurve, [a, b]: [f64; 2]) -> Option<NurbsCurve> {
+    let n = curve.control_points.len();
+    if curve.degree != 1 || n < 2 || curve.knots.len() != n + 2 {
+        return None;
+    }
+    if curve.control_points.iter().any(|c| (c.w - 1.0).abs() > 1e-12) {
+        return None;
+    }
+    let [t0, t1] = curve.domain().ok()?;
+    let (a, b) = (a.min(b), a.max(b));
+    if a >= t0 && b <= t1 {
+        return None;
+    }
+    let mut points = curve.control_points.clone();
+    let mut knots = curve.knots.clone();
+    // Span k runs from knots[k + 1] to knots[k + 2] between points k, k + 1.
+    let along = |p: &crate::Vec4, q: &crate::Vec4, s: f64| crate::Vec4 { x: p.x + (q.x - p.x) * s, y: p.y + (q.y - p.y) * s, z: p.z + (q.z - p.z) * s, w: 1.0 };
+    if a < t0 {
+        let span = knots[2] - knots[1];
+        if span <= 0.0 {
+            return None;
+        }
+        points[0] = along(&curve.control_points[0], &curve.control_points[1], (a - t0) / span);
+        knots[0] = a;
+        knots[1] = a;
+    }
+    if b > t1 {
+        let span = knots[n] - knots[n - 1];
+        if span <= 0.0 {
+            return None;
+        }
+        points[n - 1] = along(&curve.control_points[n - 1], &curve.control_points[n - 2], (t1 - b) / span);
+        knots[n] = b;
+        knots[n + 1] = b;
+    }
+    NurbsCurve::new(1, knots, points).ok()
+}
+
+/// A polynomial 2D curve whose ends stand exactly one period apart in a
+/// closed direction of its surface (`periods`, as [`closed_directions`]
+/// gives them) and level in the other, carried on past either end by a copy
+/// of itself shifted a period on (and its parameter by its own length), so
+/// that it covers `[a, b]`. None for any other curve, for a trim inside its
+/// knots, or one past them by more than the curve's length.
+fn wrap_closed_to(curve: &NurbsCurve, [a, b]: [f64; 2], periods: [Option<[f64; 2]>; 2]) -> Option<NurbsCurve> {
+    let (p, n) = (curve.degree, curve.control_points.len());
+    if n < 2 || curve.knots.len() != n + p + 1 || curve.control_points.iter().any(|c| (c.w - 1.0).abs() > 1e-12) {
+        return None;
+    }
+    let [t0, t1] = curve.domain().ok()?;
+    let (a, b) = (a.min(b), a.max(b));
+    let length = t1 - t0;
+    if (a >= t0 && b <= t1) || a < t0 - length || b > t1 + length {
+        return None;
+    }
+    let (first, last) = (curve.control_points[0], curve.control_points[n - 1]);
+    let d = [last.x - first.x, last.y - first.y];
+    let period = |k: usize| periods[k].map(|[lo, hi]| hi - lo);
+    let round = |k: usize| period(k).is_some_and(|q| q > 0.0 && (d[k].abs() - q).abs() <= 1e-7 * q);
+    let level = |k: usize| d[k].abs() <= 1e-9 * period(1 - k).unwrap_or(1.0).max(1.0);
+    if !((round(0) && level(1)) || (round(1) && level(0))) {
+        return None;
+    }
+    let shifted = |sign: f64| -> (Vec<f64>, Vec<crate::Vec4>) {
+        let knots = curve.knots.iter().map(|k| k + sign * length).collect();
+        let points = curve.control_points.iter().map(|c| crate::Vec4 { x: c.x + sign * d[0], y: c.y + sign * d[1], z: c.z, w: 1.0 }).collect();
+        (knots, points)
+    };
+    // Two clamped curves meeting end to start, joined at a knot of
+    // multiplicity p: the first's knots less one end knot, the second's less
+    // its p + 1 start knots; the shared point once.
+    let join = |(k1, p1): (Vec<f64>, Vec<crate::Vec4>), (k2, p2): (Vec<f64>, Vec<crate::Vec4>)| {
+        let knots: Vec<f64> = k1[..k1.len() - 1].iter().chain(&k2[p + 1..]).copied().collect();
+        let points: Vec<crate::Vec4> = p1.iter().chain(&p2[1..]).copied().collect();
+        (knots, points)
+    };
+    let mut whole = (curve.knots.clone(), curve.control_points.clone());
+    if a < t0 {
+        whole = join(shifted(-1.0), whole);
+    }
+    if b > t1 {
+        whole = join(whole, shifted(1.0));
+    }
+    NurbsCurve::new(p, whole.0, whole.1).ok()
+}
+
+/// The distance from `p` to `curve` at `u` (`BREP_DEBUG_XT_EDGES`).
+fn c_dist(curve: Option<&NurbsCurve>, u: f64, p: Vec3) -> f64 {
+    curve.and_then(|c| c.evaluate(u).ok()).map_or(f64::NAN, |q| q.sub(p).length())
 }
 
 /// The furthest [`snap_ends`] moves a curve's end onto its vertex (mm).

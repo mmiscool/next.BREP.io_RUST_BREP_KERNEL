@@ -125,8 +125,25 @@ impl Viewport {
                 let rect = ui.available_rect_before_wrap();
             self.last_rect = Some(rect);
             let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+            // A finger reaches edges and vertices as far as it grabs handles:
+            // the engine picks with that reach in the touch layout, before any
+            // pick or hover this frame.
+            // A pen is a precise pointer: the mouse's pick radius (B6).
+            let pen = super::touch::pen(ui.ctx());
+            state.set_finger_pick(super::touch::enabled(ui.ctx()) && !pen.active);
+            #[cfg(feature = "automation")]
+            crate::automation::registry::publish(
+                "__brepPointerKind",
+                "the pointer's kind and the pick reach it gives: {penSeen, penActive, fingerPick} (mobile editing B2/B6)",
+                &serde_json::json!({ "penSeen": pen.seen, "penActive": pen.active, "fingerPick": state.finger_pick() }).to_string(),
+            );
+            // A selected face or edge shows its feature's handles: the engine
+            // decides which, and arms them when nothing else holds the gizmo.
+            state.sync_selection_handles();
             // The HELD-LETTER filter override, before any pick this frame.
             self.update_held_filter(ui.ctx(), &response, state);
+            // Hold G: group by feature, beside any held letter.
+            self.update_held_group(ui.ctx(), &response, state);
             // Select all / invert (primary+A / primary+I) over the 3D view.
             select_all_keys(ui.ctx(), &response, state);
 
@@ -180,6 +197,7 @@ impl Viewport {
                 ViewportCallback,
             ));
             if super::touch::enabled(ui.ctx()) && state.sketch_mode()
+                && super::touch::pen(ui.ctx()) == super::touch::Pen::default()
                 && state.sketch_active_tool().is_some_and(|tool| tool != "pickEdges" && tool != "handdraw")
                 && !self.touch_suppressed
             {
@@ -200,8 +218,8 @@ impl Viewport {
                 draw_box_drag(&ui.painter().with_clip_rect(rect), rect, drag);
             }
             // The held-letter override's cursor badge.
-            if let (Some(kind), Some(pos)) = (state.filter_override(), response.hover_pos()) {
-                draw_held_filter_badge(&ui.painter().with_clip_rect(rect), pos, kind);
+            if let (Some(text), Some(pos)) = (held_badge_text(state), response.hover_pos()) {
+                draw_held_filter_badge(&ui.painter().with_clip_rect(rect), pos, &text);
             }
         });
 
@@ -431,6 +449,8 @@ impl Viewport {
                 let (lx, ly) = local(pos);
                 if let Some((cx, cy)) = self.viewcube_local(state, lx, ly) {
                     state.viewcube_click(cx, cy);
+                } else if draw_mode && super::touch::pen(ui.ctx()).finger_navigates() {
+                    // A finger tap while a pen is around places nothing (B6).
                 } else if draw_mode {
                     state.sketch3d_tool_click_at(lx, ly);
                 } else {
@@ -494,8 +514,12 @@ impl Viewport {
         // (so an empty drag still orbits the camera); hover still runs for snap + the
         // rubber-band preview.
         let draw_mode = state.sketch_active_tool().is_some();
-        let finger = super::touch::enabled(ui.ctx());
-        let precision = finger && draw_mode
+        // A pen draws at its tip (no lifted cursor); a finger, once a pen has
+        // been seen, only navigates in a draw tool (B6).
+        let pen = super::touch::pen(ui.ctx());
+        let finger = super::touch::enabled(ui.ctx()) && !pen.active;
+        let navigating = draw_mode && pen.finger_navigates();
+        let precision = finger && draw_mode && !navigating
             && !matches!(state.sketch_active_tool(), Some("handdraw" | "pickEdges"));
 
         // Right-click aborts the in-progress draw geometry. (Escape → drop back to
@@ -520,7 +544,7 @@ impl Viewport {
                 // navigation still works.
                 if let Some((cx, cy)) = self.viewcube_local(state, lx, ly) {
                     state.viewcube_click(cx, cy);
-                } else if state.sketch_active_tool() == Some("handdraw") {
+                } else if state.sketch_active_tool() == Some("handdraw") && !navigating {
                     state.sketch_handdraw_begin(lx, ly);
                     self.sketch_handdrawing = true;
                 } else if precision {
@@ -640,6 +664,8 @@ impl Viewport {
                 } else if state.sketch_active_tool() == Some("handdraw") {
                     // handdraw (S6b-3) captures a DRAG as a stroke; a plain click (no
                     // drag) is a deliberate no-op.
+                } else if navigating {
+                    // A finger tap while a pen is around places nothing (B6).
                 } else if state.sketch_active_tool() == Some("pickEdges") {
                     // pickEdges (S6b-2) acts on the 3D SCENE EDGE under the cursor
                     // (pixel coords), never a plane place/select.
@@ -852,6 +878,12 @@ impl Viewport {
                 let (fx, fy) = local(from);
                 let (tx, ty) = local(to);
                 state.touch_navigation([fx, fy], [tx, ty], scale);
+            }
+            // A twist past its dead zone rolls the view about the fingers'
+            // midpoint, after the pan and pinch have carried it there.
+            if let Some((at, turn)) = touch.roll {
+                let (x, y) = local(at);
+                state.touch_roll([x, y], f64::from(turn));
             }
             // Includes release/cancel frames: egui synthesizes mouse events for
             // touch, which must not also select, orbit, or drive a sketch tool.
@@ -1110,11 +1142,13 @@ impl Viewport {
                     // click flips modes instead of being swallowed; a center
                     // DRAG still free-moves (handled on drag-start, not here).
                     state.toggle_to_dimension();
-                } else if state.dimension_origin_pick(lx, ly) {
+                } else if !state.dimension_taps_select() && state.dimension_origin_pick(lx, ly) {
                     // The orange ORIGIN sphere in dimension mode toggles back to
-                    // the TRANSFORM controls (the reverse ◎ toggle).
+                    // the TRANSFORM controls (the reverse ◎ toggle). Not on the
+                    // handles a SELECTION shows: there a tap selects what is
+                    // under it (the ball can stand on a face's middle).
                     state.toggle_to_transform();
-                } else if state.dimension_arrow_pick(lx, ly).is_some() {
+                } else if !state.dimension_taps_select() && state.dimension_arrow_pick(lx, ly).is_some() {
                     // A bare click on a dimension ARROWHEAD is a no-op — only a DRAG
                     // on it edits the value (Fix 4). Swallow it so the solid behind
                     // the arrow isn't selected.
@@ -1340,6 +1374,38 @@ impl Viewport {
                 state.wheel(-(scroll_y as f64), cursor);
             }
             pinch_about(ui.ctx(), response.hover_pos().map(|p| local(p)), state);
+        }
+    }
+
+    /// Hold G over the 3D view (no text field focused, no Ctrl/Cmd/Alt, not
+    /// in a sketch): group by feature until G is released, wherever the
+    /// pointer is then. It works beside a held kind letter and inside a
+    /// reference pick.
+    fn update_held_group(&mut self, ctx: &egui::Context, response: &egui::Response, state: &mut EngineState) {
+        if self.held_group_key {
+            if !ctx.input(|i| i.key_down(egui::Key::G)) {
+                self.held_group_key = false;
+                state.set_group_held(false);
+                ctx.request_repaint();
+            }
+            return;
+        }
+        if state.group_held() {
+            // One this viewport did not start (a document switch mid-hold).
+            state.set_group_held(false);
+        }
+        if !response.hovered() || ctx.egui_wants_keyboard_input() || state.any_sketch_mode() {
+            return;
+        }
+        let mods = ctx.input(|i| i.modifiers);
+        if mods.ctrl || mods.command || mods.mac_cmd || mods.alt {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::G)) {
+            self.held_group_key = true;
+            state.set_group_held(true);
+            state.clear_hover();
+            ctx.request_repaint();
         }
     }
 
@@ -2000,8 +2066,23 @@ pub(super) fn held_filter_kind(key: egui::Key, pcb: bool) -> Option<&'static str
 const HELD_FILTER_KEYS: [egui::Key; 7] =
     [egui::Key::S, egui::Key::F, egui::Key::D, egui::Key::E, egui::Key::V, egui::Key::C, egui::Key::P];
 
-fn draw_held_filter_badge(painter: &egui::Painter, pos: egui::Pos2, kind: &str) {
-    let text = match kind {
+/// The cursor badge while a letter is held: the held kind (`faces`), or
+/// `faces: not in this field` when the picking field does not admit it, and
+/// `feature` while G is held.
+fn held_badge_text(state: &EngineState) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(kind) = state.filter_override() {
+        let label = held_kind_badge(kind);
+        parts.push(if state.filter_override_refused() { format!("{label}: not in this field") } else { label.to_string() });
+    }
+    if state.group_held() {
+        parts.push("feature".to_string());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn held_kind_badge(kind: &str) -> &str {
+    match kind {
         "SOLID" => "solids",
         "FACE" => "faces",
         "EDGE" => "edges",
@@ -2009,7 +2090,10 @@ fn draw_held_filter_badge(painter: &egui::Painter, pos: egui::Pos2, kind: &str) 
         "COMPONENT" => "components",
         "PLANE" => "planes",
         _ => kind,
-    };
+    }
+}
+
+fn draw_held_filter_badge(painter: &egui::Painter, pos: egui::Pos2, text: &str) {
     let galley = painter.layout_no_wrap(text.to_string(), egui::FontId::proportional(11.0), egui::Color32::BLACK);
     let at = pos + egui::vec2(14.0, 14.0);
     let r = egui::Rect::from_min_size(at, galley.size() + egui::vec2(8.0, 4.0));

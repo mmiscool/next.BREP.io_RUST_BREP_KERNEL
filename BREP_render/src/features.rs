@@ -61,6 +61,26 @@ pub fn feature_schema(feature_type: &str) -> Option<Value> {
     schema_entry(feature_type).cloned()
 }
 
+/// The one-line HELP each param of a feature declares (its schema `help`),
+/// keyed by param name: the form draws it muted under the field. `hint` stays
+/// the longer description the MCP docs carry; `help` is the short line meant
+/// to be read in the form.
+pub fn feature_help_lines(feature_type: &str) -> HashMap<String, String> {
+    schema_entry(feature_type)
+        .and_then(|entry| entry.get("inputParamsSchema"))
+        .and_then(Value::as_object)
+        .map(|params| {
+            params
+                .iter()
+                .filter_map(|(name, spec)| {
+                    let line = spec.get("help")?.as_str()?.trim();
+                    (!line.is_empty()).then(|| (name.clone(), line.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The param keys this feature's dialog should HIDE for the given CURRENT
 /// `values` — the kernel's field-visibility hook ([`brep_kernel::feature_hidden_params`]),
 /// returned as a set so the form engine can skip a field in O(1). Empty when the
@@ -228,6 +248,12 @@ pub fn feature_default_params(feature_type: &str) -> Value {
         .and_then(Value::as_object)
     {
         for (name, spec) in props {
+            // A feature runs unless told otherwise: the common `suppress`
+            // field is written only once someone sets it, so a new feature
+            // saves exactly as it did before the field existed.
+            if name == "suppress" {
+                continue;
+            }
             let default = spec.get("default_value").cloned().unwrap_or(Value::Null);
             params.insert(name.clone(), default);
         }
@@ -290,6 +316,16 @@ pub fn plugin_form_fields_from_schema(schema: &Value) -> Vec<FormField> {
 /// constraint dialogs (whose schemas come from the kernel's
 /// `constraint_schema_catalogue`, same shape, different catalogue). One mapping,
 /// two catalogues (the schema-driven-dialog principle).
+/// A param spec without its `group`, for [`form_fields_from_schema`] to map
+/// by type alone.
+fn without_group(spec: &Value) -> Value {
+    let mut spec = spec.clone();
+    if let Some(map) = spec.as_object_mut() {
+        map.remove("group");
+    }
+    spec
+}
+
 pub fn form_fields_from_schema(schema: &Value) -> Vec<FormField> {
     let Some(params) = schema
         .get("inputParamsSchema")
@@ -301,6 +337,18 @@ pub fn form_fields_from_schema(schema: &Value) -> Vec<FormField> {
     let mut fields = Vec::new();
     for (name, spec) in params {
         let ty = spec.get("type").and_then(Value::as_str).unwrap_or("");
+        // A param that names its own `group` (the common `suppress` field
+        // every feature carries) is drawn in that section, whatever its type.
+        if let Some(group) = spec.get("group").and_then(Value::as_str) {
+            let mut own = form_fields_from_schema(&serde_json::json!({
+                "inputParamsSchema": { name.clone(): without_group(spec) }
+            }));
+            for field in &mut own {
+                field.group = group.to_string();
+            }
+            fields.extend(own);
+            continue;
+        }
         match ty {
             "number" => fields.push(FormField {
                 path: vec![name.clone()],

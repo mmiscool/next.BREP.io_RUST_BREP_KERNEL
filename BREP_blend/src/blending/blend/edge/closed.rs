@@ -207,7 +207,7 @@ impl Drop for ClosedRefusalScope {
 /// Remember that [`blend_closed_edge`] refused `solid`'s `edge_id` so, inside
 /// the innermost open [`ClosedRefusalScope`].
 pub(crate) fn remember_closed_refusal(solid: &BrepSolid, edge_id: u64, radius: f64, chamfer: bool, name: Option<&str>, refusal: &KernelRefusal) {
-    if closed_refusal_reuse_mode() == crate::env_read::Mode::Off {
+    if closed_refusal_reuse_mode() == crate::env_read::Mode::Off || crate::blend::network::seam_ball_stopped() {
         return;
     }
     let Ok(body) = serde_json::to_vec(solid) else { return };

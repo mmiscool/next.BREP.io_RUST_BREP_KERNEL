@@ -1032,6 +1032,20 @@ pub(crate) fn rebuild_part(document: &serde_json::Value) -> Result<RebuiltPart, 
 fn rebuild_part_uncached(document: &serde_json::Value) -> Result<RebuiltPart, String> {
     let saved = scene_metadata::take_store();
     let outcome = run_isolated_document(document, None).and_then(|(members, ports, nested_constraints, nested_poses, _)| {
+        // A Pattern or Mirror copy among the part's solids carries what it
+        // copies in its snapshot record (the store here is the isolated run's,
+        // put back below), so a component of the part shows the copy in its
+        // source's colour as the part does (`stamp_part_metadata`).
+        for (name, _) in &members {
+            // The source may be a name a template renamed away: its colour is
+            // still keyed by that name in the part's document.
+            if let Some((source, tag)) = scene_metadata::copy_source_of(name) {
+                let mut record = scene_metadata::own_record(name).unwrap_or_default();
+                record.insert(scene_metadata::COPY_OF_KEY.into(), serde_json::Value::String(source));
+                record.insert(scene_metadata::COPY_TAG_KEY.into(), serde_json::Value::String(tag));
+                scene_metadata::set_record(name, record);
+            }
+        }
         let refs: Vec<(&str, &BrepSolid)> = members
             .iter()
             .map(|(name, solid)| (name.as_str(), solid))

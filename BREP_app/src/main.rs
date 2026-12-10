@@ -312,7 +312,31 @@ fn main() -> eframe::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--bake-worker") {
         std::process::exit(brep_app::plm::bake::worker_main(std::env::args().skip(2)));
     }
-    let launch = match parse_args(std::env::args().skip(1)) {
+    // `--workspace PROJECT [...]`: this app, with PROJECT's workspace room
+    // started in it once it exists (`brep_app::project_workspace`). Its
+    // arguments are its own; the app is otherwise launched as with none.
+    #[cfg(feature = "workspace")]
+    let workspace = {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        if args.iter().any(|a| a == "--help" || a == "-h") && args.first().is_some_and(|a| a == "--workspace") {
+            println!("{}", brep_app::project_workspace::usage());
+            return Ok(());
+        }
+        match brep_app::project_workspace::command_line(&args) {
+            None => None,
+            Some(Ok(command_line)) => Some(command_line),
+            Some(Err(e)) => {
+                eprintln!("brep-app --workspace: {e}\n{}", brep_app::project_workspace::usage());
+                std::process::exit(2);
+            }
+        }
+    };
+    #[cfg(feature = "workspace")]
+    let app_args: Vec<String> = if workspace.is_some() { Vec::new() } else { std::env::args().skip(1).collect() };
+    #[cfg(not(feature = "workspace"))]
+    let app_args: Vec<String> = std::env::args().skip(1).collect();
+    #[allow(unused_mut)]
+    let mut launch = match parse_args(app_args.into_iter()) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("brep-app: {e}\n{USAGE}");
@@ -321,6 +345,8 @@ fn main() -> eframe::Result<()> {
     };
     if launch.help {
         println!("{USAGE}");
+        #[cfg(feature = "workspace")]
+        println!("\n{}", brep_app::project_workspace::usage());
         return Ok(());
     }
     // One line an installer script compares with the server's
@@ -412,6 +438,16 @@ fn main() -> eframe::Result<()> {
         std::process::exit(1);
     }
 
+    // A workspace host with no display (a PLM server) runs this app without a
+    // window: the stream host, on a loopback port, in this same process.
+    #[cfg(all(feature = "workspace", feature = "mcp"))]
+    if let Some(command_line) = &workspace {
+        if !has_display() {
+            launch.stream = Some("127.0.0.1:0".into());
+            launch.stream_until_stdin_closes = command_line.until_stdin_closes;
+        }
+    }
+
     // Bind the stream's port first, as --mcp does: a port in use is a launch
     // error, not a session nobody can reach.
     #[cfg(feature = "mcp")]
@@ -440,7 +476,13 @@ fn main() -> eframe::Result<()> {
                             std::process::exit(1);
                         }
                     }
-                    Some(brep_app::stream::Serve { listener, token, token_file: token_path, origins: cfg.origins, until_stdin_closes: launch.stream_until_stdin_closes })
+                    // A windowless workspace host: the room's editors who open
+                    // CAD see this stream.
+                    #[cfg(feature = "workspace")]
+                    if let (Some(_), Ok(local)) = (&workspace, listener.local_addr()) {
+                        brep_app::project_workspace::offer_stream(local, token.clone());
+                    }
+                    Some(brep_app::stream::Serve { listener, token, token_file: token_path, origins: cfg.origins, until_stdin_closes: launch.stream_until_stdin_closes, stop_to: None })
                 }
                 Err(e) => {
                     eprintln!("brep-app --stream: {e}");
@@ -507,6 +549,19 @@ fn main() -> eframe::Result<()> {
             app.start_update_check(&cc.egui_ctx);
             app.start_help_download();
             app.start_report_followup(&cc.egui_ctx);
+            // The workspace room, started as File > Project workspace starts
+            // it; the browser opens when there is a desktop to open it on.
+            #[cfg(all(feature = "workspace", feature = "mcp"))]
+            if let Some(command_line) = workspace {
+                let windowed = has_display();
+                let opened = app.start_project_workspace(&cc.egui_ctx, command_line.project, command_line.options, windowed && !command_line.until_stdin_closes);
+                if let Err(error) = opened {
+                    return Err(format!("--workspace: {error}"));
+                }
+                if windowed && command_line.until_stdin_closes {
+                    close_when_stdin_closes(cc.egui_ctx.clone());
+                }
+            }
             #[cfg(feature = "mcp")]
             if let Some(launch) = mcp {
                 // The app's own diagnostics, not a second reading of the same
@@ -525,11 +580,13 @@ fn main() -> eframe::Result<()> {
     #[cfg(not(feature = "mcp"))]
     let result = brep_app::desktop_loop::run("brep-app", native_options, create);
     let result = result.map_err(|e| eframe::Error::AppCreation(e.into()));
-    // The UI's own state (settings, layout, the recovery blob) is written
-    // behind the frame; land what is still queued before the process ends.
-    // The close path already waited for it, so this is normally instant.
-    if !brep_app::store::flush_writes(std::time::Duration::from_secs(10)) {
-        eprintln!("brep-app: some settings were still being written at exit");
+    // Saves, exports and the UI's own state (settings, layout, the recovery
+    // blob) are written behind the frame; land what is still queued before
+    // the process ends. The close path already waited for it (up to its own
+    // limit), so this is normally instant; a disk that takes longer still
+    // gets a minute before a Save is given up.
+    if !brep_app::store::flush_writes(std::time::Duration::from_secs(60)) {
+        eprintln!("brep-app: some files were still being written at exit");
     }
     // An update installed from the notice: start it once this window is gone.
     brep_app::update::relaunch_if_installed();
@@ -604,3 +661,25 @@ mod windows_console {
     }
 }
 
+
+/// Whether a window can open here: on Linux and the BSDs, an X or Wayland
+/// display named in the environment; everywhere else, always.
+#[cfg(all(not(target_arch = "wasm32"), feature = "workspace"))]
+fn has_display() -> bool {
+    if cfg!(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")) {
+        ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+    } else {
+        true
+    }
+}
+
+/// Close the window when standard input reaches its end: the program that
+/// launched this app (a PLM) closed it or exited.
+#[cfg(all(not(target_arch = "wasm32"), feature = "workspace"))]
+fn close_when_stdin_closes(ctx: egui::Context) {
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.request_repaint();
+    });
+}

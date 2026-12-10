@@ -54,11 +54,22 @@ pub struct Request {
     pub url: String,
     pub body: Vec<u8>,
     pub headers: Headers,
+    /// Send nothing that could name the user to a third-party server: in the
+    /// browser no cookies (`credentials: omit`) and no Referer
+    /// (`referrerPolicy: no-referrer`). Native requests carry neither anyway.
+    /// The part library's fetches from KiCad's GitLab set it.
+    pub anonymous: bool,
 }
 
 impl Request {
     pub fn get(url: impl ToString) -> Self {
-        Self { method: "GET".to_owned(), url: url.to_string(), body: vec![], headers: Headers::new(&[("Accept", "*/*")]) }
+        Self {
+            method: "GET".to_owned(),
+            url: url.to_string(),
+            body: vec![],
+            headers: Headers::new(&[("Accept", "*/*")]),
+            anonymous: false,
+        }
     }
 
     pub fn post(url: impl ToString, body: Vec<u8>) -> Self {
@@ -67,6 +78,7 @@ impl Request {
             url: url.to_string(),
             body,
             headers: Headers::new(&[("Accept", "*/*"), ("Content-Type", "text/plain; charset=utf-8")]),
+            anonymous: false,
         }
     }
 }
@@ -184,6 +196,10 @@ mod web {
         let init = web_sys::RequestInit::new();
         init.set_method(&request.method);
         init.set_mode(web_sys::RequestMode::Cors);
+        if request.anonymous {
+            init.set_credentials(web_sys::RequestCredentials::Omit);
+            init.set_referrer_policy(web_sys::ReferrerPolicy::NoReferrer);
+        }
         if !request.body.is_empty() {
             let body = js_sys::Uint8Array::from(request.body.as_slice());
             init.set_body(&body);

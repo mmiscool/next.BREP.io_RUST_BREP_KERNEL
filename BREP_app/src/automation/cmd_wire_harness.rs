@@ -42,6 +42,26 @@ pub struct UpdateConnectionArgs {
     /// Must be positive; a non-positive diameter is refused.
     #[serde(default)]
     pub diameter: Option<f64>,
+    /// The set (fixed) wire length in mm: a positive number or an expression
+    /// over the document's expressions. The route then takes up the slack
+    /// (the wire sags between its ports) so its length equals this, or the
+    /// wire is refused (`length-short` with the shortfall) when its ends are
+    /// farther apart. `null` or `""` clears it; absent leaves it alone.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "Option<Value>")]
+    pub length: Option<Value>,
+    /// The wire's minimum bend radius in mm while it holds a set length
+    /// (number or expression, 0 or more; unset: the bundle's own radius).
+    /// `null` or `""` clears it; absent leaves it alone.
+    #[serde(default, rename = "bendRadius", deserialize_with = "present")]
+    #[schemars(with = "Option<Value>")]
+    pub bend_radius: Option<Value>,
+}
+
+/// A key that is PRESENT reads as `Some`, even when its value is `null` (which
+/// clears); an absent key stays `None` through `#[serde(default)]`.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -83,7 +103,14 @@ fn wire_harness_add_connection(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome
 
 fn wire_harness_update_connection(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let a: UpdateConnectionArgs = parse_args(args)?;
-    let patch = ConnectionPatch { name: a.name, from: a.from, to: a.to, diameter: a.diameter };
+    let patch = ConnectionPatch {
+        name: a.name,
+        from: a.from,
+        to: a.to,
+        diameter: a.diameter,
+        length: a.length,
+        bend_radius: a.bend_radius,
+    };
     ctx.app.docs.engine_mut().wire_harness_update_connection(&a.id, &patch)?;
     Ok(Outcome::Done(json!({})))
 }
@@ -131,9 +158,9 @@ fn bom_wire_lines(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
 pub static COMMANDS: &[CommandSpec] = &[
     app_command!("harness", "wire_harness_state", "The document's harness block: every connection, whether bundle solids are built, and the last run's routing report (endpoints, segments, per-connection routes, bundles).", NoArgs, wire_harness_state, Read, READ, super::domain_output_schema::wire_harness_state),
     app_command!("harness", "wire_harness_add_connection", "Add a wire between two port features and re-run the routing. Either end may be empty and filled in later. Returns the connection id.", AddConnectionArgs, wire_harness_add_connection, Mutate, MUTATE, schema_of::<ConnectionAdded>),
-    app_command!("harness", "wire_harness_update_connection", "Patch one connection's name, ends or diameter; absent fields are unchanged.", UpdateConnectionArgs, wire_harness_update_connection, Mutate, MUTATE),
+    app_command!("harness", "wire_harness_update_connection", "Patch one connection's name, ends, diameter, set length (`length`: a fixed wire length, number or expression; the route sags to meet it or the wire is refused with its shortfall; null clears) or minimum bend radius (`bendRadius`); absent fields are unchanged.", UpdateConnectionArgs, wire_harness_update_connection, Mutate, MUTATE),
     app_command!("harness", "wire_harness_remove_connection", "Delete one connection and re-run the routing.", ConnectionIdArgs, wire_harness_remove_connection, Mutate, DESTRUCTIVE),
     app_command!("harness", "wire_harness_set_cut_margin", "Set the cut margin added once to every wire's routed length to give its BOM cut length (MF QTY). The routing is not re-done; a negative margin is refused.", CutMarginArgs, wire_harness_set_cut_margin, Mutate, MUTATE),
-    app_command!("harness", "bom_wire_lines", "Every harness wire as its BOM line: connection ID, stock part number, routed length, margin and MF QTY (length + margin) — or no number and the status saying why (routing, cancelled, rolled-back, no-run, or the router's own status).", NoArgs, bom_wire_lines, Read, READ, super::domain_output_schema::bom_wire_lines),
+    app_command!("harness", "bom_wire_lines", "Every harness wire as its BOM line: connection ID, stock part number, routed length (a held wire's set length), margin and MF QTY (length + margin) — or no number and the status saying why (routing, cancelled, rolled-back, no-run, or the router's own status).", NoArgs, bom_wire_lines, Read, READ, super::domain_output_schema::bom_wire_lines),
     app_command!("harness", "wire_harness_set_build_bundles", "Turn the bundle solids on or off. Off still routes and reports — it just builds no geometry.", BuildBundlesArgs, wire_harness_set_build_bundles, Mutate, MUTATE),
 ];

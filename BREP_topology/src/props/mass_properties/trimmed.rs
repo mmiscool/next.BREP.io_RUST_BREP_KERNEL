@@ -16,6 +16,15 @@ thread_local! {
 
 /// Run `f` with the straight-chord corrections skipped (see
 /// [`SKIP_STRAIGHT_CORRECTIONS`]); the flag is restored afterwards.
+/// Whether a sign reading's scope is open on this thread (the straight
+/// chords skipped, the coarse quadtree, the sliver measure): a face then
+/// reads otherwise than the exact reading does.
+pub(super) fn sign_scope_open() -> bool {
+    SKIP_STRAIGHT_CORRECTIONS.with(|cell| cell.get())
+        || COARSE_QUADTREE.with(|cell| cell.get()).is_some()
+        || SLIVER_MEASURE.with(|cell| cell.get()).is_some()
+}
+
 pub fn with_straight_corrections_skipped<T>(f: impl FnOnce() -> T) -> T {
     let previous = SKIP_STRAIGHT_CORRECTIONS.with(|cell| cell.replace(true));
     let result = f();
@@ -66,6 +75,18 @@ pub fn with_coarse_quadtree<T>(depth: usize, f: impl FnOnce() -> T) -> (T, Coars
     let result = f();
     let measure = COARSE_QUADTREE.with(|cell| cell.replace(previous)).unwrap_or(start);
     (result, measure)
+}
+
+/// `BREP_MASS_COARSE_DECLINE_STOP` (default on since 0.37.0, `=0` off): inside
+/// [`with_coarse_quadtree`], a face's cells stop at the first one that
+/// declines the reading. A declined measure never clears (every update only
+/// sets `declined`), and its one caller, the coarse sign certificate, drops
+/// a declined face's terms (reading it exactly instead, or settling nothing),
+/// so the cells after it change nothing that is used. On the bench's crossed
+/// tumbling tori the declining faces' cells took 0.4 to 0.5 s of the STEP
+/// export (one core).
+fn coarse_decline_stop_on() -> bool {
+    crate::switch!("BREP_MASS_COARSE_DECLINE_STOP", true)
 }
 
 fn note_coarse(update: impl FnOnce(&mut CoarseMeasure)) {
@@ -594,7 +615,12 @@ pub fn integrate_trimmed_polys(
     });
     let memo_before = super::cell_memo::counts();
     let cells_started = super::profile::profile_started();
+    let decline_stop = coarse && coarse_decline_stop_on();
     while let Some((cell, depth, clipped)) = stack.pop() {
+        if decline_stop && COARSE_QUADTREE.with(|cell| cell.get()).is_some_and(|m| m.declined) {
+            // The reading is declined: its caller drops these terms.
+            break;
+        }
         let cell_area = (cell[1] - cell[0]) * (cell[3] - cell[2]);
         if cell_area <= 0.0 {
             continue;

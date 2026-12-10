@@ -134,6 +134,9 @@ pub struct ImprintSplit {
     pub lies_span: Duration,
     pub lies_span_calls: u64,
     pub reuse_edges: u64,
+    pub domain_exit: Duration,
+    pub carrier_seam: Duration,
+    pub section_ends: Duration,
 }
 thread_local! {
     static IMPRINT_SPLIT: std::cell::Cell<ImprintSplit> = const { std::cell::Cell::new(ImprintSplit {
@@ -141,6 +144,7 @@ thread_local! {
         crossing: Duration::ZERO, crossing_edges: 0, recover: Duration::ZERO, recover_pierces: 0,
         lies_whole: Duration::ZERO, lies_whole_calls: 0, lies_whole_hits: 0,
         lies_span: Duration::ZERO, lies_span_calls: 0, reuse_edges: 0,
+        domain_exit: Duration::ZERO, carrier_seam: Duration::ZERO, section_ends: Duration::ZERO,
     }) };
 }
 pub fn imprint_split_add(update: impl FnOnce(&mut ImprintSplit)) {
@@ -708,6 +712,7 @@ pub use driver::{build_carrier_imprints, build_carrier_imprints_within, take_res
 pub use self_touch::self_touch_edge_splits;
 pub use support::clear_window_memo;
 pub use self_touch::clear_touch_memo;
+
 
 
 

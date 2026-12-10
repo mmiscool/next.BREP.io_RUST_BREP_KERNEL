@@ -659,8 +659,9 @@ pub fn sheet_schema() -> Value {
             "id": { "type": "string", "default_value": null },
             "name": { "type": "string", "default_value": "Sheet 1" },
             "size": { "type": "options", "label": "Paper size", "options": sizes, "default_value": DEFAULT_SIZE },
-            "widthMm": { "type": "number", "label": "Width (mm)", "default_value": 420.0 },
-            "heightMm": { "type": "number", "label": "Height (mm)", "default_value": 297.0 },
+            // A preset's size is the preset's: only Custom reads these two.
+            "widthMm": { "type": "number", "label": "Width (mm)", "default_value": 420.0, "appliesWhen": { "field": "size", "is": [CUSTOM] } },
+            "heightMm": { "type": "number", "label": "Height (mm)", "default_value": 297.0, "appliesWhen": { "field": "size", "is": [CUSTOM] } },
             "border": { "type": "boolean", "label": "Border", "default_value": true },
             "borderInsetMm": { "type": "number", "label": "Border inset (mm)", "default_value": DEFAULT_BORDER_INSET_MM },
             "titleBlock": { "type": "boolean", "label": "Title block", "default_value": true },

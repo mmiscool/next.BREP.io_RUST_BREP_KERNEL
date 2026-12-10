@@ -7,7 +7,7 @@ use super::*;
 /// frames, so incremental deltas would drift).
 #[derive(Clone)]
 pub struct SketchDrag {
-    /// Per grabbed point: `(id, orig_x, orig_y, orig_fixed)` captured once at grab.
+    /// Per grabbed point: `(id, orig_x, orig_y, grounded)` captured once at grab.
     pub(super) points: Vec<(serde_json::Value, f64, f64, bool)>,
     /// The plane `(u, v)` where the grab started — the anchor for the delta.
     pub(super) anchor: (f64, f64),
@@ -26,6 +26,11 @@ pub struct SketchEdit {
     pub session: crate::sketch::SketchSession,
     /// The id of the `"S"` feature this edit belongs to.
     pub feature_id: String,
+    /// The sketch is drawn on a curved face's unrolled chart
+    /// (`persistentData.faceMap`): its plane is only where the chart touches
+    /// the face, so nothing is projected onto it (no part-origin point, no
+    /// linked edges).
+    pub face_chart: bool,
     /// The rolled-to step to restore on exit (the model state before entering).
     prev_rollback: usize,
     /// The camera to restore on exit (the vantage before the plane orient).
@@ -76,6 +81,15 @@ pub struct SketchEdit {
     /// during a handdraw drag, recognized into geometry on drag-end. Empty when no
     /// stroke is live. Transient interaction state — NOT part of the undo snapshot.
     pub(super) handdraw_stroke: Vec<(f64, f64)>,
+    /// A sketch on a curved face: the chart's boundary, seam and map, from
+    /// the kernel's last run of this sketch. `None` for a planar sketch, and
+    /// for a face sketch whose last run published no chart (it failed).
+    pub(super) face_view: Option<Box<super::sketch_face::FaceSketchView>>,
+    /// The point coordinates the persisted sketch wrote as expressions
+    /// (`"x": "body_x/2"`), each with the value it evaluated to on entry or on its
+    /// last edit. Finish writes them back for every coordinate that still has that
+    /// value ([`crate::sketch::point_exprs`]). Part of the undo snapshot.
+    pub(super) point_exprs: crate::sketch::point_exprs::PointExprs,
 }
 
 /// One reversible sketch-edit state (S6a): a clone of everything the visible edit
@@ -91,6 +105,8 @@ pub(super) struct SketchSnapshot {
     /// The external-reference mapping (S6b-2) — captured so undoing a pickEdges link
     /// also drops its `ExternalRef` entry, keeping the mapping consistent with the doc.
     pub(super) external_refs: Vec<crate::sketch::ExternalRef>,
+    /// The expression coordinates, so undoing a Position edit takes its expression back.
+    pub(super) point_exprs: crate::sketch::point_exprs::PointExprs,
 }
 
 impl SketchEdit {
@@ -102,6 +118,7 @@ impl SketchEdit {
             dim_offsets: self.session.dim_offsets.clone(),
             selection: self.session.selection.items.clone(),
             external_refs: self.external_refs.clone(),
+            point_exprs: self.point_exprs.clone(),
         }
     }
 
@@ -217,6 +234,39 @@ impl EngineState {
             .iter()
             .find(|(name, _)| name == feature_id)
             .map(|(_, frame)| plane_frame_from_kernel(frame));
+        // The face chart, likewise published by the sketch's own run.
+        let face_view = self
+            .sketch_face_charts
+            .iter()
+            .find(|(name, _)| name == feature_id)
+            .and_then(|(_, chart)| super::sketch_face::FaceSketchView::new(chart).ok())
+            .map(Box::new);
+
+        // Read the persisted doc first: a sketch that cannot be opened must not
+        // leave the model rolled back. Expression coordinates (`"x": "body_x/2"`,
+        // which the SKETCH feature evaluates) are evaluated here and kept beside
+        // the session, so Finish writes them back.
+        let persistent = self.history.feature_persistent_data(index);
+        let mut doc_value = persistent
+            .as_ref()
+            .and_then(|p| p.get("sketch"))
+            .cloned()
+            .unwrap_or_else(|| {
+                serde_json::json!({ "points": [], "geometries": [], "constraints": [] })
+            });
+        let point_exprs = {
+            // Built only when a coordinate needs it: a sheet with an error does
+            // not stop a plain-number sketch from opening.
+            let env = std::cell::OnceCell::new();
+            crate::sketch::point_exprs::take_point_expressions(&mut doc_value, |text| {
+                env.get_or_init(|| brep_kernel::Env::build(&self.history.expressions(), &self.history.configurator()))
+                    .as_ref()
+                    .map_err(|error| format!("the expressions do not evaluate: {error}"))?
+                    .eval(text)
+            })?
+        };
+        let mut doc: crate::sketch::SketchDoc = serde_json::from_value(doc_value)
+            .map_err(|error| format!("the sketch cannot be read: {error}"))?;
 
         // Snapshot the pre-entry view + roll, then roll to the step just before the
         // sketch so the model up to (not including) it is the sketching backdrop.
@@ -225,10 +275,9 @@ impl EngineState {
         self.history.set_rollback(index.saturating_sub(1));
         self.rerun_history();
 
-        // Read the persisted plane + doc straight off the history JSON (headless).
+        // Read the persisted plane straight off the history JSON (headless).
         // The plane is the kernel-resolved frame when available (live-first, matching
         // the SKETCH feature's `resolve_frame`), else the persisted `basis`, else XY.
-        let persistent = self.history.feature_persistent_data(index);
         let plane = resolved_frame
             .or_else(|| {
                 persistent
@@ -237,20 +286,22 @@ impl EngineState {
                     .map(crate::sketch::PlaneFrame::from_basis_json)
             })
             .unwrap_or_else(crate::sketch::PlaneFrame::xy);
-        let doc_value = persistent
-            .as_ref()
-            .and_then(|p| p.get("sketch"))
-            .cloned()
-            .unwrap_or_else(|| {
-                serde_json::json!({ "points": [], "geometries": [], "constraints": [] })
-            });
-        let mut doc: crate::sketch::SketchDoc = serde_json::from_value(doc_value)
-            .map_err(|error| format!("sketch doc parse: {error}"))?;
         // Every sketch carries the part origin projected onto its plane, as a
         // fixed reference to constrain to (added on first entry, re-projected
         // when the plane moved).
-        crate::sketch::external_ref::ensure_origin_point(&mut doc, &plane);
-        let mut session = crate::sketch::SketchSession::new(doc, plane)?;
+        let face_chart = persistent.as_ref().and_then(|p| p.get("faceMap")).is_some_and(serde_json::Value::is_object);
+        if !face_chart {
+            crate::sketch::external_ref::ensure_origin_point(&mut doc, &plane);
+        }
+        let mut session = match crate::sketch::SketchSession::new(doc, plane) {
+            Ok(session) => session,
+            Err(error) => {
+                // Put the model back as it was: nothing was opened.
+                self.history.set_rollback(prev_rollback);
+                self.rerun_history();
+                return Err(error);
+            }
+        };
         // Seed the overlay palette from the live display settings so the sketch colors
         // are managed there like the rest of the display (kept in sync by
         // `apply_settings_json` whenever the user edits a sketch color).
@@ -317,6 +368,7 @@ impl EngineState {
         self.sketch_edit = Some(SketchEdit {
             session,
             feature_id: feature_id.to_string(),
+            face_chart,
             prev_rollback,
             prev_camera,
             is_new: false,
@@ -331,7 +383,10 @@ impl EngineState {
             external_refs,
             listed_unlinked: Vec::new(),
             handdraw_stroke: Vec::new(),
+            face_view: if face_chart { face_view } else { None },
+            point_exprs,
         });
+        self.refresh_face_sketch_overlay();
         // Sync the links with the list against the CURRENT backdrop model: every
         // loaded ref re-projects so a linked edge tracks upstream geometry edits,
         // a listed edge without a ref is linked, and (once unified) a ref the
@@ -339,7 +394,15 @@ impl EngineState {
         // persisted coords stand as the fallback; the regenerate fold, which
         // has the kernel's word on what resolves, is what releases those. This
         // may move the ref points + re-solve, so re-read diagnostics afterward.
-        let reprojected = self.sketch_sync_external_refs(&listed, links_listed);
+        let mut reprojected = self.sketch_sync_external_refs(&listed, links_listed);
+        // References hold by their class (owner, 2026-12-09): every reference point
+        // keeps exactly one hidden `⏚` (one a document lost is restored; a user's
+        // extra ground on one is dropped). Changes the doc only where it needs it.
+        if self.sketch_edit.as_mut().is_some_and(|edit| edit.session.doc.normalize_reference_holds()) {
+            self.resolve_active_sketch("reference holds");
+            self.refresh_sketch_overlay();
+            reprojected = true;
+        }
         let diagnostics = if reprojected {
             self.sketch_edit
                 .as_ref()
@@ -380,6 +443,8 @@ impl EngineState {
                 // deriving cannot survive: deleting the edge the id came from.
                 // Per-loop face names (extrude/sweep/revolve/loft caps) embed it.
                 brep_kernel::assign_sketch_loop_ids(&mut sketch_value);
+                // Expression coordinates go back as they were written.
+                crate::sketch::point_exprs::restore_point_expressions(&mut sketch_value, &edit.point_exprs);
                 // The dimension label offsets persist alongside the doc (S5) so a
                 // re-enter restores each dimension's dragged label position, and
                 // the external-reference edge links (S6b-2) so a re-enter reloads

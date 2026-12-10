@@ -89,6 +89,12 @@ pub(super) fn check_mode() -> bool {
     crate::switch!("BREP_SOUNDNESS_COAXIAL_REVOLUTION_CHECK", false)
 }
 
+/// `BREP_SOUNDNESS_COAXIAL_BANDS` (default on; `0` turns it off): the class also takes bands
+/// and planes square to the axis; see [`band_sides`] and [`plane_piece`].
+fn bands_enabled() -> bool {
+    crate::switch!("BREP_SOUNDNESS_COAXIAL_BANDS", true)
+}
+
 
 pub(super) fn certifies(solid: &BrepSolid, options: SelfIntersectionOptions) -> bool {
     match verdict_within(solid, options.straddle_band) {
@@ -151,12 +157,24 @@ pub fn verdict_within(solid: &BrepSolid, straddle_band: f64) -> Result<(), Decli
         return Err("no size");
     }
     let slack = DELTA * scale;
+    let bands = bands_enabled();
     let mut axis_line: Option<(Vec3, Vec3)> = None;
     let mut segments = Vec::with_capacity(faces.len());
     let mut low = [f64::INFINITY; 2];
     let mut high = [f64::NEG_INFINITY; 2];
+    // with bands, the planes are read once the revolutions have set the axis
+    let mut planes = Vec::new();
     for (index, face) in faces.iter().enumerate() {
-        let (frame, generatrix) = full_turn_meridian(&face.surface, slack)?;
+        let (frame, generatrix) = match full_turn_meridian(&face.surface, slack) {
+            Ok(found) => found,
+            Err(reason) => {
+                if bands && flat_net(&face.surface, slack).is_some() {
+                    planes.push(index);
+                    continue;
+                }
+                return Err(reason);
+            }
+        };
         let (origin, axis) = *axis_line.get_or_insert((frame.origin, frame.axis));
         if frame.axis.cross(axis).length() > DELTA {
             return Err("a face turns about another direction");
@@ -187,6 +205,13 @@ pub fn verdict_within(solid: &BrepSolid, straddle_band: f64) -> Result<(), Decli
             1 => Piece::Line([points[0], points[1]]),
             _ => arc_from_spans(&points, &weights, slack)?,
         };
+        if bands {
+            let (edges, levels) = band_sides(face, &generatrix, slack)?;
+            let piece = restricted(piece, &generatrix, levels, &face.surface, &frame, origin, axis, slack)?;
+            let degenerate = degenerate_sides(solid, &edges)?;
+            segments.push(Segment { face: index, piece, edges, degenerate });
+            continue;
+        }
         let (edges, sides) = whole_domain_sides(face)?;
         let mut degenerate = [false; 2];
         for k in 0..2 {
@@ -206,6 +231,25 @@ pub fn verdict_within(solid: &BrepSolid, straddle_band: f64) -> Result<(), Decli
             degenerate[k] = all && !edges[k].is_empty();
         }
         segments.push(Segment { face: index, piece, edges, degenerate });
+    }
+    if bands {
+        let (origin, axis) = axis_line.ok_or("no face turns about an axis")?;
+        for index in planes {
+            let (piece, edges, degenerate) = plane_piece(faces[index], origin, axis, slack)?;
+            segments.push(Segment { face: index, piece, edges, degenerate });
+        }
+        // the pieces' own extent: a band's carrier and a plane's net run past
+        // the face, and the tolerances are read against what the scan meshes
+        low = [f64::INFINITY; 2];
+        high = [f64::NEG_INFINITY; 2];
+        for segment in &segments {
+            for at in segment.piece.extent() {
+                for k in 0..2 {
+                    low[k] = low[k].min(at[k]);
+                    high[k] = high[k].max(at[k]);
+                }
+            }
+        }
     }
     // The profile's own extent, not its distance from the world origin, sets
     // the chain's tolerances; the carrier slack is read in world coordinates,
@@ -416,6 +460,366 @@ fn whole_domain_sides(face: &FaceRecord) -> Result<([Vec<u64>; 2], [bool; 2]), D
     Ok((edges, sides))
 }
 
+/// Which of a side's edges are degenerate: all or none, else a decline.
+fn degenerate_sides(solid: &BrepSolid, edges: &[Vec<u64>; 2]) -> Result<[bool; 2], Decline> {
+    let mut degenerate = [false; 2];
+    for k in 0..2 {
+        let mut all = true;
+        let mut any = false;
+        for id in &edges[k] {
+            let edge = solid.edges.iter().find(|edge| edge.id == *id).ok_or("a coedge names a missing edge")?;
+            all &= edge.degenerate;
+            any |= edge.degenerate;
+        }
+        if any && !all {
+            return Err("a domain side mixes degenerate and real edges");
+        }
+        degenerate[k] = all && !edges[k].is_empty();
+    }
+    Ok(degenerate)
+}
+
+/// A full-turn face's one loop as a band of its domain (`BREP_SOUNDNESS_COAXIAL_BANDS`):
+/// the rectangle `[u0, u1] × [va, vb]` with `v0 <= va < vb <= v1`, run by
+/// straight pcurves along its four sides (the seam sides at `u0` and `u1`, the
+/// circles at `va` and `vb`), chained end to end and enclosing the rectangle's
+/// area once. The face is then the full turn of the generatrix over `[va, vb]`
+/// exactly. Each circle side's pcurves sit at one level to `DELTA` of the domain,
+/// and the generatrix moves less than the slack across that spread (read in
+/// model units, not the parameter's). Returns the edges along `va` and `vb`
+/// and the two levels.
+fn band_sides(face: &FaceRecord, generatrix: &NurbsCurve, slack: f64) -> Result<([Vec<u64>; 2], [f64; 2]), Decline> {
+    let [record] = face.loops.as_slice() else {
+        return Err("not one loop");
+    };
+    let surface = &face.surface;
+    let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) =
+        (surface.knots_u.first(), surface.knots_u.last(), surface.knots_v.first(), surface.knots_v.last())
+    else {
+        return Err("no domain");
+    };
+    if !(u1 > u0 && v1 > v0) {
+        return Err("an empty domain");
+    }
+    let (eu, ev) = (DELTA * (u1 - u0).max(u0.abs()).max(u1.abs()), DELTA * (v1 - v0).max(v0.abs()).max(v1.abs()));
+    let mut runs: Vec<(u64, usize, Vec<[f64; 2]>)> = Vec::with_capacity(record.coedges.len());
+    let (mut va, mut vb) = (f64::INFINITY, f64::NEG_INFINITY);
+    for coedge in &record.coedges {
+        let pcurve = &coedge.pcurve;
+        let degree = pcurve.degree;
+        let count = pcurve.control_points.len();
+        // positive weights keep the curve inside its controls' hull, and
+        // clamped knots put its ends at the first and last control
+        let clamped = degree >= 1
+            && count > degree
+            && pcurve.knots.len() == count + degree + 1
+            && pcurve.knots[..=degree].iter().all(|k| *k == pcurve.knots[0])
+            && pcurve.knots[count..].iter().all(|k| *k == pcurve.knots[count + degree]);
+        if !clamped || pcurve.control_points.iter().any(|c| !(c.w > 0.0)) {
+            return Err("a pcurve is not straight");
+        }
+        let points: Vec<[f64; 2]> = pcurve
+            .control_points
+            .iter()
+            .map(|c| c.point().map(|p| [p.x, p.y]))
+            .collect::<Result<_, _>>()
+            .map_err(|_| "a pcurve control at infinity")?;
+        if points.iter().flatten().any(|value| !value.is_finite()) {
+            return Err("a pcurve control is not finite");
+        }
+        runs.push((coedge.edge_id, degree, points));
+    }
+    for (_, _, points) in &runs {
+        for at in points {
+            va = va.min(at[1]);
+            vb = vb.max(at[1]);
+        }
+    }
+    // fails closed: a NaN reads as outside
+    if !(va >= v0 - ev && vb <= v1 + ev && vb - va > 2.0 * ev) {
+        return Err("a band outside its domain or of no height");
+    }
+    let mut edges: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
+    let mut sides = [false; 2];
+    // each circle side's own spread of levels
+    let mut spread = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
+    let mut twice_area = 0.0;
+    let mut previous: Option<[f64; 2]> = None;
+    let mut first: Option<[f64; 2]> = None;
+    let on = |value: f64, side: f64, slack: f64| (value - side).abs() <= slack;
+    for (edge_id, degree, points) in &runs {
+        let start = points[0];
+        if let Some(at) = previous {
+            if (at[0] - start[0]).abs() > eu || (at[1] - start[1]).abs() > ev {
+                return Err("the loop's pcurves do not chain");
+            }
+        }
+        first.get_or_insert(start);
+        // a curved pcurve bends between its controls: only one whose every
+        // control sits on one side line stays on that line
+        if *degree > 1 {
+            let one_line = [(1, va, ev), (1, vb, ev), (0, u0, eu), (0, u1, eu)]
+                .iter()
+                .any(|&(axis, side, slack)| points.iter().all(|p| on(p[axis], side, slack)));
+            if !one_line {
+                return Err("a curved pcurve off one side line");
+            }
+        }
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let along = [on(a[1], va, ev) && on(b[1], va, ev), on(a[1], vb, ev) && on(b[1], vb, ev)];
+            let along_u = (on(a[0], u0, eu) && on(b[0], u0, eu)) || (on(a[0], u1, eu) && on(b[0], u1, eu));
+            if !(along[0] || along[1] || along_u) {
+                return Err("a pcurve leaves the band's boundary");
+            }
+            if (b[0] - a[0]).abs() > eu {
+                for k in 0..2 {
+                    if along[k] {
+                        sides[k] = true;
+                        edges[k].push(*edge_id);
+                        spread[k] = [spread[k][0].min(a[1]).min(b[1]), spread[k][1].max(a[1]).max(b[1])];
+                    }
+                }
+            }
+            twice_area += a[0] * b[1] - b[0] * a[1];
+        }
+        previous = points.last().copied();
+    }
+    let (Some(first), Some(last)) = (first, previous) else {
+        return Err("an empty loop");
+    };
+    if (first[0] - last[0]).abs() > eu || (first[1] - last[1]).abs() > ev {
+        return Err("the loop does not close");
+    }
+    let domain = (u1 - u0) * (vb - va);
+    if !(((0.5 * twice_area).abs() - domain).abs() <= 1e-9 * domain) {
+        return Err("the loop does not enclose the band once");
+    }
+    if !(sides[0] && sides[1]) {
+        return Err("a loop leaves a band side unrun");
+    }
+    // a side read across a spread of levels is one circle only where the
+    // generatrix barely moves across it
+    for [lo, hi] in spread {
+        let (a, b) = (generatrix.evaluate(lo.max(v0)), generatrix.evaluate(hi.min(v1)));
+        let (Ok(a), Ok(b)) = (a, b) else {
+            return Err("a band level off its generatrix");
+        };
+        if !(a.sub(b).length() <= slack) {
+            return Err("a band side spread over more than the slack");
+        }
+    }
+    for side in &mut edges {
+        side.sort_unstable();
+        side.dedup();
+    }
+    Ok((edges, [va.max(v0), vb.min(v1)]))
+}
+
+/// The face's piece over the levels `[va, vb]` of its generatrix: the whole
+/// piece where they are the domain's ends, else the line or arc between the
+/// generatrix's points there (on its carrier; an arc's levels must run the
+/// arc's own way inside it).
+#[allow(clippy::too_many_arguments)]
+fn restricted(
+    piece: Piece,
+    generatrix: &NurbsCurve,
+    levels: [f64; 2],
+    surface: &NurbsSurface,
+    frame: &crate::RevolutionFrame,
+    origin: Vec3,
+    axis: Vec3,
+    slack: f64,
+) -> Result<Piece, Decline> {
+    let (v0, v1) = (surface.knots_v[0], surface.knots_v[surface.knots_v.len() - 1]);
+    let ev = DELTA * (v1 - v0).max(v0.abs()).max(v1.abs());
+    if (levels[0] - v0).abs() <= ev && (levels[1] - v1).abs() <= ev {
+        return Ok(piece);
+    }
+    let at = |v: f64| -> Result<[f64; 2], Decline> {
+        let point = generatrix.evaluate(v).map_err(|_| "a band level off its generatrix")?;
+        let own = point.sub(frame.origin);
+        if own.dot(frame.y_axis).abs() > slack || own.dot(frame.x_axis) < -slack {
+            return Err("a generatrix off its meridian half-plane");
+        }
+        Ok([own.dot(frame.x_axis).max(0.0), point.sub(origin).dot(axis)])
+    };
+    let ends = [at(levels[0])?, at(levels[1])?];
+    match piece {
+        Piece::Line(_) => Ok(Piece::Line(ends)),
+        Piece::Arc { centre, radius, start, sweep, .. } => {
+            let sign = sweep.signum();
+            let mut along = [0.0f64; 2];
+            for k in 0..2 {
+                if !((distance(ends[k], centre) - radius).abs() <= 2.0 * slack) {
+                    return Err("a band level off its circle");
+                }
+                let angle = (ends[k][1] - centre[1]).atan2(ends[k][0] - centre[0]);
+                let mut turned = ((angle - start) * sign).rem_euclid(std::f64::consts::TAU);
+                // the arc's own start read a hair before itself
+                if turned > sweep.abs() && std::f64::consts::TAU - turned <= 1e-9 {
+                    turned = 0.0;
+                }
+                along[k] = turned;
+            }
+            if !(along[0] < along[1] && along[1] <= sweep.abs() + 1e-9) {
+                return Err("a band's levels leave its arc");
+            }
+            let turn = along[1].min(sweep.abs()) - along[0];
+            Ok(Piece::Arc { centre, radius, start: start + sign * along[0], sweep: sign * turn, ends })
+        }
+    }
+}
+
+/// A bilinear net that is a flat parallelogram with equal weights: the map
+/// `(u, v) -> corner + u_side·s + v_side·t` (`s`, `t` the domain's fractions)
+/// exactly, returned as its corner, two sides and domain `[a, b, c, d]`.
+fn flat_net(surface: &NurbsSurface, slack: f64) -> Option<(Vec3, Vec3, Vec3, [f64; 4])> {
+    let net = &surface.control_points;
+    if surface.degree_u != 1 || surface.degree_v != 1 || net.len() != 2 || net.iter().any(|row| row.len() != 2) {
+        return None;
+    }
+    let (ku, kv) = (&surface.knots_u, &surface.knots_v);
+    if ku.len() != 4 || kv.len() != 4 || !(ku[0] == ku[1] && ku[2] == ku[3] && ku[2] > ku[1] && kv[0] == kv[1] && kv[2] == kv[3] && kv[2] > kv[1]) {
+        return None;
+    }
+    let weight = net[0][0].w;
+    if !(weight > 0.0 && weight.is_finite()) || net.iter().flatten().any(|control| control.w != weight) {
+        return None;
+    }
+    let point = |i: usize, j: usize| net[i][j].point().ok().filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite());
+    let (corner, at_u, at_v, far) = (point(0, 0)?, point(1, 0)?, point(0, 1)?, point(1, 1)?);
+    let (u_side, v_side) = (at_u.sub(corner), at_v.sub(corner));
+    if !(far.sub(at_u).sub(v_side).length() <= slack) || !(u_side.cross(v_side).length() > 0.0) {
+        return None;
+    }
+    Some((corner, u_side, v_side, [ku[1], ku[2], kv[1], kv[2]]))
+}
+
+/// A plane face square to the axis (`BREP_SOUNDNESS_COAXIAL_BANDS`): a flat
+/// net whose normal is the axis to `DELTA` and whose corners sit at one level
+/// to twice the slack, trimmed by one loop (a disk) or two (an annulus, the
+/// loops turning opposite ways), each loop a chain of the standard arcs of ONE
+/// circle about the axis (centre within twice the slack of it), all turning
+/// one way and exactly one whole turn in all, its controls inside the net's
+/// domain. The face is then the full turn of the radial segment from the inner
+/// radius (0 for a disk) to the outer one at that level; a disk's centre is a
+/// pole of its own, with no edge, so it reads as a degenerate end.
+fn plane_piece(face: &FaceRecord, origin: Vec3, axis: Vec3, slack: f64) -> Result<(Piece, [Vec<u64>; 2], [bool; 2]), Decline> {
+    let (corner, u_side, v_side, [a, b, c, d]) = flat_net(&face.surface, slack).ok_or("not a flat net")?;
+    let normal = u_side.cross(v_side).normalized().map_err(|_| "a flat net without a normal")?;
+    if normal.cross(axis).length() > DELTA {
+        return Err("a plane not square to the axis");
+    }
+    let level = corner.sub(origin).dot(axis);
+    for q in [corner.add(u_side), corner.add(v_side), corner.add(u_side).add(v_side)] {
+        if !((q.sub(origin).dot(axis) - level).abs() <= 2.0 * slack) {
+            return Err("a plane not square to the axis");
+        }
+    }
+    let foot = origin.add(axis.scale(level));
+    let ex = u_side.sub(axis.scale(u_side.dot(axis))).normalized().map_err(|_| "a flat net along the axis")?;
+    let ey = axis.cross(ex);
+    let (eu, ev) = (DELTA * (b - a).max(a.abs()).max(b.abs()), DELTA * (d - c).max(c.abs()).max(d.abs()));
+    let map = |p: [f64; 2]| -> [f64; 2] {
+        let w = corner.add(u_side.scale((p[0] - a) / (b - a))).add(v_side.scale((p[1] - c) / (d - c))).sub(foot);
+        [w.dot(ex), w.dot(ey)]
+    };
+    if face.loops.is_empty() || face.loops.len() > 2 {
+        return Err("a plane of neither one loop nor two");
+    }
+    let mut rings: Vec<(f64, f64, Vec<u64>)> = Vec::with_capacity(2);
+    for record in &face.loops {
+        let mut circle: Option<([f64; 2], f64)> = None;
+        let mut turned = 0.0f64;
+        let mut edges = Vec::with_capacity(record.coedges.len());
+        let mut previous: Option<[f64; 2]> = None;
+        let mut first: Option<[f64; 2]> = None;
+        for coedge in &record.coedges {
+            let pcurve = &coedge.pcurve;
+            let n = pcurve.control_points.len();
+            let knots = &pcurve.knots;
+            if pcurve.degree != 2 || n < 3 || n % 2 == 0 || knots.len() != n + 3 {
+                return Err("a plane's trim is not a run of conics");
+            }
+            let clamped = knots[0] == knots[1] && knots[1] == knots[2] && knots[n] == knots[n + 1] && knots[n + 1] == knots[n + 2];
+            let doubled = (3..n).step_by(2).all(|i| knots[i] == knots[i + 1] && knots[i] > knots[i - 1]) && knots[n] > knots[n - 1];
+            if !(clamped && doubled) {
+                return Err("a plane's trim spans are not separate conics");
+            }
+            let mut raw = Vec::with_capacity(n);
+            let mut points = Vec::with_capacity(n);
+            let mut weights = Vec::with_capacity(n);
+            for control in &pcurve.control_points {
+                let at = control.point().map_err(|_| "a pcurve control at infinity")?;
+                if !(at.x.is_finite() && at.y.is_finite() && control.w > 0.0 && control.w.is_finite()) {
+                    return Err("a pcurve control is not finite");
+                }
+                // the arc keeps to its controls' hull, so inside the net
+                if !(at.x >= a - eu && at.x <= b + eu && at.y >= c - ev && at.y <= d + ev) {
+                    return Err("a plane's trim leaves its net");
+                }
+                raw.push([at.x, at.y]);
+                points.push(map([at.x, at.y]));
+                weights.push(control.w);
+            }
+            if let Some(at) = previous {
+                if (at[0] - raw[0][0]).abs() > eu || (at[1] - raw[0][1]).abs() > ev {
+                    return Err("the loop's pcurves do not chain");
+                }
+            }
+            first.get_or_insert(raw[0]);
+            previous = Some(raw[n - 1]);
+            for span in 0..(n - 1) / 2 {
+                let Piece::Arc { centre, radius, sweep, .. } = arc_from_spans(&points[2 * span..2 * span + 3], &weights[2 * span..2 * span + 3], slack)? else {
+                    return Err("a plane's trim is not a circle");
+                };
+                match circle {
+                    None => circle = Some((centre, radius)),
+                    Some((held, held_radius)) => {
+                        if !(distance(held, centre) <= 2.0 * slack && (held_radius - radius).abs() <= 2.0 * slack) {
+                            return Err("a plane's loop runs on more than one circle");
+                        }
+                    }
+                }
+                if turned != 0.0 && sweep.signum() != turned.signum() {
+                    return Err("a plane's loop turns both ways");
+                }
+                turned += sweep;
+            }
+            edges.push(coedge.edge_id);
+        }
+        let (Some(first), Some(last)) = (first, previous) else {
+            return Err("an empty loop");
+        };
+        if (first[0] - last[0]).abs() > eu || (first[1] - last[1]).abs() > ev {
+            return Err("the loop does not close");
+        }
+        let (centre, radius) = circle.ok_or("an empty loop")?;
+        if !(centre[0].hypot(centre[1]) <= 2.0 * slack) {
+            return Err("a plane's circle off the axis");
+        }
+        if !((turned.abs() - std::f64::consts::TAU).abs() <= 1e-9) {
+            return Err("a plane's loop is not one whole turn");
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        rings.push((radius, turned.signum(), edges));
+    }
+    rings.sort_by(|x, y| x.0.total_cmp(&y.0));
+    match rings.as_mut_slice() {
+        [(radius, _, edges)] => Ok((Piece::Line([[0.0, level], [*radius, level]]), [Vec::new(), std::mem::take(edges)], [true, false])),
+        [(inner, inner_turn, inner_edges), (outer, outer_turn, outer_edges)] => {
+            if inner_turn == outer_turn {
+                return Err("an annulus whose loops turn one way");
+            }
+            let edges = [std::mem::take(inner_edges), std::mem::take(outer_edges)];
+            Ok((Piece::Line([[*inner, level], [*outer, level]]), edges, [false, false]))
+        }
+        _ => Err("a plane of neither one loop nor two"),
+    }
+}
+
 fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
@@ -447,6 +851,26 @@ impl Piece {
         match *self {
             Piece::Line(ends) | Piece::Arc { ends, .. } => ends,
         }
+    }
+
+    /// The points that bound the piece's extent: its ends, and an arc's
+    /// farthest points along ρ and z that it runs through.
+    fn extent(&self) -> Vec<[f64; 2]> {
+        let mut points = self.ends().to_vec();
+        if let Piece::Arc { centre, radius, .. } = *self {
+            use std::f64::consts::{FRAC_PI_2, PI};
+            for (angle, at) in [
+                (0.0, [centre[0] + radius, centre[1]]),
+                (FRAC_PI_2, [centre[0], centre[1] + radius]),
+                (PI, [centre[0] - radius, centre[1]]),
+                (-FRAC_PI_2, [centre[0], centre[1] - radius]),
+            ] {
+                if self.holds_angle(angle) {
+                    points.push(at);
+                }
+            }
+        }
+        points
     }
 
     /// Whether the arc runs through the direction `angle` from its centre.

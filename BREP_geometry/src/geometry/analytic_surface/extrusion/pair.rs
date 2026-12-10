@@ -44,6 +44,21 @@ fn parallel_sections_impl(a:&ExtrusionStructure,b:&ExtrusionStructure,tolerance:
     };
     let pa = projected(&a.profile)?; let pb = projected(&b.profile)?;
     let hits = if certified {
+        let (decline, check) = (overlap_decline_enabled(), overlap_decline_check());
+        if decline || check {
+            let coincide = profiles_coincide(&pa,&pb,tolerance);
+            if check {
+                // Every pair the proof declines, and every pair the old station test read as
+                // overlapping (shallow crossings among them), with what the complete search returned.
+                let stations = profiles_overlap(&pa,&pb,tolerance);
+                if coincide || stations {
+                    let full = crate::certified_planar::intersections(&pa,&pb,tolerance);
+                    eprintln!("CERTIFIED_PROFILE_OVERLAP_DECLINE coincide={coincide} stations={stations} full={:?} disagree={} applied={}",
+                        full.as_ref().map(Vec::len), coincide && full.is_some(), decline && coincide);
+                }
+            }
+            if decline && coincide { return None; }
+        }
         crate::certified_planar::intersections(&pa,&pb,tolerance)?
     } else { match crate::curve_curve_intersection::intersect_curves_exact_only(&pa,&pb,tolerance) {
         Some(hits) => {
@@ -84,6 +99,80 @@ fn parallel_sections_impl(a:&ExtrusionStructure,b:&ExtrusionStructure,tolerance:
         curves.push(crate::make_line(p.add(axis.scale(low)),p.add(axis.scale(high))).ok()?);
     }
     Some(curves)
+}
+
+/// OVERLAP DECLINE (`BREP_CERTIFIED_PROFILE_OVERLAP_DECLINE`, default off;
+/// `BREP_CERTIFIED_PROFILE_OVERLAP_DECLINE_CHECK=1` prints, for every pair the
+/// proof declines and every pair the old station test reads as overlapping,
+/// what the complete search returned, and keeps the answer the decline switch
+/// selects). Two projected profiles that are one curve are a shared piece,
+/// which the certified search declines ("`None` includes positive-dimensional
+/// overlaps"), but only after following the noise crossings to its depth
+/// limit: two copies of one spiral on brep-bench's box screwed inside a rod took
+/// 5 000 to 36 500 boxes, twice (base and local frame), 1.5 s of its 2.6 s.
+/// The decline needs [`profiles_coincide`], a proof over the whole profile.
+/// The first version read four stations within tolerance and parallel as an
+/// overlap; a promotion census found two profiles crossing at a 1e-6 slope
+/// (tolerance 1e-7) that run so over four stations, and face_merge's
+/// coextrusion guard, which takes `None` as no certified crossing, then merged
+/// two crossing faces
+/// (`face_merge::certified_coextrusion_tests::shallow_crossings_are_not_one_extrusion_carrier`).
+/// Check mode counts a pair the proof declines while the full search certified
+/// crossings as `disagree=true`.
+fn overlap_decline_enabled() -> bool {
+    crate::switch!("BREP_CERTIFIED_PROFILE_OVERLAP_DECLINE", false)
+}
+
+fn overlap_decline_check() -> bool {
+    crate::switch!("BREP_CERTIFIED_PROFILE_OVERLAP_DECLINE_CHECK", false)
+}
+
+/// Whether `a` and `b` are proved one curve to within `tolerance`/1000 over
+/// their whole domains: the same degree, knots and weights, every weight
+/// positive, and each pair of control points at most `tolerance`/1000 apart.
+/// Then `a(s) - b(s)` is a convex combination of the control point differences
+/// (the basis functions times the shared weights, over their positive sum), so
+/// its length is at most the largest of them for every `s`. A crossing between
+/// two such profiles moves less than `tolerance`/1000 off the other, and the
+/// real copies (fitted twice from one spiral) differ by 1e-12 or less, while
+/// distinct profiles in the bench corpus differ by 0.1 or more.
+pub(super) fn profiles_coincide(a: &NurbsCurve, b: &NurbsCurve, tolerance: f64) -> bool {
+    let bound = tolerance * 1e-3;
+    if !(bound > 0.0) || a.degree != b.degree || a.knots != b.knots || a.control_points.len() != b.control_points.len() {
+        return false;
+    }
+    a.control_points.iter().zip(&b.control_points).all(|(p, q)| {
+        if !(p.w > 0.0) || p.w != q.w { return false; }
+        match (p.point(), q.point()) {
+            (Ok(x), Ok(y)) => x.sub(y).length() <= bound,
+            _ => false,
+        }
+    })
+}
+
+/// Whether four consecutive of 33 evenly spaced stations of `a` lie within
+/// `tolerance` of `b` with tangents parallel to 1e-6. Not a proof (a shallow
+/// crossing passes it); check mode reports the pairs it reads as overlapping.
+pub(super) fn profiles_overlap(a: &NurbsCurve, b: &NurbsCurve, tolerance: f64) -> bool {
+    const STATIONS: usize = 32;
+    const RUN: usize = 4;
+    let Ok([s0, s1]) = a.domain() else { return false };
+    let mut run = 0usize;
+    for i in 0..=STATIONS {
+        let s = s0 + (s1 - s0) * (i as f64 / STATIONS as f64);
+        let together = (|| -> Option<bool> {
+            let (point, ta) = a.deriv1(s).ok()?;
+            let foot = crate::projection::project_point_to_curve(b, point).ok()?;
+            if !(foot.distance <= tolerance) { return Some(false); }
+            let (_, tb) = b.deriv1(foot.u).ok()?;
+            let (la, lb) = (ta.length(), tb.length());
+            if !(la > 0.0 && lb > 0.0) { return Some(false); }
+            Some(ta.cross(tb).length() <= 1e-6 * la * lb)
+        })().unwrap_or(false);
+        run = if together { run + 1 } else { 0 };
+        if run >= RUN { return true; }
+    }
+    false
 }
 
 /// `BREP_EXTRUSION_SPLINE_CROSSINGS` (default off): parallel extrusions whose

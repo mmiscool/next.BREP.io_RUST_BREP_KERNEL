@@ -51,8 +51,8 @@ pub use brep_topology::*;
 #[doc(hidden)]
 pub mod sketch_solver;
 pub use sketch_solver::{
-    is_sketch_origin_point_id, sketch_id_key, mint_sketch_id, solve_sketch, solve_sketch_from_json,
-    solve_sketch_min_change,
+    ground_incoming_sketch_fixed_flags, is_sketch_origin_point_id, sketch_id_key, mint_sketch_id, solve_sketch, solve_sketch_from_json,
+    solve_sketch_drag, solve_sketch_min_change,
     SketchSolverSettings, SolveSketchRequest, SKETCH_ORIGIN_POINT_ID,
 };
 #[path = "solvers/assembly_solver.rs"]
@@ -70,7 +70,7 @@ pub use assembly_solver::{
 #[doc(hidden)]
 pub mod sketch3d_solver;
 pub use sketch3d_solver::{
-    sketch3d_constraint_type, solve_sketch3d, solve_sketch3d_doc, solve_sketch3d_from_json,
+    ground_incoming_fixed_flags, sketch3d_constraint_type, solve_sketch3d, solve_sketch3d_doc, solve_sketch3d_from_json,
     Sketch3dConstraint, Sketch3dConstraintType, Sketch3dDiagnostics, Sketch3dDoc,
     Sketch3dGeometry, Sketch3dPoint, Sketch3dSolveOptions, SolveSketch3dRequest,
     SKETCH3D_CONSTRAINT_TYPES,

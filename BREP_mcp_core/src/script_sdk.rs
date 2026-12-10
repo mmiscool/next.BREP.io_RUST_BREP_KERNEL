@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 pub const FRONT_DOOR: &[&str] = &["sdk", "run"];
 
 /// What the `sdk` tool says of itself.
-pub const SDK_DOC: &str = "Describe what a `run` program can call. Read-only: it runs nothing and starts nothing. `{}` lists the namespaces and guides with the SDK version; `{topic: \"scene\"}` lists a namespace's actions; `{topic: \"scene.mass_properties\"}` gives that action's TypeScript signature and the types it uses; `{topic: \"guide.design-part\"}` returns a guide's text; `{query: \"fillet edge\"}` searches actions (names, summaries, argument names and enum values, descriptions) and guides, ranked, each match with the field it matched and a snippet (`limit`, then `cursor` for the next page).";
+pub const SDK_DOC: &str = "Describe what a `run` program can call. Read-only: it runs nothing and starts nothing. `{}` lists the namespaces and guides with the SDK version; `{topic: \"scene\"}` lists a namespace's actions; `{topic: \"scene.mass_properties\"}` gives that action's TypeScript signature and the types it uses; `{topic: \"guide.design-part\"}` returns a guide's text; `{query: \"fillet edge\"}` searches actions (names, summaries, argument names and enum values, descriptions), guides and examples, ranked, each match with the field it matched and a snippet (`limit`, then `cursor` for the next page).";
 
 /// What the `run` tool says of itself (the native server's; the page adds its own limits).
 /// The shortest `run` key: one rule a person can predict. A key names one
@@ -36,7 +36,7 @@ pub const RUN_DOC: &str = "Run a JavaScript program on the CAD app: a script bod
 /// `sdk`'s arguments.
 pub fn sdk_input_schema() -> Value {
     json!({ "type": "object", "properties": {
-        "topic": { "type": "string", "minLength": 1, "maxLength": 256, "description": "a namespace (`scene`), an action (`scene.mass_properties`) or a guide (`guide.design-part`)" },
+        "topic": { "type": "string", "minLength": 1, "maxLength": 256, "description": "a namespace (`scene`), an action (`scene.mass_properties`), a guide (`guide.design-part`) or `example.<name>`" },
         "query": { "type": "string", "minLength": 1, "maxLength": 256, "description": "words to search actions (names, summaries, arguments, descriptions) and guides for" },
         "limit": { "type": "integer", "minimum": 1, "maximum": MAX_MATCHES, "default": DEFAULT_MATCHES, "description": "matches per page (with query)" },
         "cursor": { "type": "string", "maxLength": 64, "description": "nextCursor of the previous page of the same query" }
@@ -59,14 +59,39 @@ pub fn sdk_output_schema() -> Value {
         "destructive": { "type": "boolean" },
         "guide": { "type": "string" },
         "text": { "type": "string" },
+        "example": { "type": "string" },
+        "title": { "type": "string" },
+        "paths": { "type": "array", "items": { "type": "string" } },
+        "code": { "type": "string", "description": "the example's program, to run as it is or adapt" },
+        "examples": { "type": "array", "description": "with an action: the shipped examples that call it", "items": { "type": "object", "properties": {
+            "name": { "type": "string" }, "title": { "type": "string" }, "code": { "type": "string" } }, "required": ["name", "title", "code"], "additionalProperties": false } },
+        "session": { "type": "object", "description": "with `{}`: your last programs in this session, running first, then newest; read the document, not these, for its state", "properties": {
+            "runs": { "type": "array", "items": { "type": "object", "properties": {
+                "executionId": { "type": "string" },
+                "state": { "enum": ["running", "succeeded", "failed", "cancelled"] },
+                "firstErrorCode": { "type": ["string", "null"] },
+                "documents": { "type": "array", "items": { "type": "string" }, "description": "documents it named or changed, at most 4" } },
+                "required": ["executionId", "state", "firstErrorCode", "documents"], "additionalProperties": false } },
+            "read": { "type": "string" },
+            "running": { "type": "array", "description": "every program running in the app, whoever started it (two run at a time): find a stuck one here", "items": { "type": "object", "properties": {
+                "executionId": { "type": "string" },
+                "state": { "type": "string" },
+                "runningMs": { "type": "integer", "description": "since it was accepted" },
+                "idleMs": { "type": "integer", "description": "since a call into the app last started or answered" },
+                "waitingOn": { "type": "array", "items": { "type": "string" }, "description": "its calls into the app not yet answered (`<namespace>.<action>`)" },
+                "haltRequested": { "type": "boolean" } },
+                "required": ["executionId", "state", "runningMs", "idleMs", "waitingOn", "haltRequested"], "additionalProperties": false } },
+            "halt": { "type": "string" } }, "required": ["runs", "read"], "additionalProperties": false },
         "query": { "type": "string" },
         "matches": { "type": "array", "items": { "type": "object", "properties": {
             "name": { "type": "string", "description": "an action path (`scene.entities`) or a guide (`guide.design-part`): pass it as `topic`" },
             "summary": { "type": "string" },
-            "kind": { "enum": ["action", "guide"] },
+            "kind": { "enum": ["action", "guide", "example"] },
             "field": { "enum": ["name", "summary", "arguments", "description"], "description": "where the query matched best" },
             "snippet": { "type": "string", "description": "the text around the match, when it matched the description or arguments" },
-            "returns": { "type": "string", "description": "an action's reply, its top-level shape (`{listing: {step, features}, ...}`): read these keys from the awaited result" }
+            "returns": { "type": "string", "description": "an action's reply, its top-level shape (`{listing: {step, features}, ...}`): read these keys from the awaited result" },
+            "paths": { "type": "array", "items": { "type": "string" }, "description": "an example's actions" },
+            "code": { "type": "string", "description": "an example's whole program: it starts in its own new document and returns what it read" }
         }, "required": ["name", "summary", "kind", "field"], "additionalProperties": false } },
         "nextCursor": { "type": ["string", "null"] }
     }, "required": ["version"], "additionalProperties": false })
@@ -335,6 +360,9 @@ pub struct Surface<'a> {
 }
 
 const DEFAULT_MATCHES: usize = 10;
+/// Example hits per search, and how many actions and guides rank above them.
+const EXAMPLE_HITS: usize = 2;
+const EXAMPLES_AFTER: usize = 3;
 const MAX_MATCHES: usize = 50;
 
 impl<'a> Surface<'a> {
@@ -380,6 +408,12 @@ impl<'a> Surface<'a> {
         self.entries.iter().find(|e| e.namespace == namespace && e.action == action)
     }
 
+    /// The shipped examples this surface can run: every action each one
+    /// calls is here (a restricted program's surface shows fewer).
+    pub fn examples(&self) -> Vec<&'static crate::sdk_examples::Example> {
+        crate::sdk_examples::all().iter().filter(|x| x.paths.iter().all(|p| self.get(p).is_some())).collect()
+    }
+
     /// The manifest hash: every action's path with its input and output
     /// schema, so it changes when any signature does (and not when a
     /// description is reworded).
@@ -392,6 +426,10 @@ impl<'a> Surface<'a> {
             let _ = hash.write_all(&[0]);
             let _ = serde_json::to_writer(&mut hash, e.output_schema());
             let _ = hash.write_all(&[0]);
+        }
+        for x in self.examples() {
+            use std::io::Write as _;
+            let _ = write!(hash, "example.{}\u{0}{}\u{0}", x.name, x.code);
         }
         format!("{:016x}", hash.0)
     }
@@ -435,15 +473,28 @@ impl<'a> Surface<'a> {
             })?;
             return Ok(json!({ "version": self.version(), "guide": guide.name, "text": guide.text }));
         }
+        if let Some(name) = topic.strip_prefix("example.") {
+            let examples = self.examples();
+            let found = examples.iter().find(|x| x.name == name).ok_or_else(|| {
+                let names: Vec<&str> = examples.iter().map(|x| x.name.as_str()).collect();
+                format!("no example `{name}`{}; the examples are {}", did_you_mean(&suggest(name, names.iter().copied()), "example."), if names.is_empty() { "none here".to_string() } else { names.join(", ") })
+            })?;
+            return Ok(json!({ "version": self.version(), "example": found.name, "title": found.title, "paths": found.paths, "code": found.code }));
+        }
         if let Some(entry) = self.get(topic) {
-            return Ok(json!({
+            let mut answer = json!({
                 "version": self.version(),
                 "action": entry.path(),
                 "summary": entry.summary(),
                 "typescript": crate::declarations::signature(entry),
                 "readOnly": entry.read_only(),
                 "destructive": entry.destructive(),
-            }));
+            });
+            let path = entry.path();
+            let using: Vec<Value> = self.examples().into_iter().filter(|x| x.paths.contains(&path))
+                .map(|x| json!({ "name": format!("example.{}", x.name), "title": x.title, "code": x.code })).collect();
+            if !using.is_empty() { answer["examples"] = json!(using); }
+            return Ok(answer);
         }
         if topic.contains('.') {
             return Err(self.unknown(topic));
@@ -479,7 +530,9 @@ impl<'a> Surface<'a> {
         }).collect();
         docs.extend(self.guides.iter().map(|g| Doc { fields: vec![(Field::Path, Cow::Owned(format!("guide.{}", g.name))),
             (Field::Summary, Cow::Borrowed(g.description)), (Field::Description, Cow::Borrowed(g.text))] }));
-        let hits: Vec<Value> = rank(&docs, query).into_iter().map(|h| {
+        let ranked = rank(&docs, query);
+        let rank_best_matched = ranked.first().map_or(1, |h| h.matched.max(1));
+        let hits: Vec<Value> = ranked.into_iter().map(|h| {
             let (name, summary, kind) = match self.entries.get(h.doc) {
                 Some(e) => (e.path(), e.summary(), "action"),
                 None => { let g = &self.guides[h.doc - self.entries.len()]; (format!("guide.{}", g.name), g.description.to_string(), "guide") }
@@ -495,6 +548,22 @@ impl<'a> Surface<'a> {
             }
             hit
         }).collect();
+        // Examples are ranked apart, so their code (dense with action names)
+        // never pushes an action down: at most EXAMPLE_HITS of them, only one
+        // matching as many of the query's words as the best action, placed
+        // after the first EXAMPLES_AFTER actions.
+        let mut hits = hits;
+        let examples = self.examples();
+        let docs: Vec<Doc> = examples.iter().map(|x| Doc { fields: vec![
+            (Field::Path, Cow::Owned(format!("example.{} {}", x.name, x.paths.join(" ")))),
+            (Field::Summary, Cow::Borrowed(x.title.as_str())), (Field::Description, Cow::Borrowed(x.code.as_str()))] }).collect();
+        let best = rank_best_matched;
+        let found: Vec<Value> = rank(&docs, query).into_iter().filter(|h| h.matched >= best).take(EXAMPLE_HITS).map(|h| {
+            let x = examples[h.doc];
+            json!({ "name": format!("example.{}", x.name), "summary": x.title, "kind": "example", "field": h.field.name(), "paths": x.paths, "code": x.code })
+        }).collect();
+        let at = EXAMPLES_AFTER.min(hits.len());
+        hits.splice(at..at, found);
         let version = self.version();
         let mut bound = Fnv::default();
         { use std::io::Write as _; let _ = write!(bound, "{q}\u{0}{version}"); }
@@ -552,6 +621,20 @@ impl<'a> Surface<'a> {
             return self.search(query, args.get("limit").and_then(Value::as_u64), args.get("cursor").and_then(Value::as_str));
         }
         Ok(self.overview())
+    }
+
+    /// [`Self::answer`], and for the overview form (`sdk({})`) the caller's
+    /// `session` block when this surface can read the log (`runs.list`) and
+    /// `session` has something: the caller's last executions, which never
+    /// enter [`Self::version`]. The native server and the page both answer
+    /// `sdk` through this, each with its own log and the caller's scope.
+    pub fn answer_with_session(&self, args: &Value, session: impl FnOnce() -> Option<Value>) -> Result<Value, String> {
+        let mut reply = self.answer(args)?;
+        let overview = args.get("topic").and_then(Value::as_str).is_none() && args.get("query").and_then(Value::as_str).is_none();
+        if overview && self.get("runs.list").is_some() {
+            if let Some(block) = session() { reply["session"] = block; }
+        }
+        Ok(reply)
     }
 
     /// Why `path` names nothing here, with the nearest names that do: the

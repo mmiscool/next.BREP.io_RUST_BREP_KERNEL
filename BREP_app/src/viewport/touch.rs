@@ -39,13 +39,64 @@ pub(crate) fn fullscreen_button_visible(ctx: &egui::Context) -> bool {
     !chrome_hidden(ctx) && ctx.memory(|m| m.top_modal_layer().is_none())
 }
 
+/// The compact (phone) layout: the browser's mobile policy in the web build,
+/// and natively the streamed page's wish (`set_stream_touch`).
 pub(crate) fn compact(ctx: &egui::Context) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        enabled(ctx)
+    enabled(ctx)
+}
+
+/// Below this short side (points), a compact layout is a PHONE (mobile
+/// editing, 2026-12-06): the feature form is a bottom sheet. A tablet keeps the
+/// form in the side drawer. The integrator's choice; the owner may move it.
+pub(crate) const PHONE_SHORT_SIDE: f32 = 600.0;
+
+/// The compact layout on a phone-sized screen ([`PHONE_SHORT_SIDE`]). Width
+/// alone never selects it: the touch layout must already be on.
+pub(crate) fn phone(ctx: &egui::Context) -> bool {
+    let screen = ctx.content_rect();
+    compact(ctx) && screen.width().min(screen.height()) < PHONE_SHORT_SIDE
+}
+
+/// A streamed session (`stream`): the controlling page asks for the touch
+/// layout, as web/index.html's mobile policy asks for it in the web build.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn set_stream_touch(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("brep-stream-touch"), on));
+}
+
+/// The STYLUS (mobile editing B6): whether a pen has been seen this session
+/// and whether the pointer now driving the app is one. Once a pen has been
+/// seen, the pen draws and selects and a finger navigates: a finger tap in a
+/// sketch's draw tool places nothing and a finger drag orbits. A pen is a
+/// precise pointer, so it picks with the mouse's radius and draws at its tip
+/// (no lifted finger cursor). Pressure is not read. Fed by the browser
+/// (`pointerType`, web/index.html), the streamed page (`pen` on its pointer
+/// messages) and the automation pointer (`pointer_kind`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Pen {
+    pub seen: bool,
+    pub active: bool,
+}
+
+impl Pen {
+    /// A finger while a pen is around: it navigates and never draws.
+    pub(crate) fn finger_navigates(self) -> bool {
+        self.seen && !self.active
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    { let _ = ctx; false }
+}
+
+pub(crate) fn pen(ctx: &egui::Context) -> Pen {
+    ctx.data(|d| d.get_temp::<Pen>(egui::Id::new("brep-pen"))).unwrap_or_default()
+}
+
+/// The pointer now driving the app is a pen (`true`) or a finger or mouse.
+/// The first pen marks the session as having one, for good.
+pub(crate) fn note_pointer(ctx: &egui::Context, is_pen: bool) {
+    let now = pen(ctx);
+    let next = Pen { seen: now.seen || is_pen, active: is_pen };
+    if next != now {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("brep-pen"), next));
+    }
 }
 
 pub(crate) fn target_size(ctx: &egui::Context, desktop: egui::Vec2) -> egui::Vec2 {
@@ -60,14 +111,21 @@ pub(crate) fn text_edit_margin(ui: &egui::Ui) -> egui::Margin {
 }
 
 /// The browser's mobile policy selects the sizing layer. Desktop browser width
-/// and touch hardware never opt in; web/index.html owns identity and URL override.
+/// and touch hardware never opt in; web/index.html owns identity and URL override
+/// (natively: the streamed page, through `set_stream_touch`).
 pub(crate) fn prepare_browser_input(ui: &mut egui::Ui) {
     #[cfg(target_arch = "wasm32")]
     let active = web_sys::window().and_then(|w| w.document())
         .and_then(|d| d.document_element())
         .is_some_and(|e| e.has_attribute("data-brep-touch"));
     #[cfg(not(target_arch = "wasm32"))]
-    let active = false;
+    let active = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new("brep-stream-touch"))).unwrap_or(false);
+    // The page's capture-phase pointer listener names the last pointer kind
+    // (web/index.html: data-brep-pointer = pen | touch | mouse).
+    #[cfg(target_arch = "wasm32")]
+    if let Some(kind) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.document_element()).and_then(|e| e.get_attribute("data-brep-pointer")) {
+        note_pointer(ui.ctx(), kind == "pen");
+    }
     apply_sizing(ui, active);
 }
 
@@ -181,10 +239,26 @@ struct Contact {
     admitted: bool,
 }
 
+/// How far two fingers must turn together (radians, about 12 degrees) before a
+/// twist rolls the view. A pinch or a two-finger pan turns the fingers' line a
+/// little by accident; under this nothing rolls, and once past it the roll
+/// follows every later turn of the gesture (the dead zone itself is not
+/// applied, so the view does not jump when the roll starts).
+pub(super) const TWIST_DEAD_ZONE: f32 = 0.21;
+
+/// Fingers closer than this (points) give no reliable angle: the turn between
+/// such frames is not counted (as their spread is not, for a pinch).
+const TWIST_MIN_SPAN: f32 = 24.0;
+
 #[derive(Default)]
 pub(super) struct TouchNavigation {
     contacts: Vec<Contact>,
     captured: bool,
+    /// The fingers' turn so far in this gesture while it is still inside
+    /// [`TWIST_DEAD_ZONE`] (radians, screen y down: clockwise positive).
+    twist: f32,
+    /// The gesture's turn passed the dead zone: every later turn rolls.
+    rolling: bool,
     last_frame: Option<(u64, bool)>,
     /// Whether the window had focus last frame. Only LOSING focus ends a
     /// gesture (its releases may go elsewhere): a window that never had it
@@ -199,6 +273,10 @@ pub(super) struct TouchFrame {
     pub suppress_pointer: bool,
     pub started: bool,
     pub motion: Option<(Pos2, Pos2, f64)>,
+    /// A two-finger twist this frame, once the gesture is past the dead zone:
+    /// the fingers' midpoint and their turn in radians (screen y down, so
+    /// clockwise is positive).
+    pub roll: Option<(Pos2, f32)>,
 }
 
 impl TouchNavigation {
@@ -239,6 +317,33 @@ impl TouchNavigation {
         Some((a.pos + (b.pos - a.pos) * 0.5, a.pos.distance(b.pos)))
     }
 
+    /// The line from the first held finger to the second, when [`Self::pair`] holds.
+    fn pair_line(&self) -> Option<egui::Vec2> {
+        self.pair()?;
+        let [a, b] = self.contacts.as_slice() else { return None };
+        Some(b.pos - a.pos)
+    }
+
+    /// Count one frame's turn of the fingers' line from `from` to `to`; the
+    /// roll to apply, if the gesture is past [`TWIST_DEAD_ZONE`].
+    fn twist_step(&mut self, from: egui::Vec2, to: egui::Vec2) -> Option<f32> {
+        if from.length() < TWIST_MIN_SPAN || to.length() < TWIST_MIN_SPAN {
+            return None;
+        }
+        let turn = (from.x * to.y - from.y * to.x).atan2(from.x * to.x + from.y * to.y);
+        if !turn.is_finite() || turn == 0.0 {
+            return None;
+        }
+        if self.rolling {
+            return Some(turn);
+        }
+        self.twist += turn;
+        if self.twist.abs() >= TWIST_DEAD_ZONE {
+            self.rolling = true;
+        }
+        None
+    }
+
     pub fn update(
         &mut self,
         events: &[Event],
@@ -260,6 +365,7 @@ impl TouchNavigation {
             return result;
         }
         let before = self.pair();
+        let line_before = self.pair_line();
         let mut membership_changed = false;
         for event in events {
             let Event::Touch {
@@ -327,6 +433,11 @@ impl TouchNavigation {
                 };
                 if from != to || scale != 1.0 {
                     result.motion = Some((from, to, scale));
+                }
+                if let (Some(a), Some(b)) = (line_before, self.pair_line()) {
+                    if let Some(turn) = self.twist_step(a, b) {
+                        result.roll = Some((to, turn));
+                    }
                 }
             }
         }

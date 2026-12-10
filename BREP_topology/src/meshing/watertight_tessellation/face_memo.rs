@@ -104,6 +104,12 @@ pub(in crate::watertight_tessellation) fn key(
     // keys keep their bytes.
     if super::scan_mesh::face_bound(face).is_some() {
         lane.bool(true);
+        // The apex exemption (`BREP_SCAN_MESH_APEX_EXEMPT`) may mesh an apex
+        // face differently: tag its entries only while it applies, so the
+        // default keys keep their bytes and the check's two runs never share.
+        if super::scan_mesh::apex_exempt_applies(face) {
+            lane.bool(true);
+        }
     }
     lane.finish()
 }

@@ -411,11 +411,14 @@ impl Db {
                 "Editing attributes requires author permission",
             ));
         }
-        self.mutate(|state| {
+        // The change is made on a copy of the revision under a read, the
+        // document rewritten with no lock held (its sync holds only this
+        // request), and the copy put in place under the lock. The store's
+        // writer is held throughout, so nothing comes between.
+        let prepare = |state: &State| -> Result<AttributeWrite, Error> {
             let p = state
                 .part_by_id_or_number(part)
                 .ok_or_else(|| Error::not_found("part"))?;
-            let id = p.id.clone();
             let defs = state
                 .bom_configuration
                 .part_fields
@@ -425,13 +428,12 @@ impl Db {
             let revision =
                 crate::bom::find_revision(p, rev).ok_or_else(|| Error::not_found("revision"))?;
             can_edit(revision, user)?;
-            let rid = revision.id.clone();
-            let revision = find_revision_mut(state, &id, &rid)?.1;
-            checked_values(&defs, &mut revision.attributes, changes)?;
-            revision.attributes_initialized = true;
-            self.sync_attribute_document(state, &id, &rid, user)?;
-            Ok(())
-        })
+            let mut patched = revision.clone();
+            checked_values(&defs, &mut patched.attributes, changes)?;
+            patched.attributes_initialized = true;
+            self.attribute_document(state, &p.id, patched)
+        };
+        self.mutate_with_files(prepare, write_attribute_document, apply_attribute_document)
     }
     pub fn patch_occurrences(
         &self,
@@ -446,15 +448,15 @@ impl Db {
                 "Editing attributes requires author permission",
             ));
         }
-        self.mutate(|state| {
+        // As patch_revision_attributes: a copy under a read, the document
+        // off the lock, the copy in place under the lock.
+        let prepare = |state: &State| -> Result<AttributeWrite, Error> {
             let p = state
                 .part_by_id_or_number(part)
                 .ok_or_else(|| Error::not_found("part"))?;
-            let id = p.id.clone();
             let revision =
                 crate::bom::find_revision(p, rev).ok_or_else(|| Error::not_found("revision"))?;
             can_edit(revision, user)?;
-            let rid = revision.id.clone();
             let mut defs = state.bom_configuration.occurrence_fields.clone();
             for key in ["Find_Number", "Reference_Designator", "Notes"] {
                 defs.push(AttributeDef {
@@ -464,9 +466,9 @@ impl Db {
                     required: false,
                 });
             }
-            let revision = find_revision_mut(state, &id, &rid)?.1;
+            let mut patched = revision.clone();
             for oid in ids {
-                let occurrence = revision
+                let occurrence = patched
                     .occurrences
                     .iter_mut()
                     .find(|o| o.id == *oid)
@@ -490,45 +492,42 @@ impl Db {
                     }
                 }
             }
-            self.sync_attribute_document(state, &id, &rid, user)?;
-            Ok(())
-        })
+            self.attribute_document(state, &p.id, patched)
+        };
+        self.mutate_with_files(prepare, write_attribute_document, apply_attribute_document)
     }
-    /// Keep the model, revision metadata, hash and change feed together.
-    fn sync_attribute_document(
-        &self,
-        state: &mut State,
-        part: &str,
-        rev: &str,
-        user: &User,
-    ) -> Result<(), Error> {
-        let kind = state.part(part).unwrap().part_type.clone();
+    /// The revision's document with `patched`'s attributes laid over it, to
+    /// keep the model, revision metadata, hash and change feed together.
+    fn attribute_document(&self, state: &State, part: &str, mut patched: Revision) -> Result<AttributeWrite, Error> {
+        let kind = state.part(part).ok_or_else(|| Error::not_found("part"))?.part_type.clone();
         let defs = state
             .bom_configuration
             .part_fields
             .get(&kind)
             .cloned()
             .unwrap_or_default();
-        let key = crate::identity::document_key(part, rev);
+        let key = crate::identity::document_key(part, &patched.id);
         let path = self.document_path(&key)?;
         let body = match std::fs::read_to_string(&path) {
             Ok(body) => Some(body),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(Error::internal(e)),
         };
-        let revision = find_revision_mut(state, part, rev)?.1;
-        if let Some(body) = body {
-            let mut document: Value = serde_json::from_str(&body).map_err(Error::internal)?;
-            overlay(revision, &defs, &mut document);
-            let body = serde_json::to_string(&document).map_err(Error::internal)?;
-            crate::db::write_atomic(&path, &body).map_err(Error::internal)?;
-            revision.content_hash = auth::content_hash(&body);
-            revision.size = body.len() as u64;
-            if let Some(thumbnail) = revision.thumbnail.as_mut() {
-                thumbnail.content_hash = revision.content_hash.clone();
+        let body = match body {
+            Some(body) => {
+                let mut document: Value = serde_json::from_str(&body).map_err(Error::internal)?;
+                overlay(&patched, &defs, &mut document);
+                let body = serde_json::to_string(&document).map_err(Error::internal)?;
+                patched.content_hash = auth::content_hash(&body);
+                patched.size = body.len() as u64;
+                if let Some(thumbnail) = patched.thumbnail.as_mut() {
+                    thumbnail.content_hash = patched.content_hash.clone();
+                }
+                Some(body)
             }
-        }
-        if let Some(bake) = revision
+            None => None,
+        };
+        if let Some(bake) = patched
             .bake
             .as_mut()
             .filter(|b| b.status != BakeStatus::Done)
@@ -536,12 +535,8 @@ impl Db {
             bake.status = BakeStatus::Done;
             bake.error = "superseded by saved attributes".into();
         }
-        synchronize_uses(revision);
-        revision.modified_at = crate::db::now();
-        crate::review::document_changed(state, part, rev);
-        state.touch(key);
-        let _ = user;
-        Ok(())
+        synchronize_uses(&mut patched);
+        Ok(AttributeWrite { part: part.to_string(), key, path, body, revision: patched })
     }
 }
 
@@ -775,6 +770,35 @@ pub fn document_occurrences(document: &Value) -> Option<Vec<Occurrence>> {
         })
         .collect();
     Some(occurrences)
+}
+
+/// An attribute edit, ready to land: the patched revision and its document.
+struct AttributeWrite {
+    part: String,
+    key: String,
+    path: std::path::PathBuf,
+    body: Option<String>,
+    revision: Revision,
+}
+
+/// The document of an attribute edit, written with no lock held.
+fn write_attribute_document(plan: &AttributeWrite) -> Result<(), Error> {
+    match &plan.body {
+        Some(body) => crate::db::write_atomic(&plan.path, body).map_err(Error::internal),
+        None => Ok(()),
+    }
+}
+
+/// The patched revision in place, under the lock.
+fn apply_attribute_document(state: &mut State, plan: AttributeWrite, (): ()) -> Result<(), Error> {
+    let AttributeWrite { part, key, revision: mut patched, .. } = plan;
+    let revision = find_revision_mut(state, &part, &patched.id.clone())?.1;
+    patched.modified_at = crate::db::now();
+    *revision = patched;
+    let rid = revision.id.clone();
+    crate::review::document_changed(state, &part, &rid);
+    state.touch(key);
+    Ok(())
 }
 
 pub fn synchronize_uses(revision: &mut Revision) {

@@ -32,7 +32,8 @@ pub const PANEL_ID: &str = "wireHarness";
 /// on screen and every further group and point is added there.
 pub const DECLARE_POINT_BUTTON_ID: &str = "wireharness.declare_point";
 
-/// The `ports` block a press writes: one group, one point at the part origin.
+/// The `ports` block a press writes: one group, one UNSET point (placed, and
+/// drawn, only once its point or body is picked; never the origin by default).
 /// `wiring` because this is the harness workbench — a pin-minted group is
 /// `pcb`, and the purpose is a dropdown in the pane either way.
 pub const FIRST_GROUP: &str = "J1";

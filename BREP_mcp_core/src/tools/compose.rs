@@ -206,6 +206,7 @@ pub fn session_tools(cx: Arc<ServerContext>) -> Vec<ToolSpec> {
                                 height: f(&args, "height", 960.0),
                                 ppp: f(&args, "ppp", 1.0),
                                 seed: b(&args, "seed", false),
+                                touch: b(&args, "touch", false),
                                 store_dir,
                                 #[cfg(feature = "server")]
                                 scripts: cx.cad.upgrade().map(|cad| crate::cad::LocalScripts::new(&cad, tokio::runtime::Handle::current())),
@@ -385,7 +386,7 @@ fn session_start_doc(backend: &Backend) -> String {
         ),
         Backend::Spawn { name, .. } => format!(
             "Start an app session. backend: {name} (no display needed). width/height in egui points (1400×960), ppp (1). \
-             seed: start on the seed model (default false → empty document). document: a .nbrep path to open. \
+             seed: start on the seed model (default false → empty document). touch: the phone/tablet (compact) layout. document: a .nbrep path to open. \
              record: log every call for session_script. Returns the session id, directory and host info; \
              the tool list is regenerated from the app's registries."
         ),
@@ -404,6 +405,7 @@ fn session_start_schema(backend: &Backend) -> Value {
             "height": { "type": "number", "default": 960 },
             "ppp": { "type": "number", "default": 1 },
             "seed": { "type": "boolean", "default": false },
+            "touch": { "type": "boolean", "default": false, "description": "the phone/tablet (compact, touch) layout, as a streamed session draws it for a phone" },
             "document": { "type": "string" },
             "record": { "type": "boolean", "default": true },
             "store_root": { "type": "string", "description": "a persistent store directory (recovery tests); default: a fresh one under the session dir" }
@@ -1563,7 +1565,7 @@ pub fn capture_tools(slot: SessionSlot) -> Vec<ToolSpec> {
             "cursor": { "type": "boolean", "default": true },
             "cursor_scale": { "type": "integer", "default": 1, "minimum": 1, "maximum": 32, "description": "size of the drawn pointer, as a multiple of the 12 px arrow — raised for a picture that will be downscaled far enough to lose it" },
             "save_as": { "type": "string", "description": "also copy the full-resolution PNG to this path" },
-            "settings": { "type": "object", "description": "a settings patch (any `settings_get` key) applied for this capture only and reverted afterwards — showFaces / showEdges / showVertices / wireframe / background / flatShading are the presentation knobs" },
+            "settings": { "type": "object", "description": "a settings patch (any `settings_get` key) applied for this capture only and reverted afterwards — showFaces / showEdges / showVertices / wireframe / background / flatShading are the presentation knobs, and showDatumPlanes: false leaves the datum planes out of a clean view" },
             "clear_selection": { "type": "boolean", "default": false, "description": "drop the selection highlight for this capture, then put the selection back (position-keyed vertex selections do not survive the round trip)" },
             "viewcube": { "type": "boolean", "default": true, "description": "false leaves the navigation ViewCube out of this capture: the frame is one pass drawn off screen without the cube, so the model, PMI and background under its corner are captured instead, at any scale and with any `settings` patch, and the live view keeps its cube. No setting or session state is changed. Native desktop and headless hosts" }
         }), &[]),
@@ -1918,8 +1920,8 @@ pub fn document_tools(slot: SessionSlot, describe: &Value) -> Vec<ToolSpec> {
         ToolSpec::new(
             "document_export",
             "document",
-            "Export the active document to a file (a filesystem path natively; in the browser a download under that name, where the Export dialog's goes): brep (native JSON), step, stl, obj, iges, parasolid (a Parasolid .x_t part, the route to SolidWorks, NX and Solid Edge) and parasolid_binary (.x_b), glb (binary glTF 2.0 of the display mesh), 3mf (a 3MF package of the display mesh, one object per body with the model's colours as base materials), 3mf_bambu (the same package shaped for Bambu Studio: touching bodies as one multipart object, each body a part on its own filament number, one per colour, in Metadata/model_settings.config), the sheet-metal flat pattern as dxf / svg, the open drawing sheet as sheet_svg, every drawing sheet as sheet_pdf (one PDF, a page per sheet in sheet order), or that drawing set with the live 3D model as sheet_pdf_3d (a 3D box over every placement marked `threeD`, and a last page given over to the model), or, for a document whose PCB board has parts, its manufacturing files: fabrication (a zip of Gerber X2 layers, Excellon drills, pick-and-place and parts-BOM CSVs and a README), pick_place_csv or ecad_bom_csv, or, for a document with components or harness wires, its BOM as bom_csv / bom_json (each part row with its quantity, material, densityGcm3, volumeMm3, massKg and totalMassKg, read off the PART). The reply carries the file's size and first bytes, for the sheet formats `texts`: every text string the file shows, read back from what was written, and for sheet_pdf_3d `model3d`: its 3D boxes, views, view buttons and U3D size, read back likewise, and for fabrication `files` (each file in the zip), `readBack` (copper flashes, drill hits, outline size and CSV rows, counted from the files) and `warnings`; the CSVs answer `rows`, and the BOM formats `bomRows`: every row read back from the file written.",
-            object_schema(json!({ "format": { "type": "string", "enum": ["brep", "step", "stl", "obj", "iges", "parasolid", "parasolid_binary", "glb", "3mf", "3mf_bambu", "dxf", "svg", "sheet_svg", "sheet_pdf", "sheet_pdf_3d", "fabrication", "pick_place_csv", "ecad_bom_csv", "bom_csv", "bom_json"] }, "path": { "type": "string" } }), &["format", "path"]),
+            "Export the active document to a file (a filesystem path natively; in the browser a download under that name, where the Export dialog's goes): brep (native JSON), step, stl (binary STL, for slicers) and stl_ascii (the same triangles as text), obj, iges, parasolid (a Parasolid .x_t part, the route to SolidWorks, NX and Solid Edge) and parasolid_binary (.x_b), glb (binary glTF 2.0 of the display mesh), 3mf (a 3MF package of the display mesh, one object per body with the model's colours as base materials), 3mf_bambu (the same package shaped for Bambu Studio: touching bodies as one multipart object, each body a part on its own filament number, one per colour, in Metadata/model_settings.config), the sheet-metal flat pattern as dxf / svg, the open drawing sheet as sheet_svg, every drawing sheet as sheet_pdf (one PDF, a page per sheet in sheet order), or that drawing set with the live 3D model as sheet_pdf_3d (a 3D box over every placement marked `threeD`, and a last page given over to the model), or, for a document whose PCB board has parts, its manufacturing files: fabrication (a zip of Gerber X2 layers, Excellon drills, pick-and-place and parts-BOM CSVs and a README), pick_place_csv or ecad_bom_csv, or, for a document with components or harness wires, its BOM as bom_csv / bom_json (each part row with its quantity, material, densityGcm3, volumeMm3, massKg and totalMassKg, read off the PART). The reply carries the file's size and first bytes, for the sheet formats `texts`: every text string the file shows, read back from what was written, and for sheet_pdf_3d `model3d`: its 3D boxes, views, view buttons and U3D size, read back likewise, and for fabrication `files` (each file in the zip), `readBack` (copper flashes, drill hits, outline size and CSV rows, counted from the files) and `warnings`; the CSVs answer `rows`, and the BOM formats `bomRows`: every row read back from the file written.",
+            object_schema(json!({ "format": { "type": "string", "enum": ["brep", "step", "stl", "stl_ascii", "obj", "iges", "parasolid", "parasolid_binary", "glb", "3mf", "3mf_bambu", "dxf", "svg", "sheet_svg", "sheet_pdf", "sheet_pdf_3d", "fabrication", "pick_place_csv", "ecad_bom_csv", "bom_csv", "bom_json"] }, "path": { "type": "string" } }), &["format", "path"]),
             Annotations { read_only: false, destructive: false, idempotent: true, waits: false },
             move |args| {
                 let slot = export_slot.clone();
@@ -2319,11 +2321,11 @@ pub fn feature_tools(slot: SessionSlot, describe: &Value) -> Vec<ToolSpec> {
                     let id = s(&args, "id").ok_or("missing `id`")?;
                     let cur = session.host.call_ok("feature_params", json!({ "id": id })).await?.result.unwrap_or(Value::Null);
                     let ty = cur["type"].as_str().unwrap_or("").to_string();
-                    let merged = validate::merge_params(&cur["inputParams"], args.get("patch").unwrap_or(&json!({})));
+                    let patch = validate::expand_dotted(args.get("patch").unwrap_or(&json!({})));
+                    let merged = validate::merge_params(&cur["inputParams"], &patch);
                     let known = known_names(&session).await;
                     let entry = super::session_feature_entry(&session, &ty).await?;
-                    let checked = validate::patched_view(&entry, &merged, args.get("patch").unwrap_or(&json!({})));
-                    let v = validate::validate_entry(&entry, &checked, known.as_ref());
+                    let v = validate::validate_patch(&entry, &merged, &patch, known.as_ref());
                     if !v.ok() {
                         return Err(format!("invalid_arguments: invalid parameters for {ty}: {}", v.errors.join("; ")));
                     }

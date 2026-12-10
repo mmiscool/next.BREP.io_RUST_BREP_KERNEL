@@ -101,13 +101,21 @@ fn schema() -> serde_json::Value {
             ("zoneDiameter", boolean_field("⌀ zone", false, "A cylindrical (⌀) tolerance zone")),
             ("materialCondition", options_field("Material condition", &modifiers, "none", "Ⓜ MMC / Ⓛ LMC on the tolerance")),
             ("datumA", string_field("Datum 1", "", "The primary datum letter")),
-            ("datumAModifier", options_field("Datum 1 modifier", &modifiers, "none", "")),
+            ("datumAModifier", with_letter(options_field("Datum 1 modifier", &modifiers, "none", ""), "datumA")),
             ("datumB", string_field("Datum 2", "", "The secondary datum letter")),
-            ("datumBModifier", options_field("Datum 2 modifier", &modifiers, "none", "")),
+            ("datumBModifier", with_letter(options_field("Datum 2 modifier", &modifiers, "none", ""), "datumB")),
             ("datumC", string_field("Datum 3", "", "The tertiary datum letter")),
-            ("datumCModifier", options_field("Datum 3 modifier", &modifiers, "none", "")),
+            ("datumCModifier", with_letter(options_field("Datum 3 modifier", &modifiers, "none", ""), "datumC")),
         ]),
     )
+}
+
+/// A datum modifier is read only with its letter ([`datum_references`] skips
+/// an empty one). The letters stay drawn under a form tolerance: a stored
+/// letter there is the row's error, and its field is where it is cleared.
+fn with_letter(mut spec: serde_json::Value, letter: &str) -> serde_json::Value {
+    spec["appliesWhen"] = serde_json::json!({ "field": letter, "empty": false });
+    spec
 }
 
 /// The datum reference cells `(letter, modifier)` an annotation declares, in

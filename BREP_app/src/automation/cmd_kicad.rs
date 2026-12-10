@@ -14,6 +14,7 @@
 //! folders come from the arguments, else the same places the dialog looks.
 use crate::automation::command::{app_command, parse_args, CommandSpec, Ctx, Outcome};
 use crate::panels::kicad_import::{self, DiskFiles, Folder, FootprintChoice, KicadFiles, KicadLibrary};
+use crate::part_library::kicad_online::symbol_names;
 use brep_ecad_core::kicad::{self, FootprintLink};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -176,57 +177,6 @@ impl Query {
             _ => 2,
         })
     }
-}
-
-/// The names of a `.kicad_sym` library's symbols, read off the text without
-/// parsing it: each `(symbol "…"` one level inside `(kicad_symbol_lib`. A
-/// unit's own `(symbol "R_0_1"` sits a level deeper and is not listed.
-fn symbol_names(text: &str) -> Vec<String> {
-    let bytes = text.as_bytes();
-    let mut names = Vec::new();
-    let mut depth = 0usize;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' => {
-                index += 1;
-                while index < bytes.len() && bytes[index] != b'"' {
-                    index += if bytes[index] == b'\\' { 2 } else { 1 };
-                }
-            }
-            b'(' => {
-                if depth == 1 && text[index + 1..].starts_with("symbol") {
-                    let after = &text[index + 7..];
-                    if after.starts_with(char::is_whitespace) {
-                        let after = after.trim_start();
-                        if let Some(rest) = after.strip_prefix('"') {
-                            names.push(quoted(rest));
-                        }
-                    }
-                }
-                depth += 1;
-            }
-            b')' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        index += 1;
-    }
-    names
-}
-
-/// The text of a quoted string whose opening quote is already consumed, up
-/// to its closing quote, with `\"` and `\\` unescaped.
-fn quoted(rest: &str) -> String {
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => break,
-            '\\' => out.extend(chars.next()),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// Read and parse one symbol library, `Library:Name` ids.
@@ -458,8 +408,88 @@ fn kicad_part_add(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     })))
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PartLibraryStateArgs {}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PartLibrarySettingsArgs {
+    /// The KiCad libraries' release tag the online source reads (`10.0.8`, the
+    /// default; a 9.x tag still works). Letters, digits, `.`, `-`, `_`.
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// The server: GitLab's API root (default `https://gitlab.com/api/v4`), an
+    /// `http://` server on this machine, or a `file://` folder holding
+    /// `<project>/<path>` (recorded fixtures). `""` restores the default.
+    #[serde(default)]
+    pub server: Option<String>,
+    /// Remove every fetched file from this user's cache (desktop).
+    #[serde(default)]
+    pub clear_cache: bool,
+}
+
+fn part_library_settings_json(store: &dyn crate::store::ModelStore, settings: &crate::part_library::kicad_online::Settings) -> Value {
+    #[cfg(not(target_arch = "wasm32"))]
+    let cache = json!(crate::part_library::kicad_online::cache_dir(store, &settings.tag).to_string_lossy());
+    #[cfg(target_arch = "wasm32")]
+    let cache = Value::Null;
+    json!({
+        "tag": settings.tag,
+        "server": settings.server,
+        "cache": cache,
+        "license": crate::part_library::kicad_online::license_note(),
+    })
+}
+
+fn part_library_state(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let _: PartLibraryStateArgs = parse_args(args)?;
+    let (file, _, store) = ctx.app.file_docs_store();
+    let settings = crate::part_library::kicad_online::Settings::load(store);
+    Ok(Outcome::Done(json!({
+        "settings": part_library_settings_json(store, &settings),
+        "picker": file.library_picker_state(),
+    })))
+}
+
+fn part_library_settings(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    use crate::part_library::kicad_online::{valid_server, valid_tag, Settings, DEFAULT_SERVER};
+    let a: PartLibrarySettingsArgs = parse_args(args)?;
+    let (_, _, store) = ctx.app.file_docs_store();
+    let mut settings = Settings::load(store);
+    if let Some(tag) = a.tag.as_deref().map(str::trim) {
+        if !valid_tag(tag) {
+            return Err(format!("tag '{tag}': give a release tag such as 10.0.8 (letters, digits, '.', '-', '_')"));
+        }
+        settings.tag = tag.to_owned();
+    }
+    if let Some(server) = a.server.as_deref().map(str::trim) {
+        if server.is_empty() {
+            settings.server = DEFAULT_SERVER.to_owned();
+        } else {
+            valid_server(server)?;
+            settings.server = server.trim_end_matches('/').to_owned();
+        }
+    }
+    settings.save(store)?;
+    let mut out = json!({ "settings": part_library_settings_json(store, &settings) });
+    if a.clear_cache {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            out["cleared"] = json!(crate::part_library::kicad_online::clear_cache(store)?);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            out["cleared"] = json!("the browser keeps no cache between page loads");
+        }
+    }
+    Ok(Outcome::Done(out))
+}
+
 pub static COMMANDS: &[CommandSpec] = &[
     app_command!("ecad", "kicad_library_search", "Search the KiCad library on disk for symbols (`kind: symbol`, the default) and footprints (`footprint`, or `both`) by words in their `Library:Name` id; a `Library:` prefix keeps to one library, and `for_symbol` lists the footprints a generic symbol's filters offer. Symbol rows carry the description, reference, pin count and the footprint the symbol names (or its `footprintFilters` when it names none). `folders` says which folders were read and whether each exists: pass `symbols` / `footprints` / `models` to read others. Nothing is downloaded. Then add a match with `kicad_part_add`.", SearchArgs, kicad_library_search, Read, READ, super::domain_output_schema::kicad_library_search),
     app_command!("ecad", "kicad_part_add", "Add a KiCad library part to the open assembly as a component, the way Import → KiCad then Add part to assembly does: the symbol (`Library:Name`), its footprint (the one it names, or `footprint` for a generic symbol or to override), and the footprint's STEP model become a part document saved in the models folder (`name`, default `Library_Name`), which is inserted through the assembly's insert flow (an ACOMP feature; the first is grounded). A footprint alone adds a pads-only part. On the PCB workbench a part with pads is seated on the board and its sheet the next frame; on the Diagram workbench it is offered as a card in the Assembly parts pane (`ecadparts/parts:card:<reference>`, `hit_rects`) and placed by dragging the card onto `ecad/canvas` (`drag_widget`). Returns the ACOMP id, the document, pad count, model file and the import's notes (each link it could not follow).", AddArgs, kicad_part_add, Mutate, MUTATE, super::domain_output_schema::kicad_part_add),
+    app_command!("ecad", "part_library_state", "Insert component's part-library source: the online source's settings (KiCad libraries tag, server, this user's cache folder, the license note) and, while the modal shows a library source, the picker's state: `source` (kicad-online / kicad-installed), `stage` (browse, footprint, parsing, review), `busy` and `progress` while fetching, the library listed, `error`, and in review the part's symbol, footprint, pad count, model and notes. The picker is driven by its hit keys (`file/insert:source`, `file/insert:kicad:*`). Read only.", PartLibraryStateArgs, part_library_state, Read, READ, super::domain_output_schema::part_library_state),
+    app_command!("ecad", "part_library_settings", "Set the online KiCad part library source: `tag` (the release tag, default 10.0.8), `server` (GitLab's API root by default; `\"\"` restores it; a `file://` folder of `<project>/<path>` serves recorded fixtures), `clear_cache` (remove this user's fetched files). Saved for later sessions; an open picker starts over on the new settings. Nothing is fetched by this call.", PartLibrarySettingsArgs, part_library_settings, Mutate, MUTATE, super::domain_output_schema::part_library_settings),
 ];
 

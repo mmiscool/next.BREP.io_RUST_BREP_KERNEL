@@ -888,15 +888,15 @@ pub fn schema() -> serde_json::Value {
             "allAround": {"type": "boolean", "label": "All around", "default_value": false,
                 "hint": "Weld all the way round: one picked seam edge grows to the closed loop of concave corners it runs on (a part's foot on the plate it stands on, a boss's outline). Linked callouts show the all-around circle."},
             "contour": {"type": "options", "label": "Contour", "options": ["FLAT", "CONVEX", "CONCAVE"], "default_value": "FLAT",
-                "hint": "The bead face between the toes: flat, or a circular arc bulging out of (CONVEX) or into (CONCAVE) the bead by Contour height."},
-            "contourHeight": {"type": "number", "label": "Contour height", "default_value": 0.5, "hint": "How far a convex or concave face stands off the flat face at its middle, in model units."},
+                "appliesWhen": {"field": "generateSolid", "is": [true]}, "hint": "The bead face between the toes: flat, or a circular arc bulging out of (CONVEX) or into (CONCAVE) the bead by Contour height."},
+            "contourHeight": {"type": "number", "label": "Contour height", "default_value": 0.5, "appliesWhen": {"field": "generateSolid", "is": [true]}, "hint": "How far a convex or concave face stands off the flat face at its middle, in model units."},
             "placement": {"type": "options", "label": "Placement", "options": ["AUTO", "FITTED", "MANUAL"], "default_value": "AUTO",
-                "hint": "AUTO fits the bead into the corner of the two faces that meet along the seam and uses Orientation where no corner is found. FITTED requires the corner. MANUAL uses Orientation only."},
+                "appliesWhen": {"field": "generateSolid", "is": [true]}, "hint": "AUTO fits the bead into the corner of the two faces that meet along the seam and uses Orientation where no corner is found. FITTED requires the corner. MANUAL uses Orientation only."},
             "generateSolid": {"type": "boolean", "label": "Generate weld solid", "default_value": true,
                 "hint": "On by default: build a separate triangular bead along the seam's straight and circular segments, fitted to the joint faces and mitred at corners. Other seams remain annotation-only; turning off retains the weld and PMI."},
-            "orientation": {"type": "number", "label": "Orientation", "default_value": 0, "hint": "Manual placement: rotate the bead around the seam in degrees (on a curved or cornered seam, from across the seam in the seam's plane)."},
+            "orientation": {"type": "number", "label": "Orientation", "default_value": 0, "appliesWhen": {"field": "generateSolid", "is": [true]}, "hint": "Manual placement: rotate the bead around the seam in degrees (on a curved or cornered seam, from across the seam in the seam's plane)."},
             "weldColor": {"type": "color", "label": "Weld colour", "default_value": "#d9822b",
-                "hint": "Colour of the bead solid in the 3D view and exports. A colour set on the bead in the Metadata tab is kept."},
+                "appliesWhen": {"field": "generateSolid", "is": [true]}, "hint": "Colour of the bead solid in the 3D view and exports. A colour set on the bead in the Metadata tab is kept."},
             "process": {"type": "string", "label": "Process / specification", "default_value": "", "hint": "Optional process or specification shown in linked weld callouts."}
         }
     })

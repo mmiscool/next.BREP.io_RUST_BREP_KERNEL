@@ -2,7 +2,10 @@
 //! (owner 2026-12-02; plan in the lane record).
 //!
 //! The PLM owns every session. One session is one `brep-app --stream` child
-//! process for one user and one part revision:
+//! process for one user (owner 2026-12-03: one per user). It starts with the
+//! revision the user opened; each revision opened after it opens in the same
+//! process as one more document (`POST /stream/control/open`, the app's
+//! loopback control, which only the PLM's stream token reaches):
 //!
 //! * **Loopback only.** The child binds `127.0.0.1:0` and writes the port it
 //!   got to a file; its stream token goes to another file (mode 0600). Neither
@@ -23,7 +26,7 @@
 //!   with a parent-death signal, so a PLM that dies (even by SIGKILL) takes its
 //!   sessions with it. At start-up [`Manager::sweep`] deletes what a previous
 //!   run left: session directories and session tokens.
-//! * **Limits.** Sessions per user and in total, an idle timeout (no browser
+//! * **Limits.** One session per user, sessions in total, an idle timeout (no browser
 //!   connected), a longest life, a resident-memory cap and a nice level.
 //!   [`Manager::tick`] enforces them; a start beyond a limit is refused with a
 //!   sentence that says which.
@@ -53,12 +56,14 @@ pub struct Config {
     /// The PLM as the child reaches it (loopback): `http://127.0.0.1:<port>`.
     pub plm_url: String,
     pub limits: Limits,
+    /// Run each session in [`crate::cad_sandbox`]. Off only when the operator
+    /// says `--cad-sessions-unsandboxed`.
+    pub sandbox: bool,
 }
 
 /// Every limit, on by default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
-    pub per_user: usize,
     pub total: usize,
     /// A session with no browser connected this long ends.
     pub idle: Duration,
@@ -66,7 +71,7 @@ pub struct Limits {
     pub max_life: Duration,
     /// Resident memory above this ends the session.
     pub memory_bytes: u64,
-    /// The child's nice level (0-19).
+    /// The child's nice level (0-19, `--cad-sessions-nice`).
     pub nice: i32,
     /// How long a start may take to answer.
     pub start_timeout: Duration,
@@ -75,7 +80,6 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            per_user: 2,
             total: 8,
             idle: Duration::from_secs(30 * 60),
             max_life: Duration::from_secs(12 * 3600),
@@ -107,6 +111,8 @@ struct Session {
     idle_since: Instant,
     /// Browser connections open through the proxy now.
     clients: usize,
+    /// The graphics adapter the app reported in its log (`None` until read).
+    adapter: Option<serde_json::Value>,
 }
 
 /// A session as the API shows it. Never the token, the port or the paths.
@@ -123,6 +129,13 @@ pub struct View {
     pub memory_bytes: u64,
     /// The page that shows it.
     pub url: String,
+    /// The documents open in it, as its app says (`title`, `key`, `dirty`,
+    /// `active`); filled by the API, empty when the app did not answer.
+    pub documents: Vec<serde_json::Value>,
+    /// The graphics adapter it renders with, as the app reported it (`name`,
+    /// `type`, `backend`, `driver`, `driverInfo`, `software`: true for a CPU
+    /// rasteriser); null until the app has said.
+    pub adapter: Option<serde_json::Value>,
 }
 
 /// What the proxy needs to reach a session: never sent to a browser.
@@ -170,14 +183,24 @@ impl Manager {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// The live session of this user for this revision, if any.
-    pub fn find(&self, user_id: &str, part_id: &str, revision_id: &str) -> Option<String> {
+    /// The user's running session, if any, and how to reach its app: a
+    /// further revision opens in it.
+    pub fn of_user(&self, user_id: &str) -> Option<(String, Upstream)> {
         let inner = self.lock();
         inner
             .sessions
             .values()
-            .find(|s| s.user_id == user_id && s.part_id == part_id && s.revision_id == revision_id)
-            .map(|s| s.id.clone())
+            .filter(|s| s.user_id == user_id)
+            .min_by_key(|s| s.started)
+            .map(|s| (s.id.clone(), Upstream { port: s.port, stream_token: s.stream_token.clone() }))
+    }
+
+    /// How the server itself reaches session `id`'s app (its open documents
+    /// for the lists): never for a browser's request, which goes through
+    /// [`Manager::upstream`] and its owner check.
+    pub fn control_upstream(&self, id: &str) -> Option<Upstream> {
+        let inner = self.lock();
+        inner.sessions.get(id).map(|s| Upstream { port: s.port, stream_token: s.stream_token.clone() })
     }
 
     /// Whether a new session for `user_id` fits the limits; the refusal says
@@ -187,11 +210,16 @@ impl Manager {
         let mut inner = self.lock();
         let mine = inner.sessions.values().filter(|s| s.user_id == user_id).count()
             + inner.starting.iter().filter(|u| *u == user_id).count();
-        if mine >= limits.per_user {
-            return Err(Error::too_many(format!(
-                "You already have {mine} CAD session{} on the server, the most one person may have. Close one (its page's Close button) and try again.",
-                if mine == 1 { "" } else { "s" }
-            )));
+        // One session per user (owner 2026-12-03): a second part opens in it.
+        if mine >= 1 && inner.starting.iter().any(|u| u == user_id) {
+            return Err(Error::too_many(
+                "Your CAD session on the server is still starting. Open the part again in a moment: it opens in that session.",
+            ));
+        }
+        if mine >= 1 {
+            return Err(Error::too_many(
+                "You already have a CAD session on the server. Open the part again: it opens in that session.",
+            ));
         }
         let all = inner.sessions.len() + inner.starting.len();
         if all >= limits.total {
@@ -286,6 +314,20 @@ impl Manager {
             }
         };
         let key = format!("part/{}/rev/{}", request.part_id, request.revision_id);
+        let sandbox = if config.sandbox {
+            let prepared = crate::cad_sandbox::url_port(&config.plm_url)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("no port in {}", config.plm_url)))
+                .and_then(|port| crate::cad_sandbox::Prepared::new(&config.executable, &dir, port));
+            match prepared {
+                Ok(prepared) => Some(prepared),
+                Err(error) => {
+                    cleanup(&dir);
+                    return Err(Error::internal(format!("the CAD session sandbox: {error}")));
+                }
+            }
+        } else {
+            None
+        };
         let mut command = Command::new(&config.executable);
         command
             .arg("--stream")
@@ -320,7 +362,7 @@ impl Manager {
             }
         }
         command.env("PATH", std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()));
-        child_setup(&mut command, config.limits.nice);
+        child_setup(&mut command, config.limits.nice, sandbox);
         let mut child = match spawn_steady(command) {
             Ok(child) => child,
             Err(error) => {
@@ -377,6 +419,7 @@ impl Manager {
             started_at: crate::db::now(),
             idle_since: now,
             clients: 0,
+            adapter: None,
         })
     }
 
@@ -408,6 +451,9 @@ impl Manager {
     /// administrator (`all`).
     pub fn list(&self, user_id: &str, all: bool) -> Vec<View> {
         let mut inner = self.lock();
+        for session in inner.sessions.values_mut().filter(|s| s.adapter.is_none()) {
+            session.adapter = reported_adapter(&session.dir.join("session.log"));
+        }
         let mut out: Vec<View> = inner
             .sessions
             .values()
@@ -422,6 +468,8 @@ impl Manager {
                 clients: s.clients,
                 memory_bytes: resident_bytes(s.child.id()),
                 url: page_url(&s.id),
+                documents: Vec::new(),
+                adapter: s.adapter.clone(),
             })
             .collect();
         out.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
@@ -517,7 +565,7 @@ impl Manager {
 /// The variables a session keeps from the server's environment: the GPU and
 /// software rasteriser selection, the locale. Nothing that names a PLM, a
 /// credential or a home.
-const PASSED_ENV: &[&str] = &[
+pub(crate) const PASSED_ENV: &[&str] = &[
     "LANG",
     "LC_ALL",
     "VK_ICD_FILENAMES",
@@ -558,12 +606,25 @@ fn end(mut session: Session) -> String {
     session.api_token_id
 }
 
-fn log_tail(path: &Path) -> String {
+pub(crate) fn log_tail(path: &Path) -> String {
     let text = std::fs::read_to_string(path).unwrap_or_default();
     // The app prints its stream token on stdout; never echo those lines.
     let lines: Vec<&str> = text.lines().filter(|l| !l.contains("token")).collect();
     let tail = lines[lines.len().saturating_sub(8)..].join("\n    ");
     if tail.is_empty() { String::new() } else { format!("\n    {tail}") }
+}
+
+/// The adapter line the app writes once at start (`BREP-STREAM-ADAPTER
+/// {json}`, brep-app's `stream::ADAPTER_PREFIX`), read from the head of the
+/// session's log.
+fn reported_adapter(log: &Path) -> Option<serde_json::Value> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(log).ok()?.take(256 << 10).read_to_end(&mut head).ok()?;
+    String::from_utf8_lossy(&head)
+        .lines()
+        .find_map(|line| line.strip_prefix("BREP-STREAM-ADAPTER "))
+        .and_then(|json| serde_json::from_str(json).ok())
 }
 
 /// Resident memory of `pid` in bytes, from `/proc` (0 elsewhere or unknown).
@@ -576,7 +637,7 @@ pub fn resident_bytes(pid: u32) -> u64 {
         .map_or(0, |kb| kb * 1024)
 }
 
-fn private_dir(dir: &Path) -> Result<(), Error> {
+pub(crate) fn private_dir(dir: &Path) -> Result<(), Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -586,7 +647,7 @@ fn private_dir(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -599,13 +660,17 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Nice level, and on Linux the parent-death signal: a server that dies takes
-/// the child with it even if the stdin pipe were inherited somewhere.
-fn child_setup(command: &mut Command, nice: i32) {
+/// the child with it even if the stdin pipe were inherited somewhere. Then the
+/// sandbox, when there is one: it comes last, so nothing it forbids is needed
+/// after it.
+pub(crate) fn child_setup(command: &mut Command, nice: i32, sandbox: Option<crate::cad_sandbox::Prepared>) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         let nice = nice.clamp(0, 19);
-        // SAFETY: only async-signal-safe calls between fork and exec.
+        let mut sandbox = sandbox;
+        // SAFETY: only async-signal-safe calls between fork and exec; the
+        // sandbox was built in the parent and only makes system calls here.
         unsafe {
             command.pre_exec(move || {
                 #[cfg(target_os = "linux")]
@@ -613,19 +678,22 @@ fn child_setup(command: &mut Command, nice: i32) {
                     libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 }
                 libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+                if let Some(sandbox) = sandbox.as_mut() {
+                    sandbox.apply_in_child()?;
+                }
                 Ok(())
             });
         }
     }
     #[cfg(not(unix))]
-    let _ = (command, nice);
+    let _ = (command, nice, sandbox);
 }
 
 /// Spawn `command` from one thread that lives as long as the server. The
 /// parent-death signal follows the thread that forked, not the process: a
 /// child forked on a tokio blocking thread was SIGKILLed when the pool retired
 /// that thread after ten idle seconds.
-fn spawn_steady(command: Command) -> std::io::Result<Child> {
+pub(crate) fn spawn_steady(command: Command) -> std::io::Result<Child> {
     type Job = (Command, std::sync::mpsc::Sender<std::io::Result<Child>>);
     static SPAWNER: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
     let spawner = SPAWNER.get_or_init(|| {

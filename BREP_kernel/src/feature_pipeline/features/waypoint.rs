@@ -179,13 +179,9 @@ pub fn schema() -> serde_json::Value {
                     0,
                     0,
                     0
-                ],
-                "scale": [
-                    1,
-                    1,
-                    1
                 ]
             },
+            "appliesWhenParts": { "rotationEuler": { "field": "directionRef", "empty": true } },
             "label": "Placement",
             "hint": "The waypoint's base point (position) and, without a direction reference, its direction (the rotated X axis)."
         },

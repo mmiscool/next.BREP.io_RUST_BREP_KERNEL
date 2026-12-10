@@ -55,7 +55,7 @@ pub const EMPTY_DOCUMENT: &str = r#"{"expressions":"","configurator":{},"feature
 
 /// Workbenches share a document format. Only part workspaces seed geometry
 /// references; assembly, drawing, harness and eCAD workspaces start empty.
-fn is_part_workbench(id: &str) -> bool {
+pub(crate) fn is_part_workbench(id: &str) -> bool {
     !matches!(crate::workbench::resolve(id).id,
         "assembly" | "drawing" | "wireHarness" | "diagram" | "schematic" | "pcb" | "symbol" | "pads")
 }
@@ -1226,9 +1226,15 @@ impl Documents {
     }
 
     /// Activate the tab already holding `name`; `false` when it is not open.
-    /// The "focus the existing tab" half of open-or-focus.
+    /// The "focus the existing tab" half of open-or-focus. Compared in the
+    /// store's spelling ([`Self::index_of_source`]): on the PLM one revision is
+    /// `part/<id>/rev/<rev>` to an assembly's `sourceKey` (the name Open part
+    /// gives its tab) and `/models/part/<id>/rev/<rev>.nbrep` to the recent
+    /// list, the workspace list and a session's open request. An exact match
+    /// opened a second tab of a revision Open part had opened (owner,
+    /// 2026-12-04).
     pub fn focus_named(&mut self, name: &str) -> bool {
-        match self.index_of(name) {
+        match self.index_of_source(name) {
             Some(index) => {
                 self.activate(index);
                 true

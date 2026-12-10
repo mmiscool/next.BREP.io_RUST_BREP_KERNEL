@@ -27,6 +27,21 @@ use crate::panels::file::FileDialog;
 use crate::plm::PlmFuture;
 use crate::store::{ModelStore, Residency};
 
+/// The PLM revision key (`part/<part>/rev/<revision>`) a tab's name stands
+/// for, in whatever spelling the store gave it (`/models/part/…/rev/….nbrep`
+/// in the mirror), or `None` for a document that is not a PLM revision.
+pub fn revision_key_of(name: &str) -> Option<String> {
+    let bare = name.strip_prefix("/models/").unwrap_or(name);
+    let bare = match bare.rsplit_once('.') {
+        Some((stem, ext)) if !ext.contains('/') => stem,
+        _ => bare,
+    };
+    match bare.split('/').collect::<Vec<_>>().as_slice() {
+        ["part", part, "rev", revision] if !part.is_empty() && !revision.is_empty() => Some(bare.to_string()),
+        _ => None,
+    }
+}
+
 /// A revision key (`part/<part>/rev/<revision>`) from a page's query string
 /// (`?open=…`, percent-encoded or not), or `None` when there is none or it is
 /// not that shape.
@@ -108,11 +123,20 @@ struct PartCheck {
 struct RevisionCheck {
     id: String,
     label: String,
+    /// Non-empty when the revision has a document on the server.
+    content_hash: String,
 }
+
+/// How long a launch waits for a document the server has and the session's
+/// index did not list yet (saved after the session loaded its index).
+const FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 enum State {
     Waiting,
     Checking(PlmFuture<PartCheck>),
+    /// The server has a document the index did not list: its row was asked
+    /// for; wait for it, never open the revision empty over it.
+    Fetching(web_time::Instant),
     Done,
 }
 
@@ -120,11 +144,17 @@ enum State {
 pub struct Launch {
     pub key: String,
     state: State,
+    /// The boot seed this launch found: the one clean, untitled tab. It
+    /// closes once the revision opens, as the recovery and `?loadModel=`
+    /// boots replace it: the user asked for this revision, and an empty
+    /// "untitled" beside it is noise (a server CAD session showed both).
+    /// `None` once looked at and not a seed.
+    seed: Option<Option<u64>>,
 }
 
 impl Launch {
     pub fn new(key: impl Into<String>) -> Self {
-        Launch { key: key.into(), state: State::Waiting }
+        Launch { key: key.into(), state: State::Waiting, seed: None }
     }
 
     /// The launch from the page's own address (wasm), if it carries one.
@@ -144,6 +174,29 @@ impl Launch {
         if self.is_done() {
             return Step::Idle;
         }
+        if self.seed.is_none() {
+            let active = docs.active();
+            self.seed = Some((docs.len() == 1 && active.name().is_none() && !active.is_dirty()).then(|| active.id()));
+        }
+        let step = self.advance(store, docs, file);
+        if matches!(step, Step::Opened(_) | Step::OpenedEmpty(_)) {
+            self.close_seed(docs);
+        }
+        step
+    }
+
+    /// The seed, if it is still clean, untitled and not the tab just opened.
+    fn close_seed(&mut self, docs: &mut Documents) {
+        let Some(Some(seed)) = self.seed.take() else { return };
+        let active = docs.active().id();
+        let found = docs.iter().position(|doc| doc.id() == seed && doc.id() != active && doc.name().is_none() && !doc.is_dirty());
+        if let Some(index) = found {
+            docs.close(index);
+            docs.renumber_untitled();
+        }
+    }
+
+    fn advance(&mut self, store: &dyn ModelStore, docs: &mut Documents, file: &mut FileDialog) -> Step {
         let Some(client) = store.plm_client() else {
             self.state = State::Done;
             return match store.plm_session() {
@@ -158,13 +211,20 @@ impl Launch {
             };
         };
         let name = store.canonical_identity(&self.key);
+        // Open already (a server session asked again, or a revision that had
+        // no document yet and opened empty): that tab becomes the active one,
+        // never a second tab of the same name.
+        if docs.focus_named(&name) {
+            self.state = State::Done;
+            return Step::Opened(name);
+        }
         match store.residency(&name) {
             Residency::Resident => {
                 self.state = State::Done;
                 file.open_document(docs, store, &name);
                 // `open_document` focuses a tab that holds it already, or
                 // opens it; either way the document is the active one now.
-                return if docs.active().name() == Some(name.as_str()) {
+                return if docs.index_of_source(&name) == Some(docs.active_index()) {
                     Step::Opened(name)
                 } else {
                     Step::Refused(format!("{} could not be opened: its document did not load", self.key))
@@ -176,6 +236,16 @@ impl Launch {
                 return Step::Pending;
             }
             Residency::Absent => {}
+        }
+        if let State::Fetching(since) = &self.state {
+            if since.elapsed() < FETCH_WAIT {
+                return Step::Pending;
+            }
+            self.state = State::Done;
+            return Step::Refused(format!(
+                "{} could not be opened: its document is on the PLM but did not reach this session; open it again",
+                self.key
+            ));
         }
         // Not in the index: no such revision, not ours to read, or a revision
         // with no document yet. The server says which.
@@ -197,6 +267,15 @@ impl Launch {
             Err(sentence) => Step::Refused(format!("{} could not be opened: {sentence}", self.key)),
             Ok(part) => match part.revisions.iter().find(|r| r.id == revision) {
                 None => Step::Refused(format!("{} could not be opened: part {} has no revision {revision}", self.key, part.number)),
+                // Saved after this session loaded its index (a server CAD
+                // session opens parts long after it starts): read its row,
+                // then the document; an empty one would hide it, and a Save
+                // would overwrite it.
+                Some(found) if !found.content_hash.is_empty() => {
+                    store.refresh_plm_index(std::slice::from_ref(&self.key), false);
+                    self.state = State::Fetching(web_time::Instant::now());
+                    Step::Pending
+                }
                 Some(found) => {
                     let mut engine = docs.spawn_engine();
                     // A missing PLM document is new content: its type, rather

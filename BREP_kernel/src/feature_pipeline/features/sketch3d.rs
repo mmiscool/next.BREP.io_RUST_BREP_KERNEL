@@ -8,8 +8,9 @@
 //!
 //! # Document (`persistentData`)
 //!
-//! - `sketch3d` — the [`Sketch3dDoc`]: points `{id, x, y, z, fixed?,
-//!   construction?, externalReference?}`, geometries `{id, type, points}` with
+//! - `sketch3d` — the [`Sketch3dDoc`]: points `{id, x, y, z,
+//!   construction?, externalReference?}` (a saved `fixed: true` from before
+//!   Ground is read as a `fixed` ground constraint), geometries `{id, type, points}` with
 //!   `point` / `line` / `arc` (center, start, end) / `bezier` (3n+1 control
 //!   points) / `plane` (origin, normal tip; always construction), and
 //!   constraints `{id, type, points, value?, valueExpr?}` from the solver's
@@ -19,7 +20,7 @@
 //!   sketch evaluates its own.
 //! - `externalRefs` — the materialization record of the dialog's `references`
 //!   list: one `{name, kind, points: [ids]}` per linked model entity, saying
-//!   which fixed construction points the editor made for it (`kind` is
+//!   which construction points the editor made for it (`kind` is
 //!   `point`, `line`, `arc` or `plane`). On every run each entry is RE-RESOLVED
 //!   against the live scene and its points are moved to where the entity now
 //!   is, so a 3D sketch follows the model it is constrained to. An entry whose
@@ -258,7 +259,6 @@ fn build(ctx: &FeatureContext) -> Result<Output, String> {
                         point.x = position.x;
                         point.y = position.y;
                         point.z = position.z;
-                        point.fixed = true;
                     }
                 }
             }
@@ -283,7 +283,12 @@ fn build(ctx: &FeatureContext) -> Result<Output, String> {
     }
 
     // Solve to final coordinates.
-    let diagnostics = crate::solve_sketch3d_doc(&mut doc, &Sketch3dSolveOptions::default())?;
+    // Every linked-reference point is held for this solve only, by its link
+    // and not by a saved constraint: a resolved one where the entity now is,
+    // a lost one at its last position.
+    let pins: Vec<Value> = doc.points.iter().filter(|p| p.external_reference).map(|p| p.id.clone()).collect();
+    let options = Sketch3dSolveOptions { pins, ..Sketch3dSolveOptions::default() };
+    let diagnostics = crate::solve_sketch3d_doc(&mut doc, &options)?;
     if diagnostics.conflicting {
         return Err(format!(
             "3D sketch: conflicting constraints ({}): the sketch has no solution near its current geometry",

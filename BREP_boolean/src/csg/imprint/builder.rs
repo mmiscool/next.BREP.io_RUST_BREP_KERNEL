@@ -943,6 +943,7 @@ impl<'a> ImprintBuilder<'a> {
             || !self.section_end_seeds.is_empty();
         let check_section_ends = switch!("BREP_PLANAR_SECTION_END_JUNCTIONS_CHECK", false)
             || switch!("BREP_PLANAR_SECTION_END_DISCOVERY_CHECK", false);
+        let ends_clock = profile.then(Instant::now);
         if seed_section_ends || check_section_ends {
             let on_plane = section_lies_in_plane(&curve, first, second, self.tolerance);
             if on_plane {
@@ -956,6 +957,10 @@ impl<'a> ImprintBuilder<'a> {
                 }
 
             }
+        }
+        if let Some(started) = ends_clock {
+            let elapsed = started.elapsed();
+            imprint_split_add(|split| split.section_ends += elapsed);
         }
         let split_faces = if refine {
             vec![first, second]
@@ -1604,7 +1609,71 @@ impl<'a> ImprintBuilder<'a> {
         // the on-carrier band (max excursion below `out_tol`) is left
         // untouched: only a genuine deep exit, the class that errors today,
         // gets a split. Escape hatch `BREP_SECTION_DOMAIN_SPLIT=0`.
-        if refine && brep_geometry::env_read::var("BREP_SECTION_DOMAIN_SPLIT").as_deref() != Ok("0") {
+        let exit_clock = profile.then(Instant::now);
+        // `BREP_SECTION_DOMAIN_SPLIT_ONCE` (default on, `=0` the old reading):
+        // each station's point, gap and scale are read once; the old pass
+        // evaluated the curve three times and projected twice per station for
+        // the same values.
+        let exit_once = switch!("BREP_SECTION_DOMAIN_SPLIT_ONCE", true);
+        if refine && exit_once && brep_geometry::env_read::var("BREP_SECTION_DOMAIN_SPLIT").as_deref() != Ok("0") {
+            for face in [first, second] {
+                let Some(analytic) = face.face.surface.analytic() else {
+                    continue;
+                };
+                if matches!(analytic, crate::AnalyticSurface::Plane { .. }) {
+                    continue;
+                }
+                // (point, gap off the carrier, local scale) at `f`.
+                let station = |f: f64| -> Result<(Vec3, f64, f64), KernelRefusal> {
+                    let point = curve.evaluate(f).or_refuse(KernelStage::Intersect, "evaluate")?;
+                    let gap = analytic
+                        .project(&face.face.surface, point)
+                        .map(|projection| projection.point.sub(point).length())
+                        .unwrap_or(0.0);
+                    Ok((point, gap, 1.0 + point.length()))
+                };
+                const STATIONS: usize = 96;
+                let mut previous_f = whole_start;
+                let (_, previous_gap, previous_scale) = station(previous_f)?;
+                let mut previous_inside = previous_gap <= 1e-4 * previous_scale;
+                let mut previous_far = previous_gap;
+                for index in 1..=STATIONS {
+                    let f = whole_start + (whole_end - whole_start) * (index as f64) / (STATIONS as f64);
+                    let (_, far, scale) = station(f)?;
+                    let inside = far <= 1e-4 * scale;
+                    let deep = previous_far.max(far) > 1e-2 * scale;
+                    if inside != previous_inside && deep {
+                        let (mut lo, mut hi) = (previous_f, f);
+                        let lo_inside = previous_inside;
+                        for _ in 0..48 {
+                            let mid = 0.5 * (lo + hi);
+                            let (_, gap, scale) = station(mid)?;
+                            if (gap <= 1e-4 * scale) == lo_inside {
+                                lo = mid;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        let crossing = if lo_inside { lo } else { hi };
+                        if crossing > whole_start + 1e-7 && crossing < whole_end - 1e-7 {
+                            let (point, gap, scale) = station(crossing)?;
+                            if !near_curve_end(point)
+                                && gap <= 1e-4 * scale
+                                && !split_parameters
+                                    .iter()
+                                    .any(|value: &f64| (*value - crossing).abs() <= 1e-6)
+                            {
+                                split_parameters.push(crossing);
+                            }
+                        }
+                    }
+                    previous_f = f;
+                    previous_inside = inside;
+                    previous_far = far;
+                }
+            }
+        }
+        if refine && !exit_once && brep_geometry::env_read::var("BREP_SECTION_DOMAIN_SPLIT").as_deref() != Ok("0") {
             for face in [first, second] {
                 let Some(analytic) = face.face.surface.analytic() else {
                     continue;
@@ -1673,6 +1742,11 @@ impl<'a> ImprintBuilder<'a> {
                 }
             }
         }
+        if let Some(started) = exit_clock {
+            let elapsed = started.elapsed();
+            imprint_split_add(|split| split.domain_exit += elapsed);
+        }
+        let seam_clock = profile.then(Instant::now);
         // SECTION CARRIER-SEAM SPLITS. A section crossing the parameter seam of
         // a closed revolution carrier must end there: its pcurve is built on
         // the carrier's own period, and across the branch cut the fit clamps
@@ -1740,6 +1814,10 @@ impl<'a> ImprintBuilder<'a> {
                     }
                 }
             }
+        }
+        if let Some(started) = seam_clock {
+            let elapsed = started.elapsed();
+            imprint_split_add(|split| split.carrier_seam += elapsed);
         }
         let [curve_start, curve_end] = curve.domain().or_refuse(KernelStage::Intersect, "domain")?;
         let split_tolerance = 2e-9f64.max((curve_end - curve_start) * KNOT_IDENTITY_TOL);

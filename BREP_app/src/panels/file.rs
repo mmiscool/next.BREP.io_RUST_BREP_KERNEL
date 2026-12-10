@@ -876,6 +876,7 @@ pub(crate) fn import_document_name(file_name: &str) -> String {
 }
 
 mod component_part;
+mod native_choice;
 mod open_held;
 mod save_chain;
 
@@ -986,6 +987,10 @@ pub struct FileDialog {
     hits: HashMap<String, egui::Rect>,
     /// The KiCad import's stages after its file.
     kicad: KicadImport,
+    /// Insert component's Source: the documents, or a part library.
+    insert_source: InsertSource,
+    /// The part-library picker while Insert component shows a library source.
+    library_picker: Option<crate::panels::part_library_picker::LibraryPicker>,
     /// The last folder of each [`Purpose`], taken from the store's explorer
     /// location every frame its modal is open.
     folders: HashMap<Purpose, String>,
@@ -1096,6 +1101,8 @@ impl FileDialog {
             member_new_part: false,
             hits: HashMap::new(),
             kicad: KicadImport::new(),
+            insert_source: InsertSource::Documents,
+            library_picker: None,
             folders: HashMap::new(),
             pick_request: None,
             pick_folder: None,
@@ -1160,8 +1167,9 @@ impl FileDialog {
     // --- dispatch: a toolbar button was clicked -------------------------------
 
     /// Act on a toolbar file button. New acts immediately (it adds a tab, so
-    /// there is nothing to discard); all browsing flows use the same in-app
-    /// modal on both platforms.
+    /// there is nothing to discard); the browsing flows use the same in-app
+    /// modal on every platform, except that on Windows outside a PLM session
+    /// the local-file choosers are the OS dialog (`native_choice`).
     pub fn dispatch(&mut self, action: FileAction, docs: &mut Documents, store: &dyn ModelStore) {
         if matches!(action, FileAction::New | FileAction::NewOfClass(_) | FileAction::Open | FileAction::Import) {
             self.pending_open = None;
@@ -1478,6 +1486,13 @@ impl FileDialog {
         }
         self.remember_folder(store);
 
+        // On Windows, outside a PLM session, a local-file chooser is the
+        // operating system's own dialog (owner 2026-12-05; `native_choice`).
+        if self.native_chooser(store) {
+            self.show_native(docs, store);
+            return;
+        }
+
         match self.mode {
             Mode::CreateComponentPart => self.show_create_component_part(ctx, docs, store),
             Mode::HeldPart => self.show_held_part(ctx, docs, store),
@@ -1723,7 +1738,7 @@ impl FileDialog {
         let mut discard = false;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::new("brep-file-confirm-close")).show(ctx, |ui| {
-            ui.set_width(340.0);
+            ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ui.ctx(), 340.0));
             ui.heading("Discard unsaved changes?");
             ui.add_space(4.0);
             ui.label(format!("\"{title}\" has unsaved changes. Close it?"));
@@ -1788,7 +1803,7 @@ impl FileDialog {
         let mut flatten = pending.flatten;
         let mut choice: Option<StepChoice> = None;
         let modal = egui::Modal::new(egui::Id::new("brep-file-step-assembly")).show(ctx, |ui| {
-            ui.set_width(360.0);
+            ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ui.ctx(), 360.0));
             ui.heading(format!("\"{name}\" contains an assembly"));
             ui.add_space(4.0);
             ui.label(format!(
@@ -1988,7 +2003,7 @@ impl FileDialog {
         let modal = egui::Modal::new(egui::Id::new("brep-file-export")).show(ctx, |ui| {
             // Wide enough for the 3D formats on one line; each group wraps
             // rather than widening the modal (lane U audit item 7).
-            ui.set_width(440.0);
+            ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ui.ctx(), 440.0));
             ui.heading("Export model");
             ui.add_space(4.0);
             Self::preview_export_line(ui, docs);
@@ -2029,10 +2044,17 @@ impl FileDialog {
                 if xb.clicked() {
                     chosen = Some("parasolidbinary");
                 }
-                let stl = ui.add(crate::ui_kit::Button::new("STL (.stl)"));
+                // STL is BINARY by default, what slicers expect; ASCII stays
+                // a choice for reading the file by eye.
+                let stl = ui.add(crate::ui_kit::Button::new("STL (.stl)")).on_hover_text("Binary STL, for slicers and 3D printing");
                 self.hit("export:stl", &stl);
                 if stl.clicked() {
                     chosen = Some("stl");
+                }
+                let stl_ascii = ui.add(crate::ui_kit::Button::new("STL ASCII (.stl)")).on_hover_text("The same triangles as text");
+                self.hit("export:stlascii", &stl_ascii);
+                if stl_ascii.clicked() {
+                    chosen = Some("stlascii");
                 }
                 let obj = ui.add(crate::ui_kit::Button::new("OBJ (.obj)"));
                 self.hit("export:obj", &obj);
@@ -2217,7 +2239,7 @@ impl FileDialog {
         let mut chosen: Option<&'static str> = None;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::new("brep-file-flatpattern")).show(ctx, |ui| {
-            ui.set_width(340.0);
+            ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ui.ctx(), 340.0));
             ui.heading("Export flat pattern");
             ui.add_space(2.0);
             Self::preview_export_line(ui, docs);
@@ -2410,10 +2432,47 @@ impl FileDialog {
         store: &dyn ModelStore,
     ) {
         let library = docs.engine_mut().parts_library_names();
+        let mut picked = None;
         let modal = egui::Modal::new(egui::Id::new("brep-file-insert-component")).show(ctx, |ui| {
             file_explorer::dialog_body(ui, |ui| {
                 ui.heading("Insert component");
                 ui.add_space(4.0);
+                // Where the part comes from: a document, or a part library
+                // (KiCad's, fetched on demand, or the installed one). One
+                // dropdown, the owner's rule for an enumeration.
+                ui.horizontal(|ui| {
+                    ui.label("Source");
+                    let (_, response) = crate::form::enum_dropdown(
+                        ui,
+                        "insert:source",
+                        InsertSource::CHOICES,
+                        &mut self.insert_source,
+                        Some(260.0),
+                        Some(&mut self.hits),
+                    );
+                    let _ = response;
+                });
+                ui.add_space(4.0);
+                if let Some(kind) = self.insert_source.library() {
+                    if !self.library_picker.as_ref().is_some_and(|picker| picker.current(kind, store)) {
+                        self.library_picker = Some(crate::panels::part_library_picker::LibraryPicker::new(kind, store));
+                    }
+                    let mut cancel = false;
+                    file_explorer::dialog_footer(ui, "insert-library", |ui| {
+                        if !self.status.is_empty() {
+                            ui.weak(&self.status);
+                        }
+                        let button = ui.button("Cancel");
+                        self.hits.insert("cancel".into(), button.rect);
+                        cancel = button.clicked();
+                    });
+                    let picker = self.library_picker.as_mut().expect("a picker for the library source");
+                    picked = picker.show(ui, store);
+                    let hits = std::mem::take(&mut picker.hits);
+                    self.hits.extend(hits);
+                    let output = crate::panels::file_explorer::FileExplorerOutput { cancel, ..Default::default() };
+                    return (None, output);
+                }
                 file_explorer::dialog_footer(ui, "insert", |ui| {
                     if !self.status.is_empty() {
                         ui.add_space(4.0);
@@ -2457,6 +2516,16 @@ impl FileDialog {
         });
         let should_close = modal.should_close();
         let (chosen_library, output) = modal.inner;
+        if let Some(part) = picked {
+            // A library part: its document goes straight into the assembly.
+            // Nothing is written to the model store (or a PLM server).
+            self.insert_component_named(docs.engine_mut(), &part.source_key, &part.display, &part.document);
+            if !self.status.starts_with("insert failed") {
+                self.status = format!("{} ({})", self.status, part.summary);
+                self.open = false;
+            }
+            return;
+        }
         if let Some(part_name) = chosen_library {
             // An already-inserted library part: skip the store read entirely.
             match docs.engine_mut().insert_component(ComponentInsert::Existing { part_name: &part_name }) {
@@ -3212,8 +3281,8 @@ impl FileDialog {
         }
     }
 
-    /// Serialize the current model in `format` (`"step"` | `"iges"` | `"stl"` |
-    /// `"obj"` | `"glb"` | `"3mf"` | `"3mfbambu"` | `"json"`) and
+    /// Serialize the current model in `format` (`"step"` | `"iges"` | `"stl"`
+    /// (binary) | `"stlascii"` | `"obj"` | `"glb"` | `"3mf"` | `"3mfbambu"` | `"json"`) and
     /// write it through the store's format-typed interchange under `<name>.<ext>`.
     /// `"json"` is the full model RECIPE (`.nbrep`, `history_request_json`) —
     /// the exact document Open/Import consume, for sharing a failing model. Returns
@@ -3432,8 +3501,20 @@ impl FileDialog {
                 }
             };
         }
+        if format == "stl" {
+            return match state.export_stl_bytes() {
+                Ok(bytes) => {
+                    let request = SaveRequest { title: "Export STL".into(), file_name: format!("{name}.stl"), body: SaveBody::Bytes(bytes) };
+                    self.deliver(docs, store, export(request)) != Delivery::Failed
+                }
+                Err(e) => {
+                    self.status = format!("export failed: {e}");
+                    false
+                }
+            };
+        }
         let (text, ext) = match format {
-            "stl" => (state.export_stl_text(), "stl"),
+            "stlascii" => (state.export_stl_text(), "stl"),
             "obj" => (state.export_obj_text(), "obj"),
             "iges" => (state.export_iges_text_selected(&name, None), "igs"),
             "json" => (Ok(state.history_request_json()), "nbrep"),
@@ -4420,7 +4501,7 @@ impl FileDialog {
         let mut chosen = None;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::new("brep-file-pick-member")).show(ctx, |ui| {
-            ui.set_width(420.0);
+            ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ui.ctx(), 420.0));
             ui.heading(format!("Insert a member of {}", pick.family_file));
             ui.add_space(2.0);
             ui.weak("A family is never placed itself: choose the member to place.");
@@ -4510,7 +4591,7 @@ impl FileDialog {
             .collect();
         let name_problem = template::name_problem(&spin.name);
         let modal = egui::Modal::new(egui::Id::new("brep-file-spin-out")).show(ctx, |ui| {
-            ui.set_width(440.0);
+            ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ui.ctx(), 440.0));
             ui.heading(format!("New part from {}", spin.template_file));
             ui.add_space(2.0);
             ui.weak("A template is never placed itself: this makes a new part from it and places that.");
@@ -4657,6 +4738,13 @@ impl FileDialog {
         if !doc.dirty_marker() || self.member_ack.contains(&doc.id()) {
             return;
         }
+        // The dirty dot is recomputed when a run lands. While one is in flight
+        // it can still show an edit that was undone (Cancel here undoes the
+        // change, and on a loaded machine the undo lands frames later), so
+        // the prompt waits for the run rather than come back for it.
+        if docs.engine().run_pending() {
+            return;
+        }
         // A member edited in place in its assembly is the assembly's to save:
         // its Save writes the change as a new part (`owned_save`'s save as
         // new). The tab is the assembly's, so the prompt's Save As would act
@@ -4711,7 +4799,7 @@ impl FileDialog {
         }
         let mut choice = None;
         let modal = egui::Modal::new(egui::Id::new("brep-file-owned-save")).show(ctx, |ui| {
-            ui.set_width(520.0);
+            ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ui.ctx(), 520.0));
             ui.heading("Save the parts this assembly changed");
             ui.add_space(4.0);
             ui.label("Saving writes these documents too. Untick any you do not want written; its change stays in the assembly.");
@@ -4807,7 +4895,7 @@ impl FileDialog {
         let old_name = model_display_name(&retarget.old);
         let titles: Vec<String> = retarget.tabs.iter().map(|(_, title)| title.clone()).collect();
         egui::Modal::new(egui::Id::new("brep-file-retarget")).show(ctx, |ui| {
-            ui.set_width(480.0);
+            ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ui.ctx(), 480.0));
             ui.heading("Point the assemblies at the new file?");
             ui.label(format!(
                 "{} {} '{old_name}'. Point {} at '{new_name}' too?",
@@ -4862,7 +4950,7 @@ impl FileDialog {
         let mut choice = None;
         let plm = docs.active().name().and_then(|name| self.plm_revision(store, name));
         let modal = egui::Modal::new(egui::Id::new("brep-file-member-edit")).show(ctx, |ui| {
-            ui.set_width(440.0);
+            ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ui.ctx(), 440.0));
             ui.heading("This part is a family member");
             ui.add_space(4.0);
             ui.label(format!(
@@ -5228,6 +5316,16 @@ impl FileDialog {
         crate::automation::hit_rects::hits_json(&self.hits)
     }
 
+    /// The part-library picker's state while Insert component shows a
+    /// library source (`null` otherwise), for `part_library_state`.
+    pub fn library_picker_state(&self) -> serde_json::Value {
+        let showing = self.open && self.mode == Mode::InsertComponent && self.insert_source.library().is_some();
+        match (&self.library_picker, showing) {
+            (Some(picker), true) => picker.state_json(),
+            _ => serde_json::Value::Null,
+        }
+    }
+
     /// Record a widget's screen rect for the headed verifier (wasm only; a no-op
     /// elsewhere so the dialog code reads the same on both targets).
     fn hit(&mut self, key: &str, resp: &egui::Response) {
@@ -5251,6 +5349,41 @@ fn slug(name: &str) -> String {
     let trimmed = cleaned.trim_matches('-').to_string();
     if trimmed.is_empty() { "sheet".into() } else { trimmed }
 }
+/// Insert component's Source dropdown: a document, or a part library.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InsertSource {
+    /// The parts library of this document and the model store's documents.
+    Documents,
+    /// KiCad's official libraries, fetched from KiCad's GitLab per part.
+    KicadOnline,
+    /// The installed KiCad libraries (desktop).
+    KicadInstalled,
+}
+
+impl InsertSource {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub const CHOICES: &'static [(InsertSource, &'static str, &'static str)] = &[
+        (InsertSource::Documents, "documents", "Documents"),
+        (InsertSource::KicadOnline, "kicad-online", "KiCad libraries (online)"),
+        (InsertSource::KicadInstalled, "kicad-installed", "Installed KiCad libraries"),
+    ];
+    /// The browser cannot read the user's disk: no installed source.
+    #[cfg(target_arch = "wasm32")]
+    pub const CHOICES: &'static [(InsertSource, &'static str, &'static str)] = &[
+        (InsertSource::Documents, "documents", "Documents"),
+        (InsertSource::KicadOnline, "kicad-online", "KiCad libraries (online)"),
+    ];
+
+    fn library(self) -> Option<crate::part_library::kicad_online::SourceKind> {
+        use crate::part_library::kicad_online::SourceKind;
+        match self {
+            InsertSource::Documents => None,
+            InsertSource::KicadOnline => Some(SourceKind::Online),
+            InsertSource::KicadInstalled => Some(SourceKind::Installed),
+        }
+    }
+}
+
 /// The hit keys this panel publishes (see `automation::hit_keys`).
 pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "file", prefix: "field:name", meaning: "the document name field", command: None },
@@ -5258,11 +5391,13 @@ pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "file", prefix: "cancel", meaning: "close the modal", command: None },
     HitKeyDoc { panel: "file", prefix: "confirm:cancel", meaning: "keep the dirty document open", command: None },
     HitKeyDoc { panel: "file", prefix: "confirm:discard", meaning: "discard the dirty document", command: None },
-    HitKeyDoc { panel: "file", prefix: "export:", meaning: "export in a format (export:step, export:iges, Parasolid as export:parasolid (.x_t) and export:parasolidbinary (.x_b), export:stl, export:obj, export:glb, export:3mf, the Bambu Studio-shaped 3MF (touching bodies as one multipart object, a filament per colour) as export:3mfbambu, export:json, export:bomcsv, export:bomjson, the open DRAWING SHEET as export:sheetsvg, every drawing sheet as ONE multi-page PDF as export:sheetpdf, and the same drawing set with the live 3D model as export:sheetpdf3d; for a document whose PCB board has parts, its manufacturing files: the Gerber/drill/pick-and-place/BOM zip as export:fabrication, the pick-and-place CSV as export:pickplace, the electronics BOM CSV as export:ecadbom; for manufacturing instructions, the printed PDF as export:instructionspdf, every step's PNG and SVG as one zip as export:instructionsimages, and the self-contained offline player as export:instructionshtml)", command: None },
+    HitKeyDoc { panel: "file", prefix: "export:", meaning: "export in a format (export:step, export:iges, Parasolid as export:parasolid (.x_t) and export:parasolidbinary (.x_b), binary STL as export:stl and ASCII STL as export:stlascii, export:obj, export:glb, export:3mf, the Bambu Studio-shaped 3MF (touching bodies as one multipart object, a filament per colour) as export:3mfbambu, export:json, export:bomcsv, export:bomjson, the open DRAWING SHEET as export:sheetsvg, every drawing sheet as ONE multi-page PDF as export:sheetpdf, and the same drawing set with the live 3D model as export:sheetpdf3d; for a document whose PCB board has parts, its manufacturing files: the Gerber/drill/pick-and-place/BOM zip as export:fabrication, the pick-and-place CSV as export:pickplace, the electronics BOM CSV as export:ecadbom; for manufacturing instructions, the printed PDF as export:instructionspdf, every step's PNG and SVG as one zip as export:instructionsimages, and the self-contained offline player as export:instructionshtml)", command: None },
     HitKeyDoc { panel: "file", prefix: "flat:", meaning: "export the flat pattern (flat:dxf, flat:svg)", command: None },
     HitKeyDoc { panel: "file", prefix: "savefile:", meaning: "the Save-file chooser a desktop export opens after its format click, for WHERE the file goes: savefile:name is the file name field, and its explorer over this machine's files publishes the explorer's key set under the `savefile` prefix (savefile:<file name> a row to overwrite, savefile:crumb:<i>, savefile:place:<label>, savefile:up, savefile:path-edit, …); `save` writes the file where the explorer is, `cancel` drops it. In the browser an export is a download and the chooser never opens", command: None },
     HitKeyDoc { panel: "file", prefix: "stepassembly:", meaning: "a STEP-with-structure import choice (assembly, bodies, flatten, cancel)", command: None },
     HitKeyDoc { panel: "file", prefix: "insert:lib:", meaning: "insert a parts-library entry (insert:lib:name)", command: None },
+    HitKeyDoc { panel: "file", prefix: "insert:source", meaning: "Insert component's Source dropdown; its open entries insert:source#documents, insert:source#kicad-online (KiCad's libraries fetched per part), insert:source#kicad-installed (desktop)", command: None },
+    HitKeyDoc { panel: "file", prefix: "insert:kicad:", meaning: "Insert component's part-library picker: insert:kicad:search (search by part name), insert:kicad:lib:<library>, insert:kicad:symbol:<library>:<name>, insert:kicad:back, insert:kicad:search-all, insert:kicad:footprint:<library>:<name> and insert:kicad:no-footprint (a generic symbol's footprint), insert:kicad:insert, insert:kicad:stop, insert:kicad:retry, insert:kicad:clear-cache, insert:kicad:license", command: Some("part_library_state") },
     HitKeyDoc { panel: "file", prefix: "filesystem:", meaning: "an entry of the file explorer", command: None },
     HitKeyDoc { panel: "file", prefix: "saveas:", meaning: "PLM Save As: saveas:destination (one dropdown; its open entries saveas:destination#new-revision, #new-part, #existing), destination fields (part, revision, name, number), save and cancel", command: None },
     HitKeyDoc { panel: "file", prefix: "saveas:class", meaning: "Save As's class dropdown: saveas:class, its open entries saveas:class#normal (.nbrep), saveas:class#family (.fbrep), saveas:class#template (.tbrep)", command: None },
@@ -5445,6 +5580,8 @@ pub struct FileMenuOutcome {
     pub plugins: bool,
     /// The JavaScript row under Settings was clicked: open the editor.
     pub javascript: bool,
+    /// The Project workspace row was clicked: open the workspace.
+    pub workspace: bool,
 }
 
 /// The side of a recent row's thumbnail square, in points.
@@ -5553,6 +5690,7 @@ pub fn file_menu(
                         for (id, flag) in [
                             ("workbench:manage:plugins", &mut outcome.plugins),
                             ("workbench:manage:javascript", &mut outcome.javascript),
+                            ("workbench:manage:workspace", &mut outcome.workspace),
                         ] {
                             let row = toolbar_button::menu_row(
                                 ui,

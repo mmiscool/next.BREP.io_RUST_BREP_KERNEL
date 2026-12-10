@@ -34,7 +34,11 @@ impl EngineState {
         let prev_lod = self.settings.lod_factor;
         let prev_override_model_colors = self.settings.override_model_colors;
         let prev_wireframe = self.settings.wireframe;
+        let prev_datum_planes = self.settings.show_datum_planes;
         self.settings.apply_json(json)?;
+        if self.settings.show_datum_planes != prev_datum_planes {
+            self.refresh_construction_datums();
+        }
         self.settings_generation = self.settings_generation.wrapping_add(1);
         self.dirty = true;
         // While a PMI view is active the wireframe on screen is that view's:

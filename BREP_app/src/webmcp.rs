@@ -98,7 +98,14 @@ pub const RUN_DOC: &str = "Run a JavaScript program on the CAD app in this page:
 /// set's script-callable tools. A page has no operation service and serves
 /// no guides (the skills ship with the native server).
 pub fn surface(set: &ToolSet) -> brep_mcp_core::script_sdk::Surface<'_> {
-    brep_mcp_core::script_sdk::Surface::new(&set.specs, &[], Vec::new())
+    brep_mcp_core::script_sdk::Surface::new(&set.specs, session_entries(), Vec::new())
+}
+
+/// The page's service functions: `sdk.runs.*`, this page load's own
+/// finished programs (MCP-049), as the native server lists them.
+fn session_entries() -> &'static [brep_mcp_core::script_sdk::ServiceEntry] {
+    static ENTRIES: std::sync::OnceLock<Vec<brep_mcp_core::script_sdk::ServiceEntry>> = std::sync::OnceLock::new();
+    ENTRIES.get_or_init(brep_mcp_core::session_log::entries)
 }
 
 /// The tool list the page registers: the [`FRONT_DOOR`], `[{name, title,
@@ -494,7 +501,9 @@ mod web {
         validate_front_door(name, &args)?;
         if name == "sdk" {
             // Answered from the page's tool set: nothing runs.
-            return to_js(ToolOutput::json(surface(&set).answer(&args)?));
+            // `sdk({})` also shows this page's last programs.
+            let session = || PAGE.with(|page| LOG.with(|log| log.borrow().hot(page)));
+            return to_js(ToolOutput::json(surface(&set).answer_with_session(&args, session)?));
         }
         let execution = args.get("executionId").and_then(Value::as_str).unwrap_or_default();
         let wait_ms = args.get("wait_ms").and_then(Value::as_u64);
@@ -557,6 +566,16 @@ mod web {
     thread_local! {
         static EXECS: RefCell<Vec<WebExec>> = const { RefCell::new(Vec::new()) };
         static NEXT_EXEC: Cell<u64> = const { Cell::new(0) };
+        /// This page load's finished programs, for `sdk.runs.*`: in the
+        /// page's memory only, gone with it. Its agent's programs and the
+        /// JavaScript editor's runs alike (one page, one user).
+        static LOG: RefCell<brep_mcp_core::session_log::SessionLog> = RefCell::new(brep_mcp_core::session_log::SessionLog::new());
+        /// The page load's key scope, minted once (`page:<random>`).
+        static PAGE: String = format!("page:{:012x}", (js_sys::Math::random() * 2f64.powi(48)) as u64);
+    }
+
+    fn now_text() -> String {
+        js_sys::Date::new_0().to_iso_string().into()
     }
 
     fn fail(code: &str, message: impl Into<String>) -> Value {
@@ -629,6 +648,7 @@ mod web {
                     None => break,
                 }
             }
+            PAGE.with(|page| LOG.with(|log| log.borrow_mut().begin(page, &id, &source, &now_text())));
             execs.push(WebExec { id: id.clone(), worker, source, key, state: "running", result: None, finished_ms: None, logs: Vec::new(), log_bytes: 0, outstanding: 0, timer, _onmessage: onmessage, _wall: wall });
         });
         Ok(id)
@@ -666,12 +686,15 @@ mod web {
                 })
             });
             let (id, method) = (id.to_string(), method.to_string());
+            let args = brep_mcp_core::session_log::bounded(&body, brep_mcp_core::session_log::CALL_ARGS);
             spawn_local(async move {
-                let mut response = if admitted.is_some() {
+                let (mut response, write) = if admitted.is_some() {
                     host_call(&method, body).await
                 } else {
-                    fail("resource_limit", format!("more than {OUTSTANDING_CALLS} host calls outstanding"))
+                    (fail("resource_limit", format!("more than {OUTSTANDING_CALLS} host calls outstanding")), false)
                 };
+                let path: String = method.chars().take(128).collect();
+                LOG.with(|log| log.borrow_mut().call(&id, brep_mcp_core::session_log::Call::observed(&path, &args, &response, write)));
                 EXECS.with(|e| {
                     let mut execs = e.borrow_mut();
                     if let Some(x) = execs.iter_mut().find(|x| x.id == id) {
@@ -723,16 +746,30 @@ mod web {
     }
 
     /// A program's bridge call: `<namespace>.<action>` runs that
-    /// script-callable tool's handler, answered as the service's `Response`.
-    async fn host_call(method: &str, args: Value) -> Value {
+    /// script-callable tool's handler, answered as the service's `Response`,
+    /// and whether the action can change something (the ledger's `write`).
+    /// `sdk.runs.*` reads this page's log.
+    async fn host_call(method: &str, args: Value) -> (Value, bool) {
         let set = match tools().await {
             Ok(set) => set,
-            Err(e) => return fail("host_stopped", e),
+            Err(e) => return (fail("host_stopped", e), false),
         };
         let surface = surface(&set);
+        let write = surface.get(method).is_some_and(|entry| !entry.read_only());
+        if let Some(action) = method.strip_prefix("runs.").filter(|_| surface.get(method).is_some()) {
+            let answer = PAGE.with(|page| LOG.with(|log| log.borrow().answer(page, action, &args)));
+            return (match answer {
+                Ok(value) => json!({ "ok": true, "value": value }),
+                Err(message) => fail(if message.starts_with("no finished") || message.contains("has not finished") { "execution_unknown" } else { "invalid_arguments" }, message),
+            }, false);
+        }
         let Some(brep_mcp_core::script_sdk::Target::Tool(spec)) = surface.get(method).map(|entry| entry.target) else {
-            return fail("method_unknown", surface.unknown(method));
+            return (fail("method_unknown", surface.unknown(method)), false);
         };
+        (host_tool(spec, args).await, write)
+    }
+
+    async fn host_tool(spec: &brep_mcp_core::tools::ToolSpec, args: Value) -> Value {
         if let Some(message) = brep_mcp_core::script_sdk::undeclared_context(&spec.name, &spec.input_schema, &args) {
             return fail("invalid_arguments", message);
         }
@@ -770,14 +807,28 @@ mod web {
                 e["executionId"] = json!(id);
                 e
             });
-            x.result = Some(json!({
+            let log_text = x.logs.join("\n");
+            let mut result = json!({
                 "executionId": id,
                 "state": state,
                 "output": output,
                 "error": error,
                 "operations": [],
-                "logText": x.logs.join("\n"),
-            }));
+                "logText": log_text,
+            });
+            // The session log keeps the finished program; a failed one's
+            // reply lists the writes it completed (MCP-049).
+            LOG.with(|log| {
+                let mut log = log.borrow_mut();
+                if state != "succeeded" {
+                    let writes = log.writes(id);
+                    if !writes.is_empty() {
+                        result["writes"] = Value::Array(writes);
+                    }
+                }
+                log.finish(id, state, &result["output"], &result["error"], &log_text, &now_text());
+            });
+            x.result = Some(result);
         });
     }
 

@@ -260,6 +260,12 @@ impl SheetTolerance {
             "tolLower".into(),
             json!({ "type": "number", "label": "Lower (\u{2212})", "default_value": 0.0, "step": 0.01, "hint": "The lower deviation (deviation / limits modes)" }),
         );
+        // As the PMI dimension's block: a reference dimension has no tolerance,
+        // none draws no value, symmetric draws one (the ± upper).
+        let not_reference = json!({ "field": "isReference", "is": [false] });
+        schema["tolMode"]["appliesWhen"] = not_reference.clone();
+        schema["tolUpper"]["appliesWhen"] = json!([not_reference, { "field": "tolMode", "isNot": ["none"] }]);
+        schema["tolLower"]["appliesWhen"] = json!([not_reference, { "field": "tolMode", "isNot": ["none", "symmetric"] }]);
     }
 }
 
@@ -443,11 +449,13 @@ pub fn sheet_dimension_schema() -> Value {
     let mut fields = json!({
         "id": { "type": "string", "default_value": null },
         "kind": { "type": "options", "label": "Kind", "options": KINDS, "default_value": LINEAR },
-        "alignment": { "type": "options", "label": "Alignment", "options": ALIGNMENTS, "default_value": ALIGNED },
+        "alignment": { "type": "options", "label": "Alignment", "options": ALIGNMENTS, "default_value": ALIGNED,
+            "appliesWhen": { "field": "kind", "is": [LINEAR] } },
         "anchors": { "type": "reference_selection", "selectionFilter": ["sheetAnchor"], "multiple": true },
         "offsetMm": { "type": "number", "label": "Offset (mm)", "default_value": DEFAULT_OFFSET_MM },
         "angleDeg": { "type": "number", "label": "Leader angle (\u{00B0})", "default_value": null, "step": 5.0,
-            "hint": "Radial and diametral: the leader's direction on the paper, counter-clockwise from the right (0 right, 90 up). Dragging the value sets it with the offset" },
+            "hint": "Radial and diametral: the leader's direction on the paper, counter-clockwise from the right (0 right, 90 up). Dragging the value sets it with the offset",
+            "appliesWhen": { "field": "kind", "is": [RADIAL, DIAMETRAL] } },
         "precision": { "type": "number", "label": "Precision (decimals)", "default_value": DEFAULT_PRECISION },
     });
     SheetTolerance::schema_fields(fields.as_object_mut().expect("an object"));

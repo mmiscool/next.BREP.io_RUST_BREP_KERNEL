@@ -28,6 +28,8 @@ pub struct ToolbarOutcome {
     pub plugin_action: Option<String>,
     pub plugins: bool,
     pub javascript: bool,
+    /// File > Project workspace (src/project_workspace.rs).
+    pub workspace: bool,
     /// The "Submit Bug" button was clicked this frame — the shell begins the
     /// screenshot-capture + report flow (see [`crate::panels::bug_report`]).
     pub bug_report: bool,
@@ -56,6 +58,41 @@ pub struct ToolbarPanel {
     pub(crate) documents: super::document_tabs::MenuState,
     /// The PLM review inbox badge beside the connection indicator (S4).
     inbox: crate::panels::plm_review::InboxBadge,
+    /// The phone toolbar's command search (mobile editing A3): the shared
+    /// palette over every command the Tools menu holds.
+    search: crate::palette::Palette,
+    /// The Tools menu's search row was tapped: open the search next frame.
+    search_requested: bool,
+}
+
+/// Every command the phone's Tools menu can run, in menu order: a command
+/// with a submenu contributes its entries (the parent only opens the menu).
+pub(crate) fn searchable_commands(commands: &[workbench::OfferedCommand]) -> Vec<&workbench::OfferedCommand> {
+    let mut out = Vec::new();
+    for command in commands {
+        if command.menu.is_empty() { out.push(command); } else { out.extend(searchable_commands(&command.menu)); }
+    }
+    out
+}
+
+/// The palette rows for [`searchable_commands`]: id = the command's toolbar hit
+/// key, label = its glyph and name, keywords = its ribbon path and detail, so a
+/// search for a tab or group name finds its commands. Disabled commands keep
+/// their reason (shown on hover, and on a tap in the touch layout).
+pub(crate) fn search_items(commands: &[&workbench::OfferedCommand]) -> (Vec<crate::palette::PaletteItem>, HashMap<String, String>) {
+    let mut items = Vec::new();
+    let mut disabled = HashMap::new();
+    for command in commands {
+        let id = super::ribbon::hit_key(command);
+        if items.iter().any(|item: &crate::palette::PaletteItem| item.id == id) { continue; }
+        let segments = command.segments();
+        let label = if command.glyph.is_empty() { command.label().to_owned() } else { format!("{} {}", command.glyph, command.label()) };
+        let mut keywords = vec![segments[0].to_owned(), segments[1].to_owned(), command.id.clone()];
+        if !command.detail.is_empty() { keywords.push(command.detail.clone()); }
+        if let Some(reason) = &command.disabled_reason { disabled.insert(id.clone(), reason.clone()); }
+        items.push(crate::palette::PaletteItem::new(id, label, keywords));
+    }
+    (items, disabled)
 }
 
 
@@ -110,6 +147,7 @@ impl ToolbarPanel {
                     outcome.recent_document = file.recent;
                     outcome.plugins |= file.plugins;
                     outcome.javascript |= file.javascript;
+                    outcome.workspace |= file.workspace;
                     if style == brep_render::style::ToolbarStyle::Ribbon {
                         let commands = self.commands(state, ecad, *info_open);
                         self.ribbon.tabs(ui, &commands, &mut self.hits);
@@ -213,12 +251,54 @@ impl ToolbarPanel {
                 outcome.recent_document = file.recent;
                 outcome.plugins |= file.plugins;
                 outcome.javascript |= file.javascript;
+                outcome.workspace |= file.workspace;
                 let mut commands = self.commands(state, ecad, *info_open);
                 if state.any_sketch_mode() {
                     commands.sort_by_key(|c| !matches!(&c.target, workbench::CommandTarget::Workbench(_)));
                 }
+                // Command search (mobile editing A3): one field over every
+                // command the Tools menu holds, in the shared palette. A tablet
+                // has the room for a toolbar button; on a phone it is the Tools
+                // menu's first row (a 393-pt row has no 44 pt left).
+                let phone = crate::viewport::touch::phone(ui.ctx());
+                if !phone {
+                    let search = crate::ui_kit::chrome_parts::fill_button(ui, egui::vec2(44.0, 44.0), "\u{1F50D}", self.search.is_open())
+                        .on_hover_text("Search commands");
+                    self.hits.insert("mobile:search".into(), search.rect);
+                    self.search_requested |= search.clicked();
+                }
+                if std::mem::take(&mut self.search_requested) {
+                    let (items, disabled) = search_items(&searchable_commands(&commands));
+                    self.search.display = crate::palette::PaletteDisplay::CompactSingle;
+                    self.search.open(items, "Commands", "Search commands\u{2026}");
+                    self.search.refresh_items_disabled(disabled);
+                }
+                if self.search.is_open() {
+                    // Live: a command enabled or disabled since the open (a
+                    // selection made under the modal cannot happen, but an
+                    // undo landing can) shows its state now.
+                    let (items, disabled) = search_items(&searchable_commands(&commands));
+                    self.search.refresh_items(items, disabled);
+                }
+                let chosen = self.search.show_with_id(ui.ctx(), egui::Id::new("brep-command-search"));
+                // The open search's field and rows, for scripts: `search/input`,
+                // `search/item:<toolbar key>`, `search/reason`.
+                for (key, rect) in self.search.hits() { self.hits.insert(format!("search/{key}"), *rect); }
+                if let Some(id) = chosen {
+                    if let Some(command) = searchable_commands(&commands).into_iter().find(|c| super::ribbon::hit_key(c) == id) {
+                        if command.disabled_reason.is_none() { target = Some(command.target.clone()); }
+                    }
+                }
                 let menu = ui.menu_button("Tools", |ui| {
                     ui.set_max_width((ui.ctx().content_rect().width() - 32.0).max(100.0));
+                    if phone {
+                        let search = ui.add(toolbar_button::menu_row_widget("\u{1F50D}", "Search commands\u{2026}", ui.available_width(), false));
+                        self.hits.insert("tools:search".into(), search.rect);
+                        if search.clicked() {
+                            self.search_requested = true;
+                            ui.close();
+                        }
+                    }
                     egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 80.0).max(80.0)).show(ui, |ui| {
                         let mut group = String::new();
                         for command in &commands {
@@ -315,6 +395,7 @@ impl ToolbarPanel {
             "bug" => outcome.bug_report = true,
             "workbench:manage:plugins" => outcome.plugins = true,
             "workbench:manage:javascript" => outcome.javascript = true,
+            "workbench:manage:workspace" => outcome.workspace = true,
             "help" => outcome.help = true,
             key => {
                 let (field, value) = match key {
@@ -418,17 +499,31 @@ impl ToolbarPanel {
 }
 
 
+/// The touch layout's toolbar keys (mobile editing, 2026-12-06): published only
+/// in the touch layout, so the desktop chrome-row test does not look for them.
+/// None runs a command of its own: they open the command search, whose rows run
+/// toolbar commands that each have their own registration.
+pub static TOUCH_HIT_KEYS: &[HitKeyDoc] = &[
+    HitKeyDoc { panel: "toolbar", prefix: "mobile:", meaning: "the touch layout's toolbar controls: mobile:documents (the open documents), mobile:fullscreen, mobile:search (Search commands on a tablet; a phone has it as tools:search)", command: None },
+    HitKeyDoc { panel: "toolbar", prefix: "tools:search", meaning: "the phone Tools menu's first row, Search commands: opens the command search over every Tools-menu command", command: None },
+    HitKeyDoc { panel: "toolbar", prefix: "search/item:", meaning: "a command search row (search/item:<toolbar key>): runs that command as the Tools menu does; a disabled row shows its reason on a tap", command: None },
+    HitKeyDoc { panel: "toolbar", prefix: "search/input", meaning: "the command search's text field", command: None },
+    HitKeyDoc { panel: "toolbar", prefix: "search/reason", meaning: "the command search's line saying why a tapped disabled command cannot run", command: None },
+    HitKeyDoc { panel: "toolbar", prefix: "search/close", meaning: "close the command search", command: None },
+    HitKeyDoc { panel: "toolbar", prefix: "search/display", meaning: "the command search's layout dropdown header", command: None },
+    HitKeyDoc { panel: "toolbar", prefix: "search/top", meaning: "the command search's current top match, the row Enter runs", command: None },
+];
+
 /// The hit keys this panel publishes (see `automation::hit_keys`).
 pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "toolbar", prefix: "workbench:manage:plugins", meaning: "open the installed plugin manager: the Plugins row under Settings in the File menu (both styles)", command: Some("plugins_window") },
     HitKeyDoc { panel: "toolbar", prefix: "workbench:manage:javascript", meaning: "open the JavaScript editor: the JavaScript row under Settings in the File menu (both styles)", command: Some("javascript_window") },
+    HitKeyDoc { panel: "toolbar", prefix: "workbench:manage:workspace", meaning: "open the project workspace panel (choose a project; its room runs in this app and opens in the browser), or the PLM's Projects page when connected to a PLM; the Project workspace row in the File menu (both styles)", command: Some("project_workspace") },
     HitKeyDoc { panel: "toolbar", prefix: "plugin:action:", meaning: "open the form for a named plugin action", command: Some("plugin_action") },
     HitKeyDoc { panel: "toolbar", prefix: "file:menu", meaning: "open the shared File menu", command: None },
     HitKeyDoc { panel: "toolbar", prefix: "file:recent", meaning: "recent documents section and document rows, present only when nonempty", command: Some("doc_load") },
     HitKeyDoc { panel: "toolbar", prefix: "file:recent:thumb:", meaning: "the thumbnail square at the left of a recent-document row (file:recent:thumb:name): the document's saved picture, or the neutral placeholder before it has one", command: Some("doc_load") },
     HitKeyDoc { panel: "toolbar", prefix: "ribbon:", meaning: "ribbon tabs (ribbon:tab:<Tab>), group borders (ribbon:group:<Group>) and the overflow menu (ribbon:overflow)", command: None },
-    #[cfg(target_arch = "wasm32")]
-    HitKeyDoc { panel: "toolbar", prefix: "mobile:", meaning: "compact browser drawer controls", command: None },
     HitKeyDoc { panel: "toolbar", prefix: "wbtb:", meaning: "Home creation commands; same keys as the Classic feature strip", command: Some("feature_add") },
     HitKeyDoc { panel: "toolbar", prefix: "file:new", meaning: "new document", command: Some("doc_new") },
     HitKeyDoc { panel: "toolbar", prefix: "file:newmenu", meaning: "legacy key for the flat New part row in File", command: Some("doc_new_of_class") },

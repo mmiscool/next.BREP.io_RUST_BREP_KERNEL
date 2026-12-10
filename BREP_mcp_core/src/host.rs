@@ -307,6 +307,8 @@ pub struct HostConfig {
     pub height: f32,
     pub ppp: f32,
     pub seed: bool,
+    /// The phone/tablet (compact, touch) layout.
+    pub touch: bool,
     /// The session's private store directory.
     pub store_dir: PathBuf,
     /// The server's code mode, for the app's JavaScript editor to run on.
@@ -449,6 +451,27 @@ impl HostHandle {
     /// Request shutdown even when in-flight callers still share the handle.
     pub fn request_stop(&self) {
         if self.owned { let _ = self.tx.send(HostRequest::Stop); }
+    }
+}
+
+/// An owned host is stopped and its thread JOINED when its last handle goes,
+/// however it goes. Without this, a server dropped with its session still
+/// open (a test's runtime ending, an HTTP server that never closes its
+/// session) left the app thread tearing down its graphics device while the
+/// process exited, and the driver's code was unmapped under it: SIGSEGV at
+/// exit after every test had passed (2026-12-03).
+impl Drop for HostHandle {
+    fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
+        if let Some(j) = self.join.take() {
+            let _ = self.tx.send(HostRequest::Stop);
+            // Never join from the host thread itself.
+            if j.thread().id() != std::thread::current().id() {
+                let _ = j.join();
+            }
+        }
     }
 }
 

@@ -31,6 +31,22 @@
 //! A part that declares no ports at all reads as "unit 1 is the group a new pin
 //! creates" ([`DEFAULT_PORT_NAME`](crate::feature_pipeline::part_pins::DEFAULT_PORT_NAME)), which is the KiCad import's case.
 //!
+//! # A range point binds as the points it stands for
+//!
+//! A RANGE point (`count`, `from`, `padTo`; see `ports.rs`) is read here as
+//! the points it stands for, numbered with the document's own `expressions`
+//! and `configurator`. So pins `1`..`64` bind to the range `{n}` of 64, the
+//! report pairs each one, and a resolve finds `J1.17`. Editing the points
+//! side diffs those lists, so lengthening the range adds pins and renaming
+//! its template relabels them. The symbol side cannot rewrite a range for one
+//! of its points: a pin edit that would rename or remove ONE point of a range
+//! is HELD with a message naming the range, and a pin added with a label the
+//! range already has binds to that point and adds nothing. A range that cannot
+//! be read stands for no point and is reported once, not once per pin. An edit
+//! to the expressions (a changed lead count) is followed too
+//! ([`follow_expression_edit`](crate::feature_pipeline::part_pins::follow_expression_edit)),
+//! replayed from the run base and held while a range cannot be read.
+//!
 //! WAYPOINTS never enter here. A waypoint is a history feature and a
 //! pass-through, never a cable end, so it has no pin and cannot be named by one.
 //!
@@ -126,21 +142,101 @@ pub struct DeclaredPin {
     pub label: String,
 }
 
-/// Every connection point `document` declares, in block order. Only the
-/// document's OWN block counts: a nested assembly's component points reach the
-/// part's library entry namespaced, and they are not this part's pins.
+/// Every connection point `document` declares, in block order, a range point
+/// read as the points it stands for. Only the document's OWN block counts: a
+/// nested assembly's component points reach the part's library entry
+/// namespaced, and they are not this part's pins.
 pub fn declared_points(document: &Value) -> Vec<DeclaredPoint> {
-    declarations(document)
-        .into_iter()
-        .flat_map(|group| {
-            let (port, purpose) = (group.name.trim().to_string(), group.purpose);
-            group.points.into_iter().map(move |point| DeclaredPoint {
-                port: port.clone(),
-                point: point.name.trim().to_string(),
-                purpose: purpose.clone(),
-            })
-        })
-        .collect()
+    point_table(document).0
+}
+
+/// Where one point of the flat (range-expanded) list is written in the
+/// document: its block entry, and the written range's name when it is one of
+/// the points a range stands for.
+#[derive(Debug, Clone)]
+struct Written {
+    block: usize,
+    index: usize,
+    range: Option<String>,
+}
+
+/// A range that could not be read: its address (`J1.Pin {n}`) and why.
+#[derive(Debug, Clone)]
+struct UnreadableRange {
+    group: String,
+    address: String,
+    message: String,
+}
+
+/// Whether a written point is a range point (it carries a `count`).
+fn is_range(point: &ports::PortPoint) -> bool {
+    point.count.as_deref().is_some_and(|count| !count.trim().is_empty())
+}
+
+/// The block's groups with every range point written out as the points it
+/// stands for ([`ports::expand_points`], evaluated with the document's own
+/// `expressions` and `configurator`), each group's points paired with where
+/// they are written, and every range that could not be read. A range that
+/// cannot be read stands for no point.
+fn expanded_declarations(document: &Value) -> (Vec<PortDeclaration>, Vec<Vec<Written>>, Vec<UnreadableRange>) {
+    let mut groups = declarations(document);
+    let env = groups
+        .iter()
+        .any(|group| group.points.iter().any(is_range))
+        .then(|| {
+            let expressions = document.get("expressions").and_then(Value::as_str).unwrap_or("");
+            let configurator = document
+                .get("configurator")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+            crate::feature_pipeline::Env::build(expressions, &configurator)
+                .unwrap_or_else(crate::feature_pipeline::Env::poisoned)
+        });
+    let mut places = Vec::with_capacity(groups.len());
+    let mut unreadable = Vec::new();
+    for (block, group) in groups.iter_mut().enumerate() {
+        let port = group.name.trim().to_string();
+        let mut points = Vec::with_capacity(group.points.len());
+        let mut written = Vec::with_capacity(group.points.len());
+        for (index, point) in std::mem::take(&mut group.points).into_iter().enumerate() {
+            match env.as_ref().filter(|_| is_range(&point)) {
+                Some(env) => {
+                    let range = point.name.trim().to_string();
+                    let (instances, problems) = ports::expand_points(&port, std::slice::from_ref(&point), env);
+                    unreadable.extend(problems.into_iter().map(|message| UnreadableRange {
+                        group: port.clone(),
+                        address: ports::address(&port, &range),
+                        message,
+                    }));
+                    written.extend(instances.iter().map(|_| Written { block, index, range: Some(range.clone()) }));
+                    points.extend(instances);
+                }
+                None => {
+                    written.push(Written { block, index, range: None });
+                    points.push(point);
+                }
+            }
+        }
+        group.points = points;
+        places.push(written);
+    }
+    (groups, places, unreadable)
+}
+
+/// The flat point list ([`declared_points`]) and, index for index, where each
+/// point is written.
+fn point_table(document: &Value) -> (Vec<DeclaredPoint>, Vec<Written>) {
+    let (groups, places, _) = expanded_declarations(document);
+    let mut points = Vec::new();
+    for group in groups {
+        let (port, purpose) = (group.name.trim().to_string(), group.purpose);
+        points.extend(group.points.into_iter().map(|point| DeclaredPoint {
+            port: port.clone(),
+            point: point.name.trim().to_string(),
+            purpose: purpose.clone(),
+        }));
+    }
+    (points, places.into_iter().flatten().collect())
 }
 
 /// The document's `ports` block, parsed. An unreadable block reads as none —
@@ -151,14 +247,6 @@ pub fn declarations(document: &Value) -> Vec<PortDeclaration> {
         .cloned()
         .and_then(|block| serde_json::from_value::<Vec<PortDeclaration>>(block).ok())
         .unwrap_or_default()
-}
-
-fn port_blocks(document: &Value) -> &[Value] {
-    document
-        .get(PORTS_BLOCK)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
 }
 
 /// The symbol's pins in pin order, or `None` when the document carries no
@@ -356,6 +444,9 @@ pub enum PinPointProblem {
     PadWithoutPin { pad: String },
     /// The symbol units and the port groups disagree — see [`UnitProblem`].
     Unit(UnitProblem),
+    /// A range point whose numbers cannot be read stands for no point. Its
+    /// unit's pins that have no point are not listed one by one beside it.
+    UnreadableRange { point: String, message: String },
 }
 
 impl PinPointProblem {
@@ -374,6 +465,7 @@ impl PinPointProblem {
             PinPointProblem::PointWithoutPin { point } => format!("{point} has no pin"),
             PinPointProblem::PadWithoutPin { pad } => format!("pad '{pad}' matches no pin"),
             PinPointProblem::Unit(problem) => problem.message(),
+            PinPointProblem::UnreadableRange { message, .. } => message.clone(),
         }
     }
 }
@@ -400,6 +492,13 @@ pub fn pin_point_report(document: &Value) -> Option<PinPointReport> {
     report
         .problems
         .extend(unit_problems.into_iter().map(PinPointProblem::Unit));
+    // A range that cannot be read is one problem, not one per pin it was for.
+    let unreadable = expanded_declarations(document).2;
+    let silenced: BTreeSet<String> = unreadable.iter().map(|range| range.group.clone()).collect();
+    report.problems.extend(unreadable.into_iter().map(|range| PinPointProblem::UnreadableRange {
+        point: range.address,
+        message: range.message,
+    }));
 
     // Every pin label carried by any unit — a pad matches a pin symbol-wide.
     let mut all_labels: BTreeSet<String> = BTreeSet::new();
@@ -443,6 +542,7 @@ pub fn pin_point_report(document: &Value) -> Option<PinPointReport> {
                     unit,
                     point: points[*index].address(),
                 }),
+                [] if silenced.contains(&group) => {}
                 [] => report
                     .problems
                     .push(PinPointProblem::PinWithoutPoint { unit, pin: label.clone() }),
@@ -574,7 +674,7 @@ pub fn follow_pin_edit(base: &Value, after: &mut Value) -> Result<Vec<PinPointCh
                             current[holder].address()
                         ));
                     }
-                    if rename_point(base, &mut document, at, from, to) {
+                    if rename_point(base, &mut document, at, from, to)? {
                         changes.push(PinPointChange::PointRenamed {
                             from: from.clone(),
                             to: to.clone(),
@@ -616,7 +716,7 @@ pub fn follow_pin_edit(base: &Value, after: &mut Value) -> Result<Vec<PinPointCh
     doomed.sort_unstable();
     doomed.dedup();
     for at in doomed.into_iter().rev() {
-        if let Some(address) = remove_point(&mut document, at) {
+        if let Some(address) = remove_point(&mut document, at)? {
             changes.push(PinPointChange::PointRemoved { point: address });
         }
     }
@@ -768,6 +868,43 @@ pub fn follow_point_edit(base: &Value, after: &mut Value) -> Result<Vec<PinPoint
     Ok(changes)
 }
 
+/// Whether `document` declares a range point (one whose numbers an expression
+/// can move).
+pub fn declares_range_point(document: &Value) -> bool {
+    declarations(document).iter().any(|group| group.points.iter().any(is_range))
+}
+
+/// The user edited the EXPRESSIONS (or anything else a range point's numbers
+/// read): carry the points that edit gave or took away to the pins of `after`.
+///
+/// The symbol and pads are not what this edit changed, so they are replayed
+/// from `base` (the run base): every keystroke of a typed count is diffed
+/// afresh, and the last one decides. Typing `64` through `6` never leaves 58
+/// pins behind. A keystroke that leaves a range unreadable is HELD (`Err`
+/// naming the range) and leaves `after` as it was, so a half-typed count
+/// removes nothing. A pin edited by hand keeps its edit while its point
+/// survives: only labels are rewritten, and only gone points take their pins.
+pub fn follow_expression_edit(base: &Value, after: &mut Value) -> Result<Vec<PinPointChange>, String> {
+    if pins(after).is_none() {
+        return Ok(Vec::new());
+    }
+    if let Some(range) = expanded_declarations(after).2.into_iter().next() {
+        return Err(range.message);
+    }
+    let mut document = after.clone();
+    if let Some(object) = document.as_object_mut() {
+        for key in [SYMBOL_BLOCK, PADS_BLOCK] {
+            match base.get(key) {
+                Some(block) => object.insert(key.to_string(), block.clone()),
+                None => object.remove(key),
+            };
+        }
+    }
+    let changes = follow_point_edit(base, &mut document)?;
+    *after = document;
+    Ok(changes)
+}
+
 /// What the two versions of a part say about which point became which, and on
 /// what evidence.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -839,7 +976,8 @@ fn anchored_pairs(base: &[ports::PortPoint], after: &[ports::PortPoint]) -> Vec<
 /// The points of the group named `group`, in block order. Two declarations
 /// sharing a name are one group, as [`points_of_group`] reads them.
 fn group_points(document: &Value, group: &str) -> Vec<ports::PortPoint> {
-    declarations(document)
+    expanded_declarations(document)
+        .0
         .into_iter()
         .filter(|declaration| declaration.name.trim() == group)
         .flat_map(|declaration| declaration.points)
@@ -955,21 +1093,22 @@ fn diff_labels(base: &[String], after: &[String]) -> LabelDiff {
 // Writing either side
 // ===========================================================================
 
-/// The point at flat index `at`, as `(block index, point index)`.
-fn locate(document: &Value, at: usize) -> Option<(usize, usize)> {
-    let mut seen = 0;
-    for (block_index, block) in port_blocks(document).iter().enumerate() {
-        let count = block.get("points").and_then(Value::as_array).map_or(0, Vec::len);
-        if at < seen + count {
-            return Some((block_index, at - seen));
-        }
-        seen += count;
-    }
-    None
+/// Where the point at flat index `at` is written, as `(block index, point
+/// index)`. `Err` names the range when the point is one of the points a range
+/// stands for: it has no entry of its own to rename or remove, and the range
+/// entry is never rewritten for one of its points.
+fn locate(document: &Value, at: usize) -> Option<Result<(usize, usize), String>> {
+    let written = point_table(document).1.into_iter().nth(at)?;
+    Some(match written.range {
+        Some(range) => Err(range),
+        None => Ok((written.block, written.index)),
+    })
 }
 
+/// The written entry of the point at flat index `at`; `None` when there is
+/// none, or when the point is one of a range's.
 fn point_mut<'a>(document: &'a mut Value, at: usize) -> Option<&'a mut Value> {
-    let (block, index) = locate(document, at)?;
+    let (block, index) = locate(document, at)?.ok()?;
     document
         .get_mut(PORTS_BLOCK)?
         .as_array_mut()?
@@ -982,8 +1121,9 @@ fn point_mut<'a>(document: &'a mut Value, at: usize) -> Option<&'a mut Value> {
 /// Rename the point `base` had at flat index `at`. Addressed by that index
 /// while the list is the one `base` had (so replaying a typing run from its
 /// base finds the same point whatever intermediate name it is wearing), else by
-/// the base name. Whether anything changed.
-fn rename_point(base: &Value, document: &mut Value, at: usize, from: &str, to: &str) -> bool {
+/// the base name. Whether anything changed; `Err` holds a rename of one point
+/// of a range.
+fn rename_point(base: &Value, document: &mut Value, at: usize, from: &str, to: &str) -> Result<bool, String> {
     let current = declared_points(document);
     let at = if current.len() == declared_points(base).len() {
         at
@@ -997,34 +1137,54 @@ fn rename_point(base: &Value, document: &mut Value, at: usize, from: &str, to: &
             .as_slice()
         {
             [index] => *index,
-            _ => return false,
+            _ => return Ok(false),
         }
     };
+    if let Some(Err(range)) = locate(document, at) {
+        return Err(format!(
+            "pin '{from}' cannot become '{to}' on its own: its point is one of the range point '{range}'; change the range instead"
+        ));
+    }
     let Some(point) = point_mut(document, at).and_then(Value::as_object_mut) else {
-        return false;
+        return Ok(false);
     };
     if point.get("name").and_then(Value::as_str) == Some(to) {
-        return false;
+        return Ok(false);
     }
     point.insert("name".into(), Value::String(to.to_string()));
-    true
+    Ok(true)
 }
 
-/// Remove the point at flat index `at`; its address when one went.
-fn remove_point(document: &mut Value, at: usize) -> Option<String> {
-    let address = declared_points(document).get(at)?.address();
-    let (block, index) = locate(document, at)?;
-    let points = document
-        .get_mut(PORTS_BLOCK)?
-        .as_array_mut()?
-        .get_mut(block)?
-        .get_mut("points")?
-        .as_array_mut()?;
+/// Remove the point at flat index `at`; its address when one went. `Err`
+/// holds the removal of one point of a range.
+fn remove_point(document: &mut Value, at: usize) -> Result<Option<String>, String> {
+    let Some(point) = declared_points(document).get(at).cloned() else {
+        return Ok(None);
+    };
+    let (block, index) = match locate(document, at) {
+        Some(Ok(place)) => place,
+        Some(Err(range)) => {
+            return Err(format!(
+                "pin '{}' cannot be removed on its own: its point is one of the range point '{range}'; shorten the range instead",
+                point.point
+            ))
+        }
+        None => return Ok(None),
+    };
+    let Some(points) = document
+        .get_mut(PORTS_BLOCK)
+        .and_then(Value::as_array_mut)
+        .and_then(|blocks| blocks.get_mut(block))
+        .and_then(|block| block.get_mut("points"))
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(None);
+    };
     if index >= points.len() {
-        return None;
+        return Ok(None);
     }
     points.remove(index);
-    Some(address)
+    Ok(Some(point.address()))
 }
 
 /// A new point named `name` in the port group `group`, creating that group

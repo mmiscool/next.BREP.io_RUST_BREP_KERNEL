@@ -12,9 +12,16 @@
 //!                 --bake-worker-url <url>]
 //!                [--cad-app <dir>] [--cad-connect-src <origin>]...
 //!                [--cad-sessions-executable <brep-app> [--cad-sessions-url <url>]
-//!                 [--cad-sessions-per-user <n>] [--cad-sessions-total <n>]
+//!                 [--cad-sessions-total <n>]
 //!                 [--cad-sessions-idle-minutes <n>] [--cad-sessions-max-hours <n>]
-//!                 [--cad-sessions-memory-mb <n>]]
+//!                 [--cad-sessions-memory-mb <n>] [--cad-sessions-nice <n>]
+//!                 [--cad-sessions-unsandboxed]]
+//!                [--project-workspaces | --no-project-workspaces]
+//!                [--project-workspaces-executable <brep-app>]
+//!                [--project-workspaces-public-url <origin>]
+//!                [--project-workspaces-pass-env <NAME>]...
+//!                [--project-workspaces-total <n>] [--project-workspaces-idle-minutes <n>]
+//!                [--project-workspaces-memory-mb <n>] [--project-workspaces-nice <n>]
 //! brep-plm backup  [--data <dir>] [--scripts <dir>] --out <file.tar.gz>
 //! brep-plm restore --from <file.tar.gz> --data <new dir>
 //! brep-plm export  [--data <dir>] --out <file> [--format json|parts-csv|structure-csv]
@@ -73,15 +80,31 @@ fn usage() -> ! {
              --bake-worker-executable <file>  native brep-app for admin Start/Stop\n    \
              --bake-worker-token-file <file>  worker API token file (never the token itself)\n    \
              --bake-worker-url <url>   address the worker uses to reach this server\n    \
+             --bake-worker-start       start the bake worker with the server (needs the three above)\n    \
              --cad-app <dir>          the hosted CAD app's web/ and pkg/   [default: <data>/cad-app]\n    \
              --cad-connect-src <url>  an origin the hosted app may call (repeatable)\n    \
              --cad-sessions-executable <file>  turn on CAD sessions run on this server, with this brep-app\n    \
              --cad-sessions-url <url>  the address a session reaches this server at [default: http://<bind>]\n    \
-             --cad-sessions-per-user <n>      sessions one user may run      [default: 2]\n    \
              --cad-sessions-total <n>         sessions at once, all users    [default: 8]\n    \
              --cad-sessions-idle-minutes <n>  close a session no browser shows [default: 30]\n    \
              --cad-sessions-max-hours <n>     close a session this old       [default: 12]\n    \
-             --cad-sessions-memory-mb <n>     close a session using more     [default: 4096]\n"
+             --cad-sessions-memory-mb <n>     close a session using more     [default: 4096]\n    \
+             --cad-sessions-nice <n>          a session's nice level, 0-19   [default: 10]\n    \
+             --cad-sessions-unsandboxed       run sessions without the sandbox (Landlock and seccomp)\n    \
+             --project-workspaces             host each project's canvas workspace on this server, whatever\n    \
+                                              the Settings page says (brep-app --workspace; NOT sandboxed:\n    \
+                                              its agents need the network). Without it an administrator\n    \
+                                              turns them on there, when the server has the executable\n    \
+             --no-project-workspaces          never host them, whatever the Settings page says\n    \
+             --project-workspaces-executable <file>  the brep-app that hosts them [default: --cad-sessions-executable]\n    \
+             --project-workspaces-public-url <origin> the origin browsers reach this server at [default: each request's]\n    \
+             --project-workspaces-pass-env <NAME>    also pass this variable to the host (repeatable; e.g. an agent's API key)\n    \
+             --project-workspaces-total <n>          workspaces at once, all projects [default: 8]\n    \
+             --project-workspaces-idle-minutes <n>   stop a workspace nobody uses     [default: 60]\n    \
+             --project-workspaces-memory-mb <n>      stop a host using more           [default: 8192]\n    \
+             --project-workspaces-nice <n>           a host's nice level, 0-19        [default: 10]\n    \
+                                              (any of these four: the limits are the command line's,\n    \
+                                              and the Settings page shows them read-only)\n"
     );
     std::process::exit(2)
 }
@@ -114,12 +137,21 @@ async fn main() {
     let mut worker_executable: Option<std::path::PathBuf> = None;
     let mut worker_token: Option<std::path::PathBuf> = None;
     let mut worker_url: Option<String> = None;
+    let mut worker_start = false;
     let mut secure_cookies: Option<CookieSecurity> = None;
     let mut tls_cert: Option<std::path::PathBuf> = None;
     let mut tls_key: Option<std::path::PathBuf> = None;
     let mut session_executable: Option<std::path::PathBuf> = None;
     let mut session_url: Option<String> = None;
+    let mut session_sandbox = true;
     let mut session_limits = brep_plm::cad_sessions::Limits::default();
+    let mut projects_on = false;
+    let mut projects_off = false;
+    let mut projects_executable: Option<std::path::PathBuf> = None;
+    let mut projects_public: Option<String> = None;
+    let mut projects_pass_env: Vec<String> = Vec::new();
+    let mut projects_limits = brep_plm::project_workspaces::Limits::default();
+    let mut projects_tuned = false;
     let number = |flag: &str, text: Option<String>| -> u64 {
         let text = text.unwrap_or_else(|| usage());
         text.parse().ok().filter(|n| *n > 0).unwrap_or_else(|| {
@@ -162,13 +194,60 @@ async fn main() {
             "--bake-worker-executable" => worker_executable = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--bake-worker-token-file" => worker_token = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--bake-worker-url" => worker_url = Some(args.next().unwrap_or_else(|| usage())),
+            "--bake-worker-start" => worker_start = true,
             "--cad-sessions-executable" => session_executable = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--cad-sessions-url" => session_url = Some(args.next().unwrap_or_else(|| usage())),
-            "--cad-sessions-per-user" => session_limits.per_user = number(&flag, args.next()) as usize,
             "--cad-sessions-total" => session_limits.total = number(&flag, args.next()) as usize,
             "--cad-sessions-idle-minutes" => session_limits.idle = std::time::Duration::from_secs(number(&flag, args.next()) * 60),
             "--cad-sessions-max-hours" => session_limits.max_life = std::time::Duration::from_secs(number(&flag, args.next()) * 3600),
             "--cad-sessions-memory-mb" => session_limits.memory_bytes = number(&flag, args.next()) << 20,
+            "--cad-sessions-nice" => {
+                let text = args.next().unwrap_or_else(|| usage());
+                session_limits.nice = text.parse().ok().filter(|n| (0..=19).contains(n)).unwrap_or_else(|| {
+                    eprintln!("brep-plm: --cad-sessions-nice takes a whole number from 0 to 19, not '{text}'");
+                    usage()
+                });
+            }
+            "--cad-sessions-unsandboxed" => session_sandbox = false,
+            "--project-workspaces" => projects_on = true,
+            "--no-project-workspaces" => projects_off = true,
+            "--project-workspaces-executable" => projects_executable = Some(args.next().unwrap_or_else(|| usage()).into()),
+            "--project-workspaces-public-url" => {
+                let origin = args.next().unwrap_or_else(|| usage());
+                if !(origin.starts_with("http://") || origin.starts_with("https://")) || origin.trim_end_matches('/').matches('/').count() > 2 {
+                    eprintln!("brep-plm: --project-workspaces-public-url takes an origin such as https://plm.example, not '{origin}'");
+                    usage();
+                }
+                projects_public = Some(origin.trim_end_matches('/').to_string());
+            }
+            "--project-workspaces-pass-env" => {
+                let name = args.next().unwrap_or_else(|| usage());
+                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    eprintln!("brep-plm: --project-workspaces-pass-env takes a variable name, not '{name}'");
+                    usage();
+                }
+                projects_pass_env.push(name);
+            }
+            "--project-workspaces-total" => {
+                projects_tuned = true;
+                projects_limits.total = number(&flag, args.next()) as usize;
+            }
+            "--project-workspaces-idle-minutes" => {
+                projects_tuned = true;
+                projects_limits.idle = std::time::Duration::from_secs(number(&flag, args.next()) * 60);
+            }
+            "--project-workspaces-memory-mb" => {
+                projects_tuned = true;
+                projects_limits.memory_bytes = number(&flag, args.next()) << 20;
+            }
+            "--project-workspaces-nice" => {
+                projects_tuned = true;
+                let text = args.next().unwrap_or_else(|| usage());
+                projects_limits.nice = text.parse().ok().filter(|n| (0..=19).contains(n)).unwrap_or_else(|| {
+                    eprintln!("brep-plm: --project-workspaces-nice takes a whole number from 0 to 19, not '{text}'");
+                    usage()
+                });
+            }
             "--cad-app" => config.cad_app_dir = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--cad-connect-src" => {
                 let origin = args.next().unwrap_or_else(|| usage());
@@ -252,6 +331,9 @@ async fn main() {
             usage();
         };
         config.bake_worker = Some(brep_plm::bake_worker::Config { executable, token_file, server_url });
+    } else if worker_start {
+        eprintln!("brep-plm: --bake-worker-start needs --bake-worker-executable, --bake-worker-token-file and --bake-worker-url");
+        usage();
     }
     // Bound before the CAD session settings: a session reaches this server
     // at the port actually bound, which --bind 127.0.0.1:0 learns only here.
@@ -262,6 +344,34 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    // Project workspaces: the executable is their own or the CAD sessions'.
+    // With it, an administrator may turn them on (Settings), unless the
+    // command line forces them on or forbids them; limits given here replace
+    // the page's.
+    {
+        use brep_plm::project_workspaces::{Host, Mode};
+        if projects_on && projects_off {
+            eprintln!("brep-plm: --project-workspaces and --no-project-workspaces contradict each other");
+            usage();
+        }
+        let executable = projects_executable.clone().or_else(|| session_executable.clone());
+        if projects_on && executable.is_none() {
+            eprintln!("brep-plm: --project-workspaces needs --project-workspaces-executable or --cad-sessions-executable");
+            usage();
+        }
+        let executable = executable.map(|e| std::fs::canonicalize(&e).unwrap_or(e));
+        let hosts_rooms = executable
+            .as_deref()
+            .is_some_and(|e| !projects_off && brep_plm::project_workspaces::hosts_rooms(e, std::time::Duration::from_secs(10)));
+        config.project_workspaces = Host {
+            mode: if projects_on { Mode::Forced } else if projects_off { Mode::Forbidden } else { Mode::Setting },
+            executable,
+            public_origin: projects_public.clone(),
+            pass_env: projects_pass_env.clone(),
+            limits: projects_tuned.then(|| projects_limits.clone()),
+            hosts_rooms,
+        };
+    }
     match session_executable {
         Some(executable) => {
             let executable = std::fs::canonicalize(&executable).unwrap_or(executable);
@@ -274,13 +384,25 @@ async fn main() {
                     Err(_) => format!("{scheme}://127.0.0.1:{}", bind.rsplit(':').next().unwrap_or("8088")),
                 }
             });
+            if session_sandbox {
+                // Never run a session unconfined that the operator did not
+                // say may be: no sandbox here means no sessions.
+                if let Err(reason) = brep_plm::cad_sandbox::available() {
+                    eprintln!("brep-plm: cannot turn on CAD sessions: {reason}. Add --cad-sessions-unsandboxed to run them without it, as this server's own account.");
+                    std::process::exit(1);
+                }
+                if brep_plm::cad_sandbox::url_port(&plm_url).is_none() {
+                    eprintln!("brep-plm: --cad-sessions-url {plm_url} names no port the sandbox can allow");
+                    std::process::exit(1);
+                }
+            }
             if tls_cert.is_some() {
                 eprintln!("brep-plm: note: CAD sessions on the server need a TLS-terminating proxy in front; the built-in TLS does not carry their WebSocket yet");
             }
-            config.cad_sessions = Some(brep_plm::cad_sessions::Config { executable, plm_url, limits: session_limits });
+            config.cad_sessions = Some(brep_plm::cad_sessions::Config { executable, plm_url, limits: session_limits, sandbox: session_sandbox });
         }
-        None if session_url.is_some() => {
-            eprintln!("brep-plm: --cad-sessions-url needs --cad-sessions-executable");
+        None if session_url.is_some() || !session_sandbox => {
+            eprintln!("brep-plm: --cad-sessions-url and --cad-sessions-unsandboxed need --cad-sessions-executable");
             usage();
         }
         None => {}
@@ -330,10 +452,44 @@ async fn main() {
     if let Some(sessions) = &db.security().config.cad_sessions {
         let l = &sessions.limits;
         println!(
-            "brep-plm: CAD sessions on the server are ON with {} ({} per user, {} in total, {} min idle, {} h at most, {} MB each)",
-            sessions.executable.display(), l.per_user, l.total, l.idle.as_secs() / 60, l.max_life.as_secs() / 3600, l.memory_bytes >> 20
+            "brep-plm: CAD sessions on the server are ON with {} (one per user, {} in total, {} min idle, {} h at most, {} MB each, nice {})",
+            sessions.executable.display(), l.total, l.idle.as_secs() / 60, l.max_life.as_secs() / 3600, l.memory_bytes >> 20, l.nice
         );
+        if sessions.sandbox {
+            println!("brep-plm: each CAD session runs in a sandbox ({})", brep_plm::cad_sandbox::DESCRIPTION);
+        } else {
+            println!("brep-plm: CAD sessions run WITHOUT a sandbox, as this server's own account (--cad-sessions-unsandboxed)");
+        }
         api::cad_sessions::spawn_ticker(db.clone());
+    }
+    let swept = brep_plm::project_workspaces::Manager::sweep(db.root());
+    if swept > 0 {
+        println!("brep-plm: removed the run files of {swept} project workspace(s) left by an earlier run");
+    }
+    {
+        use brep_plm::project_workspaces::Mode;
+        let host = &db.security().config.project_workspaces;
+        match (&host.executable, host.mode) {
+            (_, Mode::Forbidden) => println!("brep-plm: project workspaces are OFF (--no-project-workspaces)"),
+            (None, _) => {}
+            (Some(executable), mode) => {
+                let how = if mode == Mode::Forced { "ON (--project-workspaces)" } else { "an administrator's choice (Settings)" };
+                println!(
+                    "brep-plm: project workspaces are {how} with {}{}; NOT sandboxed",
+                    executable.display(),
+                    if host.hosts_rooms { "" } else { " (it does not list --workspace PROJECT: rooms may not start)" }
+                );
+                if let Some(config) = api::projects::effective_config(&db) {
+                    let l = &config.limits;
+                    println!(
+                        "brep-plm: project workspaces are ON now ({} at once, {} min idle, {} MB each, nice {}{})",
+                        l.total, l.idle.as_secs() / 60, l.memory_bytes >> 20, l.nice,
+                        if host.limits.is_some() { ", limits from the command line" } else { "" }
+                    );
+                }
+                api::projects::spawn_ticker(db.clone());
+            }
+        }
     }
     let every = db.security().config.backup_every_minutes;
     if every > 0 {
@@ -356,6 +512,16 @@ async fn main() {
             }
         });
     }
+    // The worker started with the server, as the administrator's Start does
+    // (a container or a service restarted after a reboot has it running
+    // again). The listener is bound: its sign-in waits in the backlog until
+    // the router serves.
+    if worker_start {
+        match db.start_bake_worker() {
+            Ok(_) => println!("brep-plm: bake worker started"),
+            Err(error) => eprintln!("brep-plm: could not start the bake worker: {}", error.message),
+        }
+    }
     let worker_db = db.clone();
     let app = api::router(db);
     let shutdown = async move {
@@ -370,7 +536,11 @@ async fn main() {
             eprintln!("brep-plm: stopping bake worker: {error}");
         }
         let sessions_db = worker_db.clone();
-        let _ = tokio::task::spawn_blocking(move || sessions_db.stop_cad_sessions()).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            sessions_db.stop_cad_sessions();
+            sessions_db.project_workspaces().stop_all();
+        })
+        .await;
         println!("\nbrep-plm: shutting down");
     };
     // One line naming the address actually bound, so a runner that asked

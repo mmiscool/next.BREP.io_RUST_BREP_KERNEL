@@ -27,6 +27,8 @@ pub use march::{march_chain_typed, ChainMarchError};
 pub use march::{assign_chain_parameters, chain_dense_contacts, insert_chain_stations, DenseContacts};
 use march::{dense_contact_scope, ladder_trend, ChainStationFailure, CHAIN_CARVE_MAX_PER_SEGMENT};
 use open::blend_open_smooth_chain;
+pub(crate) use open::clear_open_ladder_memo;
+pub(crate) use closed::clear_smooth_chain_memo;
 
 /// The edges of the smooth (G1) chain through `edge_id`, in chain order, and
 /// whether it closes: the selection a chamfer that walks whole chains reads.

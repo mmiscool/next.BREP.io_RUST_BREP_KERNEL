@@ -378,8 +378,10 @@ pub fn read_pair(
     read_pair_gated(faces, edge, coedges, bar, reuse_feet, || true).expect("an assenting read is never halted")
 }
 
-/// [`read_pair`], asking `proceed` before the first candidate fit: when it
-/// answers false the read stops there (`None`) and no fit is made.
+/// [`read_pair`], asking `proceed` before the first candidate fit (under
+/// `BREP_INHERITED_CLEAN_USE_FIRST`, before the far use's fit, after a clean
+/// first use's fit is admitted): when it answers false the read stops there
+/// (`None`) and no further fit is made.
 pub fn read_pair_gated(
     faces: [&crate::FaceRecord; 2],
     edge: &crate::topology::EdgeRecord,
@@ -403,11 +405,37 @@ pub fn read_pair_gated(
     if first_tracking <= offer && second_tracking <= offer {
         return Some(PairRead::Clean);
     }
+    let read_first = || candidate_memoized(faces[0], edge, coedges[0], &first, bar);
+    let read_second = || candidate_memoized(faces[1], edge, coedges[1], &second, bar);
+    // CLEAN USE FIRST (`BREP_INHERITED_CLEAN_USE_FIRST`, default on, `=0`
+    // keeps the second-use-first order): when only the second use is over the
+    // offer, the first already tracks its edge within it, and its candidate
+    // must track strictly better to be admitted; on nist-ctc-02 such uses sat
+    // at 1e-16..6e-14 and every one was declined, after the far use's fit had
+    // been paid. Fit the clean use first and, declined, skip the other: the
+    // decision is the same (`edge_decision` needs both). The first use's own
+    // feet are back in scope once the second's scope closes; the second use,
+    // fitted only when the first is admitted, reads its feet afresh. The
+    // clean use's fit is asked of `proceed` only after it is admitted: a
+    // declined pair changes nothing whatever the body's scan reads, so the
+    // caller's scan is not taken for it (nor can an unreadable scan halt the
+    // pass before the far use's fit, the costly one, is made).
+    if reuse_feet && first_tracking <= offer && clean_use_first_enabled() {
+        drop(second_feet);
+        let first = read_first();
+        drop(first_feet);
+        if matches!(first.0, UseRead::Declined(_)) {
+            return Some(PairRead::Candidates(vec![first.0, UseRead::Declined(SKIPPED_FIRST.into())], usize::from(first.1)));
+        }
+        if !proceed() {
+            return None;
+        }
+        let second = read_second();
+        return Some(PairRead::Candidates(vec![first.0, second.0], usize::from(first.1) + usize::from(second.1)));
+    }
     if !proceed() {
         return None;
     }
-    let read_first = || candidate_memoized(faces[0], edge, coedges[0], &first, bar);
-    let read_second = || candidate_memoized(faces[1], edge, coedges[1], &second, bar);
     let (first, second) = if reuse_feet {
         let second = read_second();
         drop(second_feet);
@@ -455,6 +483,11 @@ fn self_bound_enabled() -> bool {
 /// manifest census (98 cases, 352 bodies) read the same with it on and off.
 fn seeded_tracking_enabled() -> bool {
     crate::switch!("BREP_INHERITED_SEEDED_TRACKING", true)
+}
+
+/// `BREP_INHERITED_CLEAN_USE_FIRST`: see [`read_pair_gated`].
+fn clean_use_first_enabled() -> bool {
+    crate::switch!("BREP_INHERITED_CLEAN_USE_FIRST", true)
 }
 
 fn refit_offer_margin() -> f64 {
@@ -643,6 +676,19 @@ fn volume_reference_trace(before: &Option<HashMap<u64, ShellTraceRead>>, after: 
 /// imported trim must still be challenged. Distance alone certifies no repair.
 /// `BREP_INHERITED_READ_BEFORE_FITS` (default on): see
 /// [`challenge_inherited_trims_scoped`]'s early body read.
+/// `BREP_INHERITED_SCAN_AFTER_FITS` (default on, `=0` scans before the
+/// first fresh fit as before): the pass makes up to eight fresh candidate
+/// fits (memo-served readings do not count) before it asks for the body's
+/// closure scan. The pass writes nothing to the body before its end, which
+/// reads the scan when it has not been taken, so only the cost moves: a pass
+/// whose fits are all declined or refused at the loop gate never scans (on
+/// nist-ctc-02 1.0 s of 1.1 s of such scans, on benchy 0.74 s, a 1368-face
+/// body scanned 0.45 s for one pair), and an unreadable body, which halts at
+/// the scan, wastes at most eight fits (the helmet fitted 113, 23.5 s).
+fn inherited_scan_fit_budget() -> usize {
+    if crate::switch!("BREP_INHERITED_SCAN_AFTER_FITS", true) { 8 } else { 0 }
+}
+
 fn inherited_read_before_fits_enabled() -> bool {
     crate::switch!("BREP_INHERITED_READ_BEFORE_FITS", true)
 }
@@ -682,7 +728,8 @@ pub fn challenge_inherited_trims_scoped(
     let (mut far_reused, mut far_read, mut fits_served) = (0usize, 0usize, 0usize);
     // The body gate below admits the moves only when the closed shells'
     // residuals read finite BEFORE them, and this loop writes nothing to the
-    // solid, so that reading is taken once, when the first pair needs a fit.
+    // solid, so that reading is taken once, when the first pair needs a fit
+    // (`read_pair_gated` says which).
     // Unreadable, nothing can be admitted: the fits are not made.
     // Profile only: where the pass's time goes (scans, pair reads, loop gates).
     let scan_ms = std::cell::Cell::new(0.0f64);
@@ -708,6 +755,7 @@ pub fn challenge_inherited_trims_scoped(
     // pass halts before any fit and the result is the same bytes.
     let read_early = inherited_read_before_fits_enabled()
         || crate::heal::trim_knot_spans(solid) >= crate::soundness::VECTOR_AREA_SPAN_BUDGET / 4;
+    let scan_fit_budget = inherited_scan_fit_budget();
     let mut halted = false;
     for edge in edges {
         if edge.degenerate || !(edge.t1 != edge.t0) || constructed.contains(&edge.id) {
@@ -748,7 +796,11 @@ pub fn challenge_inherited_trims_scoped(
             &pair_faces[0].loops[edge_uses[0].1].coedges[edge_uses[0].2],
             &pair_faces[1].loops[edge_uses[1].1].coedges[edge_uses[1].2],
         ];
-        let proceed = || !read_early || before.get_or_insert_with(|| closed_residuals(solid)).is_some();
+        // SCAN AFTER FITS: the first few fresh fits are made without the
+        // scan (`inherited_scan_fit_budget`); past them, as before.
+        let fresh_fits = candidates - fits_served;
+        let proceed = || !read_early || fresh_fits < scan_fit_budget
+            || before.get_or_insert_with(|| closed_residuals(solid)).is_some();
         let read_started = clock();
         let read = read_pair_gated(pair_faces, edge, pair_coedges, bar, true, proceed);
         read_ms += since(read_started);
@@ -833,6 +885,14 @@ pub fn challenge_inherited_trims_scoped(
     }
     // Read when the first pair asked for fits (on a body read early).
     let before = before.unwrap_or_else(|| closed_residuals(solid));
+    // Unreadable before the moves: nothing can be admitted, so none is made
+    // (the same trims the restore below would put back, to the bit).
+    if before.is_none() {
+        if profile {
+            profile_line!("assemble.inherited_gate scan_total_ms={:.2} uses={} admitted=false", scan_ms.get(), order.len());
+        }
+        return Ok(Vec::new());
+    }
     // Debug only, deciding nothing: per-shell strip locations and every
     // shell's residual vector and volume reference BEFORE the moves, for the
     // volume-reference trace below.

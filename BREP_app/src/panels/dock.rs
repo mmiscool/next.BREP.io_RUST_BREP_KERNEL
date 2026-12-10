@@ -332,6 +332,103 @@ struct CompactDock {
     open: bool,
     pane: Option<PaneKind>,
     hits: std::collections::HashMap<String, egui::Rect>,
+    sheet: Sheet,
+    /// The bottom bar under the 3D view this frame (touch modeling layout,
+    /// no sheet): where the offer strip draws (mobile editing A2).
+    bar: Option<egui::Rect>,
+    /// The tab rail's content height last frame. When it is taller than the
+    /// view (a phone held landscape) and the bar is up, the rail runs down
+    /// through the bar and the bar's contents start right of it.
+    rail_need: f32,
+}
+
+/// The touch layout's bottom bar: the offer strip's tiles and their margins.
+/// Always reserved while modeling (not only with a selection), so selecting
+/// never resizes the 3D view and the camera never jumps.
+pub(crate) const MOBILE_BAR_H: f32 = crate::panels::action_rail::STRIP_TILE.y + 16.0;
+
+// --- The phone's bottom sheet (mobile editing A1, owner go 2026-12-06) -------
+//
+// On a phone (`viewport::touch::phone`) the open feature form is drawn in a
+// sheet across the bottom of the view instead of in the side drawer: the SAME
+// History pane, drawn by the same `pane_ui`, only placed elsewhere. The sheet
+// is not an overlay: the 3D view is drawn in the part above it, so the
+// camera's fit and orbit centre, the handles, labels and pick list all live in
+// what the user can see. A grab bar drags it taller, or down to a one-line
+// peek (the form's title and Done). The other panes stay on the rail.
+
+/// The grab bar's height (the whole bar takes the drag; 44-pt floor met with
+/// the peek row below it).
+const SHEET_GRAB: f32 = 24.0;
+/// The peek's row: the form's title and Done.
+const SHEET_PEEK_ROW: f32 = 52.0;
+/// Below this height a released drag lands on the peek.
+const SHEET_MIN_OPEN: f32 = 140.0;
+/// The tallest the sheet goes, as a share of the area under the toolbar: the
+/// model keeps a strip above it.
+const SHEET_MAX_SHARE: f32 = 0.85;
+const SHEET_PEEK_REQUEST: &str = "brep-mobile-sheet-peek";
+
+/// Ask the phone's sheet to drop to its one-line peek next frame (a handle
+/// drag on the model shows the feature it edits without covering it; Lane B
+/// item B4). No effect off a phone or with no form open.
+pub(crate) fn request_sheet_peek(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(SHEET_PEEK_REQUEST), pass));
+}
+
+/// Passes a peek request waits for its sheet (the form it asks about opens on
+/// the frame it was made, or the next); past that it lapses, so a request for a
+/// form that never opened cannot make a later form start peeked.
+const SHEET_PEEK_WAIT: u64 = 2;
+
+/// Whether a peek request applies now: taken when the sheet is up, dropped once
+/// it has waited [`SHEET_PEEK_WAIT`] passes without one.
+fn take_sheet_peek(ctx: &egui::Context, sheet_on: bool) -> bool {
+    let id = egui::Id::new(SHEET_PEEK_REQUEST);
+    let Some(at) = ctx.data(|d| d.get_temp::<u64>(id)) else { return false };
+    if sheet_on || ctx.cumulative_pass_nr().saturating_sub(at) > SHEET_PEEK_WAIT {
+        ctx.data_mut(|d| d.remove_temp::<u64>(id));
+    }
+    sheet_on
+}
+
+#[derive(Default)]
+struct Sheet {
+    /// The height the user dragged it to; `None` = a third of the area.
+    height: Option<f32>,
+    peek: bool,
+    /// The form-open count the sheet last showed: a newly opened form starts
+    /// at the user's open height, never at the peek.
+    form_opens: u64,
+    /// Where the sheet drew this frame (`None` = not shown).
+    rect: Option<egui::Rect>,
+}
+
+impl Sheet {
+    fn peek_height() -> f32 {
+        SHEET_GRAB + SHEET_PEEK_ROW
+    }
+
+    /// The sheet's height in an area `area` points tall.
+    fn height_in(&self, area: f32) -> f32 {
+        let max = (area * SHEET_MAX_SHARE).max(Self::peek_height());
+        if self.peek {
+            return Self::peek_height().min(max);
+        }
+        self.height.unwrap_or(area / 3.0).clamp(SHEET_MIN_OPEN.min(max), max)
+    }
+
+    /// A drag released at `height`: under the open minimum it lands on the
+    /// peek (keeping the last open height), else it stays where it was left.
+    fn release_at(&mut self, height: f32, area: f32) {
+        if height < SHEET_MIN_OPEN {
+            self.peek = true;
+        } else {
+            self.peek = false;
+            self.height = Some(height.min(area * SHEET_MAX_SHARE));
+        }
+    }
 }
 
 /// Shared mobile tab artwork, also used by the sketch entity panel.
@@ -367,6 +464,11 @@ pub(crate) fn mobile_tab(ui: &mut egui::Ui, title: &str, selected: bool) -> egui
 
 /// Bound the rail explicitly: a floating Area's remembered size must not cap
 /// the scroll region, especially after a short landscape viewport is rotated.
+/// The tab rail's column: its 44-pt tabs and their margins.
+const RAIL_W: f32 = 52.0;
+
+/// Draw the tab rail down `view`'s left edge; returns the tabs' full height
+/// (what the rail needs to show every tab without scrolling).
 fn mobile_tabs(
     ctx: &egui::Context,
     view: egui::Rect,
@@ -374,7 +476,7 @@ fn mobile_tabs(
     pane: &mut PaneKind,
     open: &mut bool,
     hits: &mut std::collections::HashMap<String, egui::Rect>,
-) {
+) -> f32 {
     egui::Area::new(egui::Id::new("brep-mobile-panel-tabs"))
         .order(egui::Order::Middle).fixed_pos(view.left_top() + egui::vec2(2.0, 4.0))
         .movable(false).show(ctx, |ui| {
@@ -400,9 +502,91 @@ fn mobile_tabs(
                             ui.ctx().request_repaint();
                         }
                     }
-                });
-        });
+                })
+                .content_size
+                .y
+        })
+        .inner
 }
+
+/// Draw the phone's sheet in `rect`: the grab bar, then the open form (the
+/// History pane, as the drawer would draw it) or, at the peek, its title and
+/// Done. `area` is the height the sheet and the view share.
+fn sheet_ui(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    area: f32,
+    sheet: &mut Sheet,
+    hits: &mut std::collections::HashMap<String, egui::Rect>,
+    behavior: &mut DockBehavior<'_>,
+    history: TileId,
+) {
+    let theme = crate::theme::Theme::of(ui);
+    let c = theme.colors;
+    ui.painter().rect_filled(rect, 0.0, ui.visuals().panel_fill);
+    ui.painter().hline(rect.x_range(), rect.top(), egui::Stroke::new(1.0, c.border_subtle));
+    // --- the grab bar: drag to resize, tap to switch peek / open ------------
+    let grab = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), SHEET_GRAB));
+    let response = ui.interact(grab, egui::Id::new("brep-mobile-sheet-grab"), egui::Sense::click_and_drag());
+    let handle = egui::Rect::from_center_size(grab.center(), egui::vec2(44.0, 5.0));
+    ui.painter().rect_filled(handle, 2.5, if response.dragged() { c.accent_ring } else { c.text_disabled });
+    hits.insert("sheet:grab".into(), grab);
+    if response.dragged() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            // Follow the finger live; the drop decides peek or open.
+            sheet.peek = false;
+            sheet.height = Some((rect.bottom() - pointer.y).clamp(Sheet::peek_height(), area * SHEET_MAX_SHARE));
+            ui.ctx().request_repaint();
+        }
+    }
+    if response.drag_stopped() {
+        sheet.release_at(sheet.height.unwrap_or(area / 3.0), area);
+    } else if response.clicked() {
+        sheet.peek = !sheet.peek;
+    }
+    let body = egui::Rect::from_min_max(egui::pos2(rect.left(), grab.bottom()), rect.max);
+    let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink2(egui::vec2(6.0, 0.0))).layout(egui::Layout::top_down(egui::Align::Min)));
+    body_ui.set_clip_rect(body);
+    if sheet.peek {
+        // The peek: the form's title and Done, nothing else. The form is not
+        // drawn, so its guard and gizmo arming run here.
+        behavior.history.sync_undrawn_form(behavior.docs.engine_mut());
+        let title = behavior.history.form_title(behavior.docs.engine()).unwrap_or_default();
+        let mut done = false;
+        body_ui.horizontal_centered(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let button = crate::ui_kit::chrome_parts::fill_button(ui, egui::vec2(84.0, 44.0), "Done", false);
+                hits.insert("sheet:done".into(), button.rect);
+                done = button.clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let head = ui.add(egui::Label::new(egui::RichText::new(&title).heading()).truncate().sense(egui::Sense::click()));
+                    hits.insert("sheet:title".into(), head.rect);
+                    // The title opens the sheet again, as the grab bar does.
+                    if head.clicked() { sheet.peek = false; }
+                });
+            });
+        });
+        if done {
+            behavior.history.close_form(behavior.docs.engine_mut());
+        }
+    } else {
+        let mut pane = PaneKind::History;
+        let _ = behavior.pane_ui(&mut body_ui, history, &mut pane);
+        // A tapped field the sheet's bottom edge cuts off lifts the sheet until
+        // the whole field shows (capped at the sheet's tallest).
+        let tap = ui.ctx().input(|i| if i.pointer.any_click() { i.pointer.interact_pos() } else { None });
+        if let Some(field) = tap.filter(|p| body.contains(*p)).and_then(|p| behavior.history.field_rect_at(p)) {
+            let need = field.bottom() + SHEET_LIFT_MARGIN - body.bottom();
+            if need > 0.0 {
+                sheet.height = Some((rect.height() + need).min(area * SHEET_MAX_SHARE));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
+
+/// The room a lifted sheet leaves under the tapped field.
+const SHEET_LIFT_MARGIN: f32 = 12.0;
 
 /// The same panel contents render over the viewport; only the frame differs.
 pub(crate) fn mobile_panel(ctx: &egui::Context, id: egui::Id, rect: egui::Rect, contents: impl FnOnce(&mut egui::Ui)) {
@@ -607,6 +791,34 @@ impl DockState {
 
         let documents = self.document_group();
         let compact = crate::viewport::touch::compact(ui.ctx());
+        // The phone's sheet carries the open form (A1): the drawer never shows
+        // the History pane beside it (one pane, drawn once).
+        let (sheet_form, form_opens) = ctx.history.form_open();
+        let sheet_on = compact && sheet_form.is_some() && crate::viewport::touch::phone(ui.ctx());
+        if sheet_on {
+            if form_opens != self.mobile.sheet.form_opens {
+                self.mobile.sheet.form_opens = form_opens;
+                self.mobile.sheet.peek = false;
+            }
+            if self.mobile.open && self.mobile.pane == Some(PaneKind::History) {
+                // The History tab (or a request to show it) brings the sheet up.
+                self.mobile.open = false;
+                self.mobile.sheet.peek = false;
+            }
+        }
+        // A peek request waits for the sheet (the form it asks about may
+        // open on this frame, after the dock drew).
+        if take_sheet_peek(ui.ctx(), sheet_on) {
+            self.mobile.sheet.peek = true;
+        }
+        self.mobile.sheet.rect = None;
+        self.mobile.bar = None;
+        let ecad_editor = workbench::ecad::Target::of_workbench(&wb).is_some();
+        let bar_wanted = compact
+            && !ecad_editor
+            && sheet_form.is_none()
+            && !ctx.docs.engine().any_sketch_mode()
+            && (crate::document::is_part_workbench(&wb) || crate::workbench::resolve(&wb).id == "assembly");
         ctx.viewport.set_chrome_obscured(compact && self.mobile.open);
         self.mobile.active = compact;
         self.mobile.hits.clear();
@@ -623,15 +835,64 @@ impl DockState {
         if compact {
             // Mobile draws the active document directly; the shared document
             // menu replaces the desktop tab bar without rewriting its tree.
+            // With the phone's sheet up, the document takes the part above it.
+            let area = ui.available_rect_before_wrap();
+            let sheet_h = sheet_on.then(|| self.mobile.sheet.height_in(area.height()));
+            // The bar is reserved only while something draws in it (the
+            // integrator: it never sits empty): modeling a part or an
+            // assembly, no form open (a phone's sheet replaces it), not
+            // sketching. Selecting never changes that, so the camera holds.
+            let bar_h = bar_wanted.then_some(MOBILE_BAR_H);
+            let document_rect = match sheet_h.or(bar_h) {
+                Some(h) => egui::Rect::from_min_max(area.min, egui::pos2(area.right(), area.bottom() - h)),
+                None => area,
+            };
+            if let Some(h) = bar_h {
+                let bar = egui::Rect::from_min_max(egui::pos2(area.left(), area.bottom() - h), area.max);
+                ui.painter().rect_filled(bar, 0.0, ui.visuals().panel_fill);
+                ui.painter().hline(bar.x_range(), bar.top(), egui::Stroke::new(1.0, crate::theme::Theme::of(ui).colors.border_subtle));
+                self.mobile.bar = Some(bar);
+            } else {
+                self.mobile.bar = None;
+            }
             if let Some(id) = self.tree.tiles.iter().find_map(|(id, tile)| matches!(tile, Tile::Pane(PaneKind::Document(doc)) if *doc == active_id).then_some(*id)) {
                 let mut pane = PaneKind::Document(active_id);
-                let _ = behavior.pane_ui(ui, id, &mut pane);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(document_rect), |ui| {
+                    let _ = behavior.pane_ui(ui, id, &mut pane);
+                });
+            }
+            if let Some(h) = sheet_h {
+                let rect = egui::Rect::from_min_max(egui::pos2(area.left(), area.bottom() - h), area.max);
+                if let Some(id) = self.tree.tiles.iter().find_map(|(id, tile)| matches!(tile, Tile::Pane(PaneKind::History)).then_some(*id)) {
+                    sheet_ui(ui, rect, area.height(), &mut self.mobile.sheet, &mut self.mobile.hits, &mut behavior, id);
+                }
+                self.mobile.sheet.rect = Some(rect);
             }
             let view = behavior.viewport.last_rect().unwrap_or(ui.max_rect());
             let mut pane = self.mobile.pane.filter(|p| available.contains(p))
                 .or_else(|| available.first().copied()).unwrap_or(PaneKind::History);
-            mobile_tabs(ui.ctx(), view, &available, &mut pane, &mut self.mobile.open, &mut self.mobile.hits);
+            // A rail taller than the view runs on down through the bar, whose
+            // contents then start right of it (the tabs keep master's room).
+            let rail = match self.mobile.bar {
+                Some(bar) if self.mobile.rail_need + 8.0 > view.height() => {
+                    self.mobile.bar = Some(bar.with_min_x(bar.left() + RAIL_W));
+                    view.with_max_y(bar.bottom())
+                }
+                _ => view,
+            };
+            let need = mobile_tabs(ui.ctx(), rail, &available, &mut pane, &mut self.mobile.open, &mut self.mobile.hits);
+            if (need - self.mobile.rail_need).abs() > 0.5 {
+                self.mobile.rail_need = need;
+                ui.ctx().request_repaint();
+            }
             self.mobile.pane = Some(pane);
+            if sheet_on && self.mobile.open && pane == PaneKind::History {
+                // The sheet is the History pane on a phone: its tab opens the
+                // sheet, never a second copy of the pane in the drawer.
+                self.mobile.open = false;
+                self.mobile.sheet.peek = false;
+                ui.ctx().request_repaint();
+            }
             if self.mobile.open {
                 let panel = egui::Rect::from_min_size(view.left_top() + egui::vec2(52.0, 4.0),
                     egui::vec2((view.width() - 60.0).min(400.0).max(100.0), (view.height() - 8.0).max(100.0)));
@@ -728,12 +989,20 @@ impl DockState {
     }
 
     pub(crate) fn mobile_drawer_open(&self) -> bool { self.mobile.active && self.mobile.open }
+    /// Where the phone's sheet drew this frame (mobile editing A1).
+    #[allow(dead_code)]
+    pub(crate) fn mobile_sheet_rect(&self) -> Option<egui::Rect> { self.mobile.sheet.rect }
+    /// The touch layout's bottom bar this frame (mobile editing A2).
+    pub(crate) fn mobile_bar_rect(&self) -> Option<egui::Rect> { self.mobile.bar.filter(|_| self.mobile.active) }
     pub(crate) fn toggle_mobile_drawer(&mut self) { self.mobile.open = !self.mobile.open; }
 
-    #[cfg(target_arch = "wasm32")]
     pub(crate) fn mobile_state_json(&self) -> String {
         let rects: serde_json::Value = serde_json::from_str(&crate::automation::hit_rects::hits_json(self.mobile.hits.iter())).unwrap_or_default();
-        serde_json::json!({"compact": self.mobile.active, "open": self.mobile.open, "pane": self.mobile.pane.map(|pane| pane.title()), "rects": rects}).to_string()
+        let sheet = self.mobile.sheet.rect.map(|rect| serde_json::json!({
+            "peek": self.mobile.sheet.peek, "rect": [rect.left(), rect.top(), rect.width(), rect.height()],
+        }));
+        let bar = self.mobile.bar.map(|rect| [rect.left(), rect.top(), rect.width(), rect.height()]);
+        serde_json::json!({"compact": self.mobile.active, "open": self.mobile.open, "pane": self.mobile.pane.map(|pane| pane.title()), "rects": rects, "sheet": sheet, "bar": bar}).to_string()
     }
 
     /// Whether tile `id` is the tab its tab group would draw — for EVERY tab

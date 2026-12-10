@@ -161,6 +161,29 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
                 ));
                 build_blend()
             }
+        } else if let Some(body) = taper
+            .is_none()
+            .then(|| {
+                // `BREP_FILLET_WRAP_RESEAM` (default on): a corner that could
+                // not be wrapped because a periodic support's seam vertex
+                // stands in its reach is wrapped on the body with that seam
+                // moved (the sphere-cylinder report at r >= 1.5).
+                crate::with_registered_solid_typed(target.handle, |solid| {
+                    Ok::<_, crate::KernelRefusal>(brep_blend::fillet::wrapped_round_reseamed(
+                        solid,
+                        &target.edge_points,
+                        Some(&blend_names),
+                        radius,
+                        Some(&blend_base),
+                    ))
+                })
+                .ok()
+                .flatten()
+            })
+            .flatten()
+            .filter(|(body, _)| seams_named_later(ctx, &target.edge_names, body).is_empty())
+        {
+            Ok(body.0)
         } else {
             result.notes.push(
                 "Wrap sharp corners: a sharp-edge corner of this selection could not be wrapped, so the fillet was built without the option"
@@ -422,6 +445,7 @@ pub fn schema() -> serde_json::Value {
         },
         "wrapCorners": {
             "type": "boolean",
+            "appliesWhen": { "field": "cornerStyle", "isNot": ["MITRE"] },
             "default_value": false,
             "label": "Wrap sharp corners",
             "hint": "Where two selected inside (concave) fillets meet over an unselected sharp outside edge on a curved face (a round boss standing across a block's edge), roll the fillet round that edge instead of meeting in a sharp seam: the corner is closed by the surface the rolling ball sweeps while it stays on the curved face and pivots on the sharp edge. Off by default, which keeps the sharp seam. When a corner cannot be wrapped the fillet is built without the option and a note says so."

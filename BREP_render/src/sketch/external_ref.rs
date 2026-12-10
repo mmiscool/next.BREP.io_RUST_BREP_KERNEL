@@ -207,7 +207,6 @@ pub fn link_or_update(
                     }
                     p.x = *u;
                     p.y = *v;
-                    p.fixed = true;
                     p.construction = true;
                     p.external_reference = true;
                 }
@@ -243,7 +242,7 @@ pub fn link_or_update(
     true
 }
 
-/// Materialize an [`EdgeLink`] into the doc: push external-ref points (`fixed`,
+/// Materialize an [`EdgeLink`] into the doc: push external-ref points (held by a `⏚`,
 /// `construction`, `externalReference`) with a `⏚` ground each, then the construction
 /// geometry referencing them. Returns `(point_ids, geom_ids)`.
 pub fn add_external_ref(doc: &mut SketchDoc, link: &EdgeLink) -> (Vec<Value>, Vec<Value>) {
@@ -254,7 +253,6 @@ pub fn add_external_ref(doc: &mut SketchDoc, link: &EdgeLink) -> (Vec<Value>, Ve
             id: id.clone(),
             x: u,
             y: v,
-            fixed: true,
             construction: true,
             external_reference: true,
         });
@@ -307,7 +305,7 @@ pub fn add_copied_edge(doc: &mut SketchDoc, link: &EdgeLink, note: &str) -> Vec<
             .map(|p| p.id.clone());
         let id = reuse.unwrap_or_else(|| {
             let id = doc.next_point_id();
-            doc.points.push(SketchPoint { id: id.clone(), x: u, y: v, fixed: false, construction: false, external_reference: false });
+            doc.points.push(SketchPoint { id: id.clone(), x: u, y: v, construction: false, external_reference: false });
             id
         });
         point_ids.push(id);
@@ -333,7 +331,7 @@ pub fn add_copied_edge(doc: &mut SketchDoc, link: &EdgeLink, note: &str) -> Vec<
 
 /// Remove every entity an [`ExternalRef`] materialized: its geometries, its points,
 /// and any constraint referencing one of its points (the `⏚` grounds).
-fn remove_ref_entities(doc: &mut SketchDoc, r: &ExternalRef) {
+pub fn remove_ref_entities(doc: &mut SketchDoc, r: &ExternalRef) {
     let pt_keys: HashSet<String> = r.point_ids.iter().map(id_key).collect();
     let geo_keys: HashSet<String> = r.geom_ids.iter().map(id_key).collect();
     doc.geometries.retain(|g| !geo_keys.contains(&id_key(&g.id)));
@@ -367,7 +365,7 @@ pub fn prune_dead_refs(doc: &SketchDoc, refs: &mut Vec<ExternalRef>) -> bool {
 pub const LINKS_LISTED_KEY: &str = "linksInProjectedEdges";
 
 /// Release a linked edge whose source edge is gone: its materialized points stay
-/// where they are, `fixed` and grounded (`⏚`), but stop being external
+/// where they are, grounded (`⏚`, added if a point lacks one), but stop being external
 /// references, so the line / arc / circle becomes an ordinary sketch entity the
 /// user owns. It stays CONSTRUCTION: flipping that on a feature deletion would
 /// add profile edges and change what a downstream extrude builds. Returns
@@ -375,12 +373,14 @@ pub const LINKS_LISTED_KEY: &str = "linksInProjectedEdges";
 pub fn release_ref(doc: &mut SketchDoc, r: &ExternalRef) -> bool {
     let mut changed = false;
     for id in &r.point_ids {
-        if let Some(p) = doc.point_mut(id) {
-            if p.external_reference || !p.fixed {
-                changed = true;
-            }
-            p.external_reference = false;
-            p.fixed = true;
+        let Some(p) = doc.point_mut(id) else { continue };
+        if p.external_reference {
+            changed = true;
+        }
+        p.external_reference = false;
+        if !doc.is_grounded(id) {
+            push_ground(doc, id);
+            changed = true;
         }
     }
     changed
@@ -388,8 +388,8 @@ pub fn release_ref(doc: &mut SketchDoc, r: &ExternalRef) -> bool {
 
 /// [`release_ref`] on the persisted JSON doc (`persistentData.sketch`), for the
 /// regenerate-time fold that cannot go through the editor: every point the entry
-/// materialized loses `externalReference` and keeps (or regains) `fixed`; nothing
-/// else in the doc is touched, so the fold is lossless. Returns whether any
+/// materialized loses `externalReference` and keeps (or gains) its `⏚` ground;
+/// nothing else in the doc is touched, so the fold is lossless. Returns whether any
 /// point changed.
 pub fn release_ref_json(sketch: &mut Value, r: &ExternalRef) -> bool {
     let keys: HashSet<String> = r.point_ids.iter().map(id_key).collect();
@@ -404,11 +404,42 @@ pub fn release_ref_json(sketch: &mut Value, r: &ExternalRef) -> bool {
         if point.get("externalReference").and_then(Value::as_bool) != Some(false) {
             changed = true;
         }
-        if point.get("fixed").and_then(Value::as_bool) != Some(true) {
-            changed = true;
-        }
         point["externalReference"] = Value::Bool(false);
-        point["fixed"] = Value::Bool(true);
+    }
+    // Every released point keeps a `⏚` ground (an old document's may hold it by
+    // the retired flag alone).
+    let mut grounded: HashSet<String> = HashSet::new();
+    let mut next_id = 0i64;
+    if let Some(constraints) = sketch.get("constraints").and_then(Value::as_array) {
+        for c in constraints {
+            if let Some(n) = c.get("id").and_then(Value::as_i64) {
+                next_id = next_id.max(n + 1);
+            }
+            if c.get("type").and_then(Value::as_str) == Some("⏚") {
+                if let Some(p) = c.get("points").and_then(Value::as_array).and_then(|p| p.first()) {
+                    grounded.insert(id_key(p));
+                }
+            }
+        }
+    }
+    let mut missing: Vec<Value> = r.point_ids.iter().filter(|id| !grounded.contains(&id_key(id))).cloned().collect();
+    let present: HashSet<String> = sketch
+        .get("points")
+        .and_then(Value::as_array)
+        .map(|points| points.iter().filter_map(|p| p.get("id")).map(id_key).collect())
+        .unwrap_or_default();
+    missing.retain(|id| present.contains(&id_key(id)));
+    if !missing.is_empty() {
+        if !sketch.get("constraints").is_some_and(Value::is_array) {
+            sketch["constraints"] = Value::Array(Vec::new());
+        }
+        if let Some(constraints) = sketch.get_mut("constraints").and_then(Value::as_array_mut) {
+            for id in missing {
+                constraints.push(serde_json::json!({ "id": next_id, "type": "⏚", "points": [id] }));
+                next_id += 1;
+            }
+        }
+        changed = true;
     }
     changed
 }
@@ -441,8 +472,8 @@ pub fn listed_edge_names(
 
 /// Ensure the sketch carries the PART ORIGIN reference point: world `(0, 0, 0)`
 /// projected onto `plane`, under the reserved id
-/// [`brep_kernel::SKETCH_ORIGIN_POINT_ID`], flagged fixed + construction +
-/// external reference, with one `⏚` ground (reserved id too). Adds it when
+/// [`brep_kernel::SKETCH_ORIGIN_POINT_ID`], flagged construction + external
+/// reference, with one `⏚` ground (reserved id too). Adds it when
 /// missing and re-projects it when the plane moved. It is something to constrain
 /// to inside the sketch only — the kernel never publishes it. Returns whether the
 /// doc changed.
@@ -455,12 +486,11 @@ pub fn ensure_origin_point(doc: &mut SketchDoc, plane: &PlaneFrame) -> bool {
             if (p.x - u).abs() > 1e-12 || (p.y - v).abs() > 1e-12 {
                 changed = true;
             }
-            if !(p.fixed && p.construction && p.external_reference) {
+            if !(p.construction && p.external_reference) {
                 changed = true;
             }
             p.x = u;
             p.y = v;
-            p.fixed = true;
             p.construction = true;
             p.external_reference = true;
         }
@@ -469,7 +499,6 @@ pub fn ensure_origin_point(doc: &mut SketchDoc, plane: &PlaneFrame) -> bool {
                 id: id.clone(),
                 x: u,
                 y: v,
-                fixed: true,
                 construction: true,
                 external_reference: true,
             });

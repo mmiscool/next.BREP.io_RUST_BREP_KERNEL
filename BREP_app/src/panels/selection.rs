@@ -296,6 +296,24 @@ impl SelectionPanel {
                 state.set_selection_filter(filter);
             }
         });
+
+        // GROUP BY FEATURE, the sticky form of hold G (owner 2026-12-07): a
+        // solid pick takes every solid of the feature that owns it, and a
+        // multiple-solid reference field takes it as one live feature
+        // reference. Not a kind: it stays usable while a field locks the kinds.
+        ui.separator();
+        let mut group = state.group_by_feature();
+        let resp = ui
+            .checkbox(&mut group, "Group by feature")
+            .on_hover_text(
+                "A solid pick takes every solid of the feature that made it (a pattern: \
+                 its seed and every copy), and a solids field takes it as one live entry \
+                 that follows the feature's count. Hold G for one pick.",
+            );
+        self.hits.insert("filter:GROUP".into(), resp.rect);
+        if resp.changed() {
+            state.set_group_by_feature(group);
+        }
     }
 
     /// Drop the published widget rects. The bottom bar calls this in sketch mode

@@ -2,7 +2,7 @@
 name: design-part
 description: Design a BREP part or assembly well: modelling order, expressions, stable references, checkpoints, and what the kernel refuses with the workaround for each.
 metadata:
-  version: "2.0.0"
+  version: "2.1.0"
 ---
 
 How to build parts and assemblies that are correct, editable and survive later changes. Every function below is a
@@ -149,7 +149,9 @@ const ok = (r, what) => {
 const len = 60, wid = 40, cr = 6;
 ok(await sdk.history.expressions_set({ script: `len = ${len};\nwid = ${wid};\nthk = 6;\nholeD = 5.5;\ncbD = 9.5;\ncbDepth = 3;` }), "expressions");
 // 2. Base sketch on the XY plane: four lines and four TRUE arcs (centre, start, end; counter-clockwise).
-const P = (id, x, y) => ({ id, x, y, fixed: true });
+// Authored by coordinates: no constraints, and the solve leaves an unconstrained point where it is
+// (a point has no `fixed` flag; `{ id, type: "⏚", points: [pointId] }` grounds one).
+const P = (id, x, y) => ({ id, x, y });
 const points = [
   P(1, cr, 0), P(2, len - cr, 0), P(3, len - cr, cr), P(4, len, cr),
   P(5, len, wid - cr), P(6, len - cr, wid - cr), P(7, len - cr, wid), P(8, cr, wid),

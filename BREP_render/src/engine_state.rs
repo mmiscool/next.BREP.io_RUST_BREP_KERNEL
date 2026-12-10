@@ -120,11 +120,27 @@ pub struct EngineState {
     /// kind a held key (S/F/E/V/C/P) admits and the bottom filter it
     /// replaced, restored when the key is released.
     pub(crate) filter_override: Option<(&'static str, SelectionFilter)>,
+    /// `Some(admitted)` while the held-letter override began during a
+    /// reference pick: `true` when the field admits the held kind (the pick
+    /// narrows to it), `false` when it does not (nothing changes; the badge
+    /// says so).
+    pub(crate) filter_override_field: Option<bool>,
+    /// GROUP BY FEATURE, the sticky form (the Pickable row's toggle): a solid
+    /// pick takes every solid of the feature that owns it, and lands in a
+    /// multiple-solid reference field as one live feature reference.
+    pub(crate) group_by_feature: bool,
+    /// The same, for as long as G is held over the view.
+    pub(crate) group_held: bool,
+    /// Per feature, in run order, the solids a live feature reference to it
+    /// stands for (the run report's `feature_live_outputs`): who owns a body.
+    pub(crate) feature_live_outputs: Vec<(String, Vec<String>)>,
     /// The transform-controls gizmo controller: which feature (if any) has the
     /// move/rotate gizmo armed (via the in-viewport center-sphere toggle), plus the
     /// in-flight handle drag. All the arm/drag/apply logic lives in the appended
     /// transform-gizmo impl block near the end of this file.
     pub transform_gizmo: TransformArm,
+    /// Picks reach as far as a finger ([`Self::set_finger_pick`]).
+    finger_pick: bool,
     /// The COMPONENT Move gizmo controller (assemblies §8.5): which ACOMP
     /// instance has the bbox-center move/rotate gizmo armed, the translate/
     /// rotate cycle mode, and the commit-on-release drag. Exclusive with
@@ -238,6 +254,10 @@ pub struct EngineState {
     /// reference to a world line without re-running. Filled from the run's
     /// [`crate::pipeline::SceneBuildReport::axes`].
     sketch_axes: Vec<(String, brep_kernel::Axis)>,
+    /// The chart of every sketch on a curved face, from the last run (see
+    /// [`crate::pipeline::SceneBuildReport::face_charts`]); `enter_sketch_mode`
+    /// takes its sketch's before it rolls back past it.
+    sketch_face_charts: Vec<(String, brep_kernel::feature_pipeline::FaceChart)>,
     /// The wire-harness routing report of the last APPLIED run (`None` before
     /// the first run). Filled from [`crate::pipeline::SceneBuildReport::wire_harness`];
     /// the harness panel reads it, the committed-curve display reads the port
@@ -372,6 +392,9 @@ pub struct EngineState {
     /// applied run generation)`. See `deform_edit.rs`.
     deform_edit_feature: Option<String>,
     deform_overlay_key: Option<(String, Option<usize>, u64)>,
+    /// What the rectangular Tube's section preview was last fed for —
+    /// `(feature id, applied run generation)`. See `tube_edit.rs`.
+    tube_overlay_key: Option<(String, u64)>,
     /// Construction datum/plane visibility: the frame NAMES whose datum plane is
     /// HIDDEN (its Scene-tree checkbox off). Absent = visible. Mirrors
     /// [`hidden_sketches`].
@@ -469,6 +492,12 @@ pub struct EngineState {
     /// `creating_feature` + the Info tab's `creatingFeature` WITHOUT a cold
     /// `execute_history` — the freeze side-door once the run lives off-thread.
     pub(crate) provenance: std::collections::HashMap<String, String>,
+    /// Each copy of the last run (a Pattern instance, a Mirror copy) with the
+    /// solid it copies, and the tags copied faces carry after `::`
+    /// ([`crate::pipeline::RunOutput::copy_sources`]): a copy with no colour of
+    /// its own shows its source's.
+    pub(crate) copy_sources: std::collections::HashMap<String, String>,
+    pub(crate) copy_tags: std::collections::HashSet<String>,
     /// EAGER ENTITY ORIGIN `face/edge NAME → ORIGINATING feature id` (FIRST writer in
     /// timeline order), shipped with each run
     /// ([`crate::pipeline::RunOutput::entity_origin`]) and replaced wholesale in
@@ -872,7 +901,12 @@ impl Default for EngineState {
             replace_repair_pick: None,
             selection_filter: SelectionFilter::default(),
             filter_override: None,
+            filter_override_field: None,
+            group_by_feature: false,
+            group_held: false,
+            feature_live_outputs: Vec::new(),
             transform_gizmo: TransformArm::default(),
+            finger_pick: false,
             component_move: ComponentMoveArm::default(),
             sketch_edit: None,
             sketch3d_edit: None,
@@ -894,6 +928,7 @@ impl Default for EngineState {
             sketch_paths: Vec::new(),
             sketch_points: Vec::new(),
             sketch_axes: Vec::new(),
+            sketch_face_charts: Vec::new(),
             wire_harness_report: None,
             ports_report: None,
             sheet_open: None,
@@ -931,6 +966,7 @@ impl Default for EngineState {
             cage_overlay_key: None,
             deform_edit_feature: None,
             deform_overlay_key: None,
+            tube_overlay_key: None,
             hidden_datums: std::collections::HashSet::new(),
             shown_datum_names: Vec::new(),
             runner: Box::new(crate::runner::InlineRunner::new()),
@@ -957,6 +993,8 @@ impl Default for EngineState {
             instructions_views_pending: false,
             instructions_insertion: None,
             provenance: std::collections::HashMap::new(),
+            copy_sources: std::collections::HashMap::new(),
+            copy_tags: std::collections::HashSet::new(),
             entity_origin: std::collections::HashMap::new(),
             info_cache: std::collections::HashMap::new(),
             pending_query: std::collections::HashMap::new(),
@@ -1019,10 +1057,24 @@ impl EngineState {
     }
 
     fn pick_options(&self) -> PickOptions {
-        PickOptions {
+        let options = PickOptions {
             double_sided: self.settings.pick_double_sided,
             ..PickOptions::default()
-        }
+        };
+        if self.finger_pick { options.finger() } else { options }
+    }
+
+    /// Pick with a FINGER's reach ([`PickOptions::finger`]): the host's touch
+    /// layout sets it every frame (the app's `touch::enabled`). Every pick,
+    /// hover and candidate list reads it through `Self::pick_options`, so a
+    /// phone, a stream and a script in the touch layout pick alike.
+    pub fn set_finger_pick(&mut self, on: bool) {
+        self.finger_pick = on;
+    }
+
+    /// Whether picks use a finger's reach ([`Self::set_finger_pick`]).
+    pub fn finger_pick(&self) -> bool {
+        self.finger_pick
     }
 }
 
@@ -1156,6 +1208,9 @@ mod sketch_input;
 /// Sketch mode session: `SketchDrag`/`SketchEdit` state, plane-frame helpers,
 /// enter/exit/new sketch, and the camera lock.
 mod sketch_mode;
+/// A sketch on a curved face: the face's boundary and seam in the chart, the
+/// live sketch on the face, and the boundary snap.
+mod sketch_face;
 /// 3D sketch mode: `Sketch3dEdit`, enter/exit/new, the cursor-to-3D mapping,
 /// the draw tools, reference linking, constraint edits and undo.
 mod sketch3d_mode;
@@ -1225,6 +1280,10 @@ pub use pmi_overlay::PmiLabel;
 /// the anchor flavour of the transform gizmo, the port-attach flavour of the
 /// reference picker, and the direction-cage overlay.
 mod spline_edit;
+/// Where a new routing waypoint starts: on the selected route, else in the
+/// harness or the view.
+mod waypoint_seed;
+pub use waypoint_seed::{waypoint_rotation_for, WaypointSeed};
 /// The NURBS Solid CONTROL-CAGE editor: the cage's points through the
 /// kernel's resolver, the multi-point selection that arms the transform
 /// gizmo at its centroid, the drag write-back, loop insertion, reset and the
@@ -1233,6 +1292,14 @@ mod cage_edit;
 /// The Deform Face PICK HANDLES: the kernel's resolved picks drawn as dots,
 /// one armed by a click, dragged along its normal through the transform gizmo.
 mod deform_edit;
+/// The rectangular Tube's SECTION PREVIEW: the section on the first edge,
+/// each side in its colour, and the direction of travel, while its form is open.
+mod tube_edit;
+mod feature_group;
+pub use tube_edit::{TUBE_ARROW_COLOR, TUBE_SIDE_COLORS};
+/// Handles on selection: a selected face or edge shows the handles of the
+/// latest feature with handles that made or references it (mobile editing B4).
+mod selection_handles;
 
 // Re-exports preserving the original `engine_state::*` public surface.
 pub use assembly_ops::{document_signature, nested_fixed_state, ComponentInsert};
@@ -1251,7 +1318,7 @@ pub use model_io::{
 pub(crate) use model_io::is_iges_text;
 pub use selection_filter::SelectionFilter;
 pub use sketch_mode::{SketchDrag, SketchEdit};
-pub use sketch_panel::{NoticeSeverity, SketchConstraintAction, SketchEntityRow};
+pub use sketch_panel::{NoticeSeverity, SketchConstraintAction, SketchEntityRow, SketchReferenceRow};
 pub use wire_harness_ops::ConnectionPatch;
 pub use wire_bom::{WireBomLine, WireLengthState};
 pub use spline_edit::SplineAnchorRow;

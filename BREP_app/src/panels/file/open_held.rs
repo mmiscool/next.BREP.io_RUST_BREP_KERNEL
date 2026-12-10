@@ -17,6 +17,15 @@
 //! one on disk (the session's unsaved edits to that part are discarded, in
 //! its tab and in every open assembly using it). Cancel opens nothing new and
 //! changes nothing.
+//!
+//! On the PLM a part's attributes (Material, Description, the type's fields)
+//! are the PLM's record, not the document's: a BOM or Properties edit is sent
+//! to the server, and only on its yes does every copy of the part in the open
+//! assemblies take the value. The revision's document is not rewritten by
+//! that, so the copy and the revision differ in `partAttributes` alone while
+//! the session holds nothing the PLM lacks. For a PLM revision that block is
+//! therefore left out of "differs": the question is asked for a change to the
+//! part itself (an edit in context), not for values the PLM already holds.
 use super::*;
 use crate::document::owned_save::source_hash;
 use crate::store::{read_now, ReadNow};
@@ -71,7 +80,7 @@ impl FileDialog {
         let (Some(disk), Some(session)) = (disk, session) else {
             return self.open_part_file(docs, store, name);
         };
-        if source_hash(&disk) == source_hash(&session) {
+        if same_part(store.plm_client().is_some(), name, &disk, &session) {
             return self.open_part_file(docs, store, name);
         }
         let mut shown: Vec<String> = tab.and_then(|i| docs.get(i)).map(|d| format!("its tab {}", d.title())).into_iter().collect();
@@ -92,12 +101,13 @@ impl FileDialog {
         let mut choice: Option<bool> = None;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::new("brep-held-part")).show(ctx, |ui| {
+            ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ui.ctx(), 440.0));
             ui.heading(format!("{part} is already open"));
             ui.label(format!(
                 "The file on disk is not the same as the {part} this session holds (in {holders}). Which one should be kept?"
             ));
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let keep = ui.add(crate::ui_kit::Button::primary("Keep the part in this session"));
                 self.hit("held:keep", &keep);
                 if keep.on_hover_text("Open it with the session's edits; the file is written at the next Save").clicked() {
@@ -150,3 +160,22 @@ impl FileDialog {
         }
     }
 }
+
+/// Whether the file's document and the session's copy are the same part
+/// ("differs" above): their [`source_hash`], without the attribute record
+/// when `name` is a PLM revision of a PLM store (the PLM's, see the module
+/// note; the key's shape alone is not proof, a browser file can look the same).
+fn same_part(plm: bool, name: &str, disk: &serde_json::Value, session: &serde_json::Value) -> bool {
+    if !plm || crate::plm::uses::revision_key_in(name).is_none() {
+        return source_hash(disk) == source_hash(session);
+    }
+    let bare = |document: &serde_json::Value| {
+        let mut document = document.clone();
+        if let Some(object) = document.as_object_mut() {
+            object.remove(brep_render::engine_state::PART_ATTRIBUTES);
+        }
+        source_hash(&document)
+    };
+    bare(disk) == bare(session)
+}
+

@@ -34,7 +34,10 @@
 //!   its longest path along its edges runs out, each seated on its SOLE (the
 //!   flat face beside the cap, square to it and facing away from the other
 //!   end: the foot's underside) when it has one, the wire leaving along the
-//!   sole's normal. A cube still has no distinct ends under it
+//!   sole's normal. When the path cannot tell a cap (a thick strip whose
+//!   outer side runs longer than a short shoulder), the caps are the two
+//!   four-sided flat faces between two opposite pairs of flat faces
+//!   (`rectangular_caps`). A cube still has no distinct ends under it
 //!   (`BREP_CONTACT_STRIP_ENDS`, on; `0` turns it off). With
 //!   `BREP_CONTACT_STRIP_AXIS` (off) it also takes a body the axis rule would
 //!   read across: one whose only round face is a bend (a lead with one round
@@ -563,11 +566,15 @@ fn strip_ends(
     // The cap at q's end, from p; then each end measured from the WHOLE cap
     // at the other (a corner alone would favour the side face across the
     // strip from it by the strip's width), and the two must agree.
-    let at_q = cap_at(&from_p)?;
-    let at_p = cap_at(&graph.distances_from(&faces[at_q].3))?;
-    if at_p == at_q || cap_at(&graph.distances_from(&faces[at_p].3))? != at_q {
-        return None;
-    }
+    let by_path = || -> Option<(usize, usize)> {
+        let at_q = cap_at(&from_p)?;
+        let at_p = cap_at(&graph.distances_from(&faces[at_q].3))?;
+        (at_p != at_q && cap_at(&graph.distances_from(&faces[at_p].3))? == at_q).then_some((at_p, at_q))
+    };
+    let (at_p, at_q) = match by_path() {
+        Some(ends) => ends,
+        None => rectangular_caps(solid, planes, &faces)?,
+    };
     let cap = |i: usize| Cap { point: faces[i].2, outward: faces[i].1, line: None };
     let (a, b) = (cap(at_p), cap(at_q));
     if same_end(&a, &b) || a.point.sub(b.point).length() <= slack {
@@ -593,6 +600,68 @@ fn strip_ends(
             .unwrap_or_else(|| (cap(end), 0.0))
     };
     Some((soled(at_p, b.point), soled(at_q, a.point)))
+}
+
+/// The two end caps of a strip whose path cannot tell them, by their shape:
+/// [`strip_ends`]' fallback when the cap is not the face farthest along the
+/// path. That happens on a thick strip with a short last run: past two bends
+/// the path along the strip's outer side is longer than along its inner side
+/// by more than the run, so the run's outer face outscores the cap (an
+/// MS-026 gull-wing lead, 0.15 thick with a 0.125 shoulder, bent twice at 80
+/// degrees).
+///
+/// A cap of a strip of constant section is a flat terminal face with four
+/// edges whose four neighbours are flat faces square to it, in two pairs
+/// facing opposite ways: the strip's two flat sides across its width and its
+/// two faces across its thickness. A face of a straight run has a bend or a
+/// cap at its ends, not such a pair, and a flat side has many edges. Exactly
+/// two such faces, at two ends, or the body is still refused.
+fn rectangular_caps(
+    solid: &crate::BrepSolid,
+    planes: &[(&crate::FaceRecord, Vec3)],
+    faces: &[(&crate::FaceRecord, Vec3, Vec3, Vec<usize>)],
+) -> Option<(usize, usize)> {
+    let normal_of = |id| planes.iter().find(|(face, _)| face.id == id).map(|(_, normal)| *normal);
+    let caps: Vec<usize> = faces
+        .iter()
+        .enumerate()
+        .filter(|(_, (face, normal, _, _))| {
+            let edges = face_edges(face);
+            if edges.len() != 4 {
+                return false;
+            }
+            let neighbours: Vec<Option<Vec3>> = edges
+                .iter()
+                .map(|edge| {
+                    let others: Vec<&crate::FaceRecord> = solid
+                        .shells
+                        .iter()
+                        .flat_map(|shell| &shell.faces)
+                        .filter(|other| other.id != face.id && face_edges(other).contains(edge))
+                        .collect();
+                    match others.as_slice() {
+                        [other] => normal_of(other.id),
+                        _ => None,
+                    }
+                })
+                .collect();
+            let Some(neighbours) = neighbours.into_iter().collect::<Option<Vec<Vec3>>>() else { return false };
+            if neighbours.iter().any(|n| n.dot(*normal).abs() > SQUARE) {
+                return false;
+            }
+            // Two pairs facing opposite ways: every neighbour has one opposite.
+            neighbours.iter().all(|n| neighbours.iter().any(|m| n.dot(*m) <= -1.0 + SQUARE))
+                && neighbours.iter().any(|n| neighbours.iter().any(|m| n.dot(*m).abs() <= SQUARE))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    match caps[..] {
+        [a, b] => {
+            let cap = |i: usize| Cap { point: faces[i].2, outward: faces[i].1, line: None };
+            (!same_end(&cap(a), &cap(b))).then_some((a, b))
+        }
+        _ => None,
+    }
 }
 
 /// The strip rule's ends ([`strip_ends`]) as [`Ends`], over the body's flat

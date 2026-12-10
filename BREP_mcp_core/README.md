@@ -58,7 +58,9 @@ in-memory catalogue: `sdk({})`, `sdk({topic})` for a namespace, an action's
 generated TypeScript signature or a guide, `sdk({query})` for ranked matches)
 and `run` (`run({code, key?, wait_ms?})` starts a program and awaits it,
 `run({executionId})` waits for or fetches its result again,
-`run({executionId, halt: true})` stops it). Programs call
+`run({executionId, halt: true})` stops it; `sdk({})`'s `session.running`
+lists every running program with its idle time and the calls it waits on, and
+an admission refused for capacity halts programs idle for 5 minutes). Programs call
 `sdk.<namespace>.<action>`; screenshots, input and files are actions too
 (`sdk.capture.screenshot`, `sdk.pointer.*`, `sdk.keyboard.*`, `sdk.files.*`). Resources expose function contracts, execution/document snapshots and
 bounded artifact chunks. Resource notifications invalidate snapshots and clients

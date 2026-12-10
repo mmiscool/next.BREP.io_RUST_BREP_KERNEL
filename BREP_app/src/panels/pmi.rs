@@ -700,15 +700,17 @@ impl PmiPanel {
         let schema = pmi_view_schema();
         let fields = form_fields_from_schema(&schema);
         let mut params = pmi_view_params(view);
-        // The plane picker belongs to the Plane normal only, and the parts
-        // left uncut to a section that is on.
+        // The plane picker belongs to the Plane normal only, and every section
+        // setting (normal, offset, side, parts left uncut, half section) to a
+        // section that is on.
         let mut hidden: std::collections::HashSet<String> = Default::default();
         if params["sectionAxis"] != "Plane" {
             hidden.insert("sectionPlane".to_string());
         }
         if params["sectionEnabled"] != true {
-            hidden.insert("sectionExclude".to_string());
-            hidden.insert("halfAxis".to_string());
+            for key in ["sectionAxis", "sectionPlane", "sectionOffset", "sectionFlip", "sectionExclude", "halfAxis"] {
+                hidden.insert(key.to_string());
+            }
         }
         // The half section's offset and side mean something once it has a plane.
         if params["sectionEnabled"] != true || params["halfAxis"] == "None" {
@@ -723,6 +725,7 @@ impl PmiPanel {
             subtitle: Some(view.name.as_str()),
             fields: &fields,
             hidden: Some(&hidden),
+            help: None,
             // A Plane section whose face or plane does not resolve cuts nothing: say why.
             banner: (!section_error.is_empty()).then(|| FormBanner::error(section_error, ui_kit::status::danger(ui.ctx()))),
             trailing: None,
@@ -796,6 +799,10 @@ impl PmiPanel {
         };
         let fields = form_fields_from_schema(&schema);
         let mut params = annotation.params.clone();
+        // What the chosen options leave unread (the schema's `appliesWhen`):
+        // a TEXT weld callout's symbol, a reference dimension's tolerance.
+        let hidden: std::collections::HashSet<String> =
+            brep_render::brep_kernel::schema_hidden_params(&schema["inputParamsSchema"], &params).into_iter().collect();
         let id = annotation.id().to_string();
         let def = pmi_type(&annotation.kind);
         let title = format!("{} {}", def.map(|d| d.label).unwrap_or(&annotation.kind), id);
@@ -810,7 +817,8 @@ impl PmiPanel {
             fields: &fields,
             banner: Some(FormBanner { text: banner_text.as_str(), color: banner_color, is_error: banner_is_error }),
             trailing: None,
-            hidden: None,
+            hidden: Some(&hidden),
+            help: None,
             exit_label: "Return to tree",
             extra: None,
             rollback: false,

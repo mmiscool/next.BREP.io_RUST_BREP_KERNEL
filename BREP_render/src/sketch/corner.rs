@@ -85,6 +85,12 @@ fn corner_lines(doc: &SketchDoc, corner: &Value) -> Result<Corner, String> {
     let key = id_key(corner);
     let at = point_xy(doc, corner).ok_or_else(|| "the corner point is not in the sketch".to_string())?;
     let touching: Vec<&SketchGeometry> = doc.geometries.iter().filter(|g| g.points.iter().any(|p| id_key(p) == key)).collect();
+    // A linked reference's curve is never trimmed (owner 2026-12-09). Your own
+    // lines meeting AT a reference point (the origin, say) still round: the
+    // point stays as the corner's virtual sharp.
+    if touching.iter().any(|g| doc.is_reference_geometry(g)) {
+        return Err("a line of this corner is a linked reference: a reference is not trimmed; draw your own lines to it".to_string());
+    }
     if touching.len() != 2 {
         return Err(format!("no shared corner: {} curves meet at this point (a corner is two)", touching.len()));
     }
@@ -123,7 +129,7 @@ pub fn corner_near(doc: &SketchDoc, u: f64, v: f64, radius: f64) -> Option<Value
 
 fn add_point(doc: &mut SketchDoc, (x, y): (f64, f64)) -> Value {
     let id = doc.next_point_id();
-    doc.points.push(SketchPoint { id: id.clone(), x, y, fixed: false, construction: false, external_reference: false });
+    doc.points.push(SketchPoint { id: id.clone(), x, y, construction: false, external_reference: false });
     id
 }
 

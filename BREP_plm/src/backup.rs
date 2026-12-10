@@ -10,7 +10,12 @@
 //! - `models/<part>/<revision>.json` — the document of every revision the snapshot records a hash for;
 //! - `blobs/…` — every attachment the snapshot references, and every version
 //!   of every workspace file;
-//! - `scripts/…` — the administrator's scripts directory (without `.git`).
+//! - `scripts/…` — the administrator's scripts directory (without `.git`);
+//! - `projects/<id>/workspace/…` — each project's canvas (board, notes,
+//!   models, views: [`crate::project_workspaces`]), without its `PLM/` folder
+//!   (the PLM's own read-only copies of linked records, written again at every
+//!   start) and without `.git`. Not the project's `home/` (an agent's own
+//!   login lives there) nor `run/` (the running room's secrets).
 //!
 //! The manifest lists every file with its size and SHA-256, and the snapshot's
 //! row counts.
@@ -457,6 +462,7 @@ fn attempt(data: &Path, scripts: &Path, stage: &Path, hold: Hold<'_>, adjust: bo
             files.push(FileEntry { path, size, sha256 });
         }
     }
+    files.extend(copy_canvases(data, stage)?);
     Ok(Attempt::Done(Manifest {
         format: FORMAT.into(),
         version: VERSION,
@@ -468,6 +474,79 @@ fn attempt(data: &Path, scripts: &Path, stage: &Path, hold: Hold<'_>, adjust: bo
         adjusted,
         files,
     }))
+}
+
+/// Every project's canvas folder, copied into `stage` (see the module
+/// documentation for what is left out). A room may be writing while this
+/// copies: each file is taken as it was when read, with the hash of what was
+/// copied; a file removed meanwhile is left out. A canvas is written by its
+/// members and their agents, so a file or folder in it that cannot be read is
+/// left out with a line on standard error rather than failing every backup.
+fn copy_canvases(data: &Path, stage: &Path) -> io::Result<Vec<FileEntry>> {
+    let mut files = Vec::new();
+    let root = data.join(crate::project_workspaces::DIR);
+    let Ok(entries) = fs::read_dir(&root) else { return Ok(files) };
+    let mut ids: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|id| crate::project_workspaces::paths(data, id).is_ok())
+        .collect();
+    ids.sort();
+    let left_out = |path: &str, error: &dyn std::fmt::Display| {
+        eprintln!("brep-plm: backup: left out {path}, which cannot be read: {error}");
+    };
+    for id in ids {
+        let canvas = root.join(&id).join("workspace");
+        for relative in walk_readable(&canvas, &|relative, error| left_out(&format!("projects/{id}/workspace/{relative}"), error)) {
+            if relative == crate::project_workspaces::PLM_DIR
+                || relative.starts_with(&format!("{}/", crate::project_workspaces::PLM_DIR))
+            {
+                continue;
+            }
+            let path = format!("{}/{id}/workspace/{relative}", crate::project_workspaces::DIR);
+            match copy_hashed(&canvas.join(&relative), &stage.join(&path)) {
+                Ok(Some((size, sha256))) => files.push(FileEntry { path, size, sha256 }),
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = fs::remove_file(stage.join(&path));
+                    left_out(&path, &error);
+                }
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// [`walk`], but a folder that cannot be read is reported to `skip` and left
+/// out instead of ending the walk.
+fn walk_readable(dir: &Path, skip: &dyn Fn(&str, &dyn std::fmt::Display)) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![PathBuf::new()];
+    while let Some(relative) = stack.pop() {
+        let entries = match fs::read_dir(dir.join(&relative)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                skip(&relative.to_string_lossy().replace('\\', "/"), &error);
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name == ".git" {
+                continue;
+            }
+            let path = relative.join(&name);
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => stack.push(path),
+                Ok(kind) if kind.is_file() => out.push(path.to_string_lossy().replace('\\', "/")),
+                _ => {}
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// Make the snapshot agree with draft documents copied after it: each
@@ -999,7 +1078,12 @@ impl crate::db::Db {
     /// documents taken under the store's read lock: writes wait for those
     /// few milliseconds, and the backup never has to be retaken for them.
     pub fn backup_into(&self, out: &Path) -> io::Result<Manifest> {
-        let hold = |f: &mut dyn FnMut() -> io::Result<Attempt>| self.read(|_| f());
+        // The writer too: no change is between its edit and its commit
+        // while the snapshot is taken ([`crate::db::Db::mutate`]).
+        let hold = |f: &mut dyn FnMut() -> io::Result<Attempt>| {
+            let _writer = self.sql().begin_change();
+            self.read(|_| f())
+        };
         // A blob whose last reference goes while this runs keeps its file
         // until the copy is done: the snapshot may reference it.
         let blobs = crate::attach::BlobsHeld::new(self.root());

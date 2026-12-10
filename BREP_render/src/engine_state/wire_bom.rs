@@ -6,8 +6,10 @@
 //! A line's length is [`brep_kernel::RouteResult::length`] from the routing
 //! report of the last APPLIED history run: the sum of the arc lengths of every
 //! spline the wire crosses, measured port base point to port base point (the
-//! ports' straight `extension` runs are pieces of each spline's chain). This
-//! module computes no second length. MF QTY is that length plus the block's
+//! ports' straight `extension` runs are pieces of each spline's chain). A wire
+//! that holds a SET length ([`brep_kernel::RouteResult::set_length`]) is cut to
+//! that length: the router has solved its route to meet it, and refuses the
+//! wire (no number here) when it cannot. This module computes no second length. MF QTY is that length plus the block's
 //! [`cutMargin`](brep_kernel::WireHarnessState::cut_margin), added once to each
 //! wire — never a percentage, never once per line.
 //!
@@ -158,7 +160,10 @@ impl EngineState {
                             },
                             None,
                         ),
-                        Some(route) => match route.length {
+                        // A held wire is cut to its SET length (the solved route
+                        // meets it within `WIRE_LENGTH_TOLERANCE`); a free one to
+                        // its routed length.
+                        Some(route) => match route.set_length.or(route.length) {
                             Some(length) => (WireLengthState::Current, Some(length)),
                             None => (WireLengthState::NoRun, None),
                         },

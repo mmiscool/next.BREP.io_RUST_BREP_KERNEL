@@ -11,4 +11,3 @@ licence notices, including its DOMPurify 2.3.3 dependency.
 Full licence texts are shipped at `web/vendor/TOAST-UI-LICENSE` and
 `web/vendor/DOMPurify-LICENSE`; `versions.json` records pinned versions
 and SHA-256 hashes. The production frontend modules are project-owned source.
-

@@ -262,6 +262,52 @@ pub fn scene_metadata_part_colors_json() -> String {
     })
 }
 
+thread_local! {
+    static COPY_SOURCES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static COPY_TAGS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+    /// copy solid -> the tag its face and edge names carry, per copy.
+    static COPY_TAG_OF: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+}
+
+/// Record that the solid `copy` is a copy of the solid `source`: a Pattern
+/// instance (the source too, when a name template renames it: `source` is its
+/// old name), a Mirror copy, a Pattern or Mirror UNION. `tag` is what the copy's
+/// face and edge names carry after `::` (`F::Pin 2`, `F::MIRROR1`), so a copied
+/// face can find the face it copies.
+///
+/// The display reads it so a copy with no colour of its own shows its source's
+/// (a colour is keyed by name, and a copy's name is new). It is kept OUT of the
+/// metadata store on purpose: the store's records ride snapshots and the
+/// early-cutoff digest, and this is display provenance only. Never cleared, as
+/// the store is not: the reader filters to the names its run produced.
+pub fn stamp_copy_source(copy: &str, source: &str, tag: &str) {
+    COPY_SOURCES.with(|map| map.borrow_mut().insert(copy.to_string(), source.to_string()));
+    COPY_TAGS.with(|tags| tags.borrow_mut().insert(tag.to_string()));
+    COPY_TAG_OF.with(|map| map.borrow_mut().insert(copy.to_string(), tag.to_string()));
+}
+
+/// Every copy's source, as `[(copy, source)]`, and every copy tag (see
+/// `stamp_copy_source`). Read runner-side, as the colours are.
+pub fn scene_copy_sources() -> (Vec<(String, String)>, Vec<String>) {
+    let sources = COPY_SOURCES.with(|map| map.borrow().iter().map(|(a, b)| (a.clone(), b.clone())).collect());
+    let tags = COPY_TAGS.with(|tags| tags.borrow().iter().cloned().collect());
+    (sources, tags)
+}
+
+/// The source and tag recorded for the copy solid `copy`
+/// ([`stamp_copy_source`]), if it is one.
+pub(crate) fn copy_source_of(copy: &str) -> Option<(String, String)> {
+    let source = COPY_SOURCES.with(|map| map.borrow().get(copy).cloned())?;
+    let tag = COPY_TAG_OF.with(|map| map.borrow().get(copy).cloned())?;
+    Some((source, tag))
+}
+
+/// The keys a part snapshot's record of a copy solid carries for its copy
+/// provenance ([`crate::feature_pipeline::parts_library`]): read back and
+/// taken out when a component stamps the part, never left in the store.
+pub(crate) const COPY_OF_KEY: &str = "copyOf";
+pub(crate) const COPY_TAG_KEY: &str = "copyTag";
+
 /// The OWN metadata record for a name (no inheritance) — the snapshot capture
 /// read (`io/snapshot.rs` embeds the record verbatim so a restored part carries
 /// its stamped topology metadata). `None` when the name has no record.

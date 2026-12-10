@@ -32,6 +32,13 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Boundary-edge depth bias: NDC in orthographic, scaled by the remaining
 /// depth range in perspective (see vs_edge). Faces also carry rasterizer bias.
 const EDGE_NUDGE: f32 = 2e-4;
+/// How much wider than an edge at rest a SELECTED or HOVERED edge draws (CSS
+/// px): at the shipped 1 px width a selected edge was a 1 px line told apart
+/// only by its colour (owner 2026-12-06).
+pub(crate) const SELECTED_EDGE_EXTRA_PX: f32 = 2.0;
+/// How much bigger than a vertex dot at rest a SELECTED or HOVERED vertex
+/// draws (CSS px; it was one pixel).
+pub(crate) const SELECTED_VERTEX_EXTRA_PX: f32 = 4.0;
 /// A Line art step's outline widths outside the silhouette, CSS px.
 const LINE_ART_PLACED_OUTLINE_PX: f32 = 1.5;
 const LINE_ART_ADDING_OUTLINE_PX: f32 = 2.5;

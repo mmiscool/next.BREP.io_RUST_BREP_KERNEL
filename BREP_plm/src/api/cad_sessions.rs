@@ -7,7 +7,11 @@
 //! * `GET /api/cad/sessions` lists the caller's; `?all=true` lists everyone's
 //!   for an administrator. `GET /api/cad/sessions/<id>` is one, or why it
 //!   ended. `DELETE /api/cad/sessions/<id>` stops it (its owner, or an
-//!   administrator).
+//!   administrator). Every page's top bar reads the caller's own list to show
+//!   a running session, and ends it with the same `DELETE` (owner 2026-12-07).
+//! * Starting and stopping are in the audit log (kind `cad-session`, actions
+//!   `cad-session-start` and `cad-session-stop`, the detail saying who ended
+//!   it); a session the limits close is not a person's act and is not logged.
 //! * `GET /cad/s/<id>/` is the page that shows it; `stream.js`, `ws`,
 //!   `uploads/<n>` and `downloads/<n>` under it go to the session's own
 //!   `/stream/...` on loopback.
@@ -78,9 +82,29 @@ pub async fn start(State(db): State<Shared>, headers: HeaderMap, Json(body): Jso
     let Some(label) = label else {
         return Err(Error::not_found("part revision"));
     };
-    if let Some(id) = db.cad_sessions().find(&user.id, &body.part, &body.revision) {
-        return Ok(Json(serde_json::json!({ "id": id, "url": cad_sessions::page_url(&id), "rejoined": true })).into_response());
+    // One session per user (owner 2026-12-03): with one running, the
+    // revision opens in it as one more document (or, already open, becomes
+    // the active one), and the user goes back to the same page.
+    if let Some((id, upstream)) = db.cad_sessions().of_user(&user.id) {
+        let key = format!("part/{}/rev/{}", body.part, body.revision);
+        let body = serde_json::json!({ "key": key });
+        let (status, answer) = control(&upstream, Method::POST, "/stream/control/open", Some(body), OPEN_WAIT).await?;
+        if !status.is_success() {
+            let why = answer["error"].as_str().unwrap_or("it did not say why");
+            return Err(Error {
+                status: if status == StatusCode::GATEWAY_TIMEOUT { status } else { StatusCode::UNPROCESSABLE_ENTITY },
+                message: format!("Your CAD session could not open {label}: {why} The session is still running with the parts already open in it."),
+            });
+        }
+        return Ok(Json(serde_json::json!({
+            "id": id,
+            "url": cad_sessions::page_url(&id),
+            "rejoined": true,
+            "opened": answer["name"],
+        }))
+        .into_response());
     }
+    let (audit_label, audit_part) = (label.clone(), body.part.clone());
     let worker = db.clone();
     let id = tokio::task::spawn_blocking(move || {
         let db = worker;
@@ -107,6 +131,7 @@ pub async fn start(State(db): State<Shared>, headers: HeaderMap, Json(body): Jso
     })
     .await
     .map_err(Error::internal)??;
+    db.record("cad-session-start", session_entity(&id, &audit_label, &audit_part), "");
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id, "url": cad_sessions::page_url(&id), "rejoined": false }))).into_response())
 }
 
@@ -116,8 +141,9 @@ pub async fn list(State(db): State<Shared>, headers: HeaderMap, Query(query): Qu
     let all = query.all && user.is_admin();
     Ok(Json(serde_json::json!({
         "enabled": db.security().config.cad_sessions.is_some(),
+        "sandbox": db.security().config.cad_sessions.as_ref().map(|c| c.sandbox),
         "may_start": user.can_start_cad_session(),
-        "sessions": db.cad_sessions().list(&user.id, all),
+        "sessions": with_documents(&db, db.cad_sessions().list(&user.id, all)).await,
     }))
     .into_response())
 }
@@ -127,7 +153,8 @@ pub async fn one(State(db): State<Shared>, headers: HeaderMap, Path(id): Path<St
     let user = identify(&db, &headers)?.user;
     let admin = user.is_admin();
     if let Some(view) = db.cad_sessions().list(&user.id, admin).into_iter().find(|v| v.id == id) {
-        return Ok(Json(serde_json::json!({ "session": view })).into_response());
+        let view = with_documents(&db, vec![view]).await;
+        return Ok(Json(serde_json::json!({ "session": view[0] })).into_response());
     }
     match db.cad_sessions().ended(&id, &user.id, admin) {
         Some(ended) => Ok(Json(serde_json::json!({ "ended": ended.reason })).into_response()),
@@ -139,16 +166,35 @@ pub async fn one(State(db): State<Shared>, headers: HeaderMap, Path(id): Path<St
 pub async fn stop(State(db): State<Shared>, headers: HeaderMap, Path(id): Path<String>) -> Result<Response, Error> {
     let user = identify(&db, &headers)?.user;
     let admin = user.is_admin();
-    let reason = if admin { "Closed by an administrator, or by you." } else { "Closed." };
+    // Who ends it, for the session's page and the audit log: its owner from
+    // the top bar or the session page, or an administrator from Settings.
+    let view = db.cad_sessions().list(&user.id, admin).into_iter().find(|v| v.id == id);
+    let by_owner = view.as_ref().is_some_and(|v| v.username == user.username);
+    let reason = if by_owner { "Closed by you." } else { "Closed by an administrator." };
     let worker = db.clone();
-    let token = tokio::task::spawn_blocking(move || worker.cad_sessions().stop(&id, &user.id, admin, reason))
+    let stopping = id.clone();
+    let token = tokio::task::spawn_blocking(move || worker.cad_sessions().stop(&stopping, &user.id, admin, reason))
         .await
         .map_err(Error::internal)?;
     let Some(token) = token else {
         return Err(Error::not_found("CAD session"));
     };
     db.revoke_cad_session_tokens(Some(&[token]))?;
+    if let Some(view) = view {
+        let detail = if by_owner {
+            "ended by its owner".to_string()
+        } else {
+            format!("stopped by an administrator (the session was {}'s)", view.username)
+        };
+        db.record("cad-session-stop", session_entity(&id, &view.label, &view.part_id), detail);
+    }
     Ok(Json(serde_json::json!({ "ok": true })).into_response())
+}
+
+/// A session as the audit log names it: its id, the revision it opened
+/// first, under that part.
+fn session_entity(id: &str, label: &str, part_id: &str) -> crate::model::EntityRef {
+    crate::model::EntityRef { kind: "cad-session".into(), id: id.into(), label: label.into(), part_id: part_id.into() }
 }
 
 /// Every few seconds: the limits, and the tokens of sessions that ended.
@@ -187,21 +233,10 @@ fn owned(db: &Shared, headers: &HeaderMap, id: &str) -> Result<Upstream, Respons
     db.cad_sessions().upstream(id, &identity.user.id).ok_or_else(gone)
 }
 
-/// The browser's `Origin`, when it is not this server's own page.
+/// The browser's `Origin`, when it is not this server's own page
+/// ([`super::proxy::foreign_origin`]).
 fn foreign_origin(db: &Shared, headers: &HeaderMap) -> bool {
-    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
-        // A browser always sends it on a WebSocket and a POST; anything
-        // without it is not a page another site runs.
-        return false;
-    };
-    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else { return true };
-    let scheme_ok = |o: &str| o.strip_prefix("https://").or_else(|| o.strip_prefix("http://")) == Some(host);
-    let forwarded = db.security().config.trust_proxy
-        && headers
-            .get("x-forwarded-host")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|fh| origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://")) == Some(fh));
-    !(scheme_ok(origin) || forwarded)
+    super::proxy::foreign_origin(db, headers)
 }
 
 /// `GET /cad/s/<id>/`: the page.
@@ -276,13 +311,76 @@ const REQUEST_HEADERS: &[HeaderName] = &[header::CONTENT_TYPE, header::CONTENT_L
 const RESPONSE_HEADERS: &[HeaderName] = &[header::CONTENT_TYPE, header::CONTENT_LENGTH, header::CONTENT_DISPOSITION, header::CACHE_CONTROL];
 
 async fn connect(upstream: &Upstream) -> Result<hyper::client::conn::http1::SendRequest<Body>, Response> {
-    let unreachable = || (StatusCode::BAD_GATEWAY, "The CAD session is not answering. It may have stopped; open the part again from the PLM.").into_response();
-    let stream = tokio::net::TcpStream::connect(("127.0.0.1", upstream.port)).await.map_err(|_| unreachable())?;
-    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.map_err(|_| unreachable())?;
-    tokio::spawn(async move {
-        let _ = connection.with_upgrades().await;
-    });
-    Ok(sender)
+    super::proxy::connect(upstream.port).await.map_err(|()| {
+        (StatusCode::BAD_GATEWAY, "The CAD session is not answering. It may have stopped; open the part again from the PLM.").into_response()
+    })
+}
+
+/// How long opening one more revision in a running session may take: the
+/// app's own wait (90 s) plus the round trip.
+const OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(95);
+/// How long a list waits for a session to say which documents it has open.
+const DOCUMENTS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The server's own call to a session's app (`/stream/control/*`, which
+/// needs the session's stream token and refuses any page): never a
+/// browser's request, which [`proxy`] carries and which cannot reach these
+/// routes. Answers the status and the JSON body (null when there is none).
+async fn control(
+    upstream: &Upstream,
+    method: Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+    wait: std::time::Duration,
+) -> Result<(StatusCode, serde_json::Value), Error> {
+    let unreachable = || Error {
+        status: StatusCode::BAD_GATEWAY,
+        message: "Your CAD session is not answering. It may have stopped; open the part again in a moment.".into(),
+    };
+    let call = async {
+        let mut sender = connect(upstream).await.map_err(|_| unreachable())?;
+        let mut builder = upstream_request(upstream, method, path, Body::empty());
+        let body = match body {
+            Some(value) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(value.to_string())
+            }
+            None => Body::empty(),
+        };
+        let request = builder.body(body).map_err(Error::internal)?;
+        let response = sender.send_request(request).await.map_err(|_| unreachable())?;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(Body::new(response.into_body()), 1 << 20).await.map_err(|_| unreachable())?;
+        Ok((status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)))
+    };
+    match tokio::time::timeout(wait, call).await {
+        Ok(answer) => answer,
+        Err(_) => Err(Error {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            message: "Your CAD session did not answer in time. The part may still open there.".into(),
+        }),
+    }
+}
+
+/// Each listed session with the documents open in it, as its app says; a
+/// session that does not answer in time is listed with none.
+async fn with_documents(db: &Shared, mut views: Vec<cad_sessions::View>) -> Vec<cad_sessions::View> {
+    // Asked all at once: a list waits for the slowest, not their sum.
+    let asks: Vec<_> = views
+        .iter()
+        .map(|view| {
+            let upstream = db.cad_sessions().control_upstream(&view.id);
+            tokio::spawn(async move {
+                let upstream = upstream?;
+                let (status, answer) = control(&upstream, Method::GET, "/stream/control/documents", None, DOCUMENTS_WAIT).await.ok()?;
+                status.is_success().then(|| answer["open"].as_array().cloned()).flatten()
+            })
+        })
+        .collect();
+    for (view, ask) in views.iter_mut().zip(asks) {
+        view.documents = ask.await.ok().flatten().unwrap_or_default();
+    }
+    views
 }
 
 fn upstream_request(upstream: &Upstream, method: Method, path: &str, body: Body) -> axum::http::request::Builder {

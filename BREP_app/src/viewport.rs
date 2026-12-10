@@ -124,6 +124,8 @@ pub struct Viewport {
     box_drag: Option<BoxDrag>,
     /// The key holding the held-letter filter override, if one is held.
     held_filter_key: Option<egui::Key>,
+    /// G held over the view: group by feature for as long as it is held.
+    held_group_key: bool,
     /// True while a sketch POINT drag started over the viewport is live (S2) — the
     /// press grabbed a movable sketch point, so the drag moves it instead of
     /// orbiting the camera.

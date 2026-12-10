@@ -369,6 +369,17 @@ pub(crate) fn stamp_part_metadata(
         records.entry(name).or_default().insert(COLOR_KEY.into(), serde_json::Value::String(saved));
     }
     for (name, mut metadata_record) in records {
+        // A copy solid of the part: the instance's copy shows its instance
+        // source's colour, as the part shows it (the display's copy map).
+        let copy_of = metadata_record.remove(scene_metadata::COPY_OF_KEY);
+        let copy_tag = metadata_record.remove(scene_metadata::COPY_TAG_KEY);
+        if let (Some(serde_json::Value::String(source)), Some(serde_json::Value::String(tag))) = (copy_of, copy_tag) {
+            scene_metadata::stamp_copy_source(
+                &component::namespaced(component_id, &name),
+                &component::namespaced(component_id, &source),
+                &tag,
+            );
+        }
         if let Some(serde_json::Value::String(parent)) = metadata_record.get_mut("inheritsFrom") {
             *parent = component::namespaced(component_id, parent);
         }

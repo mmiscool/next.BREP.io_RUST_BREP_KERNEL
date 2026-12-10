@@ -346,6 +346,9 @@ impl EngineState {
             .get_mut("document")
             .filter(|value| value.is_object())
             .ok_or_else(|| format!("part '{part_name}': malformed document"))?;
+        if crate::attribute_locks::is_locked(document, key) {
+            return Err(crate::attribute_locks::refusal(key));
+        }
         write_attribute(document, PART_ATTRIBUTES, key, value)?;
         let document_text = document.to_string();
         let signature = super::document_signature(&document_text);
@@ -370,6 +373,27 @@ impl EngineState {
     // does too, because a rigidly nested assembly is one BOM row in its parent.
     // The toolbar's Properties dialog is the door; the BOM panel's part columns
     // are the other one, onto the same key of a different document.
+
+    /// The attribute keys the open document's source locked: shown read-only.
+    pub fn document_part_attribute_locks(&self) -> Vec<String> {
+        self.history.part_attribute_locks()
+    }
+
+    /// The attribute keys a parts-library entry's source locked.
+    pub fn part_attribute_locks(&self, part_name: &str) -> Vec<String> {
+        self.history
+            .parts_library()
+            .get(part_name)
+            .and_then(|entry| entry.get("document"))
+            .map(crate::attribute_locks::locks)
+            .unwrap_or_default()
+    }
+
+    /// Lock `keys` on the open document's attributes (a part made from a
+    /// source that asks for its notice to stay). Adds only.
+    pub fn lock_document_part_attributes(&mut self, keys: &[&str]) {
+        self.history.lock_part_attributes(keys);
+    }
 
     /// The open document's own attribute record (`{}` when it has none).
     /// Never errs — a document that was never annotated simply reads blank.
@@ -401,6 +425,9 @@ impl EngineState {
             return Err("part attribute: empty key".to_string());
         }
         self.check_part_attribute_write(key, &value, self.document_has_geometry())?;
+        if key == crate::attribute_locks::LOCKS || self.history.part_attribute_locks().iter().any(|k| k == key) {
+            return Err(crate::attribute_locks::refusal(key));
+        }
         // Rebuild the record through the SHARED writer by handing it an owner
         // shaped like the document, so create / clear / drop-empty behave
         // identically on both doors rather than being written twice.

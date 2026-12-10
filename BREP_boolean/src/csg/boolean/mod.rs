@@ -1749,6 +1749,26 @@ fn sliver_shell_fast_check_on() -> bool {
     crate::switch!("BREP_SLIVER_SHELL_FAST_CHECK", false)
 }
 
+/// `BREP_SLIVER_SHELL_FAST_WIDE` (on by default; `=0` restores the narrower
+/// fast path): the fast path's sign reading reaches two kinds of shell it
+/// sent to the full mass properties.
+/// - A void. Its volume is negative, so the reading against the bar cannot
+///   keep it; read again against the negated bar, a volume below it is
+///   thicker than the floor as surely as one above the bar is, and the
+///   verdict against that bar is again the exact integral's.
+/// - A planar face trimmed past its carrier's knot domain (a disc whose
+///   circle's corner control points stand outside the unit square it was
+///   cut from): an affine carrier's extension is the same plane, so the box
+///   of its pcurves' control points times the carrier's constant area scale
+///   bounds the face ([`affine_trimmed_face_area_upper_bound`]).
+///
+/// The reading reuses the face terms the assembly's own sign check retained:
+/// on the bench's drum leaning across a turn, a void capped by two such discs
+/// was read in full, 344 of its 830 ms.
+pub fn sliver_shell_fast_wide_on() -> bool {
+    crate::switch!("BREP_SLIVER_SHELL_FAST_WIDE", true)
+}
+
 thread_local! {
     static SLIVER_FAST_CHECK: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
@@ -1834,6 +1854,11 @@ fn face_area_upper_bound(surface: &crate::NurbsSurface) -> Option<f64> {
 /// bound: `None`. The bound is doubled to cover that rounding's sliver of
 /// extension (the carrier's own polynomial continued).
 pub fn trimmed_face_area_upper_bound(face: &crate::topology::FaceRecord) -> Option<f64> {
+    if sliver_shell_fast_wide_on() {
+        if let Some(bound) = affine_trimmed_face_area_upper_bound(face) {
+            return Some(bound);
+        }
+    }
     let s = &face.surface;
     let (u0, u1) = (*s.knots_u.first()?, *s.knots_u.last()?);
     let (v0, v1) = (*s.knots_v.first()?, *s.knots_v.last()?);
@@ -1854,6 +1879,33 @@ pub fn trimmed_face_area_upper_bound(face: &crate::topology::FaceRecord) -> Opti
         }
     }
     face_area_upper_bound(s).map(|bound| 2.0 * bound)
+}
+
+/// An upper bound on the area of `face` when its carrier is affine
+/// (`NurbsSurface::is_affine`), wherever its trim lies: the trimmed region
+/// lies in the hull of its pcurves (positive weights), so in the box of
+/// their control points, and the carrier, extension included, scales every
+/// parameter area by one constant, `|S_u × S_v|`. Doubled, as in
+/// [`trimmed_face_area_upper_bound`], for rounding. `None` for any other
+/// carrier, a weight that is not positive or a value that is not finite.
+pub fn affine_trimmed_face_area_upper_bound(face: &crate::topology::FaceRecord) -> Option<f64> {
+    let s = &face.surface;
+    if !s.is_affine().ok()? {
+        return None;
+    }
+    let (mut low, mut high) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for c in face.loops.iter().flat_map(|lp| &lp.coedges).flat_map(|coedge| &coedge.pcurve.control_points) {
+        if !(c.w > 0.0) {
+            return None;
+        }
+        let (u, v) = (c.x / c.w, c.y / c.w);
+        low = [low[0].min(u), low[1].min(v)];
+        high = [high[0].max(u), high[1].max(v)];
+    }
+    let derivatives = s.derivatives(*s.knots_u.first()?, *s.knots_v.first()?, 1).ok()?;
+    let scale = derivatives.get(1)?.first()?.cross(*derivatives.first()?.get(1)?).length();
+    let bound = 2.0 * (high[0] - low[0]) * (high[1] - low[1]) * scale;
+    (bound.is_finite() && bound >= 0.0).then_some(bound)
 }
 
 /// SLIT SHELLS (`BREP_SLIT_SHELL_DROP`, default on, `=0` off). A shell every
@@ -1925,6 +1977,138 @@ fn slit_shell(solid: &BrepSolid, shell: &crate::topology::ShellRecord, degenerat
     length > 0.0 && mass.surface_area < width * length
 }
 
+/// `BREP_ZERO_AREA_FACE_FOLD` (default on, `=0` off): a face of a boolean's
+/// result whose only loop is two edges on one curve (every sample of one
+/// within the weld of the other, the same two vertices) has no area: it is
+/// removed and its two edges become one, which the two neighbours then share.
+/// nist-ctc-02's stopped-end fillets (2026-12-03) left caps bounded by the
+/// fillet's section circle and the neighbouring round's, radii 25 +- 6e-10
+/// with equal centres; outer minus cavity carried five of them through as
+/// faces of no area, which validation and the STEP export guard both let pass
+/// and the bench's mass reader refused. The fold is kept only when validation
+/// reports no more issues after it than before; otherwise the face stays.
+pub fn zero_area_face_fold_enabled() -> bool {
+    crate::switch!("BREP_ZERO_AREA_FACE_FOLD", true)
+}
+
+/// Folds the zero-area faces of `solid` (see [`zero_area_face_fold_enabled`])
+/// and returns how many went.
+pub fn fold_zero_area_faces(solid: &mut BrepSolid) -> usize {
+    if !zero_area_face_fold_enabled() || !solid.kind.is_solid() {
+        return 0;
+    }
+    let weld = crate::tolerance::COINCIDENCE_DISTANCE_FLOOR;
+    let found = crate::zero_area_faces(solid, weld);
+    if found.is_empty() {
+        return 0;
+    }
+    // All at once first (two validations in all): every found face whose edges
+    // belong to no other found face; each fold touches only its own two edges.
+    let mut uses: HashMap<u64, usize> = HashMap::default();
+    for coedge in solid.shells.iter().flat_map(|shell| &shell.faces).flat_map(|face| &face.loops).flat_map(|lp| &lp.coedges) {
+        *uses.entry(coedge.edge_id).or_default() += 1;
+    }
+    let mut claimed: HashMap<u64, usize> = HashMap::default();
+    for face in &found {
+        *claimed.entry(face.kept_edge).or_default() += 1;
+        *claimed.entry(face.along_edge).or_default() += 1;
+    }
+    let batch: Vec<_> = found
+        .iter()
+        .filter(|face| [face.kept_edge, face.along_edge].iter().all(|edge| uses.get(edge) == Some(&2) && claimed.get(edge) == Some(&1)))
+        .copied()
+        .collect();
+    if !batch.is_empty() {
+        let before = issues_besides_zero_area(solid);
+        let mut trial = solid.clone();
+        for face in &batch {
+            fold_one_zero_area_face(&mut trial, face);
+        }
+        trial.mass_properties_cache = Default::default();
+        let after = issues_besides_zero_area(&trial);
+        if env_read!("BREP_DEBUG_ZERO_AREA_FACE").is_some() {
+            for face in &batch {
+                eprintln!(
+                    "zero-area face: face {} edges {}/{} folded (same direction {}); validation issues {before} -> {after} (batch of {})",
+                    face.face_id,
+                    face.kept_edge,
+                    face.along_edge,
+                    face.same_direction,
+                    batch.len()
+                );
+            }
+        }
+        if after <= before {
+            *solid = trial;
+            if batch.len() == found.len() {
+                return batch.len();
+            }
+            return batch.len() + fold_zero_area_faces_one_by_one(solid, weld);
+        }
+    }
+    fold_zero_area_faces_one_by_one(solid, weld)
+}
+
+/// Removes `face` from `solid` and moves its along edge's other use onto the
+/// kept edge.
+fn fold_one_zero_area_face(solid: &mut BrepSolid, face: &crate::ZeroAreaFace) {
+    let (kept, gone, same) = (face.kept_edge, face.along_edge, face.same_direction);
+    solid.shells[face.shell_index].faces.retain(|candidate| candidate.id != face.face_id);
+    for coedge in solid.shells.iter_mut().flat_map(|shell| &mut shell.faces).flat_map(|face| &mut face.loops).flat_map(|lp| &mut lp.coedges) {
+        if coedge.edge_id == gone {
+            coedge.edge_id = kept;
+            if !same {
+                coedge.forward = !coedge.forward;
+            }
+        }
+    }
+    solid.edges.retain(|edge| edge.id != gone);
+}
+
+/// The validation issues a fold is judged by: every issue but the faces of no
+/// area themselves (read under `BREP_VALIDATE_ZERO_AREA_FACE`), or a fold that
+/// trades two of those for one new defect would read as no worse.
+fn issues_besides_zero_area(solid: &BrepSolid) -> usize {
+    solid.validate().iter().filter(|issue| issue.kind != crate::IssueKind::ZeroAreaFace).count()
+}
+
+/// The fold one face at a time, each kept only if validation does not worsen.
+fn fold_zero_area_faces_one_by_one(solid: &mut BrepSolid, weld: f64) -> usize {
+    let mut folded = 0;
+    let mut before: Option<usize> = None;
+    loop {
+        let mut uses: HashMap<u64, usize> = HashMap::default();
+        for coedge in solid.shells.iter().flat_map(|shell| &shell.faces).flat_map(|face| &face.loops).flat_map(|lp| &lp.coedges) {
+            *uses.entry(coedge.edge_id).or_default() += 1;
+        }
+        // Each of the two edges used once more, by a neighbour.
+        let Some(face) = crate::zero_area_faces(solid, weld)
+            .into_iter()
+            .find(|face| uses.get(&face.kept_edge) == Some(&2) && uses.get(&face.along_edge) == Some(&2))
+        else {
+            break;
+        };
+        let issues_before = *before.get_or_insert_with(|| issues_besides_zero_area(solid));
+        let mut trial = solid.clone();
+        fold_one_zero_area_face(&mut trial, &face);
+        trial.mass_properties_cache = Default::default();
+        let after = issues_besides_zero_area(&trial);
+        if env_read!("BREP_DEBUG_ZERO_AREA_FACE").is_some() {
+            eprintln!(
+                "zero-area face: face {} edges {}/{} folded (same direction {}); validation issues {issues_before} -> {after}",
+                face.face_id, face.kept_edge, face.along_edge, face.same_direction
+            );
+        }
+        if after > issues_before {
+            break;
+        }
+        *solid = trial;
+        before = Some(after);
+        folded += 1;
+    }
+    folded
+}
+
 /// Drops the sliver shells of `solid` (see [`sliver_shell_drop_enabled`] and
 /// [`slit_shell_drop_enabled`]) and returns how many went.
 fn drop_sliver_shells(solid: &mut BrepSolid) -> usize {
@@ -1954,16 +2138,25 @@ fn drop_sliver_shells(solid: &mut BrepSolid) -> usize {
         }
         let alone = BrepSolid { shells: vec![shell.clone()], mass_properties_cache: Default::default(), ..solid.clone() };
         let (fast, check) = (sliver_shell_fast_on(), sliver_shell_fast_check_on());
-        let kept_fast = (fast || check)
-            && shell
-                .faces
-                .iter()
-                .map(trimmed_face_area_upper_bound)
-                .sum::<Option<f64>>()
-                .map(|area| floor * area)
-                .filter(|bar| bar.is_finite() && *bar > 0.0)
-                .and_then(|bar| crate::solid_signed_volume_for_sign(&alone, bar).ok().map(|volume| volume > bar))
-                .unwrap_or(false);
+        let bar = (fast || check)
+            .then(|| shell.faces.iter().map(trimmed_face_area_upper_bound).sum::<Option<f64>>().map(|area| floor * area))
+            .flatten()
+            .filter(|bar| bar.is_finite() && *bar > 0.0);
+        let kept_fast = bar
+            .and_then(|bar| {
+                let volume = crate::solid_signed_volume_for_sign(&alone, bar).ok()?;
+                if volume > bar {
+                    return Some(true);
+                }
+                // A void: read against the negated bar (see `sliver_shell_fast_wide_on`).
+                (volume < -bar && sliver_shell_fast_wide_on())
+                    .then(|| crate::solid_signed_volume_for_sign(&alone, -bar).ok().map(|volume| volume < -bar))
+                    .flatten()
+            })
+            .unwrap_or(false);
+        if env_read!("BREP_DEBUG_SLIVER_SHELL").is_some() {
+            eprintln!("sliver-fast: shell {index} of {}: bar {bar:?} kept {kept_fast}", solid.shells.len());
+        }
         if kept_fast && !check {
             sliver_fast_record(0, 0, 1);
             continue;
@@ -2390,6 +2583,74 @@ fn reverse_fragment(fragment: &mut FaceFragmentRecord) -> Result<(), KernelRefus
     Ok(())
 }
 
+/// `BREP_NARY_PAIR_BOX_CULL` (default on since 0.37.0, `=0` restores the old path): [`build_nary_imprint`] skips a
+/// pair of operands whose control-hull boxes stand apart on some axis by more
+/// than [`NARY_PAIR_CULL_BANDS`] tolerances, taking the empty record in place of
+/// its imprint. Every face lies in its carrier's control hull and every edge in
+/// its curve's (finite controls, positive weights), so no point of one operand
+/// comes within that distance of the other; the imprint's widest band is 100
+/// tolerances, so it finds no section, seed, touch, ride or sliver there and
+/// returns the empty record after its whole per-pair setup (about 80 us a pair
+/// on the conformance dense-holes replay, 9,600 such pairs).
+fn nary_pair_box_cull_enabled() -> bool {
+    crate::switch!("BREP_NARY_PAIR_BOX_CULL", true)
+}
+
+/// `BREP_NARY_PAIR_BOX_CULL_CHECK=1`: every pair the cull would skip is
+/// imprinted anyway and one `NARY_PAIR_BOX_CULL` line compares its whole record
+/// (serialised) with the empty record, and says whether it refused; the answer
+/// is the one `BREP_NARY_PAIR_BOX_CULL` selects.
+fn nary_pair_box_cull_check() -> bool {
+    crate::switch!("BREP_NARY_PAIR_BOX_CULL_CHECK", false)
+}
+
+/// The record the imprint returns for two operands no face pair of which
+/// meets in box: nothing imprinted, and its plain pair loop's list of faces in
+/// unproved pairs empty (`faces_in_unproved_pairs` is `None` only where that
+/// loop did not run).
+fn culled_pair_record() -> ImprintResultRecord {
+    ImprintResultRecord { faces_in_unproved_pairs: Some(Vec::new()), ..ImprintResultRecord::default() }
+}
+
+
+/// The cull's distance, in tolerances: a hundred times the imprint's widest band.
+const NARY_PAIR_CULL_BANDS: f64 = 1e4;
+
+/// The box of every face carrier's and every edge curve's control points;
+/// `None` (never culled) where a weight is not positive or a coordinate is not
+/// finite, or where the solid has no control point.
+fn operand_hull_box(solid: &BrepSolid) -> Option<brep_geometry::Aabb> {
+    let surfaces = solid.shells.iter().flat_map(|shell| &shell.faces).flat_map(|face| face.surface.control_points.iter().flatten());
+    let curves = solid.edges.iter().flat_map(|edge| &edge.curve.control_points);
+    let mut bounds = brep_geometry::Aabb::empty();
+    let mut any = false;
+    for control in surfaces.chain(curves) {
+        if !(control.w > 0.0) || ![control.x, control.y, control.z, control.w].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        bounds.include_point(control.point().ok()?);
+        any = true;
+    }
+    any.then_some(bounds)
+}
+
+/// Whether two hull boxes stand apart on some axis by more than `margin`,
+/// cushioned for the rounding of the boxes' corners.
+fn hulls_apart(a: Option<brep_geometry::Aabb>, b: Option<brep_geometry::Aabb>, margin: f64) -> bool {
+    let (Some(a), Some(b)) = (a, b) else { return false };
+    let reach = [a.minimum, a.maximum, b.minimum, b.maximum].iter().map(|p| p.x.abs().max(p.y.abs()).max(p.z.abs())).fold(0.0f64, f64::max);
+    let gap = margin + 64.0 * f64::EPSILON * reach;
+    if !(gap.is_finite()) {
+        return false;
+    }
+    a.minimum.x - b.maximum.x > gap
+        || b.minimum.x - a.maximum.x > gap
+        || a.minimum.y - b.maximum.y > gap
+        || b.minimum.y - a.maximum.y > gap
+        || a.minimum.z - b.maximum.z > gap
+        || b.minimum.z - a.maximum.z > gap
+}
+
 /// Imprint every unordered pair of operands and fold the pairwise
 /// `ImprintResultRecord`s into ONE global imprint whose operand indices are the
 /// operands' global positions (0..N).  Piece and vertex ids are re-based to be
@@ -2414,10 +2675,34 @@ fn build_nary_imprint(
     // Profile only: the pairs whose imprint came back empty, and their cost.
     let profile = crate::profile::profile_enabled();
     let (mut empty_pairs, mut empty_ms, mut full_pairs, mut full_ms) = (0usize, 0.0f64, 0usize, 0.0f64);
+    let (cull, cull_check) = (nary_pair_box_cull_enabled(), nary_pair_box_cull_check());
+    let hulls: Vec<Option<brep_geometry::Aabb>> =
+        if cull || cull_check { operands.iter().map(operand_hull_box).collect() } else { Vec::new() };
+    let cull_margin = NARY_PAIR_CULL_BANDS * options.tolerance;
     for i in 0..operands.len() {
         for j in (i + 1)..operands.len() {
             let pair_started = profile.then(web_time::Instant::now);
-            let pair = build_imprints(&operands[i], &operands[j], options)?;
+            let apart = (cull || cull_check) && hulls_apart(hulls[i], hulls[j], cull_margin);
+            let pair = if apart && !cull_check {
+                culled_pair_record()
+            } else if apart {
+                let read = build_imprints(&operands[i], &operands[j], options);
+                let empty = serde_json::to_string(&culled_pair_record()).ok();
+                let read_json = read.as_ref().ok().and_then(|pair| serde_json::to_string(pair).ok());
+                let same = read_json.is_some() && read_json == empty;
+                // One write per line: worker processes share the stream. A
+                // disagreement carries the imprint's record.
+                let line = format!(
+                    "NARY_PAIR_BOX_CULL pair={i},{j} refused={} disagree={} applied={cull}{}\n",
+                    read.is_err(),
+                    !same,
+                    if same { String::new() } else { format!(" read={}", read_json.as_deref().unwrap_or("-")) }
+                );
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+                if cull { culled_pair_record() } else { read? }
+            } else {
+                build_imprints(&operands[i], &operands[j], options)?
+            };
             if let Some(started) = pair_started {
                 let ms = started.elapsed().as_secs_f64() * 1000.0;
                 if pair.pieces.is_empty() && pair.vertices.is_empty() && pair.edge_splits.is_empty() {
@@ -2599,8 +2884,11 @@ pub fn boolean_operation_nary_with_options(
         }
         // The arrangement's answer gets the binary path's sliver pass: the
         // slits a subtract of several thin cuts leaves are dropped here too.
-        Ok(mut solid) if slit_shell_drop_enabled() => {
-            drop_sliver_shells(&mut solid);
+        Ok(mut solid) if slit_shell_drop_enabled() || zero_area_face_fold_enabled() => {
+            if slit_shell_drop_enabled() {
+                drop_sliver_shells(&mut solid);
+            }
+            fold_zero_area_faces(&mut solid);
             Ok(solid)
         }
         other => other,
@@ -3131,6 +3419,10 @@ fn without_sliver_shells(mut outcome: KernelOutcome<BrepSolid>) -> KernelOutcome
     let dropped = drop_sliver_shells(&mut outcome.value);
     if dropped > 0 {
         outcome.diagnostics.count_n("sliver_shell.dropped", dropped as u64);
+    }
+    let folded = fold_zero_area_faces(&mut outcome.value);
+    if folded > 0 {
+        outcome.diagnostics.count_n("zero_area_face.folded", folded as u64);
     }
     outcome
 }

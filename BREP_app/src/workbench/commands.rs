@@ -201,6 +201,14 @@ pub const FILE_COMMANDS: &[CommandPresentation<'static>] = &[
         ribbon_path: "Home/File/JavaScript",
         size: CommandSize::Compact,
     },
+    // The project workspace (src/project_workspace.rs): its panel (the room
+    // opens in the browser), or the PLM's Projects page when connected to a PLM.
+    CommandPresentation {
+        id: "workbench:manage:workspace",
+        glyph: "\u{1F916}",
+        ribbon_path: "Home/File/Project workspace",
+        size: CommandSize::Compact,
+    },
 ];
 
 /// Flat New rows in DocumentClass::ALL order.

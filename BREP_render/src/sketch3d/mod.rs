@@ -161,6 +161,10 @@ pub struct Sketch3dSession {
     /// Linked references the backdrop can no longer resolve: `(name, the
     /// fixed point ids holding its last position)`.
     pub lost_references: Vec<(String, Vec<Value>)>,
+    /// Points held where they are for the next solves only (a drag's grabbed
+    /// points); never saved. A lasting hold is the `fixed` ground constraint;
+    /// linked-reference points are always held, by their link.
+    pub pins: Vec<Value>,
 }
 
 impl Sketch3dSession {
@@ -174,6 +178,7 @@ impl Sketch3dSession {
             work_plane: WorkPlane::default(),
             colors: SketchColors::default(),
             lost_references: Vec::new(),
+            pins: Vec::new(),
         };
         session.resolve()?;
         Ok(session)
@@ -181,10 +186,12 @@ impl Sketch3dSession {
 
     /// Re-solve the document in place.
     pub fn resolve(&mut self) -> Result<(), String> {
-        let diagnostics = brep_kernel::solve_sketch3d_doc(
-            &mut self.doc,
-            &brep_kernel::Sketch3dSolveOptions::default(),
-        )?;
+        // Linked-reference points are held by their link (as the feature run
+        // holds them), never by a saved ground.
+        let mut pins = self.pins.clone();
+        pins.extend(self.doc.points.iter().filter(|p| p.external_reference).map(|p| p.id.clone()));
+        let options = brep_kernel::Sketch3dSolveOptions { pins, ..Default::default() };
+        let diagnostics = brep_kernel::solve_sketch3d_doc(&mut self.doc, &options)?;
         self.diagnostics = diagnostics;
         Ok(())
     }
@@ -366,8 +373,8 @@ impl Sketch3dSession {
         out
     }
 
-    /// The nearest DRAGGABLE point under `(x, y)` (id + its authored `fixed`
-    /// flag): a point the solver reports movable.
+    /// The nearest DRAGGABLE point under `(x, y)` (id + whether a ground holds
+    /// it): a point the solver reports movable.
     pub fn pick_draggable_point(&self, camera: &ViewCamera, x: f64, y: f64, radius_px: f64) -> Option<(Value, bool)> {
         let mut best: Option<(f64, &Sketch3dPoint)> = None;
         for p in &self.doc.points {
@@ -380,7 +387,7 @@ impl Sketch3dSession {
                 best = Some((d, p));
             }
         }
-        best.map(|(_, p)| (p.id.clone(), p.fixed))
+        best.map(|(_, p)| (p.id.clone(), self.doc.is_grounded(&p.id)))
     }
 
     /// The points a drag of `entity_ref` moves: the one point, or every
@@ -394,7 +401,7 @@ impl Sketch3dSession {
                     return None;
                 }
                 let p = self.doc.point(id)?;
-                Some(vec![(p.id.clone(), [p.x, p.y, p.z], p.fixed)])
+                Some(vec![(p.id.clone(), [p.x, p.y, p.z], self.doc.is_grounded(&p.id))])
             }
             Some("geometry") => {
                 let g = self.doc.geometry(id)?;
@@ -410,7 +417,7 @@ impl Sketch3dSession {
                     if self.diagnostics.point_movable(pid) != Some(true) {
                         continue;
                     }
-                    out.push((p.id.clone(), [p.x, p.y, p.z], p.fixed));
+                    out.push((p.id.clone(), [p.x, p.y, p.z], self.doc.is_grounded(&p.id)));
                 }
                 (!out.is_empty()).then_some(out)
             }
@@ -629,9 +636,9 @@ impl Sketch3dSession {
         }
         match (points.len(), lines.len(), arcs.len(), planes.len()) {
             (1, 0, 0, 0) => {
-                let fixed = self.doc.point(&points[0]).map_or(false, |p| p.fixed);
-                if !fixed {
-                    push("fixed", "Fix", vec![points[0].clone()]);
+                let held = self.doc.point(&points[0]).is_some_and(|p| p.external_reference) || self.doc.is_grounded(&points[0]);
+                if !held {
+                    push("fixed", "Ground", vec![points[0].clone()]);
                 }
             }
             (2, 0, 0, 0) => {
@@ -776,7 +783,7 @@ impl Sketch3dSession {
             .map(|p| {
                 json!({
                     "id": p.id,
-                    "fixed": p.fixed,
+                    "fixed": p.external_reference || self.doc.is_grounded(&p.id),
                     "construction": p.construction,
                     "externalReference": p.external_reference,
                     "movable": self.diagnostics.point_movable(&p.id),

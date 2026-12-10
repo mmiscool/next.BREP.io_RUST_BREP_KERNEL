@@ -39,9 +39,25 @@ pub enum ClientMsg {
         h: Option<f32>,
         #[serde(default)]
         dpr: Option<f32>,
+        /// The page asks for the touch (compact) layout: a phone or tablet
+        /// browser, decided by the page as web/index.html decides it.
+        #[serde(default)]
+        touch: Option<bool>,
     },
-    Resize { w: f32, h: f32, dpr: f32 },
-    Pm { x: f32, y: f32 },
+    Resize {
+        w: f32,
+        h: f32,
+        dpr: f32,
+        #[serde(default)]
+        touch: Option<bool>,
+    },
+    /// `pen`: the page's `pointerType` is "pen" (a stylus, B6).
+    Pm {
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        pen: bool,
+    },
     Pb {
         x: f32,
         y: f32,
@@ -49,6 +65,8 @@ pub enum ClientMsg {
         down: bool,
         #[serde(default)]
         mods: Mods,
+        #[serde(default)]
+        pen: bool,
     },
     Leave,
     Wheel {
@@ -105,6 +123,9 @@ pub struct InputState {
     pub mods: egui::Modifiers,
     pub(crate) primary_touch: Option<u64>,
     pub focused: bool,
+    /// The kind of the last pointer message: `Some(true)` a pen, `Some(false)`
+    /// a mouse or finger. The session takes it each pass (`touch::note_pointer`).
+    pub(crate) pointer_pen: Option<bool>,
 }
 
 /// `name` from `KeyboardEvent.code` ("KeyA", "Digit1", "ArrowUp", ...).
@@ -140,8 +161,12 @@ impl InputState {
     pub fn events(&mut self, msg: &ClientMsg, zoom: f32, out: &mut Vec<egui::Event>) {
         let pos = |x: f32, y: f32| egui::pos2(x / zoom, y / zoom);
         match msg {
-            ClientMsg::Pm { x, y } => out.push(egui::Event::PointerMoved(pos(*x, *y))),
-            ClientMsg::Pb { x, y, b, down, mods } => {
+            ClientMsg::Pm { x, y, pen } => {
+                self.pointer_pen = Some(*pen);
+                out.push(egui::Event::PointerMoved(pos(*x, *y)));
+            }
+            ClientMsg::Pb { x, y, b, down, mods, pen } => {
+                self.pointer_pen = Some(*pen);
                 self.mods = mods.egui();
                 if let Some(button) = button(*b) {
                     out.push(egui::Event::PointerMoved(pos(*x, *y)));
@@ -194,6 +219,7 @@ impl InputState {
             },
             ClientMsg::Paste { s } => out.push(egui::Event::Paste(s.clone())),
             ClientMsg::Touch { id, phase, x, y, force } => {
+                self.pointer_pen = Some(false);
                 let Some(phase) = touch_phase(phase) else { return };
                 let p = pos(*x, *y);
                 out.push(egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(*id), phase, pos: p, force: *force });

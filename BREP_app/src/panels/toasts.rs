@@ -201,6 +201,14 @@ impl Toasts {
             None => (egui::Align2::CENTER_BOTTOM, ctx.content_rect().center().x),
         };
         let mut bottom = canvas.map_or(floor, |c| c.bottom().min(floor)) - MARGIN;
+        // On a screen too narrow for a CARD_WIDTH card beside the canvas's
+        // corner (a phone), the card narrows to the screen less MARGIN on each
+        // side and its corner moves left as far as it needs to; a desktop
+        // card is placed and sized as before.
+        let screen = ctx.content_rect();
+        let padding = 2.0 * crate::theme::space::MD + BAR + 2.0;
+        let card_width = CARD_WIDTH.min(screen.width() - 2.0 * MARGIN - padding).max(80.0);
+        let x = if canvas.is_some() { x.min(screen.right() - MARGIN - padding - card_width).max(screen.left() + MARGIN) } else { x };
         let folded = self.folded();
         let mut dismissed: Option<usize> = None;
         // Newest at the bottom, so the stack grows upward from the corner.
@@ -212,8 +220,8 @@ impl Toasts {
             };
             let palette = Palette::of(toast.severity, &crate::theme::current(ctx));
             let (rect, clicked) = card(ctx, egui::Id::new(("brep-toast", index)), pivot, egui::pos2(x, bottom), palette, |ui| {
-                ui.set_min_width(CARD_MIN_WIDTH);
-                ui.set_max_width(CARD_WIDTH);
+                ui.set_min_width(CARD_MIN_WIDTH.min(card_width));
+                ui.set_max_width(card_width);
                 ui.add(egui::Label::new(egui::RichText::new(text).color(palette.text)).selectable(false));
             });
             self.hits.insert(format!("toast:{}", index - folded), rect);

@@ -245,6 +245,20 @@ fn boundary_has_cosurface_partner(
     })
 }
 
+/// Whether a cut of `face` may be read by the arrangement as the other
+/// operand's copy of one of the face's boundary edges
+/// ([`boundary_has_cosurface_partner`], [`boundary_is_cosurface_corner`]):
+/// the loop split has no such reading, so under `BREP_LOOP_SPLIT_COSURFACE`
+/// it leaves such a face to the arrangement.
+pub(super) fn cosurface_copy_possible(solid: &BrepSolid, face: &FaceRecord, face_key: FaceKey, piece_ids: &[u64], index: &FragmentIndex) -> bool {
+    piece_ids.iter().filter_map(|id| index.pieces_by_id.get(id)).any(|piece| {
+        face.loops.iter().flat_map(|lp| &lp.coedges).any(|coedge| {
+            boundary_has_cosurface_partner(solid, face_key, coedge.edge_id, piece, index)
+                || (cosurface_corner_copy_on() && boundary_is_cosurface_corner(solid, face_key, coedge.edge_id, piece, index))
+        })
+    })
+}
+
 /// `BREP_COSURFACE_CORNER_COPY` (default on; `=0` restores the 1e-7 bound): a cut on a face that reads as one
 /// surface with the cut's other support face, lying along a boundary edge whose
 /// neighbouring face also reads as one surface with a face of the other operand
@@ -998,7 +1012,11 @@ fn fragment_face_stages(
             Ok(_) => profile.loop_split_faces += 1,
             Err(_) => profile.loop_split_declined += 1,
         }
-        if mode == LoopSplitMode::On {
+        // A cosurface face under `BREP_LOOP_SPLIT_COSURFACE=check` is split
+        // for the census only: the arrangement's fragments are returned.
+        let cosurface_check = super::loop_split::has_cosurface_partner(index, face_key)
+            && super::loop_split::cosurface_mode() == crate::env_read::Mode::Check;
+        if mode == LoopSplitMode::On && !cosurface_check {
             if let Ok(fragments) = outcome {
                 if brep_geometry::env_read::var("BREP_DEBUG_FRAG_COUNT").is_ok() {
                     eprintln!("frag count: operand {operand} face {} pieces {:?} loop-split -> {} fragments", face.id, piece_ids, fragments.len());
@@ -3875,3 +3893,4 @@ pub(crate) fn lens_pairs(chains: &[(Vec2, Vec2, &[(Vec2, Vec2)])], tolerance: f6
     }
     pairs
 }
+

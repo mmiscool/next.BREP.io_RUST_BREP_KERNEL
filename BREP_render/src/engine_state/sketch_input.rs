@@ -38,6 +38,9 @@ impl EngineState {
         let _ = self.set_overlay_json(&glyphs);
         // The hovered entity's free directions ride in `sketch-dof-arrows`.
         let _ = self.set_overlay_json(&arrows);
+        // A sketch on a curved face: its boundary in the chart and the sketch
+        // on the face, redrawn with every change.
+        self.refresh_face_sketch_overlay();
         // Remember the zoom these groups were baked at: their construction dashes,
         // dimension arrowheads and constraint glyphs are all screen-constant, so
         // `ensure_sketch_overlay_current` re-bakes them when it moves.
@@ -129,7 +132,8 @@ impl EngineState {
         // Track the live cursor uv for the S3a rubber-band. In DRAW mode with pending
         // clicks the preview follows the cursor even when the hovered ENTITY is
         // unchanged, so force an overlay refresh there.
-        let uv = self.sketch_uv_at(x, y);
+        let radius = self.sketch_pick_radius();
+        let uv = self.sketch_uv_at(x, y).map(|(u, v)| self.sketch_face_snap(u, v, radius));
         let preview_live = match self.sketch_edit.as_mut() {
             Some(edit) => {
                 edit.hover_uv = uv;
@@ -321,26 +325,19 @@ impl EngineState {
             if let Some(p) = session.doc.point_mut(id) {
                 p.x = *ox + du;
                 p.y = *oy + dv;
-                p.fixed = true;
             }
         }
-        match session.resolve_drag() {
-            Ok(()) => {
-                for (id, _, _, orig_fixed) in &drag.points {
-                    if let Some(p) = session.doc.point_mut(id) {
-                        p.fixed = *orig_fixed;
-                    }
-                }
-            }
-            Err(_) => {
-                // Unsolvable target: roll every grabbed point back to its pre-drag
-                // coords + flag (keep the last good state).
-                for (id, ox, oy, orig_fixed) in &drag.points {
-                    if let Some(p) = session.doc.point_mut(id) {
-                        p.x = *ox;
-                        p.y = *oy;
-                        p.fixed = *orig_fixed;
-                    }
+        // The grabbed points are pinned for this frame's solve only.
+        session.pins = drag.points.iter().map(|(id, ..)| id.clone()).collect();
+        let solved = session.resolve_drag();
+        session.pins.clear();
+        if solved.is_err() {
+            // Unsolvable target: roll every grabbed point back to its pre-drag
+            // coords (keep the last good state).
+            for (id, ox, oy, _) in &drag.points {
+                if let Some(p) = session.doc.point_mut(id) {
+                    p.x = *ox;
+                    p.y = *oy;
                 }
             }
         }
@@ -475,7 +472,35 @@ impl EngineState {
     pub fn sketch_hover_freedom_label(&self) -> Option<String> {
         let edit = self.sketch_edit.as_ref()?;
         let hovered = edit.session.selection.hovered.as_ref()?;
+        // A reference names its source instead of its (always zero) freedom.
+        let kind = hovered.get("kind").and_then(serde_json::Value::as_str).unwrap_or("");
+        if let Some(id) = hovered.get("id") {
+            if matches!(kind, "point" | "geometry") && edit.session.doc.is_reference_entity(kind, id) {
+                return Some(self.sketch_reference_source(kind, id));
+            }
+        }
         crate::sketch::freedom::freedom_label(&edit.session.doc, &edit.session.diagnostics, hovered)
+    }
+
+    /// `Origin` or `Linked: {edge}` for a reference point or curve.
+    pub fn sketch_reference_source(&self, kind: &str, id: &serde_json::Value) -> String {
+        use crate::sketch::doc::id_key;
+        let Some(edit) = self.sketch_edit.as_ref() else {
+            return String::new();
+        };
+        let points: Vec<serde_json::Value> = match kind {
+            "geometry" => edit.session.doc.geometry(id).map(|g| g.points.clone()).unwrap_or_default(),
+            _ => vec![id.clone()],
+        };
+        if points.iter().any(crate::sketch::external_ref::is_origin_id) {
+            return "Origin (part reference)".to_string();
+        }
+        let keys: Vec<String> = points.iter().map(id_key).collect();
+        edit.external_refs
+            .iter()
+            .find(|r| r.point_ids.iter().any(|p| keys.contains(&id_key(p))))
+            .map(|r| format!("Linked: {}", r.edge_name))
+            .unwrap_or_else(|| "Linked reference".to_string())
     }
 
     /// The geometric-constraint glyphs as drawn, for the verifier: per glyph its
@@ -707,6 +732,8 @@ impl EngineState {
         if tool == "handdraw" {
             return;
         }
+        // On a curved face, a click near the face's boundary lands on it.
+        let (u, v) = self.sketch_face_snap(u, v, radius);
         let Some(edit) = self.sketch_edit.as_mut() else {
             return;
         };
@@ -1078,8 +1105,8 @@ pub(super) fn auto_constrain_doc(doc: &mut crate::sketch::SketchDoc) -> usize {
         };
         // Skip a line pinned at BOTH ends (no freedom → an H/V that isn't already
         // exactly true is unsatisfiable). This also excludes linked reference lines,
-        // whose endpoints are all fixed.
-        if a.fixed && b.fixed {
+        // whose endpoints are all grounded.
+        if doc.is_grounded(&a.id) && doc.is_grounded(&b.id) {
             continue;
         }
         let (dx, dy) = (b.x - a.x, b.y - a.y);
@@ -1174,7 +1201,7 @@ pub(super) fn auto_constrain_doc(doc: &mut crate::sketch::SketchDoc) -> usize {
         for i in 0..n {
             for j in (i + 1)..n {
                 let (pi, pj) = (&doc.points[i], &doc.points[j]);
-                if pi.fixed && pj.fixed {
+                if doc.is_grounded(&pi.id) && doc.is_grounded(&pj.id) {
                     continue; // both pinned → a coincident is unsatisfiable
                 }
                 let d = ((pi.x - pj.x).powi(2) + (pi.y - pj.y).powi(2)).sqrt();
@@ -1290,6 +1317,55 @@ impl EngineState {
         sel_pt.remove(&origin_key);
         sel_constraint.remove(&origin_key);
 
+        // References (owner, 2026-12-09): a linked edge's points, curves and
+        // hidden holds are never deleted piece by piece; only Unlink removes them.
+        // A selection mixing them with the sketch's own entities deletes the own
+        // ones and says why the rest stayed.
+        let mut refused: Option<(String, serde_json::Value)> = None;
+        {
+            let doc = &edit.session.doc;
+            let by_key = |kind: &'static str, keys: &HashSet<String>| -> Vec<(String, &'static str)> {
+                keys.iter().map(|k| (k.clone(), kind)).collect()
+            };
+            let mut all = by_key("point", &sel_pt);
+            all.extend(by_key("geometry", &sel_geo));
+            all.extend(by_key("constraint", &sel_constraint));
+            for (key, kind) in all {
+                let id = edit
+                    .session
+                    .selection
+                    .items
+                    .iter()
+                    .filter(|r| r.get("kind").and_then(|v| v.as_str()) == Some(kind))
+                    .filter_map(|r| r.get("id"))
+                    .find(|id| id_key(id) == key)
+                    .cloned()
+                    .unwrap_or(serde_json::Value::String(key.clone()));
+                if doc.is_reference_entity(kind, &id) {
+                    match kind {
+                        "point" => sel_pt.remove(&key),
+                        "geometry" => sel_geo.remove(&key),
+                        _ => sel_constraint.remove(&key),
+                    };
+                    refused.get_or_insert((kind.to_string(), id));
+                }
+            }
+        }
+        if sel_pt.is_empty() && sel_geo.is_empty() && sel_constraint.is_empty() {
+            // Nothing of the sketch's own was selected: no change, no undo step.
+            edit.undo_stack.pop();
+            if let Some((kind, id)) = refused {
+                if let Some(message) = self.sketch_reference_refusal(&kind, &id) {
+                    self.push_notice(message);
+                }
+            }
+            return false;
+        }
+        let refused_message = refused.and_then(|(kind, id)| self.sketch_reference_refusal(&kind, &id));
+        let Some(edit) = self.sketch_edit.as_mut() else {
+            return false;
+        };
+
         let doc = &mut edit.session.doc;
 
         let deleted_texts: HashSet<String> = doc.geometries.iter().filter(|g| g.geom_type == "text")
@@ -1332,7 +1408,7 @@ impl EngineState {
         let mut removed_pts = sel_pt;
         doc.points.retain(|p| {
             let key = id_key(&p.id);
-            if referenced.contains(&key) || key == origin_key || !released.contains(&key) {
+            if referenced.contains(&key) || key == origin_key || p.external_reference || !released.contains(&key) {
                 true
             } else {
                 removed_pts.insert(key);
@@ -1364,6 +1440,9 @@ impl EngineState {
         edit.session.set_hover(None);
         self.resolve_active_sketch("delete");
         self.refresh_sketch_overlay();
+        if let Some(message) = refused_message {
+            self.push_notice(message);
+        }
         self.dirty = true;
         true
     }

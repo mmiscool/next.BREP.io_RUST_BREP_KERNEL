@@ -384,26 +384,61 @@ fn parse_prefixed_vec3(
 }
 
 /// Write ASCII STL: `solid {name}`, one facet per `(normal, corners)` item,
-/// `endsolid {name}`. Values print with their own `Display`, so an `f32`
-/// source keeps its shortest `f32` text.
+/// `endsolid {name}`. Each value prints as the shorter of its `Display` text
+/// and its `LowerExp` text (see `stl_number`), so an `f32` source keeps a
+/// shortest round-trip `f32` text and no token grows past what readers take.
 pub fn write_ascii_stl<T, I>(name: &str, facets: I) -> String
 where
-    T: std::fmt::Display,
+    T: std::fmt::Display + std::fmt::LowerExp,
     I: IntoIterator<Item = ([T; 3], [[T; 3]; 3])>,
 {
     let mut out = format!("solid {name}\n");
     for (normal, corners) in facets {
         out.push_str(&format!(
             "  facet normal {} {} {}\n    outer loop\n",
-            normal[0], normal[1], normal[2]
+            stl_number(&normal[0]),
+            stl_number(&normal[1]),
+            stl_number(&normal[2])
         ));
         for v in &corners {
-            out.push_str(&format!("      vertex {} {} {}\n", v[0], v[1], v[2]));
+            out.push_str(&format!(
+                "      vertex {} {} {}\n",
+                stl_number(&v[0]),
+                stl_number(&v[1]),
+                stl_number(&v[2])
+            ));
         }
         out.push_str("    endloop\n  endfacet\n");
     }
     out.push_str(&format!("endsolid {name}\n"));
     out
+}
+
+/// One ASCII STL number: its `Display` text (the shortest that reads back to
+/// the same value), unless that runs past 15 characters and the `LowerExp`
+/// text (equally exact) is shorter. Rust's float `Display` never switches to
+/// an exponent, so a value like `-3.6857763e-22` (a cross-product residue in
+/// a normal, or a coordinate that should have been zero) printed as a
+/// 32-character decimal, and OrcaSlicer refused the file. admesh, the ASCII STL reader of Slic3r,
+/// PrusaSlicer and OrcaSlicer (PrusaSlicer 2.7.0 `src/admesh/stlinit.cpp`),
+/// scans each facet with `" facet normal %31s %31s %31s"` into 32-byte
+/// buffers: a 32-character component leaves a character behind, the
+/// `outer loop` scan then fails and the whole file is refused. Its vertices
+/// are read with `%f`, which has no width. Ordinary values such as `-0.001` or `1000` stay
+/// plain; a long plain text is long only for leading or trailing zeros, which
+/// the exponent drops, so no token passes 24 characters (an `f64`'s
+/// `-1.2345678901234567e-308`).
+fn stl_number<T: std::fmt::Display + std::fmt::LowerExp>(value: &T) -> String {
+    let plain = value.to_string();
+    if plain.len() <= 15 {
+        return plain;
+    }
+    let exp = format!("{value:e}");
+    if exp.len() < plain.len() {
+        exp
+    } else {
+        plain
+    }
 }
 
 /// Resolve one OBJ face-vertex reference (`v`, `v/vt`, `v//vn`, `v/vt/vn`)

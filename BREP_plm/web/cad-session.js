@@ -11,6 +11,12 @@ const base = `/cad/s/${id}`;
 let csrf = '';
 let session = null;
 let closing = false;
+// Every document open in the session (its `doc` message's `open`): Close names
+// the unsaved ones.
+let openDocuments = [];
+// One tab per user's session: the PLM's part pages open parts into this tab
+// by this name rather than a new one each time.
+window.name = 'brep-cad-session';
 
 function notice(text) {
   $('notice-text').textContent = text;
@@ -52,7 +58,8 @@ async function start() {
       $('take').hidden = role === 'control';
       if (role === 'control') session.focus();
     })
-    .on('doc', ({ title, dirty }) => {
+    .on('doc', ({ title, dirty, open }) => {
+      openDocuments = Array.isArray(open) ? open : [];
       $('doc').textContent = `${title || ''}${dirty ? ' •' : ''}`;
       document.title = `${title || 'CAD session'} — next.BREP.io PLM`;
     })
@@ -71,7 +78,11 @@ async function start() {
 
 $('take').addEventListener('click', () => session && session.takeControl());
 $('close').addEventListener('click', async () => {
-  if (!confirm('Close this CAD session? Save first: unsaved work in it is lost.')) return;
+  const unsaved = openDocuments.filter((d) => d.dirty).map((d) => d.title);
+  const question = unsaved.length
+    ? `Close this CAD session and every part open in it? Not saved: ${unsaved.join(', ')}. Their unsaved changes are lost.`
+    : `Close this CAD session${openDocuments.length > 1 ? ` and the ${openDocuments.length} parts open in it` : ''}?`;
+  if (!confirm(question)) return;
   closing = true;
   if (session) session.close();
   try {

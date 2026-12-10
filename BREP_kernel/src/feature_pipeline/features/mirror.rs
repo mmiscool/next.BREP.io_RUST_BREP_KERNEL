@@ -5,13 +5,16 @@
 //! `offsetDistance`. Missing named planes are reported as unresolved; an absent
 //! plane is a no-op.
 //!
-//! Sources are retained. Copies are named `${featureID}:${sourceName}:M`, with
-//! namespaced face and authored-edge names. Topology edge names are regenerated
-//! from the renamed adjacent faces.
+//! `booleanMode` is Pattern's: NONE (the default, and what a document saved
+//! without the field gets) keeps the sources, and the copies are named
+//! `${featureID}:${sourceName}:M`, with namespaced face and authored-edge
+//! names; topology edge names are regenerated from the renamed adjacent
+//! faces. UNION joins each source with its copy into `${sourceName}::UNION`
+//! and removes the source, as Pattern's UNION does.
 
 use crate::feature_pipeline::features::common;
 use crate::feature_pipeline::{AddedSolid, FeatureContext, FeatureResult};
-use crate::{mirror_brep, Vec3};
+use crate::{mirror_brep, BooleanOperation, BooleanOptions, BrepSolid, Vec3};
 
 /// A resolved mirror plane: a point on it and its (unit) normal.
 struct Plane {
@@ -53,8 +56,46 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     } else {
         ctx.id.clone()
     };
+    // Pattern's `booleanMode`: anything but UNION (absent included) is NONE.
+    let union_mode = ctx
+        .string("booleanMode")
+        .map(|mode| mode.to_uppercase())
+        .unwrap_or_else(|| "NONE".to_string())
+        == "UNION";
+    if union_mode {
+        // Build every union first and register only once all succeeded, so a
+        // failure mid-way leaks no handle.
+        let mut unions: Vec<(String, BrepSolid)> = Vec::with_capacity(resolved.len());
+        for (source_name, handle) in &resolved {
+            let mut mirrored = crate::with_registered_solid_str(*handle, |solid| {
+                mirror_brep(solid, plane.point, plane.normal)
+            })?;
+            common::namespace_copy_names(&mut mirrored, &feature_id);
+            let tool = crate::register_solid_value(mirrored);
+            let joined = crate::with_two_registered_solids(*handle, tool, |source, copy| {
+                crate::boolean_operation(source, copy, BooleanOperation::Union, &BooleanOptions::default())
+            });
+            crate::free_registered_solid(tool);
+            let joined = joined.map_err(|error| format!("Mirror union of `{source_name}` with its copy failed: {error}"))?;
+            unions.push((format!("{source_name}::UNION"), joined));
+        }
+        for (name, solid) in unions {
+            if let Some(source) = name.strip_suffix("::UNION") {
+                crate::feature_pipeline::scene_metadata::stamp_copy_source(&name, source, &feature_id);
+            }
+            let face_names = common::collect_face_names(&solid);
+            let edge_names = common::collect_edge_names(&solid);
+            let handle = crate::register_solid_value(solid);
+            result.added.push(AddedSolid { handle, name, face_names, edge_names, ..AddedSolid::default() });
+        }
+        // UNION consumes each source, as Pattern's does.
+        result.removed = resolved.into_iter().map(|(name, _)| name).collect();
+        return Ok(result);
+    }
     for (source_name, handle) in &resolved {
         let name = format!("{feature_id}:{source_name}:M");
+        // The display shows a copy in its source's colour (scene_metadata).
+        crate::feature_pipeline::scene_metadata::stamp_copy_source(&name, source_name, &feature_id);
         // A mirrored sheet-metal part stays sheet metal, so flanges and unfolds
         // work on the copy (a user report). The copy IS its
         // reflected tree's evaluation, so later sheet-metal edits keep every
@@ -91,7 +132,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         });
     }
 
-    // Mirror is additive — the source stays resident (removed = []).
+    // NONE is additive — the source stays resident (removed = []).
     Ok(result)
 }
 
@@ -227,6 +268,15 @@ pub fn schema() -> serde_json::Value {
             "type": "number",
             "default_value": 0,
             "hint": "Offset distance for the mirror"
+        },
+        "booleanMode": {
+            "type": "options",
+            "options": [
+                "NONE",
+                "UNION"
+            ],
+            "default_value": "NONE",
+            "hint": "Optionally union each solid with its mirror image"
         }
     }
 })

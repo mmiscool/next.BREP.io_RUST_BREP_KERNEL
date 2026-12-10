@@ -573,7 +573,7 @@ impl Flat {
     /// share one endpoint. Straight segments retain their original vertex.
     /// Used for footprint tests and flat-pattern export; raw outline indexing
     /// remains available to the fold-zone construction code.
-    pub(super) fn densified_outline(&self) -> Result<Vec<[f64; 2]>, String> {
+    pub(crate) fn densified_outline(&self) -> Result<Vec<[f64; 2]>, String> {
         if self.outline_curves.is_empty() {
             return Ok(self.outline.clone());
         }

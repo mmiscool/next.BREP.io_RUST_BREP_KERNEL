@@ -27,6 +27,8 @@ pub mod edge;
 pub mod fold;
 pub mod miter;
 pub mod network;
+pub mod consumed_face;
+pub use consumed_face::{consumed_face_limit, ConsumedFace};
 pub use network::STRIPE_PINCH_TAPER_WHAT;
 pub mod planar_chart;
 pub mod same_parameter;
@@ -92,6 +94,20 @@ pub fn with_open_pad_network<T>(build: impl FnOnce() -> T) -> T {
     }
     let _reset = Reset(OPEN_PAD_NETWORK.with(|flag| flag.replace(true)));
     build()
+}
+
+/// Whether no thread-local law or override that changes what a chain ladder
+/// computes, without changing the body it reads, is in force: no side law,
+/// no setback law, no supplied signed radii, no open-pad network, no radius
+/// relief build and no refinement reach. A memo keyed on the body may answer
+/// only here (`chain/open.rs`).
+pub(in crate::blend) fn plain_ladder_context() -> bool {
+    setback::sides().is_none()
+        && setback::active().is_none()
+        && !consumed_ring::signed_radii_supplied()
+        && !open_pad_network_on()
+        && !relief::relieving()
+        && !edge::support::overshoot_reach_set()
 }
 
 /// Whether the march runs as the open-pad composition's network (see
@@ -272,6 +288,8 @@ impl BlendOperation {
         BLEND_OPERATION_DEPTH.with(|depth| {
             if depth.get() == 0 {
                 BLEND_APPROXIMATIONS.with(|reports| reports.borrow_mut().clear());
+                chain::clear_open_ladder_memo();
+                chain::clear_smooth_chain_memo();
                 timing::begin_operation();
             }
             depth.set(depth.get() + 1);
@@ -306,6 +324,17 @@ pub use timing::{record_count, BlendTimer};
 /// the operation in flight is kept (see [`BlendOperation`]).
 pub fn record_wall_model_report(report: WallModelReport) {
     BLEND_APPROXIMATIONS.with(|reports| reports.borrow_mut().push(report));
+}
+
+/// How many wall reports this thread holds, for [`blend_approximations_truncate`].
+pub fn blend_approximations_mark() -> usize {
+    BLEND_APPROXIMATIONS.with(|reports| reports.borrow().len())
+}
+
+/// Takes back the wall reports recorded since `mark` (a network's first pass
+/// that a re-march replaces).
+pub fn blend_approximations_truncate(mark: usize) {
+    BLEND_APPROXIMATIONS.with(|reports| reports.borrow_mut().truncate(mark));
 }
 
 
@@ -460,6 +489,7 @@ pub(crate) use edge::blend_consumed_open_strip;
 // BREP_FILLET_ROLLOVER_BUILD: a lip ring whose planar strip is consumed whole.
 mod consumed_ring;
 pub(crate) use consumed_ring::blend_consumed_ring;
+pub(crate) use consumed_ring::with_signed_radii;
 pub use collapse::is_full_width_collapse;
 pub use planar_chart::{
     chart_fitted_for_gate, fit_planar_charts_to_trims, is_planar_chart_refusal, planar_chart_overrun,

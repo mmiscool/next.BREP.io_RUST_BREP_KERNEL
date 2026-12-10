@@ -951,6 +951,15 @@ pub fn blend_star_network_laws(
     let wrap_concave = wrap_concave && !mitre_sharp_corners_on();
     // A network that refuses takes back the notes its stripes recorded.
     let mark = super::blend_notes_mark();
+    // `BREP_BLEND_RULED_SUPPORT_REFIT`: a re-march takes back the first
+    // pass's wall reports with its notes (a re-marched wall the first pass
+    // reported on is reported again, on the wall that ships).
+    let reports_mark = super::blend_approximations_mark();
+    let take_back_reports = || {
+        if super::planar_chart::ruled_support_refit_on() {
+            super::blend_approximations_truncate(reports_mark);
+        }
+    };
     let wrap_before = WRAP_OUTCOME.with(|cell| (cell.borrow().candidates, cell.borrow().wrapped));
     let second_pass = super::edge::refine_overshoot_on() && !super::edge::overshoot_reach_active();
     if second_pass {
@@ -980,9 +989,62 @@ pub fn blend_star_network_laws(
     // pass that refuses keeps the first pass's body (rebuilt, for its notes).
     if second_pass {
         let requests = OVERSHOOT_REQUESTS.with(|requests| std::mem::take(&mut *requests.borrow_mut()));
-        if !requests.is_empty() && result.is_ok() {
+        // `BREP_BLEND_RULED_SUPPORT_REFIT`: a first pass refused because a
+        // support trim missed the pcurve floor is re-marched too. A rail
+        // shipped past its vertex into the unrefined overshoot stands off
+        // its carrier there (1.5e-5 below a cylinder's rim on the
+        // sphere-cylinder miter at r 2), and its trim cannot follow a track
+        // the rail itself only approximates; refined out to its reach, it
+        // can. A stripe the refused pass never reached asks in the re-march
+        // (r 2.5: the second side blend), so a re-march refused on the floor
+        // that asked for more reach runs again with it, at most
+        // `FLOOR_REMARCHES` times; one that still refuses keeps the first
+        // refusal.
+        let refused_on_floor = super::planar_chart::ruled_support_refit_on()
+            && result.as_ref().is_err_and(super::edge::is_pcurve_floor_refusal);
+        if !requests.is_empty() && refused_on_floor {
+            const FLOOR_REMARCHES: usize = 3;
+            let mut reach = requests;
+            for _ in 0..FLOOR_REMARCHES {
+                super::record_count("count.network.overshoot_remarch", reach.len() as u64);
+                super::blend_notes_truncate(mark);
+                take_back_reports();
+                OVERSHOOT_REQUESTS.with(|requests| requests.borrow_mut().clear());
+                let retried = FLOOR_REMARCH.with(|flag| {
+                    let previous = flag.replace(true);
+                    let retried = super::edge::with_overshoot_reach(reach.clone(), || {
+                        blend_star_network_building(solid, edge_ids, laws, chamfer, edge_names, corner_name, wrap_concave)
+                    });
+                    flag.set(previous);
+                    retried
+                });
+                let asked = OVERSHOOT_REQUESTS.with(|requests| std::mem::take(&mut *requests.borrow_mut()));
+                match retried {
+                    Ok(body) => {
+                        result = Ok(body);
+                        break;
+                    }
+                    Err(refusal) if super::edge::is_pcurve_floor_refusal(&refusal) => {
+                        let before = reach.clone();
+                        for (edge, [low, high]) in asked {
+                            let entry = reach.entry(edge).or_insert([low, high]);
+                            *entry = [entry[0].min(low), entry[1].max(high)];
+                        }
+                        if reach == before {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if result.is_err() {
+                super::blend_notes_truncate(mark);
+                take_back_reports();
+            }
+        } else if !requests.is_empty() && result.is_ok() {
             super::record_count("count.network.overshoot_remarch", requests.len() as u64);
             super::blend_notes_truncate(mark);
+            take_back_reports();
             let retried = super::edge::with_overshoot_reach(requests, || {
                 blend_star_network_building(solid, edge_ids, laws, chamfer, edge_names, corner_name, wrap_concave)
             });
@@ -990,6 +1052,7 @@ pub fn blend_star_network_laws(
                 Ok(body) => Ok(body),
                 Err(_) => {
                     super::blend_notes_truncate(mark);
+                    take_back_reports();
                     super::edge::with_overshoot_reach(Default::default(), || {
                         blend_star_network_building(solid, edge_ids, laws, chamfer, edge_names, corner_name, wrap_concave)
                     })
@@ -1014,6 +1077,9 @@ pub fn blend_star_network_laws(
 thread_local! {
     /// The first network pass's overshoot reach requests, per edge id.
     static OVERSHOOT_REQUESTS: std::cell::RefCell<rustc_hash::FxHashMap<u64, [f64; 2]>> = std::cell::RefCell::new(Default::default());
+    /// A floor-refused network's re-march is running (`BREP_BLEND_RULED_SUPPORT_REFIT`): its stripes ask for
+    /// reach too, for the next re-march.
+    static FLOOR_REMARCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -1325,14 +1391,18 @@ fn blend_star_network_building(
             let perpendicular_cap = plane_normal(shared).zip(plane_normal(other_a))
                 .zip(plane_normal(other_b))
                 .is_some_and(|((cap, a), b)| cap.dot(a).abs() < 1e-6 && cap.dot(b).abs() < 1e-6);
-            // With sharp-corner wrapping asked for, a CURVED shared face whose
-            // normal at the vertex stands square to both walls' normals there
-            // wraps the convex sharp edge too (closed by the curved-cap canal).
-            let curved_square_cap = !perpendicular_cap
-                && wrap_sharp_corners_on()
-                && plane_normal(shared).is_none()
-                && face_normal_near(shared, point).zip(face_normal_near(other_a, point)).zip(face_normal_near(other_b, point))
-                    .is_some_and(|((cap, a), b)| cap.dot(a).abs() < 1e-6 && cap.dot(b).abs() < 1e-6);
+            // With sharp-corner wrapping asked for, a CURVED shared face
+            // wraps the convex sharp edge too, closed by the curved-cap canal
+            // (the ball tangent to the face, pivoting on the sharp edge). The
+            // face need not stand square to the walls: on a reported model,
+            // a sphere unioned with a cylinder across its bottom rim, the
+            // sphere's normal at the corner makes 44 degrees with the
+            // cylinder's, and the corner fell to a
+            // miter the network then refused, leaving the cylinder's wall
+            // grown 0.76 past its rim. The canal checks its own fit against
+            // the exact envelope; a corner it cannot close counts as a failed
+            // wrap and the selection is rebuilt without the option.
+            let curved_wrap_cap = !perpendicular_cap && wrap_sharp_corners_on() && plane_normal(shared).is_none();
             // `BREP_BLEND_REENTRANT_MITER` (default off): two convex rim
             // blends over a concave pocket edge meet in a concave miter seam
             // (stripe x stripe, from the cap rails' crossing down to the
@@ -1341,10 +1411,10 @@ fn blend_star_network_building(
             let reentrant_miter = !sharp_convex && selected_convex && !chamfer && reentrant_miter_on();
             reentrant_miter_here = reentrant_miter;
             if (!sharp_convex && selected_convex && !reentrant_miter)
-                || (wrap_concave && !chamfer && sharp_convex && selected_concave && (perpendicular_cap || curved_square_cap)) {
+                || (wrap_concave && !chamfer && sharp_convex && selected_concave && (perpendicular_cap || curved_wrap_cap)) {
                 // Counted before any refusal below, so a corner the wrap
                 // takes up and cannot close reads as a failed wrap.
-                if curved_square_cap {
+                if curved_wrap_cap {
                     bump_wrap_outcome(|outcome| outcome.candidates += 1);
                 }
                 if unequal.is_some() {
@@ -1971,6 +2041,10 @@ fn blend_star_network_building(
         let mut unaccepted: Option<StripeRung> = None;
         let mut request_rungs = 0usize;
         let mut unmet: Option<crate::BudgetReason> = None;
+        // `BREP_BLEND_POLE_INTERVAL_CENTRES=check`: per rung, whether the
+        // stripe would accept with its pole rows read (and that reading),
+        // reported against what ships once the ladder ends.
+        let mut pole_check: Vec<(usize, bool, Option<f64>, Option<String>)> = Vec::new();
         // Its stations are solved once (every station is a translate of the
         // first, and the fit below checks exactly that), and the ladder's
         // refinement, fold probe, dense centres and ball-resolve wall reading —
@@ -2317,6 +2391,14 @@ fn blend_star_network_building(
         };
         walls_timing.stop();
         reading_timing.stop();
+        // The check arm reads the wall again with the pole rows put in; what
+        // ships is read above, from the rows as off leaves them.
+        let pole_walls: Option<Vec<Result<f64, String>>> = match (wall_check, window) {
+            (true, Some(window)) if !dense.pole_rows.is_empty() && rows.revolution_axis.is_none() && !exact_lane => {
+                Some(open_wall_readings_why(&rows, &parameters, &stations, window, &dense.with_pole_rows(), wall_radius.unwrap_or(radius)))
+            }
+            _ => None,
+        };
         let first_unread = walls_why.iter().find_map(|wall| wall.as_ref().err().cloned());
         let walls: Vec<Option<f64>> = walls_why.into_iter().map(|wall| wall.ok()).collect();
         let mut reading = OpenRungReading {
@@ -2341,7 +2423,7 @@ fn blend_star_network_building(
             eprintln!(
                 "open march: edge {} at {station_count} stations (+{} refined, {:?}; {} in all), \
                  rails {:.3e} off their carriers' extension (clamped projection {:?}; bar {rail_bar:.3e}), \
-                 wall {:?} (bar {wall_bar:.3e}){}",
+                 wall {:?} (bar {wall_bar:.3e}{}){}",
                 edge.id,
                 refinement.inserted,
                 refinement.exit,
@@ -2349,10 +2431,20 @@ fn blend_star_network_building(
                 reading.rails,
                 clamped.map_err(|error| error.message),
                 reading.worst_wall(),
+                reading.first_unread.as_deref().map(|why| format!("; first unread: {why}")).unwrap_or_default(),
                 if accepted.is_some() { ", a request rung" } else { "" }
             );
         }
         let accepted_now = accepts(&reading);
+        if let Some(pole_walls) = pole_walls {
+            let pole_unread = pole_walls.iter().find_map(|wall| wall.as_ref().err().cloned());
+            let pole_reading = OpenRungReading {
+                walls: pole_walls.into_iter().map(|wall| wall.ok()).collect(),
+                first_unread: pole_unread.clone(),
+                ..reading.clone()
+            };
+            pole_check.push((station_count, accepts(&pole_reading), pole_reading.worst_wall(), pole_unread));
+        }
         let rung = StripeRung { rows, parameters, stations, vertex_indices, dense, reading, rail_reader };
         if accepted.is_none() {
             if accepted_now {
@@ -2427,6 +2519,9 @@ fn blend_star_network_building(
                 return Err(KernelRefusal::internal(KernelStage::Refine, "network_ladder", "blend network: the stripe ladder ended without a rung"));
             }
         };
+        if !pole_check.is_empty() {
+            report_pole_check(edge.id, &pole_check, ladder_accepted.then_some(rung.reading.station_count), rung.reading.station_count, rung.reading.rails, rail_bar, wall_bar);
+        }
         let StripeRung { rows, parameters, stations, vertex_indices, dense, reading, rail_reader } = rung;
         super::record_count("count.stations_shipped", parameters.len() as u64);
         super::record_count("count.request_rungs", request_rungs as u64);
@@ -4648,11 +4743,23 @@ fn blend_star_network_building(
         // OVERSHOOT REQUEST (`BREP_BLEND_REFINE_OVERSHOOT`): a wall that ships UNACCEPTED and whose
         // shipped end lies past its vertex station records a refinement reach, in the edge's native
         // parameter one station span beyond that end, for the network's second pass. An accepted
-        // wall (a model note included) asks nothing, so its body is the first pass's.
+        // wall asks nothing, so its body is the first pass's; one with a model note asks only
+        // under `BREP_BLEND_REMARCH_NOTED_WALLS` (below).
         // A wall that is only UNREAD (its reader declined intervals) is not the overshoot's to mend:
         // re-marched, a face-ring runout wall kept its unread intervals and paid a second pass.
-        let unaccepted = report.as_ref().is_some_and(|(budget, ..)| matches!(budget.reason, crate::BudgetReason::Unaccepted));
-        if unaccepted && super::edge::refine_overshoot_on() && !super::edge::overshoot_reach_active() {
+        // `BREP_BLEND_REMARCH_NOTED_WALLS` (default off): a wall accepted with
+        // a model note asks too when it ships past its vertex. A miter's wall
+        // runs on past its vertex to the seam, and the vertex window's ladder
+        // never refines that run-on (sphere-cylinder miter, r 0.9: 4.05e-7 off
+        // the ball against the 1e-7 request, accepted at the fit bar). It
+        // clears that note, at a price: the benchy's networks 9.0 s to 13.3 s
+        // (24 to 29 runs), so it is not promoted.
+        let unaccepted = report.as_ref().is_some_and(|(budget, ..)| match budget.reason {
+            crate::BudgetReason::Unaccepted => true,
+            crate::BudgetReason::Unread => false,
+            _ => remarch_noted_walls_on(),
+        });
+        if unaccepted && super::edge::refine_overshoot_on() && (!super::edge::overshoot_reach_active() || FLOOR_REMARCH.with(|flag| flag.get())) {
             let parameters = &stripe.measure.parameters;
             let ts = &stripe.measure.dense.station_ts;
             let [a, b] = stripe.measure.vertex_indices;
@@ -5813,8 +5920,11 @@ fn absorb_cosurface_halves(
     else {
         return Ok(result);
     };
+    // A face of no area (a round ending flush on an earlier one, read only
+    // under `BREP_VALIDATE_ZERO_AREA_FACE`) is not this join's to judge: the
+    // group drops it after the network returns (`drop_flush_end_faces`).
     Ok(match crate::coalesce::merge_curve_continuation_edges_at(&merged, tolerance, &rail_ends) {
-        Ok(joined) if joined.validate().is_empty() => joined,
+        Ok(joined) if joined.validate().iter().all(|issue| issue.kind == crate::IssueKind::ZeroAreaFace) => joined,
         _ => merged,
     })
 }
@@ -8596,10 +8706,53 @@ fn solve_flush_seam_ball(
         }
         x[0] = x[0].clamp(q0.min(q1), q0.max(q1));
     }
+    seam_ball_unconverged();
     Err(KernelRefusal::non_convergence(KernelStage::Refine, "flush_join_ball", format!(
         "blend network: the flush join's seam ball at the smooth vertex {vertex_id} did not \
          converge"
     )))
+}
+
+/// What a flush join's seam ball that does not converge does to the round in
+/// flight (`fillet/periodic_reseam.rs`, `BREP_FILLET_RESEAM_STOP`): nothing
+/// (`Off`), mark it (`Observe`, the census), or mark it so the round in
+/// flight stops at its next check and the re-seamed round is asked (`Stop`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SeamBallStop {
+    Off,
+    Observe,
+    Stop,
+}
+
+thread_local! {
+    static SEAM_BALL_STOP: std::cell::Cell<SeamBallStop> = const { std::cell::Cell::new(SeamBallStop::Off) };
+    static SEAM_BALL_TRIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn seam_ball_unconverged() {
+    crate::blend::record_count("count.flush_seam_ball.unconverged", 1);
+    if SEAM_BALL_STOP.with(|stop| stop.get()) != SeamBallStop::Off {
+        SEAM_BALL_TRIPPED.with(|tripped| tripped.set(true));
+    }
+}
+
+/// Run `action` with the seam-ball stop in `mode`; hand back its result and
+/// whether a seam ball failed to converge inside it. The previous state is
+/// restored after, so a nested round runs under its own.
+pub(crate) fn with_seam_ball_stop<T>(mode: SeamBallStop, action: impl FnOnce() -> T) -> (T, bool) {
+    let previous = (SEAM_BALL_STOP.with(|stop| stop.replace(mode)), SEAM_BALL_TRIPPED.with(|tripped| tripped.replace(false)));
+    let result = action();
+    let tripped = SEAM_BALL_TRIPPED.with(|tripped| tripped.get());
+    SEAM_BALL_STOP.with(|stop| stop.set(previous.0));
+    SEAM_BALL_TRIPPED.with(|tripped| tripped.set(previous.1));
+    (result, tripped)
+}
+
+/// Whether the round in flight is to stop now: the stop is armed and a seam
+/// ball has failed. Every check that reads `true` returns a refusal at once,
+/// and no memo keeps a refusal made while it reads `true`.
+pub(crate) fn seam_ball_stopped() -> bool {
+    SEAM_BALL_STOP.with(|stop| stop.get()) == SeamBallStop::Stop && SEAM_BALL_TRIPPED.with(|tripped| tripped.get())
 }
 
 /// How a PERIODIC mate's loop, left open at both seam coedges by a blend
@@ -9728,5 +9881,53 @@ pub fn eased_fraction(fraction: f64, eased: [bool; 2]) -> f64 {
         1.0 - ease(1.0 - f)
     } else {
         fraction
+    }
+}
+
+/// `BREP_BLEND_REMARCH_NOTED_WALLS` (default off): a network wall accepted
+/// with a model note that ships past its vertex asks for the overshoot
+/// re-march, as an unaccepted one does.
+fn remarch_noted_walls_on() -> bool {
+    switch!(live "BREP_BLEND_REMARCH_NOTED_WALLS", false)
+}
+
+/// `BREP_BLEND_POLE_INTERVAL_CENTRES=check`: one line per stripe whose
+/// accepted rung would change with its pole rows read, naming the rung that
+/// ships now, the rung that would be accepted and that rung's COMPLETE wall
+/// reading against the bar (or the interval still unread); a stripe with pole
+/// rows whose first accepting rung is the same either way says only that.
+fn report_pole_check(
+    edge: u64,
+    rungs: &[(usize, bool, Option<f64>, Option<String>)],
+    shipped_accepted: Option<usize>,
+    shipped: usize,
+    rails: f64,
+    rail_bar: f64,
+    wall_bar: f64,
+) {
+    let would = rungs.iter().find(|(_, accepts, _, _)| *accepts);
+    if would.map(|(count, ..)| *count) == shipped_accepted {
+        profile_line!("BREP_BLEND_POLE_INTERVAL_CENTRES check: edge {edge} has pole rows; its accepted rung is unchanged");
+        return;
+    }
+    let now = match shipped_accepted {
+        Some(count) => format!("accepted at {count}"),
+        None => format!("unaccepted at {shipped}"),
+    };
+    match would {
+        Some((count, _, wall, _)) => profile_line!(
+            "BREP_BLEND_POLE_INTERVAL_CENTRES check: edge {edge} ships {now}; with its pole rows read, accepted at {count}: \
+             wall {:.3e} (bar {wall_bar:.3e}), its rails under their bar {rail_bar:.3e} \
+             (the shipped rung's rails {rails:.3e})",
+            wall.unwrap_or(f64::NAN)
+        ),
+        None => {
+            let (count, _, wall, unread) = rungs.last().expect("non-empty");
+            profile_line!(
+                "BREP_BLEND_POLE_INTERVAL_CENTRES check: edge {edge} ships {now}; with its pole rows read, accepted by none \
+                 (last rung {count}: wall {wall:?} against bar {wall_bar:.3e}; {})",
+                unread.as_deref().unwrap_or("every interval read")
+            );
+        }
     }
 }

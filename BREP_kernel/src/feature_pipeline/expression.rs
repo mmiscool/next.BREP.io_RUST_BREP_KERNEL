@@ -309,7 +309,9 @@ fn expr_well_formed(tokens: &[Token], pos: &mut usize, depth: usize) -> bool {
         }
         // A binary operator continues the expression with another operand.
         match tokens.get(*pos) {
-            Some(Token::Plus | Token::Minus | Token::Star | Token::Slash | Token::Percent) => *pos += 1,
+            Some(Token::Plus | Token::Minus | Token::Star | Token::Slash | Token::Percent | Token::Compare(_)) => {
+                *pos += 1
+            }
             _ => return true,
         }
     }
@@ -363,7 +365,35 @@ enum Token {
     Comma,
     Assign,
     Semi,
+    /// A comparison (`==` `!=` `<` `<=` `>` `>=`): 1 when it holds, else 0.
+    Compare(Comparison),
     Eof,
+}
+
+/// The six comparisons. `==` and `!=` compare the two values EXACTLY (no
+/// tolerance: `0.1 + 0.2 == 0.3` is 0), so a computed value is tested with
+/// `<` or `>=` against a bound rather than for equality.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Comparison {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Comparison {
+    fn holds(self, left: f64, right: f64) -> bool {
+        match self {
+            Comparison::Eq => left == right,
+            Comparison::Ne => left != right,
+            Comparison::Lt => left < right,
+            Comparison::Le => left <= right,
+            Comparison::Gt => left > right,
+            Comparison::Ge => left >= right,
+        }
+    }
 }
 
 fn tokenize(source: &str) -> Result<Vec<Token>, String> {
@@ -420,9 +450,29 @@ fn tokenize(source: &str) -> Result<Vec<Token>, String> {
                 tokens.push(Token::Comma);
                 i += 1;
             }
+            // `==` (and JavaScript's `===`, the same test here) is a
+            // comparison; a lone `=` is a statement's assignment.
+            '=' if bytes.get(i + 1) == Some(&b'=') => {
+                tokens.push(Token::Compare(Comparison::Eq));
+                i += if bytes.get(i + 2) == Some(&b'=') { 3 } else { 2 };
+            }
             '=' => {
                 tokens.push(Token::Assign);
                 i += 1;
+            }
+            '!' if bytes.get(i + 1) == Some(&b'=') => {
+                tokens.push(Token::Compare(Comparison::Ne));
+                i += if bytes.get(i + 2) == Some(&b'=') { 3 } else { 2 };
+            }
+            '<' | '>' => {
+                let or_equal = bytes.get(i + 1) == Some(&b'=');
+                tokens.push(Token::Compare(match (c, or_equal) {
+                    ('<', false) => Comparison::Lt,
+                    ('<', true) => Comparison::Le,
+                    ('>', false) => Comparison::Gt,
+                    _ => Comparison::Ge,
+                }));
+                i += if or_equal { 2 } else { 1 };
             }
             ';' => {
                 tokens.push(Token::Semi);
@@ -523,7 +573,27 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `expr := sum (comparison sum)?` — a comparison binds LOOSER than every
+    /// arithmetic operator (`a + 1 == b * 2` compares the two sums) and gives 1
+    /// or 0. Comparisons do not chain: `a < b < c` is refused rather than read
+    /// as JavaScript would (`(a < b) < c`), which is almost never what was
+    /// meant; parenthesize to combine two (`(a < b) * (b < c)` is both).
     fn parse_expr(&mut self) -> Result<f64, String> {
+        let left = self.parse_sum()?;
+        let Token::Compare(comparison) = *self.peek() else {
+            return Ok(left);
+        };
+        self.advance();
+        let right = self.parse_sum()?;
+        if matches!(self.peek(), Token::Compare(_)) {
+            return Err(
+                "comparisons do not chain: write `(a < b) * (b < c)` for both, or parenthesize one".to_string(),
+            );
+        }
+        Ok(if comparison.holds(left, right) { 1.0 } else { 0.0 })
+    }
+
+    fn parse_sum(&mut self) -> Result<f64, String> {
         let mut value = self.parse_term()?;
         loop {
             match self.peek() {

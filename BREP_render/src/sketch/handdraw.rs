@@ -302,7 +302,6 @@ fn snap_new_point(doc: &mut SketchDoc, base: usize, u: f64, v: f64, radius: f64)
         id: id.clone(),
         x: u,
         y: v,
-        fixed: false,
         construction: false,
         external_reference: false,
     });

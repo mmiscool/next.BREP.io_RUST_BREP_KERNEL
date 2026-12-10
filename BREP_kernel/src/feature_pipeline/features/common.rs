@@ -634,6 +634,7 @@ pub fn finalize_solids(ctx: &FeatureContext, bodies: Vec<(String, BrepSolid)>) -
         seam_rejoin_later_references: ctx.rejoin_references.map(<[String]>::to_vec),
         ..BooleanOptions::default()
     };
+    let imprints = imprint_faces_of(&boolean, operation, bodies.iter().map(|(_, body)| body));
     let mut bodies = bodies.into_iter();
     let Some((_, first)) = bodies.next() else {
         return result; // no bodies at all (shouldn't happen; callers gate)
@@ -658,6 +659,7 @@ pub fn finalize_solids(ctx: &FeatureContext, bodies: Vec<(String, BrepSolid)>) -
             Err(error) => return ctx.fail(format!("boolean {} failed: {error}", boolean.operation)),
         }
     }
+    name_imprints(&mut current, &imprints);
     result.added.push(register_added(current, &resolved[0].0));
     result.removed = resolved.into_iter().map(|(name, _)| name).collect();
     result
@@ -707,6 +709,7 @@ pub fn finalize_solid_grouped(
         seam_rejoin_later_references: ctx.rejoin_references.map(<[String]>::to_vec),
         ..BooleanOptions::default()
     };
+    let imprints = imprint_faces_of(&boolean, operation, std::iter::once(&base));
     // Fold, keeping the running result as a LOCAL owned BrepSolid: register only
     // the operand needed for the two-solid borrow, fold, free that operand — no
     // leaked intermediates. The base primitive is never itself scene-resident.
@@ -723,12 +726,182 @@ pub fn finalize_solid_grouped(
         }
     }
 
+    name_imprints(&mut current, &imprints);
     let result_name = resolved[0].0.clone();
     result
         .added
         .push(register_added_grouped(current, &result_name, containers));
     result.removed = resolved.into_iter().map(|(name, _)| name).collect();
     result
+}
+
+// ===========================================================================
+// Imprints: a flush tool face names the piece it leaves on the target
+// ===========================================================================
+//
+// A UNION with `mergeCoplanarFaces: false` and a tool face lying flush on a
+// target face (a pin-1 marker disc flush with a package's top) splits the
+// target face in two. The boolean names split pieces after the face they came
+// from, the first piece keeping the name and the rest taking `_1`, `_2`, so the
+// disc took the top's own name and the rest of the top became `{top}_1`: which
+// half kept the name depended on the fragment order, and a colour on either
+// followed it. Here the piece that IS the tool face's footprint takes the
+// tool face's name, and the rest of the target face keeps the target's name.
+
+/// One planar face of a boolean's tool, as [`name_imprints`] matches it.
+pub(crate) struct ImprintFace {
+    name: String,
+    point: Vec3,
+    normal: Vec3,
+    area: f64,
+    boundary: f64,
+}
+
+/// The tool faces a UNION with coplanar merging off may imprint: every named
+/// planar face of `tools`. Empty for any other operation, or with merging on.
+fn imprint_faces_of<'a>(
+    boolean: &BooleanParam,
+    operation: BooleanOperation,
+    tools: impl Iterator<Item = &'a BrepSolid>,
+) -> Vec<ImprintFace> {
+    if boolean.merge_coplanar_faces || !matches!(operation, BooleanOperation::Union) {
+        return Vec::new();
+    }
+    tools.flat_map(imprint_faces).collect()
+}
+
+/// Every named planar face of `solid` with its plane, area and boundary length.
+pub(crate) fn imprint_faces(solid: &BrepSolid) -> Vec<ImprintFace> {
+    solid
+        .shells
+        .iter()
+        .flat_map(|shell| &shell.faces)
+        .filter_map(|face| {
+            let name = face.name.as_deref().map(str::trim).filter(|name| !name.is_empty())?;
+            let (point, normal) = planar_frame(face)?;
+            Some(ImprintFace {
+                name: name.to_string(),
+                point,
+                normal,
+                area: crate::face_area(face).ok()?,
+                boundary: crate::face_boundary_length(solid, face).ok()?,
+            })
+        })
+        .collect()
+}
+
+/// A planar face's plane: a point on it and its unit normal (orientation not
+/// read: a flush tool face faces the same way or the other).
+fn planar_frame(face: &crate::FaceRecord) -> Option<(Vec3, Vec3)> {
+    if !face.surface.is_affine().ok()? {
+        return None;
+    }
+    let ([u0, u1], [v0, v1]) = (face.surface.domain_u().ok()?, face.surface.domain_v().ok()?);
+    let (u, v) = ((u0 + u1) / 2.0, (v0 + v1) / 2.0);
+    let normal = face.surface.normal(u, v).ok()?.normalized().ok()?;
+    Some((face.surface.evaluate(u, v).ok()?, normal))
+}
+
+/// Give each split piece of `solid` that is exactly a tool face's footprint
+/// (the same plane, area and boundary length) that tool face's name, then give
+/// the target face's own name back to the one piece left of it. A face that
+/// was not split, a tool face whose name the result already uses, and a match
+/// that is not unique are left alone, so a boolean that imprints nothing reads
+/// exactly as before.
+pub(crate) fn name_imprints(solid: &mut BrepSolid, tools: &[ImprintFace]) {
+    if tools.is_empty() {
+        return;
+    }
+    let faces: Vec<(Option<String>, Option<(Vec3, Vec3)>)> = solid
+        .shells
+        .iter()
+        .flat_map(|shell| &shell.faces)
+        .map(|face| (face.name.clone(), planar_frame(face)))
+        .collect();
+    let names: FxHashSet<&str> = faces.iter().filter_map(|(name, _)| name.as_deref()).collect();
+    // The face a split piece came from: `X` when `X_k` is also there, or `X`
+    // for `X_k` when `X` is there.
+    let split_base = |name: &str| -> Option<String> {
+        if let Some((base, suffix)) = name.rsplit_once('_') {
+            if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) && names.contains(base) {
+                return Some(base.to_string());
+            }
+        }
+        names
+            .iter()
+            .any(|other| {
+                other.strip_prefix(name).and_then(|rest| rest.strip_prefix('_')).is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+            .then(|| name.to_string())
+    };
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-7 * a.abs().max(b.abs()).max(1.0);
+
+    // (face index, base, tool name)
+    let mut renames: Vec<(usize, String, String)> = Vec::new();
+    for tool in tools {
+        if names.contains(tool.name.as_str()) {
+            continue;
+        }
+        let mut matched = None;
+        let mut count = 0;
+        let flat = solid.shells.iter().flat_map(|shell| &shell.faces);
+        for (index, (face, (name, frame))) in flat.zip(&faces).enumerate() {
+            let (Some(name), Some((point, normal))) = (name.as_deref(), frame) else { continue };
+            let Some(base) = split_base(name) else { continue };
+            if normal.cross(tool.normal).length() > 1e-7
+                || point.sub(tool.point).dot(tool.normal).abs() > 1e-7 * tool.boundary.max(1.0)
+            {
+                continue;
+            }
+            let (Ok(area), Ok(boundary)) = (crate::face_area(face), crate::face_boundary_length(solid, face)) else {
+                continue;
+            };
+            if close(area, tool.area) && close(boundary, tool.boundary) {
+                matched = Some((index, base));
+                count += 1;
+            }
+        }
+        if let (1, Some((index, base))) = (count, matched) {
+            if !renames.iter().any(|(taken, _, _)| *taken == index) {
+                renames.push((index, base, tool.name.clone()));
+            }
+        }
+    }
+    if renames.is_empty() {
+        return;
+    }
+    let mut new_names: Vec<Option<String>> = faces.into_iter().map(|(name, _)| name).collect();
+    for (index, _, tool) in &renames {
+        new_names[*index] = Some(tool.clone());
+    }
+    // The target face's name goes back to what is left of it, when one piece is.
+    let mut bases: Vec<&str> = renames.iter().map(|(_, base, _)| base.as_str()).collect();
+    bases.sort_unstable();
+    bases.dedup();
+    for base in bases {
+        if new_names.iter().any(|name| name.as_deref() == Some(base)) {
+            continue;
+        }
+        let left: Vec<usize> = new_names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| {
+                name.as_deref().and_then(|name| name.strip_prefix(base)).and_then(|rest| rest.strip_prefix('_')).is_some_and(
+                    |suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()),
+                )
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if let [only] = left[..] {
+            new_names[only] = Some(base.to_string());
+        }
+    }
+    let flat = solid.shells.iter_mut().flat_map(|shell| &mut shell.faces);
+    for (face, name) in flat.zip(new_names) {
+        face.name = name;
+    }
 }
 
 // ===========================================================================
@@ -775,7 +948,15 @@ enum ResolvedRef {
 pub(crate) fn reference_name(value: &serde_json::Value) -> Option<String> {
     let raw = match value {
         serde_json::Value::String(text) => Some(text.as_str()),
-        serde_json::Value::Object(map) => map.get("name").and_then(|value| value.as_str()),
+        serde_json::Value::Object(map) => match map.get("name").and_then(|value| value.as_str()) {
+            Some(name) => Some(name),
+            // A live feature reference stored as `{"feature": "<id>"}` reads as
+            // its `@feature:<id>` token.
+            None => {
+                let id = map.get("feature").and_then(|value| value.as_str())?.trim();
+                return (!id.is_empty()).then(|| format!("{}{id}", crate::feature_pipeline::FEATURE_REF_PREFIX));
+            }
+        },
         _ => None,
     }?;
     let trimmed = raw.trim();
@@ -1286,6 +1467,15 @@ pub(super) fn resolve_solid_names(
 ) -> Vec<(String, u32)> {
     let mut resolved = Vec::new();
     for name in names {
+        // A live feature reference expands to what that feature makes NOW;
+        // a feature that makes fewer solids leaves no unresolved names.
+        if crate::feature_pipeline::feature_ref_id(name).is_some() {
+            match scene.resolve_feature_ref(name) {
+                Some(outputs) => resolved.extend(outputs),
+                None => unresolved.push(name.clone()),
+            }
+            continue;
+        }
         match scene.resolve_solid(name) {
             Some(handle) => resolved.push((name.clone(), handle)),
             None => unresolved.push(name.clone()),
@@ -1414,6 +1604,12 @@ pub fn consume_path_sketches(ctx: &FeatureContext, path_names: &[String], result
     if !consume_profile_sketch(ctx) {
         return;
     }
+    consume_path_sketches_ungated(ctx, path_names, result);
+}
+
+/// [`consume_path_sketches`] without its `consumeProfileSketch` gate, for a
+/// feature whose switch has another name (Tube's `consumePathSketch`).
+pub fn consume_path_sketches_ungated(ctx: &FeatureContext, path_names: &[String], result: &mut FeatureResult) {
     for reference in path_names {
         // A resident EDGE is never a sketch, whatever its name looks like: the
         // edge `Prof:G10_SWP|Box_NX[0]` reads as "segment G10… of sketch Prof"
@@ -2414,6 +2610,7 @@ pub(super) fn optional_boolean_schema() -> serde_json::Value {
         "hint": "Optional boolean operation with selected solids"
     })
 }
+
 
 
 

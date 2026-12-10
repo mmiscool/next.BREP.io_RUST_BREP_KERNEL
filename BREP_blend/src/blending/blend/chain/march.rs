@@ -108,6 +108,77 @@ pub(super) fn ladder_trend(trend: &[(usize, f64)]) -> (usize, f64, String) {
     (best_rung, best, listing.join(", "))
 }
 
+/// `BREP_CHAIN_LADDER_SKIP_CEILING_RUNG` (default on since 0.37.0;
+/// `=0` off). A plain closed or open chain ladder that is still
+/// too coarse at a rung whose doubling would reach [`CHAIN_CARVE_MAX_PER_SEGMENT`]
+/// refuses there instead of climbing to it. That rung's uniform grid already
+/// stands at the station ceiling, so it gets no local round at all: it passes
+/// only if every interval of the unrefined grid passes at once, and its
+/// reading is the raw first round's (lane L, 2026-10-16). In the 2026-12-06
+/// census (540 climbs: blend and lifted lib filters, `--test all` fillet, the
+/// bench) no climb passed there, and no plain chain passed above 192. The
+/// carve's ladder and a station failure's climb are unchanged. The refusal
+/// names the last rung climbed as the ladder's top and lists the rungs read.
+pub(super) fn ceiling_rung_skip_on() -> bool {
+    switch!(live "BREP_CHAIN_LADDER_SKIP_CEILING_RUNG", true)
+}
+
+/// Whether a plain ladder too coarse at `budget` stops here: the next rung
+/// would pass the ceiling (always), or reach it (with
+/// [`ceiling_rung_skip_on`]).
+pub(super) fn plain_ladder_topped(budget: &ChainBudget) -> bool {
+    let next = budget.largest() * 2;
+    next > CHAIN_CARVE_MAX_PER_SEGMENT || (next >= CHAIN_CARVE_MAX_PER_SEGMENT && ceiling_rung_skip_on())
+}
+
+/// Diagnostic census of every ladder climb (`BREP_LADDER_CENSUS=<file>`,
+/// 2026-12-06): one line per climb with each rung's reading in the order
+/// climbed and how the climb ended. Observes only.
+pub(super) struct ClimbCensus {
+    kind: &'static str,
+    bar: f64,
+    rungs: Vec<String>,
+    ended: Option<String>,
+}
+
+impl ClimbCensus {
+    pub(super) fn new(kind: &'static str, bar: f64) -> Option<ClimbCensus> {
+        brep_geometry::env_read::var("BREP_LADDER_CENSUS").is_ok().then(|| ClimbCensus { kind, bar, rungs: Vec::new(), ended: None })
+    }
+    pub(super) fn rung(census: &mut Option<ClimbCensus>, rung: usize, reading: f64) {
+        if let Some(census) = census {
+            census.rungs.push(format!("{rung}:{reading:.6e}"));
+        }
+    }
+    pub(super) fn station_failed(census: &mut Option<ClimbCensus>, rung: usize) {
+        if let Some(census) = census {
+            census.rungs.push(format!("{rung}:station"));
+        }
+    }
+    pub(super) fn end(census: &mut Option<ClimbCensus>, ended: String) {
+        if let Some(census) = census {
+            census.ended = Some(ended);
+        }
+    }
+}
+
+impl Drop for ClimbCensus {
+    fn drop(&mut self) {
+        let Ok(path) = brep_geometry::env_read::var("BREP_LADDER_CENSUS") else { return };
+        let line = format!(
+            "kind={} bar={:.3e} rungs={} end={}",
+            self.kind,
+            self.bar,
+            self.rungs.join(","),
+            self.ended.as_deref().unwrap_or("error")
+        );
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
 /// The TOP of the ladder a folding chain is re-marched up (24, 48, 96, ...).
 ///
 /// A carve traces the crease on the surface the fit produced, so it is sound at

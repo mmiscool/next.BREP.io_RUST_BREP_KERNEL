@@ -134,6 +134,11 @@ pub struct State {
     // Stored separately from the metadata snapshot and restored after decoding it.
     #[serde(default)]
     pub workspace: crate::workspace::Workspace,
+    /// Shared projects ([`crate::projects`]), in creation order. Few and
+    /// small, so kept whole in `meta` (`state.projects`) like every field
+    /// without a table of its own ([`crate::sql`]).
+    #[serde(default)]
+    pub projects: Vec<crate::model::Project>,
 }
 
 impl State {
@@ -230,6 +235,8 @@ pub struct Db {
     pub(crate) bake_worker: Arc<crate::bake_worker::Controller>,
     /// Server-side CAD sessions ([`crate::cad_sessions`]).
     pub(crate) cad_sessions: Arc<crate::cad_sessions::Manager>,
+    /// Hosted project workspaces ([`crate::project_workspaces`]).
+    pub(crate) project_workspaces: Arc<crate::project_workspaces::Manager>,
 }
 
 /// Whole seconds since the epoch.
@@ -344,6 +351,7 @@ impl Db {
             backups: Arc::new(crate::backup::Status::default()),
             bake_worker: Arc::new(crate::bake_worker::Controller::default()),
             cad_sessions: Arc::new(crate::cad_sessions::Manager::default()),
+            project_workspaces: Arc::new(crate::project_workspaces::Manager::default()),
         };
         // What a crash between an upload's move and its commit can leave:
         // nothing else is running yet, and the directory is ours alone.
@@ -367,6 +375,12 @@ impl Db {
         &self.root
     }
 
+    /// Start the bake worker the operator configured, as the administrator's
+    /// Start does (`--bake-worker-start`); a running one is left as it is.
+    pub fn start_bake_worker(&self) -> Result<crate::bake_worker::Status, Error> {
+        self.bake_worker.start(self.security.config.bake_worker.as_ref(), &self.root)
+    }
+
     /// Stop only the child owned by this server, including on shutdown.
     pub fn stop_bake_worker(&self) -> Result<crate::bake_worker::Status, Error> {
         self.bake_worker.stop(self.security.config.bake_worker.as_ref())
@@ -375,6 +389,11 @@ impl Db {
     /// The server's CAD sessions.
     pub fn cad_sessions(&self) -> &crate::cad_sessions::Manager {
         &self.cad_sessions
+    }
+
+    /// The server's hosted project workspaces.
+    pub fn project_workspaces(&self) -> &crate::project_workspaces::Manager {
+        &self.project_workspaces
     }
 
     /// Revoke CAD session tokens: these ids, or with `None` every one (the
@@ -448,7 +467,56 @@ impl Db {
     /// a change is never on disk without its events, nor an event without its
     /// change. Every write path goes through here, so every change is logged
     /// without any of them asking.
+    ///
+    /// The wait on the disk does NOT hold the metadata lock. Changes queue on
+    /// the store's writer, taken first; the change is made in memory and its
+    /// rows staged under the exclusive lock (quick), the lock is released, and
+    /// only then does the commit wait for the disk. A slow commit (the 8088
+    /// preview's journal took up to 2 min on 2026-12-03, and the whole server
+    /// stopped answering) delays its own request and the changes queued after
+    /// it, never a read: [`Db::read`] answers meanwhile. A reader can see a
+    /// change while its commit is on its way: the response that reports the
+    /// change still waits for the disk, and every later change waits behind
+    /// it, so nothing written ever depends on a change that is not on disk. A
+    /// commit that fails puts the change back, as before.
+    ///
+    /// Called from an async handler, the whole wait is moved off the runtime's
+    /// worker (`off_the_runtime`), so requests queued behind a slow commit do
+    /// not starve the others of workers.
     pub fn mutate<R>(&self, f: impl FnOnce(&mut State) -> Result<R, Error>) -> Result<R, Error> {
+        off_the_runtime(|| self.mutate_holding(self.sql.begin_change(), f))
+    }
+
+    /// [`Db::mutate`] unless another change is already waiting on the disk,
+    /// then `None` and nothing changes: for bookkeeping a request may skip (a
+    /// session's last-seen stamp), which must never make a read wait.
+    pub fn mutate_unless_busy<R>(&self, f: impl FnOnce(&mut State) -> Result<R, Error>) -> Option<Result<R, Error>> {
+        let writer = self.sql.try_begin_change()?;
+        Some(off_the_runtime(|| self.mutate_holding(writer, f)))
+    }
+
+    /// A change that writes files before its metadata ([`Db::write_document`]):
+    /// `prepare` runs the checks and computes the change under a read,
+    /// `files` writes the files with no lock held (a sync to a slow disk holds
+    /// only this request), and `apply` makes the change under the exclusive
+    /// lock. The store's writer is held from before `prepare` until the commit,
+    /// so no other change can come between the checks and the change. The
+    /// files land before the metadata that describes them, as before.
+    pub(crate) fn mutate_with_files<P, F, R>(
+        &self,
+        prepare: impl FnOnce(&State) -> Result<P, Error>,
+        files: impl FnOnce(&P) -> Result<F, Error>,
+        apply: impl FnOnce(&mut State, P, F) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        off_the_runtime(|| {
+            let writer = self.sql.begin_change();
+            let plan = self.read(prepare)?;
+            let written = files(&plan)?;
+            self.mutate_holding(writer, move |state| apply(state, plan, written))
+        })
+    }
+
+    fn mutate_holding<R>(&self, mut writer: sql::Writer<'_>, f: impl FnOnce(&mut State) -> Result<R, Error>) -> Result<R, Error> {
         let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         let before = sql::small_value(&mut state);
         state.parts.begin();
@@ -462,15 +530,27 @@ impl Db {
                 let entries = state.workspace.commit();
                 let sessions = state.sessions.commit();
                 let jobs = state.jobs.commit();
-                match self.persist(&mut state, &before, &touched, &entries, &sessions, &jobs) {
+                if let Err(error) = self.persist(&mut writer, &mut state, &before, &touched, &entries, &sessions, &jobs) {
+                    state.parts.undo(touched);
+                    state.workspace.undo(entries);
+                    state.sessions.undo(sessions);
+                    state.jobs.undo(jobs);
+                    restore_small(&mut state, &before)?;
+                    return Err(error);
+                }
+                // In memory and staged: readers go on while the disk commits.
+                drop(state);
+                match writer.commit() {
                     Ok(()) => Ok(value),
                     Err(error) => {
+                        // Still holding the writer: no change ran after this one.
+                        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
                         state.parts.undo(touched);
                         state.workspace.undo(entries);
                         state.sessions.undo(sessions);
                         state.jobs.undo(jobs);
                         restore_small(&mut state, &before)?;
-                        Err(error)
+                        Err(store_error(error))
                     }
                 }
             }
@@ -485,9 +565,12 @@ impl Db {
         }
     }
 
-    /// Write one committed change and its audit events in one transaction.
+    /// Stage one committed change and its audit events in one transaction;
+    /// the caller commits it.
+    #[allow(clippy::too_many_arguments)]
     fn persist(
         &self,
+        writer: &mut sql::Writer<'_>,
         state: &mut State,
         before: &Value,
         touched: &[crate::table::Touched],
@@ -565,13 +648,7 @@ impl Db {
             sessions: session_rows,
             jobs: job_rows,
         };
-        self.sql.write(&change, events).map(|_| ()).map_err(|error| {
-            if sql::is_constraint(&error) {
-                Error::conflict(format!("the store refused the change: {error}"))
-            } else {
-                Error::internal(error)
-            }
-        })
+        writer.stage(&change, events).map(|_| ()).map_err(store_error)
     }
 
     /// Record an event that is not a change to the store: a failed sign-in, a
@@ -587,7 +664,7 @@ impl Db {
             detail: detail.into(),
             seq: 0,
         };
-        if let Err(error) = self.sql.append(vec![event]) {
+        if let Err(error) = off_the_runtime(|| self.sql.append(vec![event])) {
             eprintln!("brep-plm: audit: could not append to the log: {error}");
         }
     }
@@ -670,7 +747,10 @@ impl Db {
         let hash = auth::content_hash(body);
         let embedded = crate::thumbnail::embedded(self.root(), body)?;
         let has_geometry = crate::geometry::contains_geometry(body);
-        self.mutate(move |state| {
+        // Checked and computed under a read, the files written with no lock
+        // held, then the metadata applied ([`Db::mutate_with_files`]): a
+        // document's sync to a slow disk no longer holds every reader.
+        let prepared = |state: &State| -> Result<DocumentWrite, Error> {
             let imported_uses = if let Some((user, expected, uses)) = import {
                 check_writable(state, user, part_id, revision_id)?;
                 let revision = state.part(part_id).and_then(|p| p.revision(revision_id))
@@ -752,36 +832,54 @@ impl Db {
                 crate::bom_config::overlay(&canonical, &defs, &mut document);
                 if document != original {Some(serde_json::to_string(&document).map_err(Error::internal)?)} else {None}
             } else { None };
-            let body = normalized.as_deref().unwrap_or(body);
-            let hash = if normalized.is_some() { auth::content_hash(body) } else { hash };
-            let size = body.len() as u64;
-            let part = state.parts.get_mut(&part_id)
-                .ok_or_else(|| Error::not_found("part"))?;
-            let number = part.number.clone();
-            let revision = part
-                .revision_mut(revision_id)
-                .ok_or_else(|| Error::not_found("revision"))?;
+            let normalized_body = normalized;
+            let hash = if normalized_body.is_some() { auth::content_hash(normalized_body.as_deref().unwrap_or(body)) } else { hash.clone() };
+            let part = state.part(part_id).ok_or_else(|| Error::not_found("part"))?;
+            let revision = part.revision(revision_id).ok_or_else(|| Error::not_found("revision"))?;
             if !revision.lifecycle.is_editable() {
                 return Err(Error::conflict(format!(
-                    "{number} revision {} is {} and cannot be written — start a new revision",
+                    "{} revision {} is {} and cannot be written — start a new revision",
+                    part.number,
                     revision.label,
                     revision.lifecycle.as_str()
                 )));
             }
+            let thumbnail_user = import
+                .map(|(user, _, _)| user.id.clone())
+                .or_else(|| revision.lock.as_ref().map(|lock| lock.user_id.clone()))
+                .unwrap_or_else(|| revision.created_by.clone());
+            Ok(DocumentWrite {
+                normalized: normalized_body,
+                hash,
+                imported_uses,
+                derived_uses,
+                uses_refused,
+                instructions,
+                instructs,
+                canonical,
+                old_thumbnail: revision.thumbnail.as_ref().map(|t| t.sha256.clone()),
+                thumbnail_user,
+            })
+        };
+        let files = |plan: &DocumentWrite| -> Result<Option<crate::model::Thumbnail>, Error> {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(Error::internal)?;
             }
-            let old_thumbnail = revision.thumbnail.as_ref().map(|t| t.sha256.clone());
-            let thumbnail = embedded.as_ref().map(|image| {
-                let user = import.map(|(user, _, _)| user.id.as_str())
-                    .or_else(|| revision.lock.as_ref().map(|lock| lock.user_id.as_str()))
-                    .unwrap_or(&revision.created_by);
-                image.place(self.root(), &hash, user)
-            }).transpose()?;
+            let thumbnail = embedded.as_ref().map(|image| image.place(self.root(), &plan.hash, &plan.thumbnail_user)).transpose()?;
+            write_atomic(&path, plan.normalized.as_deref().unwrap_or(body)).map_err(Error::internal)?;
+            Ok(thumbnail)
+        };
+        let apply = |state: &mut State, plan: DocumentWrite, thumbnail: Option<crate::model::Thumbnail>| -> Result<(u64, Option<String>), Error> {
+            let DocumentWrite { normalized, hash, imported_uses, derived_uses, uses_refused, instructions, instructs, canonical, old_thumbnail, .. } = plan;
+            let size = normalized.as_deref().unwrap_or(body).len() as u64;
+            let part = state.parts.get_mut(&part_id)
+                .ok_or_else(|| Error::not_found("part"))?;
+            let revision = part
+                .revision_mut(revision_id)
+                .ok_or_else(|| Error::not_found("revision"))?;
             revision.attributes = canonical.attributes;
             revision.attributes_initialized = canonical.attributes_initialized;
             revision.occurrences = canonical.occurrences;
-            write_atomic(&path, body).map_err(Error::internal)?;
             if let Some(thumbnail) = thumbnail { revision.thumbnail = Some(thumbnail); }
             if let Some(uses) = imported_uses.or(derived_uses) {
                 revision.uses = uses;
@@ -813,7 +911,8 @@ impl Db {
                 if let Some(old) = old_thumbnail { crate::attach::remove_if_unreferenced(state, self.root(), &old)?; }
             }
             Ok((state.seq, uses_refused))
-        })
+        };
+        self.mutate_with_files(prepared, files, apply)
     }
 
     /// Remove a document's bytes. The revision record stays — a revision with
@@ -826,6 +925,21 @@ impl Db {
             Err(error) => Err(Error::internal(error)),
         }
     }
+}
+
+/// What [`Db::write_document`] decided under its read, for the write and
+/// the change.
+struct DocumentWrite {
+    normalized: Option<String>,
+    hash: String,
+    imported_uses: Option<Vec<crate::model::Use>>,
+    derived_uses: Option<Vec<crate::model::Use>>,
+    uses_refused: Option<String>,
+    instructions: bool,
+    instructs: Option<crate::model::Instructs>,
+    canonical: crate::model::Revision,
+    old_thumbnail: Option<String>,
+    thumbnail_user: String,
 }
 
 /// The metadata file in a data directory.
@@ -895,6 +1009,29 @@ where
     Ok((old, new, rows))
 }
 
+/// The store's refusal of a change, as the API reports it.
+fn store_error(error: rusqlite::Error) -> Error {
+    if sql::is_constraint(&error) {
+        Error::conflict(format!("the store refused the change: {error}"))
+    } else {
+        Error::internal(error)
+    }
+}
+
+/// Run blocking store work (a commit that may wait minutes on the disk, or the
+/// wait for the change queued before it) without holding a tokio worker: on a
+/// worker of the multi-thread runtime, `block_in_place` hands the worker's
+/// other tasks, the accept loop among them, to another thread first. Off the
+/// runtime (a blocking-pool thread, a test) it simply runs.
+pub(crate) fn off_the_runtime<R>(work: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
+    }
+}
+
 fn restore_small(state: &mut State, before: &Value) -> Result<(), Error> {
     let parts = std::mem::take(&mut state.parts);
     let workspace = std::mem::take(&mut state.workspace);
@@ -914,6 +1051,16 @@ fn restore_small(state: &mut State, before: &Value) -> Result<(), Error> {
 /// is named for this process and write (`<name>.<pid>-<n>.tmp`, so two
 /// writers never share one and it never replaces `path`'s extension), is
 /// flushed to disk before the rename, and is removed when any step fails.
+/// Tests only: every [`write_atomic`] waits this many milliseconds before its
+/// sync, as on a disk whose journal is slow ([`delay_file_syncs`]).
+static FILE_SYNC_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tests only: make every document or file write's sync take `delay` longer.
+#[doc(hidden)]
+pub fn delay_file_syncs(delay: std::time::Duration) {
+    FILE_SYNC_DELAY_MS.store(delay.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn write_atomic(path: &Path, body: impl AsRef<[u8]>) -> io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -925,6 +1072,10 @@ pub(crate) fn write_atomic(path: &Path, body: impl AsRef<[u8]>) -> io::Result<()
     let written = (|| {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
         file.write_all(body.as_ref())?;
+        let delay = FILE_SYNC_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
         file.sync_all()?;
         drop(file);
         fs::rename(&temp, path)
@@ -1508,9 +1659,20 @@ impl Db {
                 return Err(Error::bad_request(format!("'{key}' must be true or false")));
             }
             if slot.is_u64() {
-                let minimum = if key == "session_idle_minutes" { 5 } else { 0 };
+                let (minimum, maximum) = match key.as_str() {
+                    "session_idle_minutes" => (5, u64::MAX),
+                    "project_workspaces_total" | "project_workspaces_idle_minutes" => (1, u64::MAX),
+                    "project_workspaces_memory_mb" => (256, u64::MAX),
+                    "project_workspaces_nice" => (0, 19),
+                    _ => (0, u64::MAX),
+                };
                 match value.as_u64() {
-                    Some(n) if n >= minimum => {}
+                    Some(n) if n >= minimum && n <= maximum => {}
+                    _ if maximum < u64::MAX => {
+                        return Err(Error::bad_request(format!(
+                            "'{key}' must be a whole number from {minimum} to {maximum}"
+                        )))
+                    }
                     _ => {
                         return Err(Error::bad_request(format!(
                             "'{key}' must be a whole number of at least {minimum}"

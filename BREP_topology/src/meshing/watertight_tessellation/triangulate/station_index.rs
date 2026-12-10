@@ -483,8 +483,26 @@ impl ProtectedSegments {
                 return false;
             }
         }
-        // Query box grown by a whole cell: a candidate lost to rounding in the
-        // bucketing is a wrong answer, a candidate gained is only a test.
+        let (query, low, high) = self.query_cells(p, q);
+        let walk = cross_line_walk();
+        if walk != crate::env_read::Mode::Off {
+            let walked = self.crosses_along(c, d, p, q, query, low, high, &uv_of, epsilon);
+            if walk == crate::env_read::Mode::On {
+                return walked;
+            }
+            let scanned = self.crosses_in_box(c, d, p, q, query, low, high, &uv_of, epsilon);
+            if walked != scanned {
+                crate::profile_line!("BREP_TESS_CROSS_LINE_WALK check: walk {walked} box {scanned} for ({c}, {d})");
+            }
+            return scanned;
+        }
+        self.crosses_in_box(c, d, p, q, query, low, high, &uv_of, epsilon)
+    }
+
+    /// The query box of `p`-`q` grown by a whole cell (a candidate lost to
+    /// rounding in the bucketing is a wrong answer, a candidate gained is only a
+    /// test), and its cell range.
+    fn query_cells(&self, p: [f64; 2], q: [f64; 2]) -> ([f64; 4], [usize; 2], [usize; 2]) {
         let query = [
             p[0].min(q[0]) - self.cell[0],
             p[1].min(q[1]) - self.cell[1],
@@ -495,8 +513,23 @@ impl ProtectedSegments {
             (((value - self.origin[axis]) / self.cell[axis]).floor().max(0.0) as usize)
                 .min(self.dims[axis] - 1)
         };
-        let low = [index(query[0], 0), index(query[1], 1)];
-        let high = [index(query[2], 0), index(query[3], 1)];
+        (query, [index(query[0], 0), index(query[1], 1)], [index(query[2], 0), index(query[3], 1)])
+    }
+
+    /// The box scan: every candidate bucketed in a cell of the grown query box.
+    #[allow(clippy::too_many_arguments)]
+    fn crosses_in_box(
+        &self,
+        c: usize,
+        d: usize,
+        p: [f64; 2],
+        q: [f64; 2],
+        query: [f64; 4],
+        low: [usize; 2],
+        high: [usize; 2],
+        uv_of: &impl Fn(usize) -> [f64; 2],
+        epsilon: f64,
+    ) -> bool {
         let mut tested = 0u64;
         let mut hit = false;
         {
@@ -538,6 +571,102 @@ impl ProtectedSegments {
         tess_profile(|p| p.boundary_cross_tests += tested);
         hit
     }
+
+    /// The same answer from the cells the segment `p`-`q` passes through. A
+    /// PROPER crossing has its crossing point X on both segments, so X lies in
+    /// the crossing segment's own box and the cell holding X is one the segment
+    /// was bucketed in (the cell index is monotone in the coordinate). X is also
+    /// on `p`-`q`, so its cell is within a cell of `p`-`q`'s path: each row of
+    /// the query box is walked only over the columns the segment reaches in
+    /// that row's band, the band and the columns each grown by a whole cell (a
+    /// cell lost to rounding would be a wrong answer, one gained only a test).
+    /// The candidates are a subset of the box scan's that keeps every one that
+    /// can answer yes, tested with the same predicate: the same boolean. A long
+    /// diagonal across the face (an ear-clip fan's, which Lawson flips one rung
+    /// per round) tests its own path, not the whole face.
+    #[allow(clippy::too_many_arguments)]
+    fn crosses_along(
+        &self,
+        c: usize,
+        d: usize,
+        p: [f64; 2],
+        q: [f64; 2],
+        query: [f64; 4],
+        low: [usize; 2],
+        high: [usize; 2],
+        uv_of: &impl Fn(usize) -> [f64; 2],
+        epsilon: f64,
+    ) -> bool {
+        let column = |value: f64| -> usize {
+            (((value - self.origin[0]) / self.cell[0]).floor().max(0.0) as usize).min(self.dims[0] - 1)
+        };
+        let dy = q[1] - p[1];
+        let dx = q[0] - p[0];
+        let mut tested = 0u64;
+        let mut hit = false;
+        let mut consider = |item: u32, tested: &mut u64| -> bool {
+            let bounds = &self.boxes[item as usize];
+            if bounds[2] < query[0] || bounds[0] > query[2] || bounds[3] < query[1] || bounds[1] > query[3] {
+                return false;
+            }
+            let (first, second) = self.pairs[item as usize];
+            if first == c || first == d || second == c || second == d {
+                return false;
+            }
+            *tested += 1;
+            segments_properly_cross(p, q, uv_of(first), uv_of(second), epsilon)
+        };
+        'rows: for iy in low[1]..=high[1] {
+            // The row's band, grown by a whole cell on each side. The first and
+            // last rows also hold every point the clamped index puts there, so
+            // their outer side is open.
+            let band_low = if iy == 0 { f64::NEG_INFINITY } else { self.origin[1] + (iy as f64 - 1.0) * self.cell[1] };
+            let band_high = if iy + 1 == self.dims[1] { f64::INFINITY } else { self.origin[1] + (iy as f64 + 2.0) * self.cell[1] };
+            let (x_low, x_high) = if dy.abs() > 0.0 && dy.is_finite() {
+                let t0 = ((band_low - p[1]) / dy).clamp(0.0, 1.0);
+                let t1 = ((band_high - p[1]) / dy).clamp(0.0, 1.0);
+                let (x0, x1) = (p[0] + dx * t0, p[0] + dx * t1);
+                (x0.min(x1) - self.cell[0], x0.max(x1) + self.cell[0])
+            } else {
+                (query[0], query[2])
+            };
+            if !(x_low.is_finite() && x_high.is_finite()) {
+                // Never narrower than the box scan.
+                for ix in low[0]..=high[0] {
+                    let cell_index = iy * self.dims[0] + ix;
+                    for &item in &self.items[self.starts[cell_index] as usize..self.starts[cell_index + 1] as usize] {
+                        if consider(item, &mut tested) { hit = true; break 'rows; }
+                    }
+                }
+                continue;
+            }
+            let from = column(x_low).max(low[0]);
+            let to = column(x_high).min(high[0]);
+            for ix in from..=to {
+                let cell_index = iy * self.dims[0] + ix;
+                for &item in &self.items[self.starts[cell_index] as usize..self.starts[cell_index + 1] as usize] {
+                    if consider(item, &mut tested) { hit = true; break 'rows; }
+                }
+            }
+        }
+        if !hit {
+            for &item in &self.wide {
+                if consider(item, &mut tested) { hit = true; break; }
+            }
+        }
+        tess_profile(|p| p.boundary_cross_tests += tested);
+        hit
+    }
 }
+
+/// `BREP_TESS_CROSS_LINE_WALK` (default off; `check` runs both scans and reports
+/// a disagreement, keeping the box scan's answer): the flipper's protected-segment
+/// crossing test walks the query segment's own cells instead of its whole
+/// bounding box ([`ProtectedSegments::crosses_along`]). Same answer, fewer
+/// candidates on long diagonals.
+fn cross_line_walk() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_TESS_CROSS_LINE_WALK", false)
+}
+
 
 

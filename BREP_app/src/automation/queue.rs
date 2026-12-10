@@ -445,19 +445,17 @@ impl AutomationQueue {
         self.inner.lock().unwrap().poisoned.is_some()
     }
 
-    /// Phase 1 of the frame: apply input commands as `egui::Event`s and
-    /// complete captures whose `Event::Screenshot` arrived. `view` is the
-    /// viewport rect of the last frame (for `region: viewport` crops).
-    /// `ctx` is the app's: the pointer reads egui's clock from it (the
-    /// headless host leaves `raw.time` unset, and egui adds `predicted_dt`),
-    /// and a `click_gap` resets its click history.
-    pub fn drain_input(&self, raw: &mut egui::RawInput, frame: u64, ppp: f32, view: Option<egui::Rect>, ctx: &egui::Context) {
+    /// Complete the captures whose `Event::Screenshot` is in `raw`, in any
+    /// pass: unlike input, a capture needs no widgets, and its event is in
+    /// this pass's input only (a minimised window's eframe passes, which do
+    /// not draw, interleave with the loop's own).
+    pub fn drain_captures(&self, raw: &egui::RawInput, frame: u64, ppp: f32, view: Option<egui::Rect>) {
         let mut inner = self.inner.lock().unwrap();
-        inner.frame = frame;
-        inner.pointer.now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time) + f64::from(raw.predicted_dt));
-        inner.pointer.view = view;
+        Self::complete_captures(&mut inner, raw, frame, ppp, view);
+    }
 
-        // Screenshots that landed in this frame's input.
+    /// The screenshots that landed in this pass's input answer their captures.
+    fn complete_captures(inner: &mut Inner, raw: &egui::RawInput, frame: u64, ppp: f32, view: Option<egui::Rect>) {
         if !inner.awaiting.is_empty() {
             let mut done = Vec::new();
             for event in &raw.events {
@@ -507,6 +505,21 @@ impl AutomationQueue {
                 let _ = a.pending.reply.send(reply);
             }
         }
+    }
+
+    /// Phase 1 of the frame: apply input commands as `egui::Event`s and
+    /// complete captures whose `Event::Screenshot` arrived. `view` is the
+    /// viewport rect of the last frame (for `region: viewport` crops).
+    /// `ctx` is the app's: the pointer reads egui's clock from it (the
+    /// headless host leaves `raw.time` unset, and egui adds `predicted_dt`),
+    /// and a `click_gap` resets its click history.
+    pub fn drain_input(&self, raw: &mut egui::RawInput, frame: u64, ppp: f32, view: Option<egui::Rect>, ctx: &egui::Context) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.frame = frame;
+        inner.pointer.now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time) + f64::from(raw.predicted_dt));
+        inner.pointer.view = view;
+
+        Self::complete_captures(&mut inner, raw, frame, ppp, view);
 
         // Input-phase commands, in order.
         let mut keep = VecDeque::new();
@@ -546,6 +559,9 @@ impl AutomationQueue {
             inner.pointer.modifiers_applied = true;
         } else if std::mem::take(&mut inner.pointer.modifiers_applied) {
             raw.modifiers = egui::Modifiers::NONE;
+        }
+        if let Some(pen) = inner.pointer.pen {
+            crate::viewport::touch::note_pointer(ctx, pen);
         }
         if let Some(platform) = inner.pointer.platform {
             if ctx.os() != platform.os() {
@@ -732,15 +748,28 @@ impl AutomationQueue {
         self.inner.lock().unwrap().scaled_supported = supported;
     }
 
+    /// Whether the host draws captures in a pass of its own (off screen).
+    pub fn scaled_capture_supported(&self) -> bool {
+        self.inner.lock().unwrap().scaled_supported
+    }
+
     /// Ask the host for a capture drawn in a pass of its own, never
     /// presented: at `scale` × the window's density (1: the window's), and
     /// with `no_cube` without the ViewCube. False when the host cannot draw one.
     pub fn request_scaled_capture(&self, token: u64, scale: f32, no_cube: bool) -> bool {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.scaled_supported {
-            inner.scaled.push((token, scale, no_cube));
+        let supported = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.scaled_supported {
+                inner.scaled.push((token, scale, no_cube));
+            }
+            inner.scaled_supported
+        };
+        if supported {
+            // The host draws it in a pass of its own: wake its loop, which may
+            // otherwise sleep (a minimised window runs no frames to notice it).
+            self.wake();
         }
-        inner.scaled_supported
+        supported
     }
 
     /// The next scaled capture the host owes: `(token, scale, no_cube)`. The

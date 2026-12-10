@@ -42,6 +42,9 @@
 //! * tokens: `revoke` (a deleted token);
 //! * sign-ins: `sign-in`, `session-ended`, `sign-in-failed`;
 //! * scripts: `script-write`, `script-delete`, `script-run`.
+//! * projects: `archive`, `unarchive`, `members`, `links`, `owner`; and
+//!   `workspace-start`, `workspace-stop` for its hosted workspace, recorded
+//!   explicitly ([`crate::projects`]).
 //! * preferences (kind `preference`, entity `<user id>/<key>`): `update`,
 //!   `delete` — written by [`crate::sql::Sql::set_preference`] in the write's
 //!   own transaction, since preferences do not go through `mutate`; the
@@ -159,8 +162,9 @@ const BOOKKEEPING: [&str; 3] = ["seq", "changes", "changes_from"];
 
 /// Collections of records keyed by `id`: the store key, the entity kind, and
 /// the field a person calls one by.
-const COLLECTIONS: [(&str, &str, &str); 7] = [
+const COLLECTIONS: [(&str, &str, &str); 8] = [
     ("workspace", "workspace", "name"),
+    ("projects", "project", "name"),
     ("users", "user", "username"),
     ("api_tokens", "token", "name"),
     ("part_types", "part-type", "name"),
@@ -302,6 +306,7 @@ fn diff_collection(
                 let action = match kind {
                     "user" => user_action(&changes),
                     "workspace" => workspace_action(&changes),
+                    "project" => project_action(&changes),
                     _ => "update",
                 };
                 push(action, who, changes);
@@ -320,6 +325,21 @@ fn workspace_action(changes: &BTreeMap<String, FieldChange>) -> &'static str {
         ["parent"] | ["name", "parent"] | ["owner", "parent"] | ["name", "owner", "parent"] => "move",
         ["name"] => "rename",
         ["link"] => "pin",
+        ["owner"] => "owner",
+        _ => "update",
+    }
+}
+
+/// A project's change, named by what moved: archived or back, its members,
+/// its links, its owner; anything else (name, description) is `update`.
+fn project_action(changes: &BTreeMap<String, FieldChange>) -> &'static str {
+    let moved: Vec<&str> = changes.keys().map(String::as_str).filter(|k| !QUIET_FIELDS.contains(k)).collect();
+    match moved.as_slice() {
+        ["archived"] => {
+            if changes["archived"].after == Value::Bool(true) { "archive" } else { "unarchive" }
+        }
+        ["members"] => "members",
+        ["links"] => "links",
         ["owner"] => "owner",
         _ => "update",
     }

@@ -184,6 +184,20 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         if !seen.insert(name.clone()) {
             continue;
         }
+        if crate::feature_pipeline::feature_ref_id(name).is_some() {
+            // A live feature reference: every solid that feature makes now.
+            match ctx.scene.resolve_feature_ref(name) {
+                Some(outputs) => {
+                    for (output, handle) in outputs {
+                        if seen.insert(output.clone()) {
+                            tools.push((output, handle));
+                        }
+                    }
+                }
+                None => result.unresolved.push(name.clone()),
+            }
+            continue;
+        }
         match ctx.scene.resolve_solid(name) {
             Some(handle) => tools.push((name.clone(), handle)),
             None => result.unresolved.push(name.clone()),
@@ -240,7 +254,21 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         _ => {
             // UNION / INTERSECT: base = target, fold each tool in.
             let base = crate::with_registered_solid_str(target_handle, |solid| Ok(solid.clone()))?;
-            let solid = fold_boolean(base, &tools, operation, &options)?;
+            // A flush UNION with merging off names each imprint after the face
+            // that made it, as the features with a `boolean` input do
+            // (`common::name_imprints`). Here the target and the tools are
+            // alike, so the planar faces of every operand are candidates.
+            let imprints = if boolean.merge_coplanar_faces || !matches!(operation, BooleanOperation::Union) {
+                Vec::new()
+            } else {
+                let mut faces = common::imprint_faces(&base);
+                for (_, handle) in &tools {
+                    faces.extend(crate::with_registered_solid_str(*handle, |solid| Ok(common::imprint_faces(solid)))?);
+                }
+                faces
+            };
+            let mut solid = fold_boolean(base, &tools, operation, &options)?;
+            common::name_imprints(&mut solid, &imprints);
             // The targets are the tools → result takes the FIRST TOOL's name;
             // removed = [target, ...tools]
             // (the duplicate target is a removal no-op).

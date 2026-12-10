@@ -143,6 +143,30 @@ fn part_properties_window(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, Str
     Ok(Outcome::Done(json!({ "open": a.open })))
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectWorkspaceArgs {
+    /// A project folder to open: its room starts in this app and opens in the
+    /// browser. Omitted: the panel to choose one opens.
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+fn project_workspace(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: ProjectWorkspaceArgs = parse_args(args)?;
+    // The very press File > Project workspace makes (and, with a project, the
+    // panel's Open on it).
+    ctx.app.open_project_workspace(ctx.egui, a.project.map(Into::into)).map(|opened| Outcome::Done(opened.to_json()))
+}
+
+fn project_workspace_result_schema() -> Value {
+    json!({"type":"object","oneOf":[
+        {"properties":{"opened":{"const":"panel"}},"required":["opened"],"additionalProperties":false},
+        {"properties":{"opened":{"const":"room"},"project":{"type":"string"},"url":{"type":"string"}},"required":["opened","project","url"],"additionalProperties":false},
+        {"properties":{"opened":{"const":"plm"},"url":{"type":"string"}},"required":["opened","url"],"additionalProperties":false}
+    ]})
+}
+
 fn help_open(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let _: NoArgs = parse_args(args)?;
     // The very press the toolbar's button makes. Headless there is no browser
@@ -323,6 +347,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     app_command!("shell", "file_picked", "Take the file the chooser delivered for `tag`, once: `{picked, name, path, size, text}` (`text` when it is UTF-8 and at most 4 KB), or `{picked: false, picking}` while the chooser is still open or after a cancel.", PickedArgs, file_picked, Mutate, MUTATE_NOWAIT, file_picked_result_schema),
     app_command!("shell", "settings_window", "Open or close the floating Settings window (the toolbar's gear). The settings themselves are read and written with `settings_get` / `settings_set`, no window needed.", OpenArgs, settings_window, Mutate, MUTATE_NOWAIT, window_result_schema),
     app_command!("shell", "part_properties_window", "Open or close the floating Part Properties window (the toolbar's tag button), which edits the active document's own BOM attributes. The attributes themselves are read and written with `part_attributes_get` / `part_attribute_set`, no window needed.", OpenArgs, part_properties_window, Mutate, MUTATE_NOWAIT, window_result_schema),
+    app_command!("shell", "project_workspace", "Press File > Project workspace. Connected to a PLM it opens the PLM's Projects page and answers `{opened: \"plm\", url}`. Otherwise, with no `project` it opens the panel to choose one (`{opened: \"panel\"}`); with `project` (a folder) it starts that project's workspace room in this app, with this app as its CAD (its MCP server is started when it is not running), opens the room in the browser and answers `{opened: \"room\", project, url}`. A build without the project workspace (the browser app, the test harness) fails with the reason, which is also shown as a notice.", ProjectWorkspaceArgs, project_workspace, Mutate, MUTATE_NOWAIT, project_workspace_result_schema),
     app_command!("shell", "help_open", "Press the toolbar's Help button. In the browser it opens the help site served beside the page and answers its URL. On the desktop it opens this version's downloaded copy (file:// URL), and on the first press downloads it first with a progress notice; `url` is null while the download runs and `help` is the `__brepHelp` state (none|downloading|ready|failed, path, version, progress, error). A harness app has no help source until `help_fixture` gives it one, so it answers the relative help URL as the browser does. Headless there is no browser, so the reply is the answer.", NoArgs, help_open, Mutate, MUTATE_NOWAIT, help_open_result_schema),
     app_command!("shell", "help_fixture", "TEST SERVER for the desktop help download: a tiny help bundle served on 127.0.0.1, never the real site. `start` (variant ok | bad_hash | latest_only | missing) points Help at it and at a fresh folder (`keep_dir`: the one it had) and answers `{url, dir}`; `stop` makes it unreachable; `hold` stops the archive halfway until `release` (so `downloading` and Cancel can be read without a race), answering the paths asked for so far. Native only.", HelpFixtureArgs, help_fixture, Mutate, MUTATE_NOWAIT, help_fixture_result_schema),
     app_command!("shell", "info_window", "Open or close the floating Info window (the toolbar's \u{2139} button): the project + third-party licences, and this session's renderer diagnostics. Read the diagnostics themselves with `diagnostics`, no window needed.", OpenArgs, info_window, Mutate, MUTATE_NOWAIT, window_result_schema),

@@ -83,6 +83,7 @@ pub fn symbol_libraries(names: &[String]) -> Vec<String> {
 /// reaches it as a file the user opened; this window lists a folder of them, so
 /// it needs the third one.
 const SYMBOL_VARS: &[&str] = &[
+    "KICAD10_SYMBOL_DIR",
     "KICAD9_SYMBOL_DIR",
     "KICAD8_SYMBOL_DIR",
     "KICAD7_SYMBOL_DIR",

@@ -884,15 +884,32 @@ impl Db {
         let hash = auth::content_hash(body);
         let size = body.len() as u64;
         let user_id = user.id.clone();
-        self.mutate(move |state| {
+        // The checks under a read, the file with no lock held (its sync holds
+        // only this request), the metadata under the lock; the store's writer
+        // is held throughout, so nothing comes between.
+        let check = |state: &State| -> Result<(), Error> {
             let part = state.part(part_id).ok_or_else(|| Error::not_found("part"))?;
             let revision = part.revision(revision_id).ok_or_else(|| Error::not_found("revision"))?;
             if let Some(why) = not_writeable(state, part, revision, &user_id) {
                 return Err(Error::conflict(why));
             }
-            // The catalog values first: they can still refuse (the tree may
-            // have changed since the row was checked), and nothing may be on
-            // disk when they do.
+            // The catalog values first, on a copy: they can still refuse (the
+            // tree may have changed since the row was checked), and nothing
+            // may be on disk when they do.
+            if !values.is_empty() {
+                let mut attributes = part.attributes.clone();
+                catalog::apply_values(&state.categories, &part.category, &mut attributes, &values)
+                    .map_err(|e| Error::bad_request(format!("catalog value: {}", e.message)))?;
+            }
+            Ok(())
+        };
+        let write = |_: &()| -> Result<(), Error> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(Error::internal)?;
+            }
+            write_atomic(&path, body).map_err(Error::internal)
+        };
+        self.mutate_with_files(check, write, |state, (), ()| {
             if !values.is_empty() {
                 let State { parts, categories, .. } = &mut *state;
                 let part = parts.get_mut(&part_id).ok_or_else(|| Error::not_found("part"))?;
@@ -901,12 +918,8 @@ impl Db {
                     .map_err(|e| Error::bad_request(format!("catalog value: {}", e.message)))?;
             }
             let revision = crate::db::find_revision_mut(state, part_id, revision_id)?.1;
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(Error::internal)?;
-            }
             revision.has_geometry = crate::geometry::contains_geometry(body);
             revision.geometry_content_hash = hash.clone();
-            write_atomic(&path, body).map_err(Error::internal)?;
             revision.content_hash = hash.clone();
             revision.size = size;
             revision.modified_at = now();
@@ -1065,19 +1078,25 @@ impl Db {
         let hash = auth::content_hash(body);
         let size = body.len() as u64;
         let user_id = user.id.clone();
-        self.mutate(move |state| {
+        // As write_generated: checks under a read, the file with no lock held.
+        let check = |state: &State| -> Result<(), Error> {
             let part = state.part(part_id).ok_or_else(|| Error::not_found("part"))?;
             let revision = part.revision(revision_id).ok_or_else(|| Error::not_found("revision"))?;
             if let Some(why) = not_writeable(state, part, revision, &user_id) {
                 return Err(Error::conflict(why.replace("name a new revision in the row", "start a new revision of the family")));
             }
-            let revision = crate::db::find_revision_mut(state, part_id, revision_id)?.1;
+            Ok(())
+        };
+        let write = |_: &()| -> Result<(), Error> {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(Error::internal)?;
             }
+            write_atomic(&path, body).map_err(Error::internal)
+        };
+        self.mutate_with_files(check, write, |state, (), ()| {
+            let revision = crate::db::find_revision_mut(state, part_id, revision_id)?.1;
             revision.has_geometry = crate::geometry::contains_geometry(body);
             revision.geometry_content_hash = hash.clone();
-            write_atomic(&path, body).map_err(Error::internal)?;
             revision.content_hash = hash;
             revision.size = size;
             revision.modified_at = now();
@@ -1427,7 +1446,10 @@ impl Db {
         let id = id.to_string();
         let (part_id, revision_id) = self.read(|state| locate(state, &id).map(|(p, r)| (p.id.clone(), r.id.clone())))?;
         let path = self.document_path(&id)?;
-        self.mutate(move |state| {
+        // The checks under a read; the thumbnail and the document written
+        // with no lock held (a slow disk holds only this request); the
+        // metadata under the lock. The store's writer is held throughout.
+        let check = |state: &State| -> Result<(String, Option<String>, Option<String>), Error> {
             let (part, revision) = locate(state, &id)?;
             held_by(state, part, revision, &worker_id)?;
             if let Some(lock) = revision.lock.as_ref().filter(|_| !bake_can_write_checkout(revision, &worker_id)) {
@@ -1453,28 +1475,34 @@ impl Db {
                 }
             }
             let key = revision.document_key(&part.id);
-            let revision = crate::db::find_revision_mut(state, &part_id, &revision_id)?.1;
+            let old_thumbnail = revision.thumbnail.as_ref().map(|t| t.sha256.clone());
+            Ok((key, old_thumbnail, resave_hash))
+        };
+        let write = |_: &(String, Option<String>, Option<String>)| -> Result<_, Error> {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(Error::internal)?;
             }
-            let old_thumbnail = revision.thumbnail.as_ref().map(|t| t.sha256.clone());
             let thumbnail = embedded.as_ref().map(|image| image.place(self.root(), &hash, &worker_id)).transpose()?;
+            write_atomic(&path, body).map_err(Error::internal)?;
+            Ok(thumbnail)
+        };
+        self.mutate_with_files(check, write, |state, (key, old_thumbnail, resave_hash), thumbnail| {
+            let revision = crate::db::find_revision_mut(state, &part_id, &revision_id)?.1;
             revision.has_geometry = crate::geometry::contains_geometry(body);
             revision.geometry_content_hash = hash.clone();
-            write_atomic(&path, body).map_err(Error::internal)?;
             if let Some(thumbnail) = thumbnail { revision.thumbnail = Some(thumbnail); }
             revision.content_hash = hash.clone();
             revision.size = size;
             revision.modified_at = now();
             if let Some(stamp) = revision.family.as_mut() {
                 if resave_hash.as_ref().is_none_or(|expected| stamp.generated_hash == *expected) {
-                    stamp.generated_hash = hash;
+                    stamp.generated_hash = hash.clone();
                 }
             }
             let bake = revision.bake.as_mut().expect("held_by checked it");
             bake.status = BakeStatus::Done;
             bake.error.clear();
-            bake.finished_by = Some(worker_id);
+            bake.finished_by = Some(worker_id.clone());
             bake.finished_at = Some(now());
             crate::review::document_changed(state, &part_id, &revision_id);
             state.touch(key);

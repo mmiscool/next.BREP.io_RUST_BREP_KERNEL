@@ -36,6 +36,10 @@ pub struct SketchTessellation {
     pub line_colors: Vec<f32>,
     pub point_positions: Vec<f32>,
     pub point_colors: Vec<f32>,
+    /// Unshaded triangles drawn UNDER every overlay line and point: the
+    /// background-coloured casing of reference curves (3 vertices per triangle).
+    pub tri_positions: Vec<f32>,
+    pub tri_colors: Vec<f32>,
 }
 
 impl SketchTessellation {
@@ -106,6 +110,29 @@ pub fn tessellate_with_state(
             Some(true) => colors.movable,
             Some(false) => colors.locked,
         };
+        // A REFERENCE curve (a linked model edge) has its own colour, a dash-dot
+        // line and a link mark, so it never reads as construction (owner 2026-12-09).
+        if doc.is_reference_geometry(geo) {
+            let color = interaction_color(colors, colors.reference, hovered, selection, "geometry", &geo.id);
+            let rgb = rgb(color);
+            let px = world_per_pixel.max(1e-9);
+            // A continuous casing in the viewport background colour sits under the
+            // dash-dot so it reads on a light face as on the background (master
+            // 2026-12-09: violet is 1.9:1 on the face fill, the casing 12:1). It is
+            // triangles, drawn before every line and point, so a profile edge of the
+            // user's own on the reference or a point on it is never hidden by it.
+            let rings = link_mark_rings(&pts, plane, px);
+            let bg = rgb_of(colors.background);
+            push_casing(&mut out, &pts, plane, CASING_HALF_PX * px, bg);
+            for ring in &rings {
+                push_casing(&mut out, ring, plane, CASING_HALF_PX * px, bg);
+            }
+            push_pattern(&mut out, &pts, rgb, &[(true, 12.0 * px), (false, 4.0 * px), (true, 2.0 * px), (false, 4.0 * px)]);
+            for ring in &rings {
+                push_solid(&mut out, ring, rgb);
+            }
+            continue;
+        }
         let color = interaction_color(colors, mobility, hovered, selection, "geometry", &geo.id);
         let rgb = rgb(color);
         if geo.construction() {
@@ -119,7 +146,10 @@ pub fn tessellate_with_state(
     let constrained = doc.constrained_point_keys();
     for p in &doc.points {
         let mobility = diag.point_movable(&p.id);
-        let base = if p.construction {
+        let base = if p.external_reference {
+            // References (origin, linked points) never move: always their colour.
+            colors.reference
+        } else if p.construction {
             // A construction point keeps its own colour while it can move, and turns
             // the locked colour once fully constrained, as construction lines do.
             if mobility == Some(false) {
@@ -137,7 +167,7 @@ pub fn tessellate_with_state(
             // No solver mobility (shouldn't happen for a solved sketch): fall back
             // to the default heuristic — a free, unconstrained, unpinned point reads as
             // under-constrained.
-            let under = !p.fixed && !constrained.contains(&id_key(&p.id));
+            let under = !doc.is_grounded(&p.id) && !constrained.contains(&id_key(&p.id));
             if under {
                 colors.under_constrained_point
             } else {
@@ -220,6 +250,8 @@ pub fn overlay_json_with_state(
             {
                 "name": OVERLAY_GEOMETRY,
                 "renderOrder": 10000,
+                // A zero normal draws a triangle unshaded (shaders.wgsl `fs_overlay_tri`).
+                "tris": { "positions": tess.tri_positions, "colors": tess.tri_colors, "normals": vec![0.0f32; tess.tri_positions.len()] },
                 "lines": { "positions": tess.line_positions, "colors": tess.line_colors },
             },
             {
@@ -369,6 +401,136 @@ fn push_solid(out: &mut SketchTessellation, pts: &[[f64; 3]], rgb: [f32; 3]) {
 
 /// Push a dashed polyline by walking its cumulative arc length (a port of the previous
 /// overlay's dashed-polyline builder).
+/// Stroke `pts` with a repeating on/off `pattern` of world lengths (a reference's
+/// dash-dot: long dash, gap, dot, gap).
+fn push_pattern(out: &mut SketchTessellation, pts: &[[f64; 3]], rgb: [f32; 3], pattern: &[(bool, f64)]) {
+    if pattern.is_empty() || pattern.iter().any(|(_, len)| !(*len > 0.0)) {
+        push_solid(out, pts, rgb);
+        return;
+    }
+    let mut slot = 0usize;
+    let mut need = pattern[0].1;
+    for pair in pts.windows(2) {
+        let mut a = pair[0];
+        let b = pair[1];
+        let mut seg_len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+        if !(seg_len > 1e-12) {
+            continue;
+        }
+        let d = [(b[0] - a[0]) / seg_len, (b[1] - a[1]) / seg_len, (b[2] - a[2]) / seg_len];
+        while seg_len > 1e-9 {
+            let step = need.min(seg_len);
+            let n = [a[0] + d[0] * step, a[1] + d[1] * step, a[2] + d[2] * step];
+            if pattern[slot].0 {
+                push_seg(out, a, n, rgb);
+            }
+            a = n;
+            seg_len -= step;
+            need -= step;
+            if need <= 1e-9 {
+                slot = (slot + 1) % pattern.len();
+                need = pattern[slot].1;
+            }
+        }
+    }
+}
+
+/// Half the width of a reference curve's casing, in egui points (the overlay line
+/// itself is 2.5 points wide, so the casing shows 1 point each side of it).
+pub(crate) const CASING_HALF_PX: f64 = 2.25;
+
+fn rgb_of(c: u32) -> [f32; 3] {
+    [((c >> 16) & 0xff) as f32 / 255.0, ((c >> 8) & 0xff) as f32 / 255.0, (c & 0xff) as f32 / 255.0]
+}
+
+/// The sketch plane's unit normal in world space.
+fn plane_normal(plane: &PlaneFrame) -> [f64; 3] {
+    let o = plane.to_world(0.0, 0.0);
+    let (ax, ay) = (plane.to_world(1.0, 0.0), plane.to_world(0.0, 1.0));
+    let ex = [ax[0] - o[0], ax[1] - o[1], ax[2] - o[2]];
+    let ey = [ay[0] - o[0], ay[1] - o[1], ay[2] - o[2]];
+    let n = [ex[1] * ey[2] - ex[2] * ey[1], ex[2] * ey[0] - ex[0] * ey[2], ex[0] * ey[1] - ex[1] * ey[0]];
+    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-300);
+    [n[0] / l, n[1] / l, n[2] / l]
+}
+
+/// A band `2 * half` wide along `pts`, in the sketch plane, as triangles: one quad
+/// per segment, each lengthened by `half` at both ends so the bends of a curve
+/// leave no notch.
+fn push_casing(out: &mut SketchTessellation, pts: &[[f64; 3]], plane: &PlaneFrame, half: f64, rgb: [f32; 3]) {
+    let n = plane_normal(plane);
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if !(l > 1e-12) {
+            continue;
+        }
+        let d = [d[0] / l, d[1] / l, d[2] / l];
+        let s = [n[1] * d[2] - n[2] * d[1], n[2] * d[0] - n[0] * d[2], n[0] * d[1] - n[1] * d[0]];
+        let corner = |p: [f64; 3], along: f64, side: f64| {
+            [
+                p[0] + d[0] * along + s[0] * side,
+                p[1] + d[1] * along + s[1] * side,
+                p[2] + d[2] * along + s[2] * side,
+            ]
+        };
+        let (a0, a1) = (corner(a, -half, -half), corner(a, -half, half));
+        let (b0, b1) = (corner(b, half, -half), corner(b, half, half));
+        for p in [a0, b0, b1, a0, b1, a1] {
+            out.tri_positions.extend(p.iter().map(|v| *v as f32));
+            out.tri_colors.extend_from_slice(&rgb);
+        }
+    }
+}
+
+/// A small chain-link mark at the arc-length middle of a reference curve: two
+/// interlocking loops along the curve, about 14 px long, so a linked edge is
+/// told apart without relying on colour. Returns the two closed loops (none on a
+/// curve too short to carry one).
+fn link_mark_rings(pts: &[[f64; 3]], plane: &PlaneFrame, px: f64) -> Vec<Vec<[f64; 3]>> {
+    let len = |a: &[f64; 3], b: &[f64; 3]| ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+    let total: f64 = pts.windows(2).map(|w| len(&w[0], &w[1])).sum();
+    if !(total > 20.0 * px) {
+        return Vec::new();
+    }
+    let mut left = total / 2.0;
+    let (mut mid, mut dir) = (pts[0], [0.0; 3]);
+    for w in pts.windows(2) {
+        let l = len(&w[0], &w[1]);
+        if l <= 1e-12 {
+            continue;
+        }
+        if left <= l {
+            let t = left / l;
+            mid = [w[0][0] + (w[1][0] - w[0][0]) * t, w[0][1] + (w[1][1] - w[0][1]) * t, w[0][2] + (w[1][2] - w[0][2]) * t];
+            dir = [(w[1][0] - w[0][0]) / l, (w[1][1] - w[0][1]) / l, (w[1][2] - w[0][2]) / l];
+            break;
+        }
+        left -= l;
+    }
+    // The in-plane normal: the plane's own axes give it without a cross product.
+    let o = plane.to_world(0.0, 0.0);
+    let (ax, ay) = (plane.to_world(1.0, 0.0), plane.to_world(0.0, 1.0));
+    let ex = [ax[0] - o[0], ax[1] - o[1], ax[2] - o[2]];
+    let ey = [ay[0] - o[0], ay[1] - o[1], ay[2] - o[2]];
+    let (du, dv) = (dir[0] * ex[0] + dir[1] * ex[1] + dir[2] * ex[2], dir[0] * ey[0] + dir[1] * ey[1] + dir[2] * ey[2]);
+    let nrm = [-dv * ex[0] + du * ey[0], -dv * ex[1] + du * ey[1], -dv * ex[2] + du * ey[2]];
+    let at = |s: f64, t: f64| [mid[0] + dir[0] * s + nrm[0] * t, mid[1] + dir[1] * s + nrm[1] * t, mid[2] + dir[2] * s + nrm[2] * t];
+    // Each loop: an elongated octagon 8 px long, 4 px wide, centred ±2.5 px along.
+    [-2.5 * px, 2.5 * px]
+        .into_iter()
+        .map(|centre| {
+            (0..=8)
+                .map(|k| {
+                    let a = std::f64::consts::TAU * (k as f64) / 8.0;
+                    at(centre + 4.0 * px * a.cos(), 2.0 * px * a.sin())
+                })
+                .collect()
+        })
+        .collect()
+}
+
 fn push_dashed(out: &mut SketchTessellation, pts: &[[f64; 3]], rgb: [f32; 3], dl: f64, gl: f64) {
     let mut on = true;
     let mut need = dl;

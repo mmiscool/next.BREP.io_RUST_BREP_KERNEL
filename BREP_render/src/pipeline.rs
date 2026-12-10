@@ -74,6 +74,13 @@ pub struct SceneBuildReport {
     /// for reports serialized before it, and omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub feature_auto_targets: Vec<(String, String)>,
+    /// The features that made nothing because a feature is SUPPRESSED
+    /// (`brep_kernel::FeatureResult::suppressed_by`): `(feature id, first
+    /// cause)` in run order; the cause is the feature itself when its own
+    /// `suppress` field holds. The history tree greys those rows and says why.
+    /// Additive: `#[serde(default)]`, omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feature_suppressed: Vec<(String, String)>,
     /// Solids whose display payload (tessellation) failed, as
     /// `"<solid name>: <message>"` — the solid is skipped, not fatal.
     pub display_errors: Vec<String>,
@@ -84,6 +91,10 @@ pub struct SceneBuildReport {
     /// Per-feature output solid names `(feature id, [solid names])` in run order —
     /// the history tree's read-only "Outputs" node.
     pub feature_outputs: Vec<(String, Vec<String>)>,
+    /// Per-feature solids a live feature reference (`@feature:<id>`) stands
+    /// for: a NONE pattern's sources, then everything the feature added.
+    #[serde(default)]
+    pub feature_live_outputs: Vec<(String, Vec<String>)>,
     /// Named plane FRAMES this run resolved `(frame name, frame)`, in run order —
     /// every DATUM registers three (`{id}:XY|XZ|YZ`), every PLANE one (`{id}`), and
     /// a SKETCH its own plane (`{id}`). Surfaced here so the engine can DISPLAY the
@@ -105,6 +116,12 @@ pub struct SceneBuildReport {
     /// (pre-`axes`) deserializing cleanly across the worker boundary.
     #[serde(default)]
     pub axes: Vec<(String, brep_kernel::Axis)>,
+    /// The unrolled chart each SKETCH on a curved face is drawn on `(sketch id,
+    /// chart)`: the editor draws the face's boundary in the chart and the live
+    /// sketch on the face from it. `#[serde(default)]` keeps older serialized
+    /// reports deserializing across the worker boundary.
+    #[serde(default)]
+    pub face_charts: Vec<(String, brep_kernel::feature_pipeline::FaceChart)>,
     /// Named PATH chains this run produced `(path name, curves)`, in run order — a
     /// SKETCH publishes its whole ordered chain under `{id}` and EACH model segment
     /// under `{id}:G{gid}`. Surfaced here (exactly like [`Self::profiles`]) so the
@@ -318,10 +335,17 @@ fn fold_history(result: &brep_kernel::HistoryResult, report: &mut SceneBuildRepo
                 .feature_auto_targets
                 .push((feature.id.clone(), target.clone()));
         }
+        if let Some(cause) = &feature.suppressed_by {
+            report.feature_suppressed.push((feature.id.clone(), cause.clone()));
+        }
         // The feature's output solid name(s) — the history tree's Outputs node.
         report.feature_outputs.push((
             feature.id.clone(),
             feature.added.iter().map(|a| a.name.clone()).collect(),
+        ));
+        report.feature_live_outputs.push((
+            feature.id.clone(),
+            feature.output_sources.iter().cloned().chain(feature.added.iter().map(|a| a.name.clone())).collect(),
         ));
         // The named plane frames this feature resolved (DATUM three / PLANE one /
         // SKETCH its own). Carried straight through so the engine can display the
@@ -339,6 +363,9 @@ fn fold_history(result: &brep_kernel::HistoryResult, report: &mut SceneBuildRepo
         // reference to a world line for the angle gizmo.
         for (name, axis) in &feature.axes {
             report.axes.push((name.clone(), *axis));
+        }
+        for (name, chart) in &feature.face_charts {
+            report.face_charts.push((name.clone(), chart.clone()));
         }
         // The named path chains this feature published (a SKETCH emits its whole
         // chain under `{id}` and every model segment under `{id}:G{gid}`) — carried
@@ -603,6 +630,15 @@ pub struct RunOutput {
     /// still equal to its saved part colour takes the part's current one.
     #[serde(default)]
     pub part_colors: Vec<(String, String)>,
+    /// Each copy this run made (a Pattern instance, a Mirror copy, their
+    /// UNION) with the solid it copies, `(copy, source)`, filtered to the
+    /// solids this run produced, and every tag copied faces carry after `::`
+    /// (`brep_kernel::scene_copy_sources`). A copy with no colour of its own
+    /// shows its source's (`metadata::shown_color`).
+    #[serde(default)]
+    pub copy_sources: Vec<(String, String)>,
+    #[serde(default)]
+    pub copy_tags: Vec<String>,
     /// Every output name some feature of this run CONSUMED — the union of the
     /// per-feature `removed` lists, sorted. The committed-sketch refresh hides a
     /// sketch a downstream extrude/revolve/sheet-metal consumer absorbed, and it
@@ -918,6 +954,14 @@ impl SceneRunner {
             .iter()
             .map(|(name, id)| (name.clone(), id.clone()))
             .collect();
+        // The copies this run displays, with every name they copy (a source a
+        // name template renamed, a seed a union consumed): those names are no
+        // solid of the run, but a copy shows their colour, so their colours and
+        // copy entries ship with the copies (a component's colours reach the
+        // app only through this ship).
+        let (copy_sources, copy_tags) = brep_kernel::scene_copy_sources();
+        let copy_sources = reachable_copy_sources(copy_sources, |name| layout.handles.contains_key(name));
+        let copied: std::collections::HashSet<&str> = copy_sources.iter().map(|(_, source)| source.as_str()).collect();
         // Imported colours, read HERE for the thread-local reason above and
         // filtered to this run's own entities: the solids it displays plus the
         // faces/edges it named. The kernel store is never cleared between
@@ -931,7 +975,9 @@ impl SceneRunner {
         .map(|map| {
             map.into_iter()
                 .filter(|(name, _)| {
-                    layout.handles.contains_key(name) || layout.entity_origin.contains_key(name)
+                    layout.handles.contains_key(name)
+                        || layout.entity_origin.contains_key(name)
+                        || copied.contains(name.as_str())
                 })
                 .filter_map(|(name, hex)| hex.as_str().map(|hex| (name, hex.to_string())))
                 .collect()
@@ -959,7 +1005,9 @@ impl SceneRunner {
         .map(|map| {
             map.into_iter()
                 .filter(|(name, _)| {
-                    layout.handles.contains_key(name) || layout.entity_origin.contains_key(name)
+                    layout.handles.contains_key(name)
+                        || layout.entity_origin.contains_key(name)
+                        || copied.contains(name.as_str())
                 })
                 .filter_map(|(name, hex)| hex.as_str().map(|hex| (name, hex.to_string())))
                 .collect()
@@ -977,6 +1025,8 @@ impl SceneRunner {
             imported_colors,
             weld_colors,
             part_colors,
+            copy_sources,
+            copy_tags,
             consumed,
             assembly,
             stale_parts: result.stale_parts.clone(),
@@ -991,6 +1041,34 @@ impl SceneRunner {
     pub fn handle_of(&self, name: &str) -> Option<u32> {
         self.last_sent.get(name).copied()
     }
+}
+
+/// The copy entries `(copy, source)` the display needs: those of the copies
+/// `shown` keeps, then those of the names they copy, and so on as far as the
+/// display follows a copy (`metadata::COPY_DEPTH`). A source renamed by a
+/// name template is itself recorded as a copy of its old name, and a copy of
+/// a copy follows the chain, so every link of it ships.
+fn reachable_copy_sources(all: Vec<(String, String)>, shown: impl Fn(&str) -> bool) -> Vec<(String, String)> {
+    let by_copy: HashMap<String, String> = all.into_iter().collect();
+    let mut kept: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut frontier: Vec<&String> = by_copy.keys().filter(|copy| shown(copy)).collect();
+    for _ in 0..crate::metadata::COPY_DEPTH {
+        let mut next = Vec::new();
+        for copy in frontier {
+            if kept.contains_key(copy) {
+                continue;
+            }
+            if let Some(source) = by_copy.get(copy) {
+                kept.insert(copy.clone(), source.clone());
+                next.push(source);
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    kept.into_iter().collect()
 }
 
 impl Default for SceneRunner {

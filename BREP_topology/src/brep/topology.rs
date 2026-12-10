@@ -113,6 +113,10 @@ pub enum IssueKind {
     OverUsedEdge,
     /// The Euler formula does not close.
     GenusMismatch,
+    /// A face whose only loop is two edges on one curve bounds no area
+    /// (`zero_area_faces`; reported under `BREP_VALIDATE_ZERO_AREA_FACE`).
+    /// A repair pass folds these, so a gate ahead of it can tell them apart.
+    ZeroAreaFace,
     #[default]
     Other,
 }
@@ -162,6 +166,9 @@ pub use queries::{nearest_edge, edge_endpoint_alignment, coedge_neighbor_endpoin
 mod seam;
 #[path = "topology/validate.rs"]
 pub mod validate;
+#[path = "topology/zero_area.rs"]
+pub mod zero_area;
+pub use zero_area::{edge_runs_along, zero_area_faces, ZeroAreaFace};
 #[path = "topology/primitives.rs"]
 mod primitives;
 #[path = "topology/kind.rs"]

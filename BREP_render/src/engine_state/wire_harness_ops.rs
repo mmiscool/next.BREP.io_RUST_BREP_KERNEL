@@ -9,6 +9,42 @@ pub struct ConnectionPatch {
     pub from: Option<String>,
     pub to: Option<String>,
     pub diameter: Option<f64>,
+    /// The set length: `Some(value)` writes it (a positive number or an
+    /// expression string); `Some(Null)` or an empty string clears it, so the
+    /// wire routes free again. `None` leaves it alone.
+    pub length: Option<serde_json::Value>,
+    /// The minimum bend radius, under the same rules (zero or more).
+    pub bend_radius: Option<serde_json::Value>,
+}
+
+/// A set-length / bend-radius patch value as it is STORED: `None` to clear
+/// (null, an empty string), the number or the trimmed expression otherwise. A
+/// number must be finite and above `floor` (strictly for a length); an
+/// expression is the kernel's to evaluate, and its route status says when it
+/// cannot.
+fn stored_length_value(
+    value: &serde_json::Value,
+    what: &str,
+    strictly_positive: bool,
+) -> Result<Option<serde_json::Value>, String> {
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(text) if text.trim().is_empty() => Ok(None),
+        serde_json::Value::String(text) => match text.trim().parse::<f64>() {
+            Ok(number) => stored_length_value(&serde_json::json!(number), what, strictly_positive),
+            Err(_) => Ok(Some(serde_json::Value::String(text.trim().to_string()))),
+        },
+        serde_json::Value::Number(number) => {
+            let number = number.as_f64().unwrap_or(f64::NAN);
+            let ok = number.is_finite() && if strictly_positive { number > 0.0 } else { number >= 0.0 };
+            if !ok {
+                let bound = if strictly_positive { "more than 0" } else { "0 or more" };
+                return Err(format!("{what} must be {bound}, got {number}"));
+            }
+            Ok(Some(serde_json::json!(number)))
+        }
+        other => Err(format!("{what} must be a number or an expression, got {other}")),
+    }
 }
 
 impl EngineState {
@@ -75,6 +111,8 @@ impl EngineState {
             from: from.to_string(),
             to: to.to_string(),
             diameter: if diameter.is_finite() && diameter > 0.0 { diameter } else { 1.0 },
+            length: None,
+            bend_radius: None,
         });
         self.write_wire_harness_state(state);
         id
@@ -107,6 +145,12 @@ impl EngineState {
                 return Err(format!("wire diameter must be positive, got {diameter}"));
             }
             connection.diameter = diameter;
+        }
+        if let Some(length) = &patch.length {
+            connection.length = stored_length_value(length, "the set length", true)?;
+        }
+        if let Some(bend) = &patch.bend_radius {
+            connection.bend_radius = stored_length_value(bend, "the minimum bend radius", false)?;
         }
         self.write_wire_harness_state(state);
         Ok(())

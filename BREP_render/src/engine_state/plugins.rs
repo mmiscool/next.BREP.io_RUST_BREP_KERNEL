@@ -682,7 +682,11 @@ impl EngineState {
                             params.as_object_mut().unwrap().extend(supplied.clone());
                             let id = staged.next_feature_id(schema["shortName"].as_str().unwrap_or(ty));
                             params["id"] = json!(id);
-                            staged.push_feature(json!({"type":ty,"inputParams":params,"persistentData":command["persistentData"]}));
+                            let mut feature = json!({"type":ty,"inputParams":params,"persistentData":command["persistentData"]});
+                            // A sketch placed on a curved face is unrolled, as from the UI.
+                            self.stamp_new_sketch_face_map(&mut feature);
+                            self.screen_incoming_fixed_flags(&mut feature);
+                            staged.push_feature(feature);
                         }
                         "updateFeature" => {
                             let id = command["id"].as_str().ok_or("updateFeature requires id")?;
@@ -690,7 +694,11 @@ impl EngineState {
                             let mut params = command["inputParams"].clone();
                             if !params.is_object() { return Err("feature parameters must be an object".into()); }
                             params["id"] = json!(id);
+                            let face_map = self.sketch_face_map_edit_in(&staged, index, &params);
                             staged.set_feature_params(index, params);
+                            if let Some(face_map) = face_map {
+                                staged.set_feature_persistent_field_coalesced(index, "faceMap", face_map, Some(&format!("param:{index}")));
+                            }
                         }
                         "deleteFeature" => {
                             let id = command["id"].as_str().ok_or("deleteFeature requires id")?;

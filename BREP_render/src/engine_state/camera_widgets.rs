@@ -124,6 +124,19 @@ impl EngineState {
         changed
     }
 
+    /// Two-finger twist: roll the view about the fingers' midpoint `at` by
+    /// `angle` radians as the screen shows it ([`crate::controls::ArcballControls::touch_roll`]).
+    /// Refused while [`Self::camera_rotation_locked`]: a locked sketch camera
+    /// keeps its orientation.
+    pub fn touch_roll(&mut self, at: [f64; 2], angle: f64) -> bool {
+        if self.camera_rotation_locked() {
+            return false;
+        }
+        let changed = self.controls.touch_roll(&mut self.camera, at, angle);
+        self.dirty |= changed;
+        changed
+    }
+
     /// The sketch camera is locked flat to its plane: nothing may turn the
     /// view (the rule `pointer_down` applies to an orbit drag). Pan and zoom
     /// keep the orientation and stay available.

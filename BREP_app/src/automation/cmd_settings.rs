@@ -20,7 +20,7 @@ fn settings_result_schema() -> Value {
         "showOccludedEdges", "flatShading", "wireframe", "showFaces", "showEdges",
         "showVertices", "overrideModelColors", "showWorkbenchToolbar",
         "pickDoubleSided", "assemblyAutoSolve", "showConstraintGraphics", "orthographic",
-        "spacemouseEnabled",
+        "spacemouseEnabled", "showDatumPlanes",
     ]
     .into_iter()
     .chain(brep_render::style::SPACEMOUSE_AXES.iter().map(|(key, _)| *key))
@@ -37,7 +37,7 @@ fn settings_result_schema() -> Value {
         "background", "faceColor", "faceSelectedColor", "hoverColor", "edgeColor",
         "edgeSelectedColor", "vertexColor", "vertexSelectedColor", "sketchMovableColor",
         "sketchLockedColor", "sketchGeometryColor", "sketchPointColor",
-        "sketchConstructionPointColor", "sketchUnderConstrainedPointColor",
+        "sketchConstructionPointColor", "sketchReferenceColor", "sketchUnderConstrainedPointColor",
         "sketchSelectedColor", "sketchHoveredColor", "sketchPreviewColor",
         "sketchConstraintColor", "sketchConflictColor", "renderQuality", "workbench", "bomColumns",
     ] {

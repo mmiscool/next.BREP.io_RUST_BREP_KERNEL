@@ -13,6 +13,16 @@ pub(super) struct RimPiece {
 /// chain (stadium rim, T-pipe saddle) welds into a periodic blend; an OPEN
 /// chain (line->arc->line capped by end faces) rolls a clamped blend that
 /// terminates in a transverse edge on each end face.
+///
+/// A refusal is remembered for the rest of the outermost blend operation,
+/// keyed on the seed edge, radius, chamfer flag, name and a digest of the
+/// whole body, and answers again only in the plain context
+/// (`plain_ladder_context`): one fillet asks the same chain on the same body
+/// from its network, its cutter composition's last rung, the sequential build,
+/// the spine-first stages and the subset search (two bug reports on a cylinder
+/// with a sphere through its bottom cap, app 0.38.0: up to six identical
+/// climbs of 2.5 to 4 s). `BREP_SMOOTH_CHAIN_MEMO=0` turns it off; `=verify`
+/// recomputes every hit and panics unless the answer is the cached refusal.
 pub fn blend_smooth_chain(
     solid: &BrepSolid,
     seed_edge_id: u64,
@@ -26,17 +36,86 @@ pub fn blend_smooth_chain(
     if !(radius > 0.0) || !radius.is_finite() {
         return Err(KernelRefusal::input(KernelStage::Collect, "radius", "blend: radius must be positive"));
     }
+    let mode = brep_geometry::env_read::var("BREP_SMOOTH_CHAIN_MEMO");
+    let (memo_on, verify) = match mode.as_deref() {
+        Ok("0") | Ok("off") | Ok("false") => (false, false),
+        Ok("verify") => (true, true),
+        _ => (true, false),
+    };
+    // A chain that is not one is refused at once: nothing to remember.
     let chain = collect_smooth_chain(solid, seed_edge_id)?;
     if chain.segments.len() < 2 {
         return Err(KernelRefusal::internal(KernelStage::Refine, "chain_single_segment", "blend: chain collapsed to a single segment"));
     }
+    if !memo_on || !crate::blend::plain_ladder_context() {
+        return blend_collected_smooth_chain(solid, &chain, radius, chamfer, name);
+    }
+    let mut key = vec![seed_edge_id, radius.to_bits(), chamfer as u64];
+    key.extend(name.unwrap_or_default().bytes().map(u64::from));
+    let candidates: Vec<(u64, KernelRefusal)> = SMOOTH_CHAIN_MEMO.with(|memo| {
+        memo.borrow().iter().filter(|(stored, _, _)| *stored == key).map(|(_, digest, refusal)| (*digest, refusal.clone())).collect()
+    });
+    let digest = (!candidates.is_empty()).then(|| super::open::body_digest(solid));
+    let cached = digest.and_then(|digest| candidates.into_iter().find(|(stored, _)| *stored == digest).map(|(_, refusal)| refusal));
+    crate::blend::carve::carve_trace(format_args!(
+        "smooth chain memo: {} for seed edge {seed_edge_id} at r {radius}",
+        if cached.is_some() { "hit" } else { "miss" }
+    ));
+    if let (Some(refusal), false) = (&cached, verify) {
+        crate::blend::record_count("count.smooth_chain_memo.hit", 1);
+        return Err(refusal.clone());
+    }
+    let result = blend_collected_smooth_chain(solid, &chain, radius, chamfer, name);
+    if let Some(refusal) = cached {
+        let same = matches!(&result, Err(again) if *again == refusal && format!("{again:?}") == format!("{refusal:?}"));
+        assert!(same, "smooth chain memo mismatch: cached {refusal:?}, recomputed {:?}", result.as_ref().err());
+        crate::blend::record_count("count.smooth_chain_memo.verified", 1);
+        return result;
+    }
+    // A refusal made while the seam-ball stop reads stopped is not the
+    // chain's answer (`network::seam_ball_stopped`): it is not kept.
+    if let (Err(refusal), false) = (&result, crate::blend::network::seam_ball_stopped()) {
+        let digest = digest.unwrap_or_else(|| super::open::body_digest(solid));
+        SMOOTH_CHAIN_MEMO.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            if memo.len() >= SMOOTH_CHAIN_MEMO_CAPACITY {
+                memo.remove(0);
+            }
+            memo.push((key, digest, refusal.clone()));
+        });
+    }
+    result
+}
+
+/// How many smooth-chain refusals the memo keeps (oldest dropped first).
+const SMOOTH_CHAIN_MEMO_CAPACITY: usize = 32;
+
+thread_local! {
+    /// Refused smooth-chain blends of this operation: (seed edge, radius,
+    /// chamfer flag, name), the body digest and the refusal.
+    static SMOOTH_CHAIN_MEMO: std::cell::RefCell<Vec<(Vec<u64>, u64, KernelRefusal)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Empty the smooth-chain refusal memo (an outermost blend operation starts).
+pub(crate) fn clear_smooth_chain_memo() {
+    SMOOTH_CHAIN_MEMO.with(|memo| memo.borrow_mut().clear());
+}
+
+/// [`blend_smooth_chain`] on its collected chain, without the refusal memo.
+fn blend_collected_smooth_chain(
+    solid: &BrepSolid,
+    chain: &SmoothChain<'_>,
+    radius: f64,
+    chamfer: bool,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
     // An asymmetric chamfer's law, resolved onto the chain's sides.
     let pairs: Vec<[u64; 2]> = chain.segments.iter().map(|segment| [segment.first.face.id, segment.second.face.id]).collect();
     let _sides = crate::blend::setback::chain_sides(&pairs)?;
     if chain.closed {
         blend_closed_smooth_chain(solid, &chain.segments, radius, chamfer, name)
     } else {
-        blend_open_smooth_chain(solid, &chain, radius, chamfer, name)
+        blend_open_smooth_chain(solid, chain, radius, chamfer, name)
     }
 }
 
@@ -151,14 +230,59 @@ fn blend_closed_smooth_chain(
         crate::blend::record_count("count.chain_ladder_memo.hit", 1);
         return Err(refusal.clone());
     }
+    // The same cycle walked the other way (`BREP_CHAIN_LADDER_CYCLE_KEY`): its
+    // remembered refusal answers only when its best rung missed the bar by a
+    // clear margin, so a chain near the bar, which one walk might pass, is
+    // climbed again.
+    let cycle_key = (cached.is_none() && chain_ladder_cycle_key_on()).then(|| ladder_cycle_key(segments, radius, chamfer, bar, signed.as_deref()));
+    let cycle = cycle_key.as_ref().and_then(|cycle_key| {
+        CYCLE_MEMO.with(|memo| memo.borrow().iter().find(|(stored, ..)| stored == cycle_key).map(|(_, refusal, best, bar)| (refusal.clone(), *best, *bar)))
+    });
+    let cycle_clear = cycle.as_ref().is_some_and(|(_, best, cycle_bar)| *best >= CYCLE_MARGIN * *cycle_bar);
+    if let Some((refusal, best, cycle_bar)) = &cycle {
+        crate::blend::carve::carve_trace(format_args!(
+            "blend chain ladder memo: the cycle walked the other way topped out with best {best:.6e} against {cycle_bar:.3e}: {}",
+            if cycle_clear { "answered" } else { "inside the margin, climbed again" }
+        ));
+        if cycle_clear && !verify {
+            crate::blend::record_count("count.chain_ladder_memo.cycle_hit", 1);
+            return Err(refusal.clone());
+        }
+    }
+    LAST_LADDER_TOP.with(|last| last.set(None));
     let result = blend_closed_smooth_chain_unmemoized(solid, segments, radius, chamfer, name);
+    if let Some((refusal, best, _)) = &cycle {
+        // Verify (and every climb inside the margin): the verdict and the class
+        // must agree with the other walk's; only the trend's digits may differ.
+        let agrees = matches!(&result, Err(again) if again.class == refusal.class);
+        if agrees {
+            if format!("{:?}", result.as_ref().err()) != format!("{:?}", Some(refusal)) {
+                crate::blend::record_count("count.chain_ladder_memo.cycle_text_differs", 1);
+            }
+            crate::blend::record_count(if cycle_clear { "count.chain_ladder_memo.cycle_verified" } else { "count.chain_ladder_memo.cycle_inside_margin_agrees" }, 1);
+        } else {
+            crate::blend::record_count("count.chain_ladder_memo.cycle_disagrees", 1);
+            eprintln!(
+                "chain ladder cycle memo: the other walk {} (best {best:.6e}, {}) but this walk gave {:?}",
+                "topped out",
+                if cycle_clear { "outside the margin" } else { "inside the margin" },
+                result.as_ref().map(|_| "a built wall").map_err(|refusal| refusal.to_string())
+            );
+            assert!(!cycle_clear, "chain ladder cycle memo: a walk outside the margin disagrees");
+        }
+    }
     if let Some(refusal) = cached {
         let same = matches!(&result, Err(again) if *again == refusal && format!("{again:?}") == format!("{refusal:?}"));
         assert!(same, "chain ladder memo mismatch: cached {refusal:?}, recomputed {:?}", result.as_ref().err());
         crate::blend::record_count("count.chain_ladder_memo.verified", 1);
         return result;
     }
-    if let Err(refusal) = &result {
+    // A refusal made while the seam-ball stop reads stopped is not kept
+    // (the best rung's reading it left is dropped with it).
+    if crate::blend::network::seam_ball_stopped() {
+        LAST_LADDER_TOP.with(|last| last.take());
+    }
+    if let (Err(refusal), false) = (&result, crate::blend::network::seam_ball_stopped()) {
         if matches!(&refusal.class, crate::RefusalClass::NonConvergence { what } if what == "chain_ladder_top") {
             LADDER_MEMO.with(|memo| {
                 let mut memo = memo.borrow_mut();
@@ -167,6 +291,17 @@ fn blend_closed_smooth_chain(
                 }
                 memo.push((key, refusal.clone()));
             });
+            if let (Some(cycle_key), Some((best, top_bar))) = (cycle_key, LAST_LADDER_TOP.with(|last| last.take())) {
+                if cycle.is_none() {
+                    CYCLE_MEMO.with(|memo| {
+                        let mut memo = memo.borrow_mut();
+                        if memo.len() >= LADDER_MEMO_CAPACITY {
+                            memo.remove(0);
+                        }
+                        memo.push((cycle_key, refusal.clone(), best, top_bar));
+                    });
+                }
+            }
         }
     }
     result
@@ -189,43 +324,97 @@ fn chain_ladder_rotation_key_on() -> bool {
 /// How many topped-out ladders the memo keeps (oldest dropped first).
 const LADDER_MEMO_CAPACITY: usize = 32;
 
+/// Whether a closed chain walked one way answers the same cycle walked the
+/// other way, outside the margin: ON unless `BREP_CHAIN_LADDER_CYCLE_KEY=0`.
+fn chain_ladder_cycle_key_on() -> bool {
+    switch!(live "BREP_CHAIN_LADDER_CYCLE_KEY", true)
+}
+
+/// How many bars the other walk's best rung must have missed by for its
+/// refusal to answer: the two walks start at different stations and their
+/// readings differ in the last digits, so a chain near the bar is climbed.
+const CYCLE_MARGIN: f64 = 2.0;
+
 thread_local! {
     /// Topped-out closed-chain ladders: the bit-exact key and the refusal.
     static LADDER_MEMO: std::cell::RefCell<Vec<(Vec<u64>, KernelRefusal)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Topped-out closed chains by cycle, walk-free: the refusal, its best
+    /// rung's reading and the bar.
+    static CYCLE_MEMO: std::cell::RefCell<Vec<(Vec<u64>, KernelRefusal, f64, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The best reading and the bar of the last ladder that topped out.
+    static LAST_LADDER_TOP: std::cell::Cell<Option<(f64, f64)>> = const { std::cell::Cell::new(None) };
 }
 
-/// Every input the closed-chain ladder reads up to its verdict, as raw bits.
-fn ladder_memo_key(segments: &[ChainSegment<'_>], radius: f64, chamfer: bool, bar: f64, signed: Option<&[(f64, f64)]>) -> Vec<u64> {
-    fn curve(key: &mut Vec<u64>, curve: &NurbsCurve) {
-        key.extend([curve.degree as u64, curve.knots.len() as u64, curve.control_points.len() as u64]);
-        key.extend(curve.knots.iter().map(|knot| knot.to_bits()));
-        for point in &curve.control_points {
+/// [`ladder_memo_key`] with the walk taken out: the segments in edge-id
+/// order, each one's mates in face-id order (with their signed radii), so
+/// the cycle walked either way, from any edge, keys alike.
+fn ladder_cycle_key(segments: &[ChainSegment<'_>], radius: f64, chamfer: bool, bar: f64, signed: Option<&[(f64, f64)]>) -> Vec<u64> {
+    let mut order: Vec<usize> = (0..segments.len()).collect();
+    order.sort_by_key(|index| segments[*index].edge.id);
+    let mut key = vec![0x6379_636c_65, radius.to_bits(), chamfer as u64, bar.to_bits(), segments.len() as u64, signed.is_some() as u64];
+    key.extend([
+        crate::blend::station_refinement_on() as u64,
+        crate::blend::chain_arc_stations_on() as u64,
+        wall_verdict_on() as u64,
+        local_continue_on() as u64,
+        super::march::ceiling_rung_skip_on() as u64,
+    ]);
+    for index in order {
+        let segment = &segments[index];
+        let edge = segment.edge;
+        let mut ends = [edge.start_vertex_id, edge.end_vertex_id];
+        ends.sort_unstable();
+        key.extend([edge.id, ends[0], ends[1], edge.t0.to_bits(), edge.t1.to_bits()]);
+        curve(&mut key, &edge.curve);
+        let signs = signed.and_then(|signs| signs.get(index)).copied();
+        let mut mates = [(&segment.first, signs.map(|pair| pair.0)), (&segment.second, signs.map(|pair| pair.1))];
+        mates.sort_by_key(|(mate, _)| mate.face.id);
+        for (mate, sign) in mates {
+            if let Some(sign) = sign {
+                key.push(sign.to_bits());
+            }
+            key.extend([mate.coedge.id, mate.coedge.edge_id, mate.coedge.forward as u64, mate.loop_index as u64, mate.rho.to_bits()]);
+            curve(&mut key, &mate.coedge.pcurve);
+            face(&mut key, mate.face, signed.is_none());
+        }
+    }
+    key
+}
+
+/// A curve's raw bits, for the ladder memos' keys.
+fn curve(key: &mut Vec<u64>, curve: &NurbsCurve) {
+    key.extend([curve.degree as u64, curve.knots.len() as u64, curve.control_points.len() as u64]);
+    key.extend(curve.knots.iter().map(|knot| knot.to_bits()));
+    for point in &curve.control_points {
+        key.extend([point.x.to_bits(), point.y.to_bits(), point.z.to_bits(), point.w.to_bits()]);
+    }
+}
+fn face(key: &mut Vec<u64>, face: &FaceRecord, loops: bool) {
+    let surface = &face.surface;
+    key.extend([face.id, face.same_sense as u64, surface.degree_u as u64, surface.degree_v as u64]);
+    key.extend([surface.knots_u.len() as u64, surface.knots_v.len() as u64, surface.control_points.len() as u64]);
+    key.extend(surface.knots_u.iter().chain(&surface.knots_v).map(|knot| knot.to_bits()));
+    for row in &surface.control_points {
+        key.push(row.len() as u64);
+        for point in row {
             key.extend([point.x.to_bits(), point.y.to_bits(), point.z.to_bits(), point.w.to_bits()]);
         }
     }
-    fn face(key: &mut Vec<u64>, face: &FaceRecord, loops: bool) {
-        let surface = &face.surface;
-        key.extend([face.id, face.same_sense as u64, surface.degree_u as u64, surface.degree_v as u64]);
-        key.extend([surface.knots_u.len() as u64, surface.knots_v.len() as u64, surface.control_points.len() as u64]);
-        key.extend(surface.knots_u.iter().chain(&surface.knots_v).map(|knot| knot.to_bits()));
-        for row in &surface.control_points {
-            key.push(row.len() as u64);
-            for point in row {
-                key.extend([point.x.to_bits(), point.y.to_bits(), point.z.to_bits(), point.w.to_bits()]);
-            }
-        }
-        if !loops {
-            return;
-        }
-        key.push(face.loops.len() as u64);
-        for loop_record in &face.loops {
-            key.extend([loop_record.id, loop_record.coedges.len() as u64]);
-            for coedge in &loop_record.coedges {
-                key.extend([coedge.id, coedge.edge_id, coedge.forward as u64]);
-                curve(key, &coedge.pcurve);
-            }
+    if !loops {
+        return;
+    }
+    key.push(face.loops.len() as u64);
+    for loop_record in &face.loops {
+        key.extend([loop_record.id, loop_record.coedges.len() as u64]);
+        for coedge in &loop_record.coedges {
+            key.extend([coedge.id, coedge.edge_id, coedge.forward as u64]);
+            curve(key, &coedge.pcurve);
         }
     }
+}
+
+/// Every input the closed-chain ladder reads up to its verdict, as raw bits.
+pub(super) fn ladder_memo_key(segments: &[ChainSegment<'_>], radius: f64, chamfer: bool, bar: f64, signed: Option<&[(f64, f64)]>) -> Vec<u64> {
     let mut key = vec![
         radius.to_bits(),
         chamfer as u64,
@@ -234,6 +423,7 @@ fn ladder_memo_key(segments: &[ChainSegment<'_>], radius: f64, chamfer: bool, ba
         crate::blend::chain_arc_stations_on() as u64,
         wall_verdict_on() as u64,
         local_continue_on() as u64,
+        super::march::ceiling_rung_skip_on() as u64,
         segments.len() as u64,
         signed.is_some() as u64,
     ];
@@ -290,6 +480,7 @@ fn blend_closed_smooth_chain_unmemoized(
     let mut budget = ChainBudget::for_chain(segments, CHAIN_PER_SEGMENT)?;
     // Every too-coarse rung's reading, for the refusal at the top.
     let mut trend: Vec<(usize, f64)> = Vec::new();
+    let mut census = super::march::ClimbCensus::new("closed", bar);
     let first = loop {
         let per_segment = budget.rung;
         let rung = build_closed_smooth_chain(
@@ -310,8 +501,11 @@ fn blend_closed_smooth_chain_unmemoized(
                     budget.describe()
                 ));
                 trend.push((per_segment, deviation));
-                if budget.largest() * 2 > CHAIN_CARVE_MAX_PER_SEGMENT {
+                super::march::ClimbCensus::rung(&mut census, per_segment, deviation);
+                if super::march::plain_ladder_topped(&budget) {
+                    super::march::ClimbCensus::end(&mut census, format!("top@{per_segment}/{}", budget.largest()));
                     let (best_rung, best, listing) = ladder_trend(&trend);
+                    LAST_LADDER_TOP.with(|last| last.set(Some((best, bar))));
                     return Err(KernelRefusal::non_convergence(KernelStage::Refine, "chain_ladder_top", format!(
                         "blend: the chain's ladder reached its top, {per_segment} stations per segment, \
                          and no rung passed — its best, {best_rung} stations per segment, left this \
@@ -333,12 +527,21 @@ fn blend_closed_smooth_chain_unmemoized(
                     failure.segment, failure.position, failure.t, failure.from_position,
                     failure.from_t, failure.seed_uv, failure.error
                 ));
+                super::march::ClimbCensus::station_failed(&mut census, per_segment);
                 if budget.largest() * 2 > CHAIN_CARVE_MAX_PER_SEGMENT {
+                    super::march::ClimbCensus::end(&mut census, "station_top".to_string());
                     break Err(failure.error);
                 }
                 budget = budget.doubled();
             }
-            other => break other,
+            other => {
+                let ended = match &other {
+                    Ok(Rung::Built(_)) => format!("built@{per_segment}/{}", budget.largest()),
+                    _ => format!("other@{per_segment}/{}", budget.largest()),
+                };
+                super::march::ClimbCensus::end(&mut census, ended);
+                break other;
+            }
         }
     };
     if let Err(error) = &first {
@@ -405,6 +608,7 @@ fn carve_ladder(
     bar: f64,
 ) -> Result<BrepSolid, KernelRefusal> {
     let mut budget = ChainBudget::for_chain(segments, CHAIN_PER_SEGMENT)?;
+    let mut census = super::march::ClimbCensus::new("carve", bar);
     loop {
         let per_segment = budget.rung;
         match build_closed_smooth_chain(
@@ -418,6 +622,7 @@ fn carve_ladder(
             bar,
         )? {
             Rung::Built(built) => {
+                super::march::ClimbCensus::end(&mut census, format!("built@{per_segment}/{}", budget.largest()));
                 crate::blend::carve::carve_trace(format_args!(
                     "blend carve: {} is the first rung inside \
                      {bar:.3e}",
@@ -434,7 +639,9 @@ fn carve_ladder(
                      {deviation:.6e} from the rolling ball, against {bar:.3e}",
                     budget.describe()
                 ));
+                super::march::ClimbCensus::rung(&mut census, per_segment, deviation);
                 if budget.largest() * 2 > CHAIN_CARVE_MAX_PER_SEGMENT {
+                    super::march::ClimbCensus::end(&mut census, format!("top@{per_segment}/{}", budget.largest()));
                     return Err(crate::blend::fold::wall_fold_refusal(
                         Vec::new(),
                         format!(

@@ -210,6 +210,32 @@ fn refine_point(
     }
 }
 
+/// SSI START SPAN CULL (`BREP_SSI_START_SPAN_CULL`, default on since 0.37.0, `=0` restores the old path): a start-grid
+/// point of the first carrier is dropped without projecting it onto the
+/// second when the second's span control boxes
+/// ([`crate::spatial::SurfaceSpanBoxes::beyond`]) place it farther than the
+/// gate from every point of that carrier. The projection's distance is a
+/// distance to a point of the carrier, never less than that bound, so the
+/// grid would drop the point at the gate anyway; the projector is a pure
+/// function of the net and the point (its memo serves what it computed). Only
+/// a projection that would have refused differs: the culled point is skipped
+/// instead. On tumbling-torus-near-orthogonal 8,502 of the grid's 20,402
+/// projections are certified so, every one of them past the gate.
+/// The tangent-contact grid ([`crate::tangent_curve::find_tangent_contact`])
+/// takes the same cull under the same switch.
+pub(crate) fn start_span_cull_enabled() -> bool {
+    crate::switch!("BREP_SSI_START_SPAN_CULL", true)
+}
+
+/// `BREP_SSI_START_SPAN_CULL_CHECK=1`: project every grid point as before and
+/// print one `SSI_START_SPAN_CULL past_gate= disagree= applied=` line for
+/// each one the span boxes certify; `disagree=true` names a certified point
+/// the projection kept inside the gate.
+pub(crate) fn start_span_cull_check() -> bool {
+    crate::switch!("BREP_SSI_START_SPAN_CULL_CHECK", false)
+}
+
+
 fn find_start_points(
     first: SurfaceInfo<'_>,
     second: SurfaceInfo<'_>,
@@ -234,6 +260,8 @@ fn find_start_points(
     let gate = first_box.diagonal().min(second_box.diagonal()) * 0.15 + tolerance;
     let expanded_second = second_box.expanded((tolerance * 100.0).max(gate));
     let mut starts = Vec::new();
+    let (cull, check) = (start_span_cull_enabled(), start_span_cull_check());
+    let spans = if cull || check { second.surface.span_boxes() } else { None };
     for i in 0..=nu {
         for j in 0..=nv {
             let ua = first.u0 + (first.u1 - first.u0) * i as f64 / nu as f64;
@@ -242,7 +270,16 @@ fn find_start_points(
             if !expanded_second.contains(point) {
                 continue;
             }
+            let beyond = spans.is_some_and(|spans| spans.beyond(point, gate).is_some());
+            if beyond && cull && !check {
+                continue;
+            }
             let projection = project_point_to_surface(second.surface, point)?;
+            if beyond {
+                // One write per line: worker processes share the stream.
+                let line = format!("SSI_START_SPAN_CULL past_gate={} disagree={} applied={cull}\n", projection.distance > gate, !(projection.distance > gate));
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+            }
             if projection.distance > gate {
                 continue;
             }

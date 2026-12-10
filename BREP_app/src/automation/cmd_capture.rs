@@ -175,7 +175,13 @@ fn screenshot(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     // pass of its own, drawn off screen and not presented, so the live view
     // keeps its cube through it.
     let no_cube = a.viewcube == Some(false);
-    if scale == 1.0 && !no_cube {
+    // A window that draws no frames (minimised) is captured off screen too:
+    // asked of the window, the screenshot would never come.
+    #[cfg(not(target_arch = "wasm32"))]
+    let drawing = crate::desktop_loop::window_drawing();
+    #[cfg(target_arch = "wasm32")]
+    let drawing = true;
+    if scale == 1.0 && !no_cube && (drawing || !queue.scaled_capture_supported()) {
         ctx.egui.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(token)));
     } else if !queue.request_scaled_capture(token, scale, no_cube) {
         return Err(if no_cube {

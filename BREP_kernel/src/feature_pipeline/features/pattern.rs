@@ -61,7 +61,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         .map(|mode| mode.to_uppercase())
         .unwrap_or_else(|| "LINEAR".to_string())
         == "LINEAR";
-    let count = read_count(ctx);
+    let count = read_part_count(ctx);
     let union_mode = ctx
         .string("booleanMode")
         .map(|mode| mode.to_uppercase())
@@ -76,7 +76,19 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         None => return Ok(result),
     };
 
+    // Count 0: NO bodies. The pattern takes its seeds out (consumed, as a
+    // UNION consumes them) and adds nothing, with no error, so a count driven
+    // to 0 by an expression empties the pattern without a Suppress anywhere.
+    if count == 0 {
+        result.note_partial_resolution(&names);
+        result.removed = resolved.into_iter().map(|(name, _)| name).collect();
+        return Ok(result);
+    }
+
     let feature_id = feature_id(ctx);
+    // A name template names a NONE pattern's bodies, the source included; a
+    // UNION makes one body and keeps its `{source}::UNION` name.
+    let naming = if union_mode { None } else { read_naming(ctx)? };
     let suppressed = suppressed_instances(ctx);
     if suppressed.contains(&1) {
         result.notes.push(format!(
@@ -87,7 +99,23 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     // Build EVERYTHING as owned `BrepSolid`s first; register handles only once the
     // whole feature has succeeded, so an error mid-build leaks nothing.
     let mut owned_added: Vec<(String, BrepSolid)> = Vec::new();
+    // What each new name is, for a collision error that names both sides.
+    let mut named: Vec<(String, String)> = Vec::new();
+    // (copy, its source, the tag its face names carry), stamped once the whole
+    // feature has succeeded: the display shows a copy in its source's colour.
+    let mut copies: Vec<(String, String, String)> = Vec::new();
     for (source_index, (source_name, handle)) in resolved.iter().enumerate() {
+        let instance_number = |index: usize| naming.as_ref().map(|n| n.number(source_index, count, index));
+        if let Some(naming) = naming.as_ref() {
+            // The source takes the template's first number: it is taken out
+            // below and comes back unmoved under its new name, its faces and
+            // edges keeping their names so what references them still resolves.
+            let name = naming.name(naming.number(source_index, count, 1));
+            let solid = crate::with_registered_solid_str(*handle, |solid| Ok(solid.clone()))?;
+            named.push((name.clone(), format!("instance 1 (the source `{source_name}`)")));
+            copies.push((name.clone(), source_name.clone(), name.clone()));
+            owned_added.push((name, solid));
+        }
         // Each clone: transform the source, then retag its faces (`cloneInstance`).
         let mut clones: Vec<(String, BrepSolid)> = Vec::with_capacity(matrices.len());
         for (offset, matrix) in matrices.iter().enumerate() {
@@ -101,11 +129,14 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
             // source's copies would share one name and only the last survive in
             // the scene. The index still follows `{id}_`, so instance suppression
             // reads the same number for every source.
-            let name = if source_index == 0 {
-                format!("{feature_id}_{index}")
-            } else {
-                format!("{feature_id}_{index}_{source_name}")
+            let name = match (naming.as_ref(), instance_number(index)) {
+                (Some(naming), Some(n)) => naming.name(n),
+                _ if source_index == 0 => format!("{feature_id}_{index}"),
+                _ => format!("{feature_id}_{index}_{source_name}"),
             };
+            if naming.is_some() {
+                named.push((name.clone(), format!("instance {index} of `{source_name}`")));
+            }
             let transform = AffineTransform::new(*matrix)?;
             let mut solid =
                 crate::with_registered_solid_str(*handle, |solid| transform_brep(solid, transform, false))?;
@@ -113,6 +144,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
             // unique across instances + the source (edges were previously kept 1:1,
             // colliding — the same bug as mirror).
             common::namespace_copy_names(&mut solid, &name);
+            copies.push((name.clone(), source_name.clone(), name.clone()));
             clones.push((name, solid));
         }
 
@@ -121,10 +153,26 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
             let base = crate::with_registered_solid_str(*handle, |solid| Ok(solid.clone()))?;
             let clone_solids: Vec<BrepSolid> = clones.into_iter().map(|(_, solid)| solid).collect();
             let union = union_all(base, clone_solids)?;
-            owned_added.push((format!("{source_name}::UNION"), union));
+            let union_name = format!("{source_name}::UNION");
+            copies.push((union_name.clone(), source_name.clone(), union_name.clone()));
+            owned_added.push((union_name, union));
         } else {
             owned_added.extend(clones);
         }
+    }
+
+    if naming.is_some() {
+        check_template_names(ctx, &named, &resolved)?;
+    }
+    for (copy, source, tag) in &copies {
+        crate::feature_pipeline::scene_metadata::stamp_copy_source(copy, source, tag);
+    }
+
+    // A NONE pattern leaves its sources in the scene beside their copies: they
+    // count among its outputs for a live feature reference (`@feature:<id>`).
+    // Renamed by a template, they come back among `added` instead.
+    if !union_mode && naming.is_none() {
+        result.output_sources = resolved.iter().map(|(name, _)| name.clone()).collect();
     }
 
     // All geometry built — now register handles and collect names.
@@ -143,11 +191,78 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
 
     result.note_partial_resolution(&names);
 
-    // UNION consumes each source (`removed: solids`); NONE keeps them (`[]`).
-    if union_mode {
+    // UNION consumes each source (`removed: solids`); NONE keeps them (`[]`),
+    // unless a name template renamed them (taken out, back under the new name).
+    if union_mode || naming.is_some() {
         result.removed = resolved.into_iter().map(|(name, _)| name).collect();
     }
     Ok(result)
+}
+
+/// A NONE pattern's name template: `nameTemplate` with `{n}` replaced by the
+/// instance's number, zero-padded to the digit count of `namePadTo`.
+#[derive(Debug, Clone)]
+struct Naming {
+    template: String,
+    start: i64,
+    width: usize,
+}
+
+impl Naming {
+    /// The number of placement `index` (1 = the source) of source `source_index`:
+    /// each source takes a run of `count` numbers after the one before it.
+    fn number(&self, source_index: usize, count: i64, index: usize) -> i64 {
+        self.start + source_index as i64 * count + index as i64 - 1
+    }
+
+    fn name(&self, n: i64) -> String {
+        let digits = format!("{:0width$}", n.unsigned_abs(), width = self.width);
+        let number = if n < 0 { format!("-{digits}") } else { digits };
+        self.template.replace("{n}", &number)
+    }
+}
+
+/// `nameTemplate` (empty: the `{id}_{index}` names), `nameStart` (default 1)
+/// and `namePadTo` (default 0: no padding). Both numbers may be expressions.
+fn read_naming(ctx: &FeatureContext) -> Result<Option<Naming>, String> {
+    let template = ctx.string("nameTemplate").map(|t| t.trim().to_string()).unwrap_or_default();
+    if template.is_empty() {
+        return Ok(None);
+    }
+    if !template.contains("{n}") {
+        return Err(format!(
+            "pattern: the name template `{template}` has no {{n}}, so every instance would get the same name; write it as e.g. `Pin {{n}}`"
+        ));
+    }
+    let start = number_param_or(ctx, "nameStart", 1.0)?.trunc() as i64;
+    let pad_to = number_param_or(ctx, "namePadTo", 0.0)?.trunc().abs();
+    let width = if pad_to >= 1.0 { format!("{}", pad_to as i64).len() } else { 0 };
+    Ok(Some(Naming { template, start, width }))
+}
+
+/// A templated name taken twice in this pattern, or already the name of a solid
+/// in the scene (other than a source this pattern renames), is the feature's
+/// error, naming both.
+fn check_template_names(
+    ctx: &FeatureContext,
+    named: &[(String, String)],
+    sources: &[(String, u32)],
+) -> Result<(), String> {
+    let mut first: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for (name, what) in named {
+        if let Some(earlier) = first.insert(name.as_str(), what.as_str()) {
+            return Err(format!(
+                "pattern: {earlier} and {what} would both be named `{name}`; change nameStart or the name template"
+            ));
+        }
+        let renamed_source = sources.iter().any(|(source, _)| source == name);
+        if !renamed_source && ctx.scene.solids.contains_key(name) {
+            return Err(format!(
+                "pattern: {what} would be named `{name}`, which is already the name of the solid `{name}`; change nameStart or the name template, or rename that solid"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `#featureID()`: `inputParams.featureID || PatternFeature.shortName`. The pipeline
@@ -375,6 +490,23 @@ fn union_all(base: BrepSolid, clones: Vec<BrepSolid>) -> Result<BrepSolid, Strin
 
 /// `count = Math.max(1, (inputParams.count | 0))` — truncate toward zero, clamp to
 /// ≥ 1 (a missing/non-numeric count → `0 | 0` → 1).
+/// The part Pattern's count: N bodies IN TOTAL, the seed included, so 1 is
+/// the seed alone and 0 is no bodies at all (the seed is taken out too). Only
+/// a count that EVALUATES may reach 0: a missing, unevaluable or non-finite
+/// count stays 1 as before, so a typo cannot delete the seed. Negative counts
+/// read as 0.
+fn read_part_count(ctx: &FeatureContext) -> i64 {
+    let raw = match ctx.param("count") {
+        Some(serde_json::Value::Number(number)) => number.as_f64(),
+        Some(serde_json::Value::String(source)) => ctx.env.eval(source).ok(),
+        _ => None,
+    };
+    match raw.filter(|value| value.is_finite()) {
+        Some(value) => (value.trunc() as i64).max(0),
+        None => 1,
+    }
+}
+
 pub(crate) fn read_count(ctx: &FeatureContext) -> i64 {
     let raw = match ctx.param("count") {
         Some(serde_json::Value::Number(number)) => number.as_f64().unwrap_or(0.0),
@@ -592,7 +724,7 @@ pub fn schema() -> serde_json::Value {
             "type": "number",
             "default_value": 3,
             "step": 1,
-            "hint": "Instance count (>= 1)"
+            "hint": "Bodies in total, the seed included: 1 is the seed alone, 0 is none (the seed is taken out too)"
         },
         "countMode": {
             "type": "options",
@@ -681,6 +813,32 @@ pub fn schema() -> serde_json::Value {
             "default_value": "",
             "label": "Suppressed instances",
             "hint": "Instance numbers that make no geometry, e.g. 3, 5 (1 is the source)"
+        },
+        "nameTemplate": {
+            "type": "string",
+            "default_value": "",
+            "label": "Name template",
+            "group": "Instance names",
+            "appliesWhen": { "field": "booleanMode", "is": ["NONE"] },
+            "hint": "Names every body of the pattern, the source too: {n} is the instance's number, e.g. `Pin {n}`. Empty keeps the `<id>_2`, `<id>_3` names. A name already taken is an error"
+        },
+        "nameStart": {
+            "type": "number",
+            "default_value": 1,
+            "step": 1,
+            "label": "First number",
+            "group": "Instance names",
+            "appliesWhen": { "field": "booleanMode", "is": ["NONE"] },
+            "hint": "The source's {n}; each next instance adds 1 (a second source continues after the first's count). May be an expression, e.g. `pins_y + 1`"
+        },
+        "namePadTo": {
+            "type": "number",
+            "default_value": 0,
+            "step": 1,
+            "label": "Pad to digits of",
+            "group": "Instance names",
+            "appliesWhen": { "field": "booleanMode", "is": ["NONE"] },
+            "hint": "{n} gets leading zeros up to the digit count of this value, e.g. `2 * (pins_x + pins_y)`: 64 gives Pin 01, 100 gives Pin 001. 0: no padding"
         }
     }
 })

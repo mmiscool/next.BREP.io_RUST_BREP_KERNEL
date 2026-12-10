@@ -798,7 +798,6 @@ impl Engine {
         }
 
         let max_abs = |v: &[f64]| v.iter().fold(0.0f64, |acc, &x| acc.max(x.abs()));
-        let sum_sq = |v: &[f64]| v.iter().fold(0.0f64, |acc, &x| acc + x * x);
 
         let f0 = max_abs(&r);
         if !f0.is_finite() {
@@ -809,98 +808,9 @@ impl Engine {
             return true; // Relaxation is already exact-to-tolerance; nothing to gain.
         }
 
-        let mut coords = coords0;
-        let mut s = sum_sq(&r);
-        let mut best_coords = coords.clone();
-        let mut best_max = f0;
-        let step_tol = POLISH_STEP_REL_TOL * scale.max(1.0);
-        let mut lambda = -1.0f64; // Initialized from the first Jacobian scale.
-
-        for _iter in 0..POLISH_MAX_ITER {
-            if best_max <= tight {
-                break;
-            }
-            let jac = finite_diff_jacobian(&residuals, &coords, &free_global, scale, m);
-            // Normal equations: H = JᵀJ (n x n), g = Jᵀ r (n).
-            let mut h = vec![vec![0.0f64; n]; n];
-            let mut g = vec![0.0f64; n];
-            for i in 0..m {
-                let row = &jac[i];
-                let ri = r[i];
-                for a in 0..n {
-                    let ja = row[a];
-                    if ja == 0.0 {
-                        continue;
-                    }
-                    g[a] += ja * ri;
-                    for b in a..n {
-                        h[a][b] += ja * row[b];
-                    }
-                }
-            }
-            for a in 0..n {
-                for b in (a + 1)..n {
-                    h[b][a] = h[a][b];
-                }
-            }
-            let mut max_diag = 0.0f64;
-            for a in 0..n {
-                max_diag = max_diag.max(h[a][a]);
-            }
-            if !(max_diag > 0.0) {
-                break; // No sensitivity to any free coordinate.
-            }
-            if lambda < 0.0 {
-                lambda = 1e-9 * max_diag;
-            }
-            let lambda_ceiling = 1e12 * max_diag;
-
-            let mut stepped = false;
-            let mut step_small = false;
-            for _try in 0..POLISH_MAX_DAMPING {
-                let mut a_mat = h.clone();
-                for d in 0..n {
-                    a_mat[d][d] += lambda;
-                }
-                let mut delta: Vec<f64> = g.iter().map(|v| -v).collect();
-                if !solve_spd(&mut a_mat, &mut delta) {
-                    lambda *= POLISH_LAMBDA_UP;
-                    if lambda > lambda_ceiling {
-                        break;
-                    }
-                    continue;
-                }
-                let mut trial = coords.clone();
-                let mut step_sq = 0.0f64;
-                for col in 0..n {
-                    trial[free_global[col]] += delta[col];
-                    step_sq += delta[col] * delta[col];
-                }
-                let r_trial = eval_residuals(&residuals, &trial);
-                let s_trial = sum_sq(&r_trial);
-                if s_trial.is_finite() && s_trial < s {
-                    let m_trial = max_abs(&r_trial);
-                    coords = trial;
-                    r = r_trial;
-                    s = s_trial;
-                    if m_trial < best_max {
-                        best_max = m_trial;
-                        best_coords.copy_from_slice(&coords);
-                    }
-                    lambda = (lambda * POLISH_LAMBDA_DOWN).max(1e-12 * max_diag);
-                    stepped = true;
-                    step_small = step_sq.sqrt() <= step_tol;
-                    break;
-                }
-                lambda *= POLISH_LAMBDA_UP;
-                if lambda > lambda_ceiling {
-                    break;
-                }
-            }
-            if !stepped || step_small {
-                break; // Converged, stalled, or damping exhausted.
-            }
-        }
+        // The Levenberg-Marquardt loop itself (shared with the continuation).
+        let (best_coords, best_max) =
+            super::continuation::lm_minimize(&residuals, coords0, &free_global, scale, None, tight);
 
         // Non-worsening guard: never leave the sketch worse than relaxation.
         // Only commit when the polish strictly reduced the maximum residual.
@@ -932,22 +842,26 @@ pub(super) const DOF_MOBILITY_TOL: f64 = 1e-6;
 
 // --- Levenberg-Marquardt polish tuning (post-relaxation exactness pass) -----
 /// Maximum outer LM iterations.
-const POLISH_MAX_ITER: usize = 60;
+pub(super) const POLISH_MAX_ITER: usize = 60;
 /// Maximum damping increases per outer iteration before abandoning the step.
-const POLISH_MAX_DAMPING: usize = 16;
+pub(super) const POLISH_MAX_DAMPING: usize = 16;
 /// Damping growth on a rejected step / Cholesky failure.
-const POLISH_LAMBDA_UP: f64 = 8.0;
+pub(super) const POLISH_LAMBDA_UP: f64 = 8.0;
 /// Damping shrink after an accepted step (drives λ toward pure Gauss-Newton).
-const POLISH_LAMBDA_DOWN: f64 = 0.25;
+pub(super) const POLISH_LAMBDA_DOWN: f64 = 0.25;
 /// Convergence target for the maximum residual, relative to the sketch scale.
 /// Comfortably below the ~1e-9 exactness downstream features require.
-const POLISH_TIGHT_TOL: f64 = 1e-12;
+pub(super) const POLISH_TIGHT_TOL: f64 = 1e-12;
 /// A Newton step below this (relative to scale) counts as converged.
-const POLISH_STEP_REL_TOL: f64 = 1e-13;
+pub(super) const POLISH_STEP_REL_TOL: f64 = 1e-13;
 /// Skip the dense O(n^3) polish above this many free coordinates so a very
 /// large sketch cannot stall an interactive drag frame; relaxation stands and
 /// the non-worsening guard trivially holds.
-const POLISH_MAX_FREE_COORDS: usize = 1200;
+pub(super) const POLISH_MAX_FREE_COORDS: usize = 1200;
+/// How much farther (in summed squared motion: five times in distance) than the
+/// continuation relaxation may move a sketch that is not a dimension edit and
+/// still keep its answer (see `polish_nearest_of_relaxed_and`).
+const RELAXED_MOTION_SLACK: f64 = 25.0;
 
 impl Engine {
     /// TANGENT JOINT (`BREP_SKETCH_TANGENT_JOINT`, default on, `=0` restores
@@ -1449,4 +1363,146 @@ pub(super) fn rank_and_nullspace(mut a: Vec<Vec<f64>>, m: usize, n: usize) -> (u
         basis.push(v);
     }
     (rank, basis)
+}
+
+impl Engine {
+    /// The polish behind `BREP_SKETCH_NEAREST_SOLUTION` (see the solve): polish
+    /// from where relaxation stopped; when relaxation left a row unmet
+    /// (`relaxation_unmet`), the polish does not meet every row, or the result
+    /// collapses an arc that is open in `stored` (the caller's coordinates), polish
+    /// again from `stored`. A result is GOOD when it meets every row and collapses
+    /// no arc `stored` has open. The good one is kept; when both are, the one that
+    /// moves the points least from `stored`; when neither is, the relaxed polish
+    /// stands, as before. Returns what [`Engine::newton_polish`] returned for the
+    /// kept one.
+    ///
+    /// With `walk` (`BREP_SKETCH_CONTINUATION`, and the solve did not already
+    /// walk), the continuation from `stored` is a third candidate, ranked first
+    /// (see the comment where it runs).
+    pub(super) fn polish_nearest_of_relaxed_and(&mut self, stored: &[(f64, f64)], relaxation_unmet: bool, walk: bool) -> bool {
+        let relaxed_complete = self.newton_polish();
+        let relaxed: Vec<(f64, f64)> = self.points.iter().map(|p| (p.x, p.y)).collect();
+        let relaxed_good = self.every_row_met() && !self.collapses_an_open_arc(stored);
+        // CONTINUATION (see `continuation.rs`): the configuration reached by
+        // walking from the caller's own is the one the user is on, so it wins
+        // whenever it meets every row.
+        let moved = |coords: &mut dyn Iterator<Item = (f64, f64)>| -> f64 {
+            coords
+                .zip(stored)
+                .filter(|(_, s)| s.0.is_finite() && s.1.is_finite())
+                .map(|((x, y), s)| (x - s.0).powi(2) + (y - s.1).powi(2))
+                .sum()
+        };
+        let restore_relaxed = |engine: &mut Engine| {
+            for (point, &(x, y)) in engine.points.iter_mut().zip(&relaxed) {
+                point.x = x;
+                point.y = y;
+            }
+        };
+        if walk && self.continuation_solve(stored) {
+            if self.every_row_met() && !self.collapses_an_open_arc(stored) {
+                let walked: Vec<(f64, f64)> = self.points.iter().map(|p| (p.x, p.y)).collect();
+                // A dimension edit of a solved sketch takes the walk: relaxation's
+                // answer, even when it moves no further, is not the one a user
+                // reaches by nudging the value, and does not come back when the
+                // value is set back (the stability battery). A sketch with any
+                // other row unmet (a constraint just added, a sketch never
+                // solved) keeps relaxation's answer, which moves geometry whole
+                // and keeps its sizes (a circle made tangent to another moves,
+                // its radius kept), unless that answer flips an orientation or
+                // moves the points more than five times as far as the walk does:
+                // relaxation slid a keyhole sketch
+                // 6.1 from a drawing 0.07 from a solution.
+                let scale = stored.iter().filter(|s| s.0.is_finite() && s.1.is_finite()).fold(1.0f64, |m, s| m.max(s.0.abs()).max(s.1.abs()));
+                if relaxed_good
+                    && !self.is_a_dimension_edit(stored)
+                    && self.same_orientations(&relaxed, &walked)
+                    && moved(&mut relaxed.iter().copied())
+                        <= RELAXED_MOTION_SLACK * moved(&mut walked.iter().copied()) + (1e-9 * scale).powi(2)
+                {
+                    restore_relaxed(self);
+                    return relaxed_complete;
+                }
+                return true;
+            }
+            restore_relaxed(self);
+        }
+        if !relaxation_unmet && relaxed_good {
+            return relaxed_complete;
+        }
+
+        let mut any_start_differs = false;
+        for (point, &(x, y)) in self.points.iter_mut().zip(stored) {
+            if point.fixed || !x.is_finite() || !y.is_finite() {
+                continue;
+            }
+            any_start_differs |= point.x != x || point.y != y;
+            point.x = x;
+            point.y = y;
+        }
+        let keep_relaxed = |engine: &mut Engine| {
+            for (point, &(x, y)) in engine.points.iter_mut().zip(&relaxed) {
+                point.x = x;
+                point.y = y;
+            }
+            relaxed_complete
+        };
+        if !any_start_differs {
+            return keep_relaxed(self);
+        }
+        let stored_complete = self.newton_polish();
+        if !(self.every_row_met() && !self.collapses_an_open_arc(stored)) {
+            return keep_relaxed(self);
+        }
+        if relaxed_good {
+            let moved = |coords: &mut dyn Iterator<Item = (f64, f64)>| -> f64 {
+                coords
+                    .zip(stored)
+                    .filter(|(_, s)| s.0.is_finite() && s.1.is_finite())
+                    .map(|((x, y), s)| (x - s.0).powi(2) + (y - s.1).powi(2))
+                    .sum()
+            };
+            let from_relaxed = moved(&mut relaxed.iter().copied());
+            let from_stored = moved(&mut self.points.iter().map(|p| (p.x, p.y)));
+            if !(from_stored < from_relaxed) {
+                return keep_relaxed(self);
+            }
+        }
+        stored_complete
+    }
+
+    /// Whether the current coordinates close an arc (its two ends meet, or its
+    /// radius vanishes) that is open at `stored`.
+    pub(super) fn collapses_an_open_arc(&self, stored: &[(f64, f64)]) -> bool {
+        let scale = self
+            .points
+            .iter()
+            .map(|p| p.x.abs().max(p.y.abs()))
+            .filter(|v| v.is_finite())
+            .fold(1.0f64, f64::max);
+        let tiny = 1e-6 * scale;
+        let closed = |c: (f64, f64), a: (f64, f64), b: (f64, f64)| {
+            (a.0 - b.0).hypot(a.1 - b.1) <= tiny || (a.0 - c.0).hypot(a.1 - c.1) <= tiny
+        };
+        let now = |i: usize| (self.points[i].x, self.points[i].y);
+        for geometry in &self.geometries {
+            let Some(obj) = geometry.as_object() else { continue };
+            if obj.get("type").and_then(Value::as_str) != Some("arc") {
+                continue;
+            }
+            let Some(ids) = obj.get("points").and_then(Value::as_array) else { continue };
+            let idx: Vec<usize> = ids.iter().filter_map(|id| self.point_index.get(&point_key(id)).copied()).collect();
+            let [c, a, b] = idx[..] else { continue };
+            if c == a || c == b || a == b {
+                continue;
+            }
+            let was = |i: usize| stored.get(i).copied().unwrap_or((f64::NAN, f64::NAN));
+            let open_before = [was(c), was(a), was(b)].iter().all(|p| p.0.is_finite() && p.1.is_finite())
+                && !closed(was(c), was(a), was(b));
+            if open_before && closed(now(c), now(a), now(b)) {
+                return true;
+            }
+        }
+        false
+    }
 }

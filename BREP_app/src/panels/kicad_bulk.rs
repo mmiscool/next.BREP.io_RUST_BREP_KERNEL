@@ -394,12 +394,13 @@ impl PartWriter for StoreWriter<'_> {
 
 /// The app's own model store, built INSIDE each write so that nothing
 /// non-`Send` has to cross into the worker. `FileModelStore::new` is a couple
-/// of path joins; the write itself is the cost.
+/// of path joins; the write itself is the cost. It writes on this worker, not
+/// behind it: the ledger line that follows must mean the document is on disk.
 pub struct AppStoreWriter;
 
 impl PartWriter for AppStoreWriter {
     fn write(&self, document: &str, json: &str) -> Result<(), String> {
-        crate::store::default_model_store().write(document, json)
+        crate::store::in_line_model_store().write(document, json)
     }
 }
 

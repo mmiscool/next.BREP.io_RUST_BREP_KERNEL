@@ -8,7 +8,7 @@
 //! * The LEFT entity lists ([`Sketch3dPanel::show_entity_lists`]): Curves /
 //!   Points / Constraints / References, selectable and deletable.
 //! * The top-right CONTEXT actions ([`Sketch3dPanel::context_card`]): the
-//!   selection-driven constraint palette plus Fix / Construction / Delete.
+//!   selection-driven constraint palette plus Ground / Construction / Delete.
 //!
 //! The draw tools and the working-plane radio are workbench buttons
 //! ([`crate::workbench::sketch3d`]); Finish / Cancel live in the shared
@@ -81,7 +81,7 @@ impl Sketch3dPanel {
     }
 
     /// The in-sketch CONTEXT actions: the constraint palette for the selection
-    /// plus Fix / Construction / Delete. No-op unless something is selected.
+    /// plus Ground / Construction / Delete. No-op unless something is selected.
     pub fn context_card(&mut self, ui: &mut egui::Ui, state: &mut EngineState) {
         self.ctx_hits.clear();
         if !state.sketch3d_mode() || state.sketch3d_selection_count() == 0 {
@@ -99,7 +99,7 @@ impl Sketch3dPanel {
             let ctype = offer["type"].as_str().unwrap_or("").to_string();
             let label = offer["label"].as_str().unwrap_or("").to_string();
             if ctype == "fixed" {
-                continue; // The Fix action below is the one button for grounding.
+                continue; // The Ground action below is the one button for grounding.
             }
             items.push(ActionItem::new(
                 format!("constraint:{ctype}"),
@@ -108,13 +108,13 @@ impl Sketch3dPanel {
             ));
         }
         if !points.is_empty() {
-            let all_fixed = state
+            let all_grounded = state
                 .sketch3d_edit_session()
-                .map_or(false, |s| points.iter().all(|id| s.doc.point(id).map_or(false, |p| p.fixed)));
-            let (label, tip) = if all_fixed {
-                ("Unfix", "Free the selected points")
+                .map_or(false, |s| points.iter().all(|id| s.doc.is_grounded(id)));
+            let (label, tip) = if all_grounded {
+                ("Unground", "Remove the ground constraint from the selected points")
             } else {
-                ("Fix", "Ground the selected points where they are")
+                ("\u{23DA} Ground", "Ground the selected points where they are")
             };
             items.push(ActionItem::new("fix", label, tip));
         }

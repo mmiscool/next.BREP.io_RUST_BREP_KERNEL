@@ -158,6 +158,101 @@ impl Drop for SplineForceScope {
     }
 }
 
+/// `BREP_SCAN_MESH_APEX_EXEMPT` (default off;
+/// `=1` on, `=check` compares): whether a cone face whose mesh reaches its
+/// apex keeps the bounded scan refinement when its carrier cannot fold.
+///
+/// THE CLAIM. [`reaches_apex`] sends a cone face reaching its apex back to the
+/// display refinement for one reason, stated there: within the chord band of
+/// an apex, two feet on different rulings read as one point, so a dense mesh
+/// offers the fold confirmation (`soundness::confirm_fold`) a fold that is not
+/// one. Since 2026-11-23 (`BREP_FOLD_ANALYTIC_EXEMPT`, default on) that
+/// confirmation rejects every same-face candidate on a face whose recognized
+/// carrier is one to one on its period, BEFORE reading any foot, seed or mesh
+/// point (`soundness::carrier_cannot_fold`): a cylinder, or a cone that does
+/// not cross its axis, or that ends exactly at its apex. On such a face no
+/// mesh can produce a fold, so the reason for the fallback does not arise.
+/// What else reads the mesh is unchanged in kind: the face-versus-face
+/// crossings are tested on triangles, and each crossing is still confirmed
+/// exactly on the carriers. On an exempt face every triangle is held within
+/// the chord (plus its unsplittable boundary edges' own bound) by
+/// [`triangle_bound_apex`]. That is [`triangle_bound`] tightened at the apex,
+/// where the plain bound reads the largest vertex radius. Its proof: the gap
+/// to a cone scales linearly about the apex. A triangle still over the chord
+/// with no edge left to split sends the face back to the display refinement;
+/// on other faces such a triangle stands. So the exempt face carries the same
+/// certificate as a cone face that stops short of its apex, read by a sharper
+/// bound.
+///
+/// What still goes to the display refinement: a cone through its apex (both
+/// nappes, `rho0 * rho1 < 0`), any carrier that is not one to one, and every
+/// apex face while `BREP_FOLD_ANALYTIC_EXEMPT=0`. A face the bounded
+/// refinement does not settle within its pass budget falls back as before.
+///
+/// Check: the scan runs twice, the exemption forced off and then on, and one
+/// `soundness.apex_check` line compares what the acceptance reads (flagged,
+/// confirmed crossings, folds, undecided, fold undecided, truncated); the
+/// forced-off report is returned. `BREP_SCAN_MESH_APEX_CENSUS=<file>` appends
+/// one line per apex-reaching face meshed by the scan.
+pub fn apex_exempt_mode() -> crate::env_read::Mode {
+    match apex_force() {
+        Some(true) => crate::env_read::Mode::On,
+        Some(false) => crate::env_read::Mode::Off,
+        None => crate::mode_switch!("BREP_SCAN_MESH_APEX_EXEMPT", false),
+    }
+}
+
+/// Whether the apex exemption applies to `face` in this run: the switch is
+/// on (or forced on by the check) and the face's carrier cannot fold.
+pub(super) fn apex_exempt_applies(face: &FaceRecord) -> bool {
+    apex_exempt_mode() == crate::env_read::Mode::On && crate::soundness::carrier_cannot_fold(&face.surface)
+}
+
+/// The apex census line for an apex-reaching face (`BREP_SCAN_MESH_APEX_CENSUS`),
+/// one write per line (several processes may share the file).
+pub(super) fn apex_census(face: &FaceRecord, bound: &FaceBound, exempt: bool) {
+    let Ok(path) = brep_geometry::env_read::var("BREP_SCAN_MESH_APEX_CENSUS") else { return };
+    let FaceBound::Ruled { rho0, rho1, .. } = *bound else { return };
+    let label = brep_geometry::env_read::var("BREP_CENSUS_LABEL").unwrap_or_default();
+    let line = format!(
+        "apex census: label {label} face {} rho0 {rho0:.6e} rho1 {rho1:.6e} cannot_fold {} mode {:?} exempt {exempt}\n",
+        face.id,
+        crate::soundness::carrier_cannot_fold(&face.surface),
+        apex_exempt_mode(),
+    );
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+thread_local! {
+    static APEX_FORCE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// The apex check's forced reading of the switch on this thread, if any.
+pub fn apex_force() -> Option<bool> {
+    APEX_FORCE.with(|cell| cell.get())
+}
+
+/// Force the apex exemption on this thread (`None` clears it), restoring the
+/// previous state on drop; carried onto the tessellator's workers per face.
+pub struct ApexForceScope {
+    previous: Option<bool>,
+}
+
+impl ApexForceScope {
+    pub fn set(force: Option<bool>) -> Self {
+        Self { previous: APEX_FORCE.with(|cell| cell.replace(force)) }
+    }
+}
+
+impl Drop for ApexForceScope {
+    fn drop(&mut self) {
+        APEX_FORCE.with(|cell| cell.set(self.previous));
+    }
+}
+
 /// Second-derivative bounds of a polynomial tensor spline, per knot span.
 ///
 /// The surface is `S(u, v) = Σ N_i,p(u) N_j,q(v) P_ij` with all weights equal,
@@ -431,6 +526,60 @@ pub(super) fn reaches_apex(bound: &FaceBound, positions: impl Iterator<Item = Ve
     }
     // No vertex at all (or a non-finite one): treat as reaching, the safe side.
     !(low <= high) || (apex >= low - margin && apex <= high + margin)
+}
+
+/// [`triangle_bound`] for a triangle of an apex-reaching cone face that the
+/// apex exemption keeps on the bounded refinement (`BREP_SCAN_MESH_APEX_EXEMPT`
+/// only; every other face reads [`triangle_bound`] unchanged).
+///
+/// Why: on a triangle touching the axis, [`triangle_bound`]'s ruled arm
+/// reads the largest vertex radius (`dist(axis, T)` is 0 and no bisector
+/// exists), so near the apex it says nothing. A boundary ruling from the apex
+/// then reads as large as its far end, and the refinement's allowance for an
+/// unsplittable edge would accept any triangle on it.
+///
+/// The bound: let `A` be the apex and `g(x) = |rho_s(z(x)) - rho(x)|` the
+/// horizontal gap the ruled arm bounds (an upper bound on the distance to the
+/// carrier). `rho` and `rho_s` are both linear along a ray from `A`, on one
+/// side of the apex plane, so `g(A + l (y - A)) = l g(y)` for `0 <= l <= 1`.
+/// The triangle `(A, P, Q)` is the union of the segments from `A` to `PQ`, so
+/// its gap is at most the gap on `PQ`, which [`triangle_bound`] bounds on the
+/// degenerate triangle `(P, Q, Q)`. A mesh vertex `V` near `A` moves each
+/// point of `(V, P, Q)` by at most `|V - A|`, and `g` is Lipschitz with
+/// constant `1 + |rho1 - rho0| / height`. Bound, for each vertex taken as `V`
+/// with the other two as `PQ`: `(1 + slope) |V - A| + triangle_bound(P, Q, Q)`.
+/// The smallest of these and [`triangle_bound`] itself is returned. The
+/// scaling holds only on one side of the apex, so when the vertices' axial
+/// heights straddle the apex plane, only [`triangle_bound`] is read.
+pub fn triangle_bound_apex(bound: &FaceBound, t: [Vec3; 3]) -> Option<f64> {
+    let base = triangle_bound(bound, t)?;
+    let FaceBound::Ruled { origin, axis, rho0, rho1, height } = *bound else {
+        return Some(base);
+    };
+    if rho0 == rho1 {
+        return Some(base);
+    }
+    let apex_height = rho0 * height / (rho0 - rho1);
+    let apex = origin.add(axis.scale(apex_height));
+    let side = |p: Vec3| p.sub(origin).dot(axis) - apex_height;
+    let (low, high) = t.iter().map(|p| side(*p)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| (lo.min(s), hi.max(s)));
+    let scale = t.iter().map(|p| p.x.abs().max(p.y.abs()).max(p.z.abs())).fold(apex.x.abs().max(apex.y.abs()).max(apex.z.abs()), f64::max);
+    if low < -pad(scale) && high > pad(scale) {
+        return Some(base);
+    }
+    let lipschitz = 1.0 + (rho1 - rho0).abs() / height;
+    let mut best = base;
+    for k in 0..3 {
+        let (p, q) = (t[(k + 1) % 3], t[(k + 2) % 3]);
+        let Some(segment) = triangle_bound(bound, [p, q, q]) else {
+            continue;
+        };
+        let candidate = lipschitz * t[k].sub(apex).length() + segment + pad(scale);
+        if candidate.is_finite() {
+            best = best.min(candidate);
+        }
+    }
+    Some(best)
 }
 
 /// An upper bound on the distance from any point of the triangle `t` to the

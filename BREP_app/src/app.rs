@@ -73,6 +73,14 @@ pub struct Spin {
     pub pressed: bool,
 }
 
+/// Where a [`BrepApp::request_plm_open`] answer goes: the opened document's
+/// name, or why it did not open.
+pub type PlmOpenReply = Box<dyn FnOnce(Result<String, String>) + Send>;
+
+/// How long a requested open may take before it is given up (the stream's
+/// control route stops waiting at 90 s).
+const PLM_OPEN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(85);
+
 pub struct BrepApp {
     /// Every OPEN MODEL and which one is active. Each document owns a full
     /// `EngineState` (the shared viewer brain `desktop.rs` / the wasm shell
@@ -122,6 +130,9 @@ pub struct BrepApp {
     settings: SettingsPanel,
     pub(crate) plugins: crate::plugins::PluginsPanel,
     pub(crate) javascript: crate::javascript::JavaScriptEditor,
+    /// The project workspace window, while open (File > Project workspace):
+    /// a second window of this process whose CAD is this window.
+    pub(crate) project_workspace: crate::project_workspace::Workspace,
     /// The active document's OWN BOM attributes (Part Number, Material, Mass,
     /// …) as a floating window, toggled from the toolbar's Properties button.
     /// Document-level, not selection-level: entity inspection is the context
@@ -222,6 +233,8 @@ pub struct BrepApp {
     /// selected; drives the engine directly and returns a feature id for the shell
     /// to expand in the history tree.
     context_bar: ContextBarPanel,
+    /// The phone's bottom controls over the view (`panels::mobile_bar`).
+    mobile_bar: crate::panels::mobile_bar::MobileBar,
     /// Sketch (S0): a seeded, read-only sketch preview — pushes a solved rectangle
     /// + circle to the `set_overlay` channel colored by solver mobility, and shows
     /// the DOF status readout. The engine-native sketcher's foundation surface.
@@ -266,6 +279,12 @@ pub struct BrepApp {
     /// "Open in CAD" from the PLM's page: the `?open=part/…/rev/…` this page
     /// was started with (wasm only), driven once a frame until it settles.
     plm_launch: Option<crate::panels::plm_launch::Launch>,
+    /// Who waits for the open `plm_launch` drives, when someone does: a
+    /// running server CAD session asked to open one more revision
+    /// ([`BrepApp::request_plm_open`]).
+    plm_launch_reply: Option<(PlmOpenReply, web_time::Instant)>,
+    /// Revisions asked for while another open was still settling, in order.
+    plm_open_queue: std::collections::VecDeque<(String, PlmOpenReply)>,
 
     /// The document handle the shared panels were last reset for. Compared to
     /// `docs.view_id()` at the top of every frame: ONE check catches a switch
@@ -506,6 +525,26 @@ impl BrepApp {
         &self.automation
     }
 
+    /// `--plm-open part/<part>/rev/<revision>`: open that revision through
+    /// the door the hosted app's `?open=` takes (`panels::plm_launch`), once
+    /// the store's index has it: read-only until Check out, as the web's Open
+    /// in CAD.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_plm_revision_at_start(&mut self, key: String) {
+        self.plm_launch = Some(crate::panels::plm_launch::Launch::new(key));
+    }
+
+    /// Open one more PLM revision in this running session, the way
+    /// `--plm-open` opens the first (a server CAD session: the PLM's part page
+    /// asked, one session per user). Already open: that document becomes the
+    /// active one. `reply` gets the document's name, or the sentence that
+    /// says why it could not open; requests wait their turn behind an open
+    /// still settling.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn request_plm_open(&mut self, key: String, reply: PlmOpenReply) {
+        self.plm_open_queue.push_back((key, reply));
+    }
+
     /// Open a file named on the command line — `brep-app model.nbrep`, which
     /// is also what a desktop file association hands us (`Exec=… %f`).
     ///
@@ -527,15 +566,6 @@ impl BrepApp {
     ///
     /// Native only: called before the first frame for the command line, and
     /// mid-session for a remote stream's upload ([`Self::open_uploaded_file`]).
-    /// `--plm-open part/<part>/rev/<revision>`: open that revision through
-    /// the door the hosted app's `?open=` takes (`panels::plm_launch`), once
-    /// the store's index has it: read-only until Check out, as the web's Open
-    /// in CAD.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn open_plm_revision_at_start(&mut self, key: String) {
-        self.plm_launch = Some(crate::panels::plm_launch::Launch::new(key));
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_path_from_command_line(&mut self, path: &std::path::Path) {
         // Absolute, so the store resolves it as a real file rather than as a
@@ -625,18 +655,35 @@ impl BrepApp {
         // hashed: no allocation per pass.
         let mut name = std::collections::hash_map::DefaultHasher::new();
         active.name().hash(&mut name);
+        // Every tab's name and unsaved dot too: the `open` list carries them.
+        for doc in self.docs.iter() {
+            doc.name().hash(&mut name);
+            doc.dirty_marker().hash(&mut name);
+        }
         (active.id(), self.docs.len(), active.edit_key(), active.dirty_marker(), name.finish())
     }
 
     /// The stream's `doc` message: the active tab's title and unsaved dot,
-    /// and every open tab's title.
+    /// every open tab's title (`documents`), and every open tab with its PLM
+    /// revision key (`part/<part>/rev/<revision>`, or null for a document not
+    /// in the PLM) and unsaved dot (`open`): the PLM's session list and the
+    /// session page's Close read it.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn stream_doc(&self) -> serde_json::Value {
         let active = self.docs.active();
+        let open: Vec<serde_json::Value> = self
+            .docs
+            .iter()
+            .map(|d| {
+                let key = d.name().and_then(crate::panels::plm_launch::revision_key_of);
+                serde_json::json!({ "title": d.title(), "key": key, "dirty": d.dirty_marker(), "active": d.id() == active.id() })
+            })
+            .collect();
         serde_json::json!({
             "title": active.title(),
             "dirty": active.dirty_marker(),
             "documents": self.docs.iter().map(|d| d.title()).collect::<Vec<_>>(),
+            "open": open,
         })
     }
 
@@ -976,6 +1023,7 @@ impl BrepApp {
             settings,
             plugins,
             javascript,
+            project_workspace: Default::default(),
             part_properties,
             replace_dialog: Default::default(),
             history: HistoryPanel::new(),
@@ -1002,6 +1050,7 @@ impl BrepApp {
             step_parts: crate::panels::step_parts::StepPartsPanel::new(),
             selection: SelectionPanel::new(),
             context_bar: ContextBarPanel::new(),
+            mobile_bar: crate::panels::mobile_bar::MobileBar::new(),
             sketch: SketchPanel::new(),
             sketch3d: Sketch3dPanel::new(),
             mode_bar: ModeBar::new(),
@@ -1014,6 +1063,8 @@ impl BrepApp {
             #[cfg(not(target_arch = "wasm32"))]
             reconnecting: None,
             plm_launch,
+            plm_launch_reply: None,
+            plm_open_queue: std::collections::VecDeque::new(),
             active_document,
             active_tab: active_document,
             sheets_pane_shown: false,
@@ -1057,6 +1108,61 @@ impl BrepApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn start_help_download(&mut self) {
         self.help.start_site();
+    }
+
+    /// File > Project workspace (the row and the `project_workspace` command):
+    /// the PLM's Projects page when connected to a PLM; else `project`'s room
+    /// started in this process and opened in the browser, or, with no project
+    /// named, the panel to choose one. A failure is also said as a notice.
+    pub fn open_project_workspace(&mut self, ctx: &egui::Context, project: Option<std::path::PathBuf>) -> Result<crate::project_workspace::Opened, String> {
+        if let Some(url) = crate::panels::plm_host::web_url(self.model_store.as_ref(), "#/projects") {
+            ctx.open_url(egui::OpenUrl::new_tab(url.clone()));
+            return Ok(crate::project_workspace::Opened::Plm(url));
+        }
+        #[cfg(all(feature = "workspace", feature = "mcp", not(target_arch = "wasm32")))]
+        {
+            let Some(project) = project else {
+                self.project_workspace.open_panel();
+                return Ok(crate::project_workspace::Opened::Panel);
+            };
+            self.start_project_workspace(ctx, project, Default::default(), true)
+        }
+        #[cfg(not(all(feature = "workspace", feature = "mcp", not(target_arch = "wasm32"))))]
+        {
+            let _ = project;
+            let error = "This build has no project workspace. In a browser, open a project from your PLM's Projects page.".to_string();
+            self.docs.engine_mut().push_notice(format!("Project workspace: {error}"));
+            Err(error)
+        }
+    }
+
+    /// Start `project`'s room on threads of this process, with this app as its
+    /// CAD (its MCP server started for the room), and open it in the browser
+    /// when `open_browser`. The `--workspace` command line and File > Project
+    /// workspace both come here.
+    #[cfg(all(feature = "workspace", feature = "mcp", not(target_arch = "wasm32")))]
+    pub fn start_project_workspace(
+        &mut self,
+        ctx: &egui::Context,
+        project: std::path::PathBuf,
+        options: brep_workspace::host::Options,
+        open_browser: bool,
+    ) -> Result<crate::project_workspace::Opened, String> {
+        let (queue, adapter, window) = (self.automation.clone(), self.diagnostics.adapter_line(), ctx.clone());
+        let link_cad = move || crate::project_workspace::link_cad_window(queue, adapter, window);
+        match self.project_workspace.start(project.clone(), options, link_cad) {
+            Ok(url) => {
+                if open_browser {
+                    ctx.open_url(egui::OpenUrl::new_tab(url.clone()));
+                }
+                Ok(crate::project_workspace::Opened::Room { project: project.display().to_string(), url })
+            }
+            Err(error) => {
+                self.project_workspace.report(error.clone());
+                self.docs.engine_mut().push_notice(format!("Project workspace: {error}"));
+                Err(error)
+            }
+        }
     }
 
     /// The Help button, and the `help_open` command that presses it. In the
@@ -1791,9 +1897,18 @@ impl BrepApp {
             "__brepAutoConstraints" => self.auto_constraints.state_json(),
             "__brepStepParts" => self.step_parts.state_json(),
             "__brepSelectionFilter" => engine.selection_filter_json(),
+            "__brepGroupByFeature" => serde_json::json!({
+                "sticky": engine.group_by_feature(),
+                "held": engine.group_held(),
+                "active": engine.group_active(),
+                "heldKind": engine.filter_override(),
+                "heldKindRefused": engine.filter_override_refused(),
+            })
+            .to_string(),
             "__brepFilterButton" => self.selection.button_json(),
             "__brepContext" => self.context_bar.state_json(),
             "__brepPickBar" => self.pick_bar.state_json(),
+            "__brepMobileBar" => self.mobile_bar.state_json(engine),
             "__brepDocuments" => document_tabs::state_json(&self.docs),
             "__brepRecovery" => self.recovery.state_json(),
             "__brepClosing" => self.closing_json(),
@@ -2078,7 +2193,7 @@ impl BrepApp {
                 self.step_parts.open();
             }
             // Wire harness's Declare connection point: the part's FIRST port
-            // group, with one point at the origin. It exists because the
+            // group, with one UNSET point (placed once its seat is picked). It exists because the
             // Qualify pane is on screen only while the part declares some — so
             // without it a 3D-only part could never get its first one from the
             // UI at all. The pane is surfaced by the dock's own ports door on
@@ -2089,12 +2204,12 @@ impl BrepApp {
                     Some(serde_json::json!([{
                         "name": crate::workbench::wire_harness::FIRST_GROUP,
                         "purpose": crate::workbench::wire_harness::FIRST_PURPOSE,
+                        // Unset: no marker and no wire end until its point or
+                        // body is picked in the Qualify pane (never the origin
+                        // by default).
                         "points": [{
                             "name": crate::workbench::wire_harness::FIRST_POINT,
-                            "transform": {
-                                "position": [0.0, 0.0, 0.0],
-                                "rotationEuler": [0.0, 0.0, 0.0],
-                            },
+                            "unset": true,
                         }],
                     }])),
                     None,
@@ -2223,6 +2338,9 @@ impl BrepApp {
         let draws = raw_input.viewports.get(&egui::ViewportId::ROOT).and_then(|v| v.visible()).unwrap_or(true);
         let drew = crate::automation::actions::note_pass(ctx, draws);
         if !draws || !drew {
+            // A capture's picture is answered all the same: it waits for no
+            // widget, and is in this pass's input alone.
+            self.automation.drain_captures(raw_input, ctx.cumulative_frame_nr(), ctx.pixels_per_point(), view);
             return;
         }
         self.automation.drain_input(raw_input, ctx.cumulative_frame_nr(), ctx.pixels_per_point(), view, ctx);
@@ -2572,6 +2690,20 @@ impl eframe::App for BrepApp {
         }
 
         // --- "Open in CAD" (?open=part/…/rev/…) --------------------------------
+        if self.plm_launch.is_none() {
+            if let Some((key, reply)) = self.plm_open_queue.pop_front() {
+                self.plm_launch = Some(crate::panels::plm_launch::Launch::new(key));
+                self.plm_launch_reply = Some((reply, web_time::Instant::now()));
+            }
+        }
+        // An open someone waits for that has not settled in time (a read
+        // that never answers) is given up, so the opens queued behind it run.
+        if self.plm_launch_reply.as_ref().is_some_and(|(_, since)| since.elapsed() > PLM_OPEN_DEADLINE) {
+            if let Some((reply, _)) = self.plm_launch_reply.take() {
+                reply(Err("it did not open in time".into()));
+            }
+            self.plm_launch = None;
+        }
         if let Some(launch) = self.plm_launch.as_mut() {
             use crate::panels::plm_launch::Step;
             let step = launch.step(self.model_store.as_ref(), &mut self.docs, &mut self.file);
@@ -2586,8 +2718,22 @@ impl eframe::App for BrepApp {
             if step.settles() {
                 crate::panels::plm_launch::forget_query();
             }
+            let answer = match &step {
+                Step::Opened(name) | Step::OpenedEmpty(name) => Some(Ok(name.clone())),
+                Step::Refused(sentence) | Step::SignIn(sentence) => Some(Err(sentence.clone())),
+                _ => None,
+            };
+            if let Some(answer) = answer {
+                if let Some((reply, _)) = self.plm_launch_reply.take() {
+                    reply(answer);
+                }
+            }
             if launch.is_done() {
                 self.plm_launch = None;
+                // Settled without saying how: whoever waits is not left waiting.
+                if let Some((reply, _)) = self.plm_launch_reply.take() {
+                    reply(Err("the revision did not open".into()));
+                }
             } else {
                 ui.ctx().request_repaint();
             }
@@ -2712,6 +2858,12 @@ impl eframe::App for BrepApp {
         }
         if toolbar_outcome.plugins { self.plugins.open = !self.plugins.open; }
         if toolbar_outcome.javascript { self.javascript.open = !self.javascript.open; }
+        if toolbar_outcome.workspace {
+            let _ = self.open_project_workspace(&ctx, None);
+        }
+        if let Some(project) = self.project_workspace.show(&ctx) {
+            let _ = self.open_project_workspace(&ctx, Some(project));
+        }
         if let Some(id) = toolbar_outcome.plugin_action {
             if let Err(error) = self.plugins.open_action(self.docs.engine(), &id) { self.plugins.error = Some(error); }
         }
@@ -2862,7 +3014,13 @@ impl eframe::App for BrepApp {
         // in a right-to-left row so the context content gets what is left of
         // the width and never runs under it.
         self.collect_busy(&ctx);
-        let status_bar_top = if focused_pick {
+        // A phone's bottom sheet (mobile editing A1) is up: the status row would
+        // only take height from the form and the view while a form is edited.
+        // It is not drawn; the working indicator moves to the sheet's grab row
+        // (drawn after the dock) and a reference pick brings its own filter in
+        // the pick bar. Read from the last frame's sheet: the dock draws later.
+        let sheet_up = crate::viewport::touch::phone(&ctx) && self.dock.mobile_sheet_rect().is_some();
+        let status_bar_top = if focused_pick || sheet_up {
             // The pick bar carries the filter button; nothing of the bar
             // stays published.
             self.busy.clear_hits();
@@ -3220,8 +3378,10 @@ impl eframe::App for BrepApp {
 
         // --- desktop update notice: an installed update closes the app through
         // the close path below, which keeps unsaved work for recovery.
+        // A clean capture's pass (`viewcube: false`, never presented) leaves
+        // the notice out of the picture as it leaves the cube.
         #[cfg(not(target_arch = "wasm32"))]
-        if self.updater.show(&ctx) {
+        if !self.viewport.capture_hides_viewcube() && self.updater.show(&ctx) {
             self.close_asked = true;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -3249,6 +3409,7 @@ impl eframe::App for BrepApp {
         }
         self.report_followup.tick(&ctx, self.docs.engine_mut());
         self.sketch.show_text_dialog(&ctx, self.docs.engine_mut());
+        self.sketch.show_position_dialog(&ctx, self.docs.engine_mut());
 
         // --- Info: the licences + this session's diagnostics + the MCP start
         // button, a floating window toggled from the toolbar's info button.
@@ -3342,6 +3503,11 @@ impl eframe::App for BrepApp {
         // id to expand in the history tree.
         #[cfg(all(feature = "automation", target_arch = "wasm32"))]
         crate::automation::registry::publish("__brepMobileActions", "compact action menu button rectangle", "{}");
+        // The inline offer strip (mobile editing A2): touch layout, modeling
+        // (not sketch), no feature form open; armed before the context bar draws.
+        let strip_armed = compact && !sketch && !focused_pick && self.history.form_open().0.is_none() && self.dock.mobile_bar_rect().is_some();
+        self.mobile_bar.clear();
+        crate::panels::action_rail::set_mobile_strip_frame(&ctx, self.dock.mobile_bar_rect().filter(|_| strip_armed));
         if focused_pick || (compact && (entity_drawer_open || (!sketch && self.dock.mobile_drawer_open()))) {
             crate::panels::action_rail::close_mobile_actions(&ctx);
             self.mode_bar.clear_hits();
@@ -3368,6 +3534,11 @@ impl eframe::App for BrepApp {
             };
             overlay
                 .show(&ctx, |ui| {
+                    // 0a. The touch layout's selection controls (mobile editing A4),
+                    // first in the column so the rest stack under them.
+                    if compact && !sketch {
+                        self.mobile_bar.selection_controls(ui, self.docs.engine_mut(), self.model_store.as_ref());
+                    }
                     // 0. The family-row preview's card: which row, and Exit.
                     self.family_table.preview_card(ui, self.docs.engine_mut());
                     // 1. Exit controls for whatever special mode is active.
@@ -3401,10 +3572,23 @@ impl eframe::App for BrepApp {
                     }
                     };
                     if compact {
-                        if has_actions {
+                        if has_actions && strip_armed {
+                            // The strip at the bottom carries the offers and More.
+                            draw_actions(ui);
+                            // The chooser's blob as with the Actions button, its
+                            // entry (`open`) being the strip's More tile.
+                            #[cfg(all(feature = "automation", target_arch = "wasm32"))]
+                            if let Some(more) = crate::panels::action_rail::mobile_strip_drawn(ui.ctx())
+                                .and_then(|strip| strip.hits.get("strip:more").copied())
+                            {
+                                crate::automation::registry::publish("__brepMobileActions", "shared action chooser and entry rectangles",
+                                    &crate::panels::action_rail::mobile_actions_json(ui.ctx(), more));
+                            }
+                        } else if has_actions {
                             ui.set_min_width(110.0);
                             let button = crate::ui_kit::chrome_parts::fill_button(ui, egui::vec2(110.0, 44.0), "Actions", false);
                             if button.clicked() { crate::panels::action_rail::open_mobile_actions(ui.ctx()); }
+                            self.mobile_bar.note_actions_entry(button.rect);
                             draw_actions(ui);
                             #[cfg(all(feature = "automation", target_arch = "wasm32"))]
                             crate::automation::registry::publish("__brepMobileActions", "shared action chooser and entry rectangles",
@@ -3421,6 +3605,19 @@ impl eframe::App for BrepApp {
                 self.history.focus_feature(focus);
                 if compact { self.dock.show_pane(PaneKind::History); }
             }
+            // A handle the SELECTION showed was dragged and let go (mobile
+            // editing B4): the edit shows as an edit of its feature. On a phone
+            // the feature's form opens in the sheet at its one-line peek, so the
+            // model stays in view. A tablet and a desktop keep their layout (a
+            // drawer opened over the model after every drag would hide it).
+            // Taken at the release, never mid-drag: opening the form re-arms the
+            // gizmo, which would split the drag's undo step.
+            if let Some(feature) = self.docs.engine_mut().take_selection_handle_edited() {
+                if crate::viewport::touch::phone(&ctx) {
+                    self.history.focus_feature(feature);
+                    crate::panels::dock::request_sheet_peek(&ctx);
+                }
+            }
             // The Info action returns one target per selected entity — open (or, on
             // dedup, keep) a pinned Info window for each. Drawn below.
             if let Some(id) = plugin_action {
@@ -3436,6 +3633,50 @@ impl eframe::App for BrepApp {
             }
         }
 
+        // The phone's selection controls (mobile editing A4): over the model,
+        // never in sketch mode (its own bars), under an open drawer or in a
+        // focused reference pick (the pick bar owns the screen).
+        if compact {
+            let strip = crate::panels::action_rail::mobile_strip_drawn(&ctx);
+            // The bottom bar with no strip in it is where work starts: Add
+            // feature and New sketch (integrator 2026-12-06).
+            let mut start = None;
+            if strip.is_none() {
+                if let Some(bar) = self.dock.mobile_bar_rect().filter(|_| strip_armed) {
+                    let editable = self.docs.active().access().is_editable();
+                    let part = crate::document::is_part_workbench(&self.docs.engine().settings.workbench);
+                    start = self.mobile_bar.bar_actions(&ctx, bar, self.docs.engine_mut(), editable, part);
+                }
+            }
+            self.mobile_bar.record_strip(&ctx, strip);
+            match start {
+                Some(crate::panels::mobile_bar::BarAction::AddFeature) => self.history.open_add_palette(self.docs.engine()),
+                Some(crate::panels::mobile_bar::BarAction::NewSketch) => self.history.add_feature_of_type(self.docs.engine_mut(), "S"),
+                None => {}
+            }
+        }
+        // The working indicator at the right end of the phone sheet's grab
+        // row, where the status row it lives in is not drawn.
+        if let Some(sheet) = self.dock.mobile_sheet_rect().filter(|_| sheet_up && !focused_pick) {
+            egui::Area::new(egui::Id::new("brep-mobile-sheet-busy"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(sheet.center().x + 30.0, sheet.top()))
+                .movable(false)
+                .show(&ctx, |ui| {
+                    ui.set_width(sheet.right() - 8.0 - (sheet.center().x + 30.0));
+                    ui.set_height(22.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.busy.show(ui));
+                });
+        } else if sheet_up != (crate::viewport::touch::phone(&ctx) && self.dock.mobile_sheet_rect().is_some()) {
+            // The sheet came or went this frame: the status row follows next frame.
+            ctx.request_repaint();
+        }
+        // The Add feature palette when its tree is not on screen (the bar's
+        // Add feature on a phone); a pick adds as the tree's palette does.
+        self.history.show_palette_undrawn(&ctx, self.docs.engine_mut());
+        if self.history.take_insert_component_request() {
+            self.file.dispatch(FileAction::InsertComponent, &mut self.docs, self.model_store.as_ref());
+        }
         if compact { crate::panels::action_rail::show_mobile_actions(&ctx); }
 
         // --- THE DIALOG DOOR: every dynamically generated dialog that opened
@@ -3596,9 +3837,9 @@ impl eframe::App for BrepApp {
             crate::automation::registry::publish("__brepRecoveryHit", "recovery prompt widget rects", &self.recovery.hits_json());
             #[cfg(not(target_arch = "wasm32"))]
             crate::automation::registry::publish("__brepHelpHit", "desktop help download notice widget rects (help:cancel help:online help:close)", &self.help.hits_json());
-            #[cfg(target_arch = "wasm32")]
+            // The compact layout's controls: the web build's mobile pages, and
+            // natively a streamed phone's session (`viewport::touch::compact`).
             crate::automation::registry::publish("__brepMobileDock", "compact dock drawer controls", &self.dock.mobile_state_json());
-            #[cfg(target_arch = "wasm32")]
             crate::automation::registry::publish("__brepMobileSketch", "compact sketch entity drawer controls", &serde_json::json!({
                 "compact": compact, "open": entity_drawer_open,
                 "rects": serde_json::from_str::<serde_json::Value>(&crate::automation::hit_rects::hits_json(mobile_sketch_hits.iter())).unwrap_or_default(),

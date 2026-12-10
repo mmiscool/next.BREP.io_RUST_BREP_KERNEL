@@ -123,12 +123,23 @@ pub struct Inbox {
     pub input: Vec<ClientMsg>,
     /// The controller's latest surface `(w, h, dpr)` in CSS pixels.
     pub resize: Option<(f32, f32, f32)>,
+    /// The controller's latest touch-layout wish (hello or resize).
+    pub touch: Option<bool>,
     /// A client joined (it needs a frame even if nothing changed).
     pub joined: bool,
     /// An ack freed a client that had been skipped.
     pub acked: bool,
     /// Files the page uploaded, on disk, for the app to open.
     pub uploaded: Vec<std::path::PathBuf>,
+    /// PLM revisions the PLM asked the app to open (`POST /stream/control/open`).
+    pub opens: Vec<OpenRequest>,
+}
+
+/// One revision the PLM asked a running session to open, and where the
+/// answer goes: the document's name, or the sentence that says why not.
+pub struct OpenRequest {
+    pub key: String,
+    pub reply: tokio::sync::oneshot::Sender<Result<String, String>>,
 }
 
 /// An upload the controller announced: its bytes come by POST.
@@ -156,6 +167,9 @@ pub struct HubInner {
     /// Offer ids, oldest first.
     offer_order: std::collections::VecDeque<String>,
     uploads: u64,
+    /// The app's open documents as the stream last told them (the `doc`
+    /// message), for `GET /stream/control/documents`.
+    pub documents: serde_json::Value,
 }
 
 /// Shared by the host loop and the sockets.
@@ -285,7 +299,7 @@ impl Hub {
         origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) == Some(host)
     }
 
-    fn join(&self, role: Role, w: Option<f32>, h: Option<f32>, dpr: Option<f32>) -> (u64, Role, ClientIo) {
+    fn join(&self, role: Role, w: Option<f32>, h: Option<f32>, dpr: Option<f32>, touch: Option<bool>) -> (u64, Role, ClientIo) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let slot = Arc::new(Mutex::new(None));
         let notify = Arc::new(tokio::sync::Notify::new());
@@ -298,6 +312,9 @@ impl Hub {
             inner.controller = Some(id);
             if let (Some(w), Some(h)) = (w, h) {
                 inner.inbox.resize = Some((w, h, dpr.unwrap_or(1.0)));
+            }
+            if touch.is_some() {
+                inner.inbox.touch = touch;
             }
         }
         inner.clients.insert(
@@ -375,7 +392,12 @@ impl Hub {
                 self.announce(&mut inner, id, &name, size);
                 return;
             }
-            ClientMsg::Resize { w, h, dpr } if controller => inner.inbox.resize = Some((w, h, dpr)),
+            ClientMsg::Resize { w, h, dpr, touch } if controller => {
+                inner.inbox.resize = Some((w, h, dpr));
+                if touch.is_some() {
+                    inner.inbox.touch = touch;
+                }
+            }
             other if controller => inner.inbox.input.push(other),
             _ => return,
         }
@@ -407,6 +429,8 @@ pub fn start(listener: std::net::TcpListener, hub: Arc<Hub>) -> Result<std::thre
         .route("/stream/ws", get(upgrade))
         .route("/stream/uploads/:id", post(upload))
         .route("/stream/downloads/:id", get(download))
+        .route("/stream/control/open", post(control_open))
+        .route("/stream/control/documents", get(control_documents))
         .with_state(hub);
     std::thread::Builder::new()
         .name("brep-stream-server".into())
@@ -449,6 +473,77 @@ async fn upgrade(State(hub): State<Arc<Hub>>, headers: HeaderMap, ws: WebSocketU
         return (StatusCode::UNAUTHORIZED, "wrong token").into_response();
     }
     ws.max_message_size(64 << 20).on_upgrade(move |socket| serve(hub, socket, signed_in))
+}
+
+/// Whether a control request may go on: only a server-side caller that holds
+/// the stream's token (the PLM that started this session). Refused when the
+/// server has no token, when the request carries an `Origin` (a browser page,
+/// even a same-origin one, always sends one on a POST), or when the bearer is
+/// missing or wrong. A browser never reaches these routes through the PLM,
+/// whose proxy forwards only the page's own routes.
+async fn control_allowed(hub: &Hub, headers: &HeaderMap) -> Result<(), Response> {
+    if hub.token.is_empty() {
+        return Err((StatusCode::FORBIDDEN, "this stream has no token: no control").into_response());
+    }
+    if headers.contains_key(header::ORIGIN) {
+        return Err((StatusCode::FORBIDDEN, "control is not for pages").into_response());
+    }
+    if !headers.contains_key(header::AUTHORIZATION) || !bearer_ok(hub, headers).await {
+        return Err((StatusCode::UNAUTHORIZED, "wrong token").into_response());
+    }
+    Ok(())
+}
+
+/// A JSON answer (axum's `Json` needs a feature this crate does not turn on).
+fn json_body(status: StatusCode, value: serde_json::Value) -> Response {
+    (status, [(header::CONTENT_TYPE, "application/json")], value.to_string()).into_response()
+}
+
+/// How long `POST /stream/control/open` waits for the app to open a revision.
+const OPEN_WAIT: Duration = Duration::from_secs(90);
+
+#[derive(serde::Deserialize)]
+struct OpenBody {
+    key: String,
+}
+
+/// `POST /stream/control/open {key: "part/<p>/rev/<r>"}`: the PLM asks the
+/// running session to open one more revision, or to show it if it is
+/// already open. Answers `{name}` once it is open, or `422 {error}` with the
+/// sentence that says why not (the session runs on either way).
+async fn control_open(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    if let Err(refused) = control_allowed(&hub, &headers).await {
+        return refused;
+    }
+    let Ok(OpenBody { key }) = serde_json::from_slice::<OpenBody>(&body) else {
+        return (StatusCode::BAD_REQUEST, "expected {\"key\": \"part/<part>/rev/<revision>\"}").into_response();
+    };
+    let shaped = matches!(key.split('/').collect::<Vec<_>>().as_slice(),
+        ["part", part, "rev", revision] if !part.is_empty() && !revision.is_empty())
+        && !key.chars().any(|c| c.is_control() || c.is_whitespace());
+    if !shaped {
+        return (StatusCode::BAD_REQUEST, "the key is not part/<part>/rev/<revision>").into_response();
+    }
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    hub.lock().inbox.opens.push(OpenRequest { key, reply });
+    (hub.wake)();
+    match tokio::time::timeout(OPEN_WAIT, answer).await {
+        Ok(Ok(Ok(name))) => json_body(StatusCode::OK, serde_json::json!({ "name": name })),
+        Ok(Ok(Err(why))) => json_body(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({ "error": why })),
+        Ok(Err(_)) => json_body(StatusCode::SERVICE_UNAVAILABLE, serde_json::json!({ "error": "the CAD session is closing" })),
+        Err(_) => json_body(StatusCode::GATEWAY_TIMEOUT, serde_json::json!({ "error": "the CAD session did not open it in time; it may still appear there" })),
+    }
+}
+
+/// `GET /stream/control/documents`: the open documents as the stream last
+/// told the pages (`title`, `dirty`, and `open`: each document's `title`,
+/// PLM `key` or null, and unsaved `dirty`).
+async fn control_documents(State(hub): State<Arc<Hub>>, headers: HeaderMap) -> Response {
+    if let Err(refused) = control_allowed(&hub, &headers).await {
+        return refused;
+    }
+    let documents = hub.lock().documents.clone();
+    json_body(StatusCode::OK, documents)
 }
 
 /// A client's file name with no path in it: the last component, control and
@@ -595,7 +690,7 @@ async fn serve(hub: Arc<Hub>, mut socket: WebSocket, signed_in: bool) {
     // The first message is the hello, within ten seconds.
     let hello = tokio::time::timeout(Duration::from_secs(10), socket.recv()).await;
     let Ok(Some(Ok(Message::Text(text)))) = hello else { return };
-    let Ok(ClientMsg::Hello { v, token, role, w, h, dpr }) = serde_json::from_str::<ClientMsg>(&text) else {
+    let Ok(ClientMsg::Hello { v, token, role, w, h, dpr, touch }) = serde_json::from_str::<ClientMsg>(&text) else {
         let _ = socket.send(json(serde_json::json!({"t": "error", "code": "protocol", "msg": "the first message must be hello"}))).await;
         return;
     };
@@ -609,7 +704,7 @@ async fn serve(hub: Arc<Hub>, mut socket: WebSocket, signed_in: bool) {
         return;
     }
     let asked = if role.as_deref() == Some("view") { Role::View } else { Role::Control };
-    let (id, role, mut io) = hub.join(asked, w, h, dpr);
+    let (id, role, mut io) = hub.join(asked, w, h, dpr, touch);
     let (sw, sh, ppp) = *hub.surface.lock().unwrap();
     let welcome = serde_json::json!({
         "t": "welcome", "v": PROTOCOL, "session": hub.session, "role": role.name(),

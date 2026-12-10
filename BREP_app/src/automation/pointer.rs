@@ -135,6 +135,10 @@ pub struct Pointer {
     /// egui (`Context::set_os`) by `drain_input`, and it decides how
     /// [`Modifiers`] map to egui's.
     pub platform: Option<Platform>,
+    /// The kind the script says its pointer is, from `pointer_kind` on:
+    /// `Some(true)` a pen, `Some(false)` a mouse or finger. Applied by
+    /// `drain_input` (`touch::note_pointer`) each pass a script sets it.
+    pub pen: Option<bool>,
     /// Whether the last pass's `raw.modifiers` were this pointer's (see
     /// `drain_input`): the user's own modifiers apply otherwise.
     pub modifiers_applied: bool,

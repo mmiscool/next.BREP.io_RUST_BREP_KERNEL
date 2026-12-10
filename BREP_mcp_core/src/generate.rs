@@ -67,16 +67,40 @@ pub fn features_md() -> String {
     let mut out = String::new();
     out.push_str(HEADER);
     out.push_str("\n# Feature schemas\n\n");
+    out.push_str(
+        "A param with an \"applies when\" entry takes effect only then; otherwise the form does not draw it and \
+         the feature ignores it (its stored value is kept). Every `boolean_operation` param follows one rule of \
+         its own: with `operation` NONE, its `targets` and `mergeCoplanarFaces` do nothing and are not drawn.\n",
+    );
     for e in crate::schema::entries() {
         let id = crate::schema::identity(&e);
         let schema = crate::schema::to_json_schema(&e);
         out.push_str(&format!("\n## {} (`{}`, short `{}`)\n\n", id.long_name, id.feature_type, id.short_name));
         let props = schema["properties"].as_object().cloned().unwrap_or_default();
-        out.push_str("| param | kind | default |\n|---|---|---|\n");
+        // A param that takes effect only under another field's value says so:
+        // the form hides it otherwise and the feature ignores it.
+        let conditional = props.values().any(|p| p.get("x-appliesWhen").is_some() || p.get("x-appliesWhenParts").is_some());
+        if conditional {
+            out.push_str("| param | kind | default | applies when |\n|---|---|---|---|\n");
+        } else {
+            out.push_str("| param | kind | default |\n|---|---|---|\n");
+        }
         for (name, p) in props {
             let kind = p["x-paramType"].as_str().unwrap_or("?");
             let default = p.get("default").map(|d| d.to_string()).unwrap_or_default();
-            out.push_str(&format!("| `{name}` | {kind} | `{default}` |\n"));
+            if conditional {
+                let mut when = p.get("x-appliesWhen").map(crate::schema::applies_when_text).unwrap_or_default();
+                // A rule on one part of a composite param: `rotationEuler: directionRef is empty`.
+                for (part, rule) in p.get("x-appliesWhenParts").and_then(Value::as_object).into_iter().flatten() {
+                    if !when.is_empty() {
+                        when.push_str("; ");
+                    }
+                    when.push_str(&format!("{part}: {}", crate::schema::applies_when_text(rule)));
+                }
+                out.push_str(&format!("| `{name}` | {kind} | `{default}` | {when} |\n"));
+            } else {
+                out.push_str(&format!("| `{name}` | {kind} | `{default}` |\n"));
+            }
         }
         if let Some(un) = schema["x-unmapped"].as_array() {
             if !un.is_empty() {

@@ -872,6 +872,16 @@ pub(super) fn snap_curve_ends(
         .or_refuse(KernelStage::Intersect, "NurbsCurve::new")
 }
 
+/// `BREP_LIES_ON_SPAN_CULL` (default on; =0 projects every sample):
+/// [`curve_lies_on_surface`] answers no at a sample the surface's span control
+/// boxes ([`brep_geometry::spatial::SurfaceSpanBoxes`]) already place beyond
+/// the carrier tolerance. A projection's distance is to a point of the
+/// surface, so it is at least that bound, and the projected sample would have
+/// answered no as well.
+fn lies_on_span_cull_enabled() -> bool {
+    crate::switch!("BREP_LIES_ON_SPAN_CULL", true)
+}
+
 pub fn curve_lies_on_surface(
     curve: &NurbsCurve,
     surface: &NurbsSurface,
@@ -882,6 +892,7 @@ pub fn curve_lies_on_surface(
     // grazing contact is not a shared section, and translating the operands
     // must not enlarge that geometric allowance.
     let carrier_tolerance = tolerance.max(1e-7);
+    let spans = if lies_on_span_cull_enabled() { surface.span_boxes() } else { None };
     // The quarter samples first, then — only for a curve every one of them
     // admitted — the odd eighths. The quarters alone are exactly where a
     // four-quadrant NURBS circle has its knots, so a circle that merely
@@ -893,6 +904,9 @@ pub fn curve_lies_on_surface(
         let point = curve
             .evaluate(start + (end - start) * fraction)
             .or_refuse(KernelStage::Intersect, "evaluate")?;
+        if spans.is_some_and(|spans| spans.beyond(point, carrier_tolerance).is_some()) {
+            return Ok(false);
+        }
         if project_point_to_surface(surface, point)
             .or_refuse(KernelStage::Intersect, "project_point_to_surface")?
             .distance
@@ -1337,12 +1351,127 @@ pub fn curve_spans_after_whole_miss(
         return Ok(Vec::new());
     }
     let split_clock = profile_enabled().then(Instant::now);
-    let spans = curve_spans_after_whole_miss_impl(curve, face, face_edges, tolerance);
+    let (cull, check) = (span_hull_cull_enabled(), span_hull_cull_check());
+    let beyond = (cull || check) && curve_beyond_surface(&curve, &face.surface, tolerance);
+    let spans = if cull && beyond && !check {
+        Ok(Vec::new())
+    } else {
+        let full = curve_spans_after_whole_miss_impl(curve, face, face_edges, tolerance);
+        if check {
+            let found = match &full { Ok(spans) => spans.len().to_string(), Err(_) => "refused".into() };
+            // One write per line: worker processes share the stream.
+            let line = format!("LIES_ON_SPAN_HULL_CULL beyond={beyond} full={found} disagree={} applied={cull}\n",
+                beyond && !matches!(&full, Ok(spans) if spans.is_empty()));
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+        }
+        if cull && beyond { Ok(Vec::new()) } else { full }
+    };
     if let Some(started) = split_clock {
         let elapsed = started.elapsed();
         imprint_split_add(|split| { split.lies_span += elapsed; split.lies_span_calls += 1; });
     }
     spans
+}
+
+/// `BREP_LIES_ON_SPAN_HULL_CULL` (default on since 0.37.0, `=0` restores the old path): see [`curve_beyond_surface`].
+fn span_hull_cull_enabled() -> bool {
+    crate::switch!("BREP_LIES_ON_SPAN_HULL_CULL", true)
+}
+
+/// `BREP_LIES_ON_SPAN_HULL_CULL_CHECK=1`: the span search also runs where the
+/// cull holds, and one `LIES_ON_SPAN_HULL_CULL` line per search says what it
+/// found; the answer is the one `BREP_LIES_ON_SPAN_HULL_CULL` selects.
+fn span_hull_cull_check() -> bool {
+    crate::switch!("BREP_LIES_ON_SPAN_HULL_CULL_CHECK", false)
+}
+
+/// SPAN HULL CULL (`BREP_LIES_ON_SPAN_HULL_CULL`, default on since 0.37.0, `=0` restores the old path): whether no
+/// piece of `curve` can lie on `surface`, so that
+/// [`curve_spans_after_whole_miss`] has no span to find. A span is kept only
+/// when [`curve_lies_on_surface`] admits all its samples, each within the
+/// carrier tolerance (`tolerance.max(1e-7)`) of the surface. The curve lies in
+/// its control hull (every weight finite and positive), the surface in its
+/// span control boxes, and the hull is beyond every box by more than that
+/// tolerance, so every sample of every span is farther than it from the
+/// surface. The answer, no spans, is the full search's whenever that search
+/// is readable. The one difference: a crossing search that would refuse
+/// (an unreadable intersection or overlap test) is not taken. On
+/// knurled-cap-threaded-inside the search ran 20,215 times, found a crossing 4
+/// times, and cost 0.78 s.
+fn curve_beyond_surface(curve: &NurbsCurve, surface: &NurbsSurface, tolerance: f64) -> bool {
+    let Some(spans) = surface.span_boxes() else { return false };
+    if !curve.control_points.iter().all(|c| c.w.is_finite() && c.w > 0.0) {
+        return false;
+    }
+    let Ok(points) = curve.control_points.iter().map(|c| c.point()).collect::<Result<Vec<_>, _>>() else { return false };
+    if !points.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+        return false;
+    }
+    spans.beyond_box(Aabb::from_points(points), tolerance.max(1e-7)).is_some()
+}
+
+thread_local! {
+    /// [`span_crossings`]' readings, keyed by both curves' content and the
+    /// tolerance's bits. Bounded by `reading_memo::capacity` and cleared with
+    /// the reading memos ([`clear_span_crossing_memo`]).
+    static SPAN_CROSSING_MEMO: std::cell::RefCell<HashMap<[u64; 2], Vec<brep_geometry::CurveCurveIntersection>>> =
+        std::cell::RefCell::new(HashMap::default());
+}
+
+/// `BREP_SPAN_CROSSING_MEMO` (default on since 0.37.0, `=0` restores the old path): see [`span_crossings`].
+fn span_crossing_memo_enabled() -> bool {
+    crate::switch!("BREP_SPAN_CROSSING_MEMO", true)
+}
+
+/// `BREP_SPAN_CROSSING_MEMO_CHECK=1`: every served reading is also computed
+/// afresh and compared; a `SPAN_CROSSING_MEMO disagree` line is printed for
+/// any difference, and the fresh reading is the one used.
+fn span_crossing_memo_check() -> bool {
+    crate::switch!("BREP_SPAN_CROSSING_MEMO_CHECK", false)
+}
+
+
+/// Drop every memoised span crossing (`clear_reading_memos`).
+pub fn clear_span_crossing_memo() {
+    SPAN_CROSSING_MEMO.with(|memo| memo.borrow_mut().clear());
+}
+
+/// SPAN CROSSING MEMO (`BREP_SPAN_CROSSING_MEMO`, default on since 0.37.0, `=0` restores the old path): the span
+/// search's crossings of an operand curve with a face's boundary edge,
+/// [`intersect_curves`], served from a memo when the same two curves (by
+/// content) and tolerance were read before. The reading is a function of
+/// those alone, so a served one is the one the search would compute; an
+/// unreadable one is not kept and is read again. On
+/// knurled-cap-threaded-inside 11,607 of the span search's 15,972 crossing
+/// reads repeated a pair already read (385 of its 694 ms).
+fn span_crossings(curve: &NurbsCurve, edge_curve: &NurbsCurve, tolerance: f64) -> Result<Vec<brep_geometry::CurveCurveIntersection>, String> {
+    if !(span_crossing_memo_enabled() && crate::reading_memo::memo_on()) {
+        return intersect_curves(curve, edge_curve, tolerance);
+    }
+    let mut lane = crate::mass_properties::TwoLane::new();
+    crate::mass_properties::hash_curve(&mut lane, curve);
+    crate::mass_properties::hash_curve(&mut lane, edge_curve);
+    lane.u64(tolerance.to_bits());
+    let key = lane.finish();
+    if let Some(served) = SPAN_CROSSING_MEMO.with(|memo| memo.borrow().get(&key).cloned()) {
+        if !span_crossing_memo_check() {
+            return Ok(served);
+        }
+        let fresh = intersect_curves(curve, edge_curve, tolerance);
+        let same = matches!(&fresh, Ok(hits) if format!("{hits:?}") == format!("{served:?}"));
+        let line = format!("SPAN_CROSSING_MEMO served={} disagree={}\n", served.len(), !same);
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+        return fresh;
+    }
+    let hits = intersect_curves(curve, edge_curve, tolerance)?;
+    SPAN_CROSSING_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if memo.len() >= crate::reading_memo::capacity() {
+            memo.clear();
+        }
+        memo.insert(key, hits.clone());
+    });
+    Ok(hits)
 }
 
 /// The boundary edges' control hulls the span search reads, memoised for one
@@ -1427,7 +1556,7 @@ fn curve_spans_after_whole_miss_impl(
         {
             continue;
         }
-        let hits = intersect_curves(&curve, &edge.curve, CROSSING_TOLERANCE)
+        let hits = span_crossings(&curve, &edge.curve, CROSSING_TOLERANCE)
             .map_err(|error| format!("imprint span crossing on edge {}: {error}", edge.id))
             .or_refuse(KernelStage::Intersect, "csg.imprint.support")?;
         for hit in hits {

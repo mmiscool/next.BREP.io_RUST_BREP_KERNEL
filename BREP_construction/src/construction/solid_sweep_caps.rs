@@ -388,6 +388,7 @@ fn carry_curve(screw: &Screw, x: Vec3, ta: f64, tb: f64, segments: usize) -> Res
 
 /// A boundary curve of the tool (in its own frame), from point `start` to
 /// point `end` along its parameter.
+#[derive(Debug)]
 struct ToolCurve {
     curve: NurbsCurve,
     start: usize,
@@ -417,6 +418,7 @@ const LOFT_TARGET: f64 = 5e-8;
 /// A face of the tool after the split along K: its exact surface (normal
 /// outward), its side, and its loop (curve, traversed forward?, pcurve in the
 /// direction of traversal).
+#[derive(Debug)]
 struct Cap {
     surface: NurbsSurface,
     front: bool,
@@ -511,6 +513,7 @@ fn spans_of(surface_knots_u: &[f64]) -> usize {
 }
 
 /// The tool's boundary split along K, in the tool's own frame.
+#[derive(Debug)]
 struct Split {
     points: Vec<Vec3>,
     curves: Vec<ToolCurve>,
@@ -530,6 +533,7 @@ struct Split {
 /// starts, its arcs beside front faces where it stops, and the paths of the
 /// points between them. `rim`: the rim's arcs counter-clockwise about the
 /// outward normal `u × v`, each with its direction of traversal.
+#[derive(Debug)]
 struct SlideDisc {
     centre: Vec3,
     u: Vec3,
@@ -543,6 +547,7 @@ struct SlideDisc {
 /// other rim where its neighbour sits. `patches`: per stretch between two
 /// seam angles, (the angle it starts at, its sweep, the start rim's arc, the
 /// end rim's arc, the rim points at the start angle: start rim, end rim).
+#[derive(Debug)]
 struct SlideSide {
     origin: Vec3,
     w: Vec3,
@@ -550,6 +555,7 @@ struct SlideSide {
 }
 
 /// What the membership oracle measures.
+#[derive(Debug)]
 enum Shape {
     Planes(Vec<(Vec3, f64)>),
     Revolved { origin: Vec3, axis: Vec3, meridian: Vec<OutlinePiece> },
@@ -5601,13 +5607,63 @@ fn signature(split: &Split) -> Result<Signature, KernelRefusal> {
     ))
 }
 
+/// `BREP_SWEEP_LOFT_SPLIT_MEMO` (default off; `=check` reads each held split
+/// afresh and compares): a loft keeps each split it reads, keyed on its time's
+/// bits and whether its cap pcurves are skipped, and reads it once. Each
+/// refinement round reads every time again, the times before kept to the bit
+/// (a span is cut from its own fractions), and the spans' middles are read
+/// for the check; about half the reads repeat. A split is a function of the
+/// time, the lean flag and the loft's own screw, tool and seam alone.
+fn loft_split_memo_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_SWEEP_LOFT_SPLIT_MEMO", false)
+}
+
+/// (held splits read afresh, of them differing) under
+/// `BREP_SWEEP_LOFT_SPLIT_MEMO=check`, since the process started.
+static LOFT_SPLIT_MEMO_TALLY: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 fn lofted(screw: &Screw, origin: Vec3, axis: Vec3, radial: Vec3, meridian: &[OutlinePiece]) -> Result<BrepSolid, KernelRefusal> {
     let _stage = brep_geometry::profile::Stage::open("caps.loft");
-    let split_at = |t: f64| -> Result<Split, KernelRefusal> {
+    let fresh = |t: f64| -> Result<Split, KernelRefusal> {
         let mut frozen = *screw;
         frozen.frozen = Some(t);
         split_revolved(&frozen, origin, axis, radial, meridian)
     };
+    // The splits read so far (`BREP_SWEEP_LOFT_SPLIT_MEMO`); a refusal is not
+    // kept (the loft returns it).
+    let memo_mode = loft_split_memo_mode();
+    let held: std::cell::RefCell<HashMap<(u64, bool), std::rc::Rc<Split>>> = std::cell::RefCell::new(HashMap::new());
+    let split_at = |t: f64| -> Result<std::rc::Rc<Split>, KernelRefusal> {
+        use crate::env_read::Mode;
+        if memo_mode == Mode::Off {
+            return fresh(t).map(std::rc::Rc::new);
+        }
+        let key = (t.to_bits(), PCURVES_SKIPPED.with(|cell| cell.get()));
+        let kept = held.borrow().get(&key).cloned();
+        if let Some(split) = kept {
+            if memo_mode == Mode::Check {
+                let again = fresh(t)?;
+                LOFT_SPLIT_MEMO_TALLY[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if format!("{again:?}") != format!("{split:?}") {
+                    LOFT_SPLIT_MEMO_TALLY[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("caps.loft_split_memo DISAGREE t={t:?} lean={}", key.1);
+                }
+            }
+            return Ok(split);
+        }
+        let split = std::rc::Rc::new(fresh(t)?);
+        held.borrow_mut().insert(key, split.clone());
+        Ok(split)
+    };
+    // The running tally, printed as each loft returns under check.
+    struct Report;
+    impl Drop for Report {
+        fn drop(&mut self) {
+            let tally = |k: usize| LOFT_SPLIT_MEMO_TALLY[k].load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!("caps.loft_split_memo compared={} disagree={}", tally(0), tally(1));
+        }
+    }
+    let _report = (memo_mode == crate::env_read::Mode::Check).then_some(Report);
     let mut lambdas: Vec<f64> = (0..=LOFT_SAMPLES).map(|i| i as f64 / LOFT_SAMPLES as f64).collect();
     // World samples of grazing curve c at time t, in the wall's direction.
     let samples_of = |split: &Split, c: usize, back_forward: bool, t: f64| -> Result<Vec<Vec3>, KernelRefusal> {
@@ -5632,7 +5688,7 @@ fn lofted(screw: &Screw, origin: Vec3, axis: Vec3, radial: Vec3, meridian: &[Out
         // for their curves and structure, their caps' pcurves skipped
         // (`BREP_SWEEP_LOFT_SPLITS_LEAN`).
         let lean = loft_splits_lean_on();
-        let splits: Vec<Split> = times
+        let splits: Vec<std::rc::Rc<Split>> = times
             .iter()
             .enumerate()
             .map(|(j, &t)| if lean && j != 0 && j != count { with_pcurves_skipped(|| split_at(t)) } else { split_at(t) })

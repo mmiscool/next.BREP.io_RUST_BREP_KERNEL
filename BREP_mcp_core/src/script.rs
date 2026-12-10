@@ -24,6 +24,10 @@ pub struct Script {
     /// Start on the seed model instead of an empty document.
     #[serde(default)]
     pub seed: bool,
+    /// Draw the phone/tablet (compact, touch) layout, as a streamed session
+    /// draws it for a phone's page.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub touch: bool,
     /// A `.nbrep` to open before the first step (repo-relative or absolute).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document: Option<String>,

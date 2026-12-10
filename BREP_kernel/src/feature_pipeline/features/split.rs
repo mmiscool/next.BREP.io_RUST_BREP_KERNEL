@@ -306,6 +306,7 @@ pub fn schema() -> serde_json::Value {
         },
         "plane": {
             "type": "options",
+            "appliesWhen": { "field": "planeRef", "empty": true },
             "options": [
                 "XY",
                 "YZ",

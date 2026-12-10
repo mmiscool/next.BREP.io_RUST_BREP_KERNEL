@@ -123,16 +123,24 @@ pub fn machine_form_fields(machine: &Machine) -> Vec<FormField> {
     fields
 }
 
-/// The keys the switches hide: acceleration without its limit, travel
-/// without its limits.
+/// The field paths the switches hide: acceleration without its limit,
+/// travel without its limits, an axis's angle range without Limit the angle.
 pub fn hidden_fields(params: &Value) -> HashSet<String> {
     let mut hidden = HashSet::new();
     if !params.get("accelerationSet").and_then(Value::as_bool).unwrap_or(false) {
-        hidden.insert("acceleration".to_string());
+        hidden.insert("feed.acceleration".to_string());
     }
     if !params.get("travelSet").and_then(Value::as_bool).unwrap_or(false) {
-        hidden.insert("min".to_string());
-        hidden.insert("max".to_string());
+        hidden.insert("travel".to_string());
+    }
+    // A rotary axis without its angle limit is continuous: no minimum or maximum.
+    if let Some(axes) = params.get("axes").and_then(Value::as_object) {
+        for (i, axis) in axes {
+            if axis.get("limitsSet").and_then(Value::as_bool) != Some(true) {
+                hidden.insert(format!("axes.{i}.limitsMin"));
+                hidden.insert(format!("axes.{i}.limitsMax"));
+            }
+        }
     }
     hidden
 }

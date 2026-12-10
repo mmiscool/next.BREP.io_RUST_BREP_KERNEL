@@ -219,7 +219,8 @@ as `web/workflow-help.html`) explains steps, paths, form fields and scripts.
 
 Admins can start/stop a server-owned native bake worker from the Bake queue
 when the operator configures `--bake-worker-executable`,
-`--bake-worker-token-file` and `--bake-worker-url`. Queued work survives Stop;
+`--bake-worker-token-file` and `--bake-worker-url`; `--bake-worker-start` also
+starts it with the server. Queued work survives Stop;
 interrupted claims can be taken back or recovered after lease expiry.
 
 KiCad setup defaults to all pinned official symbol libraries and the dedicated

@@ -33,6 +33,11 @@ struct SketchOutput {
     projected: Vec<(String, Vec<NurbsCurve>)>,
     frame: Frame,
     points: Vec<(String, ScenePoint)>,
+    /// A face sketch's `persistentData` with its chart record completed
+    /// (`face::completed_record`), folded back by the caller; `None` otherwise.
+    persistent: Option<Value>,
+    /// The face's chart for the editor (a sketch on a curved face only).
+    face_chart: Option<crate::feature_pipeline::FaceChart>,
 }
 
 pub fn execute(ctx: &FeatureContext) -> FeatureResult {
@@ -64,6 +69,10 @@ pub fn execute(ctx: &FeatureContext) -> FeatureResult {
             result.axes = output.axes;
             result.points = output.points;
             result.unresolved = output.unresolved;
+            result.persistent_data = output.persistent;
+            if let Some(chart) = output.face_chart {
+                result.face_charts.push((ctx.id.clone(), chart));
+            }
             result
         }
         Err(error) => ctx.fail(error),
@@ -81,12 +90,52 @@ fn point_key(value: &Value) -> String {
 }
 
 fn build(ctx: &FeatureContext) -> Result<SketchOutput, String> {
-    let (frame, mut unresolved) = resolve_frame(ctx)?;
+    // A sketch on a curved face's unrolled chart (`persistentData.faceMap`,
+    // see `face.rs`). Only a sketch that carries `faceMap` takes this branch;
+    // every other sketch resolves its plane exactly as before.
+    let (face_map, face_ref, face_chart): (Option<Box<brep_geometry::FaceMap>>, Option<crate::feature_pipeline::FaceRef>, Option<crate::feature_pipeline::FaceChart>) = match super::face::request(ctx) {
+        None => (None, None, None),
+        Some(request) => match super::face::resolve(ctx, request)? {
+            super::face::Resolved::Map(map, face, chart) => (Some(map), Some(face), Some(*chart)),
+            super::face::Resolved::Unresolved(name) => {
+                // A chart cannot be rebuilt without its face: report the
+                // miss (contract rule 1) and publish nothing.
+                return Ok(SketchOutput {
+                    profile: None,
+                    unresolved: vec![name],
+                    axes: Vec::new(),
+                    path: None,
+                    path_segment_names: None,
+                    per_geometry: Vec::new(),
+                    projected: Vec::new(),
+                    frame: Frame {
+                        origin: Vec3::new(0.0, 0.0, 0.0),
+                        x_axis: Vec3::new(1.0, 0.0, 0.0),
+                        y_axis: Vec3::new(0.0, 1.0, 0.0),
+                        z_axis: Vec3::new(0.0, 0.0, 1.0),
+                    },
+                    points: Vec::new(),
+                    persistent: None,
+                    face_chart: None,
+                });
+            }
+        },
+    };
+    let (frame, mut unresolved) = match &face_map {
+        Some(map) => (super::face::frame(map)?, Vec::new()),
+        None => resolve_frame(ctx)?,
+    };
 
     // Projected reference geometry, resolved BEFORE the fresh-sketch early
     // return so a brand-new sketch already shows its references on first edit
-    // (the same reason the frame publishes there).
-    let projected = projected_reference_paths(ctx, &frame, &mut unresolved)?;
+    // (the same reason the frame publishes there). A face sketch does not
+    // project edges yet: each listed edge is reported unresolved.
+    let projected = if face_map.is_some() {
+        unresolved.extend(common::reference_names(ctx.param("projectedEdges")));
+        Vec::new()
+    } else {
+        projected_reference_paths(ctx, &frame, &mut unresolved)?
+    };
 
     // A brand-new sketch has NO `persistentData.sketch` yet: the app's `add_feature`
     // seeds an empty `persistentData: {}`, and only the FIRST commit (`exit_sketch_mode`)
@@ -117,15 +166,23 @@ fn build(ctx: &FeatureContext) -> Result<SketchOutput, String> {
                 projected,
                 frame,
                 points: Vec::new(),
+                persistent: face_map.as_deref().map(|map| super::face::completed_record(ctx, map)).transpose()?.flatten(),
+                face_chart,
             });
         }
     };
 
     pre_evaluate_expressions(ctx, &mut sketch)?;
-    pin_origin_point(&mut sketch, &frame);
+    // The part origin has no meaning in a face chart (it is not on the face):
+    // only a planar sketch re-projects it.
+    if face_map.is_none() {
+        pin_origin_point(&mut sketch, &frame);
+        // Linked edges' points go where the edges are now (F1).
+        super::project::follow_linked_edges(ctx, &mut sketch, &frame, &projected)?;
+    }
 
     // Solve to final coordinates (committed solve: exact, polished).
-    let request = SolveSketchRequest {
+    let request = SolveSketchRequest { pins: Vec::new(),
         sketch,
         iterations: Some(2000),
         remove_implied_duplicates: true,
@@ -181,9 +238,13 @@ fn build(ctx: &FeatureContext) -> Result<SketchOutput, String> {
                 continue;
             }
             let construction = point.get("construction").and_then(|v| v.as_bool()) == Some(true);
+            let position = match &face_map {
+                Some(map) => super::face::point(map, x, y)?,
+                None => frame.to_3d(x, y),
+            };
             published_points.push((
                 format!("{}:P{}", ctx.id, id_display(id)),
-                ScenePoint { position: frame.to_3d(x, y), construction },
+                ScenePoint { position, construction },
             ));
         }
     }
@@ -214,7 +275,8 @@ fn build(ctx: &FeatureContext) -> Result<SketchOutput, String> {
             };
 
             // Publish a line (construction included) as a named axis line.
-            if geom_type == "line" {
+            // A line in a face chart is a curve on the face, not an axis.
+            if geom_type == "line" && face_map.is_none() {
                 if let Some(ids) = ids {
                     if ids.len() == 2 {
                         if let (Some(a), Some(b)) = (point_of(&ids[0]), point_of(&ids[1])) {
@@ -361,9 +423,22 @@ fn build(ctx: &FeatureContext) -> Result<SketchOutput, String> {
     // curve — the ordered `path` chain below cannot represent a branching sketch.
     // Built from `&segments` BEFORE they are moved into `build_profile`.
     let mut per_geometry: Vec<(String, Vec<NurbsCurve>)> = Vec::new();
+    if let (Some(map), Some(face)) = (&face_map, face_ref) {
+        return face_output(map, face, ctx, segments, whole_loops, unresolved, projected, frame, published_points, face_chart);
+    }
     for segment in &segments {
         if let Some(name) = &segment.name {
             per_geometry.push((name.clone(), vec![segment.to_curve(&frame, false)?]));
+        }
+    }
+    // A whole circle or ellipse publishes ONE closed curve under its one name,
+    // so it can be picked as a path edge like every other geometry (a Tube
+    // takes it as a ring, a Sweep as a closed path).
+    for loop_data in &whole_loops {
+        let Some((half, _)) = loop_data.entries.first() else { continue };
+        let Some(name) = half.name.clone() else { continue };
+        if let Some(curve) = super::geometry::whole_curve(half, &frame) {
+            per_geometry.push((name, vec![curve?]));
         }
     }
 
@@ -429,6 +504,96 @@ fn build(ctx: &FeatureContext) -> Result<SketchOutput, String> {
         projected,
         frame,
         points: published_points,
+        persistent: None,
+        face_chart: None,
+    })
+}
+
+/// The outputs of a sketch on a face chart: one certified curve on the face
+/// per model geometry (a whole circle or ellipse publishes its two halves
+/// under its one name), the longest open chain as the path (or a lone
+/// closed loop, as for a planar sketch), and no planar profile. Every
+/// closed loop must fit within one period of the chart.
+#[allow(clippy::too_many_arguments)]
+fn face_output(
+    map: &brep_geometry::FaceMap,
+    face: crate::feature_pipeline::FaceRef,
+    ctx: &FeatureContext,
+    segments: Vec<Segment>,
+    whole_loops: Vec<Loop>,
+    unresolved: Vec<String>,
+    projected: Vec<(String, Vec<NurbsCurve>)>,
+    frame: Frame,
+    points: Vec<(String, ScenePoint)>,
+    face_chart: Option<crate::feature_pipeline::FaceChart>,
+) -> Result<SketchOutput, String> {
+    let mut per_geometry: Vec<(String, Vec<NurbsCurve>)> = Vec::new();
+    let mut curves: Vec<NurbsCurve> = Vec::with_capacity(segments.len());
+    for segment in &segments {
+        let curve = super::face::segment_curve(map, segment, false)?;
+        super::face::check_on_face(face, segment.name.as_deref(), std::slice::from_ref(&curve))?;
+        if let Some(name) = &segment.name {
+            per_geometry.push((name.clone(), vec![curve.clone()]));
+        }
+        curves.push(curve);
+    }
+    for loop_data in &whole_loops {
+        super::face::check_assembled_loop(map, loop_data)?;
+        let mut halves = Vec::with_capacity(loop_data.entries.len());
+        for (segment, reversed) in &loop_data.entries {
+            halves.push(super::face::segment_curve(map, segment, *reversed)?);
+        }
+        super::chain::weld_chain(&mut halves, true);
+        let whole_name = loop_data.entries.first().and_then(|(segment, _)| segment.name.clone());
+        super::face::check_on_face(face, whole_name.as_deref(), &halves)?;
+        if let Some(name) = loop_data.entries.first().and_then(|(segment, _)| segment.name.clone()) {
+            per_geometry.push((name, halves));
+        }
+    }
+    let mut loop_plans: Vec<Vec<(usize, bool)>> = Vec::new();
+    let mut open_plans: Vec<Vec<(usize, bool)>> = Vec::new();
+    for chain in chain_segments(&segments) {
+        if chain.closed {
+            let entries: Vec<(&Segment, bool)> = chain.entries.iter().map(|&(index, reversed)| (&segments[index], reversed)).collect();
+            super::face::check_loop(map, &entries)?;
+            loop_plans.push(chain.entries);
+        } else {
+            open_plans.push(chain.entries);
+        }
+    }
+    let path_plan: Option<(&Vec<(usize, bool)>, bool)> = if let Some(plan) = open_plans
+        .iter()
+        .max_by(|a, b| plan_length(a, &segments).total_cmp(&plan_length(b, &segments)))
+    {
+        Some((plan, false))
+    } else if loop_plans.len() == 1 {
+        Some((&loop_plans[0], true))
+    } else {
+        None
+    };
+    let mut path = None;
+    let mut path_segment_names = None;
+    if let Some((plan, closed)) = path_plan {
+        let mut chain = Vec::with_capacity(plan.len());
+        for &(index, reversed) in plan {
+            chain.push(if reversed { curves[index].reversed()? } else { curves[index].clone() });
+        }
+        super::chain::weld_chain(&mut chain, closed);
+        path = Some(chain);
+        path_segment_names = Some(plan.iter().map(|&(index, _)| segments[index].name.clone()).collect());
+    }
+    Ok(SketchOutput {
+        profile: None,
+        unresolved,
+        axes: Vec::new(),
+        path,
+        path_segment_names,
+        per_geometry,
+        projected,
+        frame,
+        points,
+        persistent: super::face::completed_record(ctx, map)?,
+        face_chart,
     })
 }
 
@@ -469,7 +634,8 @@ fn build_profile(
 /// the RESOLVED frame, so a sketch whose plane moved since it was last edited
 /// (a face or datum upstream changed) still constrains to the true origin, not
 /// to where it projected when the editor last saw it. Its role flags are forced
-/// too: the origin is always fixed, construction and an external reference.
+/// too: the origin is always construction and an external reference (its `⏚`
+/// ground holds it; a point has no `fixed` flag).
 fn pin_origin_point(sketch: &mut Value, frame: &Frame) {
     let Some(points) = sketch.get_mut("points").and_then(|p| p.as_array_mut()) else {
         return;
@@ -481,7 +647,6 @@ fn pin_origin_point(sketch: &mut Value, frame: &Frame) {
         }
         point["x"] = Value::from(offset.dot(frame.x_axis));
         point["y"] = Value::from(offset.dot(frame.y_axis));
-        point["fixed"] = Value::Bool(true);
         point["construction"] = Value::Bool(true);
         point["externalReference"] = Value::Bool(true);
     }

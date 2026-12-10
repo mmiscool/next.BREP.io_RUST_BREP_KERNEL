@@ -213,12 +213,21 @@ pub(super) fn graft_outline_group(
         child.outline[3][1] = end - start;
     }
 
+    // An absorbed neighbour the shift reached exactly is now zero length:
+    // drop it (record and start vertex, which equals its end vertex) so the
+    // fold lines on either side meet directly.
+    if geometry.shift.abs() > GEOM_EPS {
+        drop_collapsed_segments(flat);
+    }
+
     // Joint validity: the reshaped outline must stay simple. (Checked once,
     // after ALL picks — mid-sequence states are legitimately transient.)
+    // Curved segments are checked along their sampled curve, not their chord:
+    // a chord can cut across material the true arc goes around.
     let treated = resolved
         .iter()
         .any(|r| r.corner_start.is_some() || r.corner_end.is_some());
-    if (geometry.shift.abs() > GEOM_EPS || treated) && !outline_is_simple(&flat.outline) {
+    if (geometry.shift.abs() > GEOM_EPS || treated) && !outline_is_simple(&flat.densified_outline()?) {
         return Err(format!(
             "sheet-metal flange: the fold-line surgery makes flat `{}`'s outline self-intersect",
             flat.id
@@ -238,6 +247,27 @@ pub(super) fn graft_outline_group(
         }
     }
     Ok(())
+}
+
+/// Remove every zero-length straight segment without a bend: the absorption in
+/// [`split_outline_edge`] leaves one where an inset shift reaches exactly to the
+/// far end of a neighbouring jog. Removing edge `i` with its START vertex keeps
+/// every other edge between the same points, at index 0 as well.
+fn drop_collapsed_segments(flat: &mut Flat) {
+    let mut i = flat.outline.len();
+    while i > 0 && flat.outline.len() > 3 {
+        i -= 1;
+        let n = flat.outline.len();
+        let (a, b) = (flat.outline[i], flat.outline[(i + 1) % n]);
+        let edge = &flat.edges[i];
+        if (b[0] - a[0]).hypot(b[1] - a[1]) <= GEOM_EPS
+            && edge.bend.is_none()
+            && !flat.outline_curves.contains_key(&edge.id)
+        {
+            flat.outline.remove(i);
+            flat.edges.remove(i);
+        }
+    }
 }
 
 // Only a plain open wall can be shortened by moving its two end vertices.
@@ -419,13 +449,12 @@ fn split_outline_edge(
                     flat.edges[prev].id
                 ));
             }
-            let along = dir[0] * m[0] + dir[1] * m[1];
-            if along * shift < 0.0 && shift.abs() >= plen - GEOM_EPS {
-                return Err(format!(
-                    "sheet-metal flange: the inset/offset shift consumes the edge `{}` adjacent to `{original}`",
-                    flat.edges[prev].id
-                ));
-            }
+            // A shift that reaches or passes the neighbour's far end (a jog an
+            // earlier flange left at its setback band end, with the same inset)
+            // is absorbed too: an exact reach collapses the neighbour to zero
+            // length and the caller drops it, so the two fold lines meet; a
+            // longer shift turns it into an inward step. The caller's
+            // simplicity check refuses any outline that really doubles back.
             absorb_start = true;
         }
     }
@@ -442,14 +471,8 @@ fn split_outline_edge(
                     flat.edges[next].id
                 ));
             }
-            // jog1 runs shifted→original (−m̂·d), so the double-back sign flips.
-            let along = dir[0] * m[0] + dir[1] * m[1];
-            if along * shift > 0.0 && shift.abs() >= nlen - GEOM_EPS {
-                return Err(format!(
-                    "sheet-metal flange: the inset/offset shift consumes the edge `{}` adjacent to `{original}`",
-                    flat.edges[next].id
-                ));
-            }
+            // As at the start: a neighbour the shift reaches or passes is
+            // absorbed (dropped when it collapses to zero length).
             absorb_end = true;
         }
     }

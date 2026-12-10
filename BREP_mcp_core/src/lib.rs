@@ -76,10 +76,12 @@ pub mod runner;
 pub mod schema;
 pub mod script;
 pub mod script_sdk;
+pub mod sdk_examples;
 pub mod sdk_search;
 #[cfg(feature = "server")]
 pub mod server;
 pub mod session;
+pub mod session_log;
 pub mod tools;
 pub mod validate;
 

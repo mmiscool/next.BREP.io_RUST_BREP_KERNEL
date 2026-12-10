@@ -1815,7 +1815,7 @@ fn native_read_memo(
                 let parameter = reader.evaluate(fraction)?;
                 let image = section_surface_point(surface, parameter.x, parameter.y, true)?;
                 let on_curve = section_curve_point(curve, t0 + (t1 - t0) * fraction)?;
-                let foot = crate::projection::project_point_to_surface_from_seed(surface, on_curve, [parameter.x, parameter.y])?;
+                let foot = crate::projection::project_point_to_surface_from_seed_resolved(surface, on_curve, [parameter.x, parameter.y])?;
                 let tracking = image.sub(foot.point).length();
                 let deviation = image.sub(on_curve).length();
                 if !(tracking.is_finite() && deviation.is_finite() && foot.distance.is_finite()) {
@@ -2321,6 +2321,86 @@ pub fn takes_raise(exit: PcurveFitExit, raised: bool, residual: f64, off_surface
     exit == PcurveFitExit::SampleCeiling && !raised && (residual > off_surface + floor || unmet_tracking)
 }
 
+/// `BREP_PCURVE_UNMET_LAZY` (default on since 0.37.0, `=0` restores the old path): see [`unmet_tracking_read`].
+fn unmet_lazy_enabled() -> bool {
+    switch!("BREP_PCURVE_UNMET_LAZY", true)
+}
+
+/// `BREP_PCURVE_UNMET_LAZY_CHECK=1`: [`unmet_tracking_read`] also takes the
+/// other reading and prints one `PCURVE_UNMET_LAZY` line per ceiling exit,
+/// with whether the raise decision differs; the answer is the one
+/// `BREP_PCURVE_UNMET_LAZY` selects.
+fn unmet_lazy_check() -> bool {
+    switch!("BREP_PCURVE_UNMET_LAZY_CHECK", false)
+}
+
+/// The unmet-tracking reading [`refine_pcurve_pass`] hands [`takes_raise`] at
+/// a ceiling exit not yet raised: whether the returned curve's native
+/// tracking (its own knot spans and endpoints) is over `tracking_floor`; an
+/// unreadable read does not raise.
+///
+/// LAZY (`BREP_PCURVE_UNMET_LAZY`, default on since 0.37.0, `=0` restores the old path):
+/// - When `residual_raises` (the original rule, `residual > off_surface +
+///   floor`), [`takes_raise`] raises whatever this reading says, so it is not
+///   taken.
+/// - Otherwise the probes are read in the same order, each exactly as
+///   [`native_read`] reads it and failing the same way, and the read stops
+///   at the first probe whose tracking is over the floor (the maximum over
+///   finite readings is over the floor exactly when one of them is).
+///
+/// The one decision that can differ: the full read fails, and so does not
+/// raise, on an unreadable probe AFTER the first one over the floor; the lazy
+/// read never reaches it and raises. On the off-carrier tracking rungs of
+/// l-block-rounded and windowed-plate this read was 208-218 ms of their
+/// 500-550 ms of tracking refinement.
+fn unmet_tracking_read(surface: &NurbsSurface, curve: &NurbsCurve, pcurve: &NurbsCurve, domain: [f64; 2], tracking_floor: f64, residual_raises: bool) -> bool {
+    let full = || native_probe_fractions(&[pcurve])
+        .and_then(|probes| native_read(surface, curve, pcurve, domain, &probes))
+        .is_ok_and(|read| read.tracking > tracking_floor);
+    let lazy = || !residual_raises && native_probe_fractions(&[pcurve])
+        .and_then(|probes| native_tracking_exceeds(surface, curve, pcurve, domain, &probes, tracking_floor))
+        .unwrap_or(false);
+    let enabled = unmet_lazy_enabled();
+    if !unmet_lazy_check() {
+        return if enabled { lazy() } else { full() };
+    }
+    let (full, lazy) = (full(), lazy());
+    // `takes_raise` here: a ceiling exit not yet raised.
+    let raise = |unmet: bool| residual_raises || unmet;
+    // One write per line: worker processes share the stream.
+    let line = format!("PCURVE_UNMET_LAZY skipped={residual_raises} full={full} lazy={lazy} disagree={} applied={enabled}\n", raise(full) != raise(lazy));
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    if enabled { lazy } else { full }
+}
+
+
+/// Whether [`native_read`]'s tracking over `fractions` exceeds `floor`, read
+/// in order and stopped at the first probe over it ([`unmet_tracking_read`]).
+/// Every probe read is read and failed exactly as [`native_read_memo`] does.
+fn native_tracking_exceeds(surface: &NurbsSurface, curve: &NurbsCurve, pcurve: &NurbsCurve, [t0, t1]: [f64; 2], fractions: &[f64], floor: f64) -> Result<bool, String> {
+    let mut reader = ProbeCurveReader::new(pcurve, probe_batch_enabled());
+    let mut computed = 0u64;
+    let mut over = false;
+    for &fraction in fractions {
+        computed += 1;
+        let parameter = reader.evaluate(fraction)?;
+        let image = section_surface_point(surface, parameter.x, parameter.y, true)?;
+        let on_curve = section_curve_point(curve, t0 + (t1 - t0) * fraction)?;
+        let foot = crate::projection::project_point_to_surface_from_seed_resolved(surface, on_curve, [parameter.x, parameter.y])?;
+        let tracking = image.sub(foot.point).length();
+        let deviation = image.sub(on_curve).length();
+        if !(tracking.is_finite() && deviation.is_finite() && foot.distance.is_finite()) {
+            return Err(format!("native read: non-finite reading at fraction {fraction}"));
+        }
+        if tracking > floor {
+            over = true;
+            break;
+        }
+    }
+    crate::work_counts::add(|c| { c.pcurve_native_passes += 1; c.pcurve_native_samples += computed; });
+    Ok(over)
+}
+
 pub fn refine_pcurve_pass(
     surface: &NurbsSurface,
     curve: &NurbsCurve,
@@ -2493,13 +2573,11 @@ pub fn refine_pcurve_pass(
         // the ceiling alone is exhaustion, not a miss, and the inherited
         // standoff never triggers it. Read only at a ceiling exit not yet
         // raised; an unreadable read does not raise.
-        let unmet_tracking = track_projection
+        let unmet_asked = track_projection
             && raise_unmet_tracking
             && exit == PcurveFitExit::SampleCeiling
-            && !raised
-            && native_probe_fractions(&[&*pcurve])
-                .and_then(|probes| native_read(surface, curve, pcurve, [t0, t1], &probes))
-                .is_ok_and(|read| read.tracking > tracking_floor);
+            && !raised;
+        let unmet_tracking = unmet_asked && unmet_tracking_read(surface, curve, pcurve, [t0, t1], tracking_floor, residual > off_surface + floor);
         if takes_raise(exit, raised, residual, off_surface, floor, unmet_tracking) {
             raised = true;
             max_samples = PCURVE_RAISED_SAMPLES;

@@ -26,6 +26,7 @@
 pub use brep_kernel;
 
 pub mod assembly_status;
+pub mod attribute_locks;
 pub mod cam_sim;
 pub mod camera;
 pub mod color;

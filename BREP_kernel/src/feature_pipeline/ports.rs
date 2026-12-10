@@ -96,6 +96,30 @@
 //! describe falls back to the parametric midpoint and the chord this module
 //! always read.
 //!
+//! # A range point
+//!
+//! One entry may stand for many points: a point carrying `count` is a RANGE
+//! point, and the run reads it as `count` points numbered `from` (default 1)
+//! upward, `{n}` in its `name`, `contactBody`, `pointRef`, `directionRef` and
+//! `mapsTo` replaced by each one's number, zero-padded to the digit count of
+//! `padTo` when given. `count`, `from` and `padTo` are expressions in the
+//! document's expressions, so a part family's counts drive its pin map:
+//!
+//! ```json
+//! { "name": "{n}", "contactBody": "Pin {n}", "count": "2 * (pins_x + pins_y)" }
+//! ```
+//!
+//! is points `1` to `64` seated on the bodies `Pin 1` to `Pin 64` (the names a
+//! Pattern's name template gives) at 16 pins a side, and `1` to `100` at 25.
+//! The expansion is [`expand_points`]; the run, the report and the library
+//! export see only the points it gives, and the block keeps the one entry. A
+//! count of 0 stands for no points. A count that does not evaluate, is negative
+//! or not whole, or a name without `{n}` (every point would share it) is a
+//! problem in the report, and the entry stands for no points. A number given
+//! twice, by two ranges or a range and a written point, is the ordinary
+//! two-points-of-one-name problem. The symbol binding (`part_pins`) reads the
+//! block as written, so a part with a symbol binds its pins to written points.
+//!
 //! # Resolved AFTER history
 //!
 //! [`finish_history_run`] runs at the tail of every history run, after the
@@ -269,6 +293,34 @@ pub struct PortPoint {
         skip_serializing_if = "Option::is_none"
     )]
     pub maps_to: Option<String>,
+    /// The point has not been PLACED yet: it was just added, and nobody has
+    /// picked the point or body it sits on, mapped it, or typed an offset. It
+    /// is not published (no marker on the model, no wire end) and is reported
+    /// until one of those is given; it never falls back to the part origin.
+    /// The origin stays reachable as an explicit choice: a typed offset of
+    /// `0, 0, 0` places it there. Absent (`false`) in every document written
+    /// before it existed, which therefore reads exactly as it did.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unset: bool,
+    /// A RANGE point: present, this one entry stands for `count` points, an
+    /// expression in the document's expressions (`2 * (pins_x + pins_y)`).
+    /// `{n}` in its name and its reference fields is each point's number. See
+    /// the module doc's "A range point". Absent reads exactly as before.
+    #[serde(default, deserialize_with = "lenient_text", skip_serializing_if = "Option::is_none")]
+    pub count: Option<String>,
+    /// A range point's first number, an expression; 1 when absent.
+    #[serde(default, deserialize_with = "lenient_text", skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// A range point's padding, an expression: `{n}` is zero-padded to the
+    /// digit count of its value (64 pads to 2 digits, 100 to 3). None when
+    /// absent or below 1.
+    #[serde(
+        default,
+        rename = "padTo",
+        deserialize_with = "lenient_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pad_to: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -803,7 +855,7 @@ pub fn seat_of(
     point: &PortPoint,
     scene: &SceneMap,
 ) -> (Frame, Vec<String>) {
-    let (seat, problems, _, _) = seat_with_contact(point, scene);
+    let (seat, problems, _, _, _) = seat_with_contact(point, scene);
     (seat, problems)
 }
 
@@ -811,13 +863,15 @@ pub fn seat_of(
 /// that derives an axis). The body fills each half of the seat only where the
 /// explicit references leave it empty: origin `pointRef` -> the body's wire
 /// end -> the part origin; direction `directionRef` -> what `pointRef`
-/// implies -> the body's outward axis -> +X.
+/// implies -> the body's outward axis -> +X. The last value says whether a
+/// reference or the body LOCATED the origin (rather than it defaulting).
 fn seat_with_contact(
     point: &PortPoint,
     scene: &SceneMap,
-) -> (Frame, Vec<String>, Option<(String, ContactAxis, bool)>, Option<String>) {
+) -> (Frame, Vec<String>, Option<(String, ContactAxis, bool)>, Option<String>, bool) {
     let mut problems = Vec::new();
     let mut origin = Vec3::new(0.0, 0.0, 0.0);
+    let mut located = false;
     // `None` until a reference SUPPLIES one. A seated origin with no direction
     // — a vertex, a bare scene point — keeps the world axes, so the point's
     // own rotation still means what it means everywhere else in the document.
@@ -825,8 +879,9 @@ fn seat_with_contact(
 
     if let Some(reference) = trimmed(point.point_ref.as_deref()) {
         match resolve_seat_reference(scene, reference) {
-            Ok((located, implied)) => {
-                origin = located;
+            Ok((at, implied)) => {
+                origin = at;
+                located = true;
                 if let Some(implied) = implied {
                     direction = Some(implied);
                 }
@@ -857,6 +912,7 @@ fn seat_with_contact(
             Ok(derived) => {
                 if seats_origin {
                     origin = derived.wire_end();
+                    located = true;
                 }
                 if direction.is_none() || (seats_origin && derived.rule == ContactRule::Direction) {
                     direction = Some(derived.outward());
@@ -880,7 +936,7 @@ fn seat_with_contact(
             .unwrap_or_else(|_| Frame { origin, ..world_seat() }),
         None => Frame { origin, ..world_seat() },
     };
-    (seat, problems, contact, body_problem)
+    (seat, problems, contact, body_problem, located)
 }
 
 /// A local offset carried into world space by `seat`.
@@ -945,6 +1001,140 @@ pub fn resolve_direction(scene: &SceneMap, name: &str) -> Result<Option<Vec3>, S
 }
 
 // ===========================================================================
+// Range points
+// ===========================================================================
+
+/// What a range point's text fields write for the point's number.
+pub const RANGE_NUMBER: &str = "{n}";
+/// The most points one range point may stand for: a count past this is a typo
+/// (an expression in the wrong units), not a part.
+pub const RANGE_LIMIT: i64 = 10_000;
+
+/// A port's points as the run reads them: every range point (one carrying
+/// `count`) replaced, in place, by the points it stands for, and every other
+/// point as written. The second value names whatever range could not be read;
+/// such an entry stands for no points. See the module doc's "A range point".
+pub fn expand_points(port: &str, points: &[PortPoint], env: &Env) -> (Vec<PortPoint>, Vec<String>) {
+    let mut expanded = Vec::with_capacity(points.len());
+    let mut problems = Vec::new();
+    for point in points {
+        let Some(count) = trimmed(point.count.as_deref()) else {
+            expanded.push(point.clone());
+            continue;
+        };
+        match range_numbers(point, count, env) {
+            Ok(numbers) => expanded.extend(numbers.iter().map(|number| range_instance(point, number))),
+            Err(error) => problems.push(format!(
+                "port '{port}': the range point '{}' {error}",
+                point.name.trim()
+            )),
+        }
+    }
+    (expanded, problems)
+}
+
+/// A `ports` block's JSON with every range point written out as the points it
+/// stands for, for a reader that walks the block itself rather than the run's
+/// report (Qualify's pad check and Align to footprint). The environment is
+/// built from `expressions` and `configurator` only when the block holds a
+/// range. Every other entry is copied as it stands, readable or not; a range
+/// that cannot be expanded stands for no points, as in the run.
+pub fn expand_ports_block(
+    block: &serde_json::Value,
+    expressions: &str,
+    configurator: &serde_json::Value,
+) -> serde_json::Value {
+    use serde_json::Value;
+    let is_range = |point: &Value| point.get("count").is_some_and(|count| !count.is_null());
+    let groups = block.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if !groups
+        .iter()
+        .filter_map(|group| group.get("points").and_then(Value::as_array))
+        .any(|points| points.iter().any(is_range))
+    {
+        return block.clone();
+    }
+    let env = Env::build(expressions, configurator).unwrap_or_else(Env::poisoned);
+    let mut block = block.clone();
+    for group in block.as_array_mut().into_iter().flatten() {
+        let port = group.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let Some(points) = group.get_mut("points").and_then(Value::as_array_mut) else { continue };
+        *points = std::mem::take(points)
+            .into_iter()
+            .flat_map(|point| match serde_json::from_value::<PortPoint>(point.clone()) {
+                Ok(range) if is_range(&point) => expand_points(&port, &[range], &env)
+                    .0
+                    .iter()
+                    .filter_map(|instance| serde_json::to_value(instance).ok())
+                    .collect(),
+                _ => vec![point],
+            })
+            .collect();
+    }
+    block
+}
+
+/// The numbers a range point stands for, as `{n}` writes them.
+fn range_numbers(point: &PortPoint, count: &str, env: &Env) -> Result<Vec<String>, String> {
+    if !point.name.contains(RANGE_NUMBER) {
+        return Err(format!(
+            "has no {RANGE_NUMBER} in its name, so every point would get the same name; write it as e.g. '{RANGE_NUMBER}'"
+        ));
+    }
+    let whole = |field: &str, source: &str| -> Result<f64, String> {
+        let value = env.eval(source).map_err(|error| format!("{field} '{source}': {error}"))?;
+        if !value.is_finite() || value.fract() != 0.0 {
+            return Err(format!("{field} '{source}' is {value}, not a whole number"));
+        }
+        Ok(value)
+    };
+    let count = whole("count", count)?;
+    if count < 0.0 {
+        return Err(format!("count is {count}; a range has 0 points or more"));
+    }
+    if count > RANGE_LIMIT as f64 {
+        return Err(format!("count is {count}, more than the {RANGE_LIMIT} points one range may stand for"));
+    }
+    let from = match trimmed(point.from.as_deref()) {
+        Some(source) => whole("from", source)?,
+        None => 1.0,
+    };
+    let width = match trimmed(point.pad_to.as_deref()) {
+        Some(source) => {
+            let pad = env.eval(source).map_err(|error| format!("padTo '{source}': {error}"))?;
+            let digits = pad.abs().trunc();
+            if digits.is_finite() && digits >= 1.0 { (digits as i64).to_string().len() } else { 0 }
+        }
+        None => 0,
+    };
+    let (from, count) = (from as i64, count as i64);
+    Ok((0..count)
+        .map(|offset| {
+            let number = from + offset;
+            let digits = format!("{:0width$}", number.unsigned_abs());
+            if number < 0 { format!("-{digits}") } else { digits }
+        })
+        .collect())
+}
+
+/// One point of a range: `{n}` written as `number` in every text field, and
+/// the range fields cleared.
+fn range_instance(point: &PortPoint, number: &str) -> PortPoint {
+    let fill = |text: &Option<String>| text.as_ref().map(|text| text.replace(RANGE_NUMBER, number));
+    PortPoint {
+        name: point.name.replace(RANGE_NUMBER, number),
+        contact_body: fill(&point.contact_body),
+        point_ref: fill(&point.point_ref),
+        direction_ref: fill(&point.direction_ref),
+        maps_to: fill(&point.maps_to),
+        count: None,
+        from: None,
+        pad_to: None,
+        ..point.clone()
+    }
+}
+
+// ===========================================================================
 // The tail
 // ===========================================================================
 
@@ -966,8 +1156,9 @@ pub fn seed_history_run(
         if name_problem("port", port).is_some() || !ports_seen.insert(port) {
             continue;
         }
+        let (points, _) = expand_points(port, &declaration.points, env);
         let mut points_seen: BTreeSet<&str> = BTreeSet::new();
-        for point in &declaration.points {
+        for point in &points {
             let name = point.name.trim();
             if name_problem("point", name).is_some() || !points_seen.insert(name) {
                 continue;
@@ -979,7 +1170,8 @@ pub fn seed_history_run(
             {
                 continue;
             }
-            let Ok((record, _, _, _, _)) =
+            // A point not placed yet (unset) has no wire end: never seeded.
+            let Ok((record, _, _, _, false)) =
                 resolve_point(point, port, name, &declaration.purpose, scene, env)
             else {
                 continue;
@@ -1053,8 +1245,10 @@ pub fn finish_history_run(
             report.problems.push(format!("two ports are named '{port}'"));
             continue;
         }
+        let (points, range_problems) = expand_points(port, &declaration.points, env);
+        report.problems.extend(range_problems);
         let mut points_seen: BTreeSet<&str> = BTreeSet::new();
-        for point in &declaration.points {
+        for point in &points {
             let name = point.name.trim();
             if let Some(problem) = name_problem(&format!("point of port '{port}'"), name) {
                 report.problems.push(problem);
@@ -1165,12 +1359,24 @@ fn resolve_point(
         [0.0, 0.0, 0.0],
     )?;
 
-    let (seat, mut seat_problems, contact, body_problem) = seat_with_contact(point, scene);
+    let (seat, mut seat_problems, contact, body_problem, located) = seat_with_contact(point, scene);
+    // A point never placed (just added: no seat picked, no offset typed) is
+    // not put at the part origin: it has no wire end and no marker until the
+    // user picks the point or body it sits on, or types where it is.
+    let never_placed = point.unset && !located && point.transform.get("position").is_none();
+    if never_placed {
+        let named = trimmed(point.point_ref.as_deref()).is_some() || trimmed(point.contact_body.as_deref()).is_some();
+        problems.push(if named {
+            format!("{address}: is not placed: the point or body it sits on did not resolve; pick it again")
+        } else {
+            format!("{address}: no point picked: pick the point or the body it sits on (or type its offset)")
+        });
+    }
     // A contact body that was to seat the origin and derived nothing must not
     // leave the wire end at the world origin: a point with an offset of its
     // own keeps it (its last explicit place), one without has no wire end
     // (it is reported, not published) and says why.
-    let unplaced = body_problem.is_some() && position == [0.0, 0.0, 0.0];
+    let unplaced = never_placed || (body_problem.is_some() && position == [0.0, 0.0, 0.0]);
     if let (true, Some(problem)) = (unplaced, body_problem) {
         if let Some(entry) = seat_problems.iter_mut().find(|entry| **entry == problem) {
             entry.push_str("; this point has no wire end until it is seated");

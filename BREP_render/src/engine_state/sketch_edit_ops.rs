@@ -402,6 +402,7 @@ impl EngineState {
             edit.session.dim_offsets = snapshot.dim_offsets;
             edit.session.selection.items = snapshot.selection;
             edit.external_refs = snapshot.external_refs;
+            edit.point_exprs = snapshot.point_exprs;
             // Drop transient interaction state a restore can invalidate (an in-flight
             // draw chain / drag / freehand stroke could reference points the snapshot no
             // longer holds).
@@ -551,6 +552,12 @@ impl EngineState {
             return false;
         };
         if edit.session.doc.geometry(&geo_id).is_some_and(|g| g.extra.contains_key("textFrame") || g.geom_type == "text") { return false; }
+        if edit.session.doc.is_reference_geometry_id(&geo_id) {
+            if let Some(message) = self.sketch_reference_refusal("geometry", &geo_id) {
+                self.push_notice(message);
+            }
+            return false;
+        }
         // A geometry IS under the cursor → this click may mutate the doc; snapshot for
         // undo before it does (S6a). Popped below if the trim changed nothing.
         edit.record_undo();
@@ -810,6 +817,13 @@ impl EngineState {
     /// changed. A no-op returning `false` when not in sketch mode or the edge is
     /// absent / degenerate.
     pub fn sketch_link_edge(&mut self, edge_name: &str) -> bool {
+        if self.sketch_edit.as_ref().is_some_and(|edit| edit.face_chart) {
+            self.push_notice_as(
+                NoticeSeverity::Info,
+                "Linking model edges into a sketch on a curved face is not available yet".to_string(),
+            );
+            return false;
+        }
         // Fetch the world polyline (+ owning solid) from the backdrop scene first —
         // an immutable borrow that must end before mutating the sketch edit.
         let Some(world_poly) = self.scene.edge_polyline_world(edge_name) else {
@@ -865,6 +879,10 @@ impl EngineState {
     /// refreshes when anything changed. Returns whether it did. No undo
     /// snapshot (it is part of entering, not a user edit).
     pub(super) fn sketch_sync_external_refs(&mut self, listed: &[String], links_listed: bool) -> bool {
+        // A face-chart sketch projects nothing onto its touching plane.
+        if self.sketch_edit.as_ref().is_some_and(|edit| edit.face_chart) {
+            return false;
+        }
         // Gather the current world polylines without holding a borrow across the
         // mutation.
         let Some(edit) = self.sketch_edit.as_ref() else {

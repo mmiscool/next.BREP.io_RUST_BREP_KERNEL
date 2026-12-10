@@ -23,6 +23,11 @@ enum DimRole {
     Origin(String),
 }
 
+/// How far past its arrow's tip a selection-shown handle's value chip stands
+/// (screen points): a finger's target and a half clear of the tip, so neither
+/// the grab nor a tap on the face under it lands on the chip.
+const SELECTION_LABEL_CLEAR: f64 = 56.0;
+
 impl EngineState {
     /// The armed ◎ gizmo mode: `"none"`, `"transform"`, or `"dimension"`. Drives
     /// the ◎ highlight + the app's dimension-overlay draw / input routing.
@@ -58,6 +63,11 @@ impl EngineState {
         self.transform_gizmo.feature_id = Some(feature_id.to_string());
         self.transform_gizmo.mode = GizmoMode::Dimension;
         self.transform_gizmo.drag = None;
+        self.transform_gizmo.dimension_dragging = false;
+        self.transform_gizmo.drag_annotations = None;
+        // Any arm takes the gizmo over from the selection; the selection's own
+        // sync sets its claim again after it arms (`selection_handles`).
+        self.transform_gizmo.selection_armed = None;
         // The transform widget and the dimension overlay are mutually exclusive.
         let _ = self.widgets.set_transform_json("null");
         self.refresh_feature_dimension_overlay();
@@ -316,7 +326,7 @@ impl EngineState {
     /// The linear dimension annotations for `feature_id` (resolving expression
     /// params against the live history env first). `[]` for a feature type with
     /// no FD-1 builder / a missing feature.
-    fn feature_dimension_annotations(
+    pub(super) fn feature_dimension_annotations(
         &self,
         feature_id: &str,
     ) -> Vec<crate::feature_dimensions::FeatureDimAnnotation> {
@@ -389,9 +399,166 @@ impl EngineState {
                     }
                 }
             }
+            "F" | "FILLET" | "CH" | "CHAMFER" => refs.blend = self.blend_corner(params),
+            "PF" | "PUSHFACE" | "PUSH FACE" | "O.F" | "OFFSET FACE" | "OFFSETFACE" => {
+                refs.face_plane = first_reference_name(params.get("faces")).and_then(|name| self.scene.face_plane_world(&name));
+                refs.plane_dim_length = Some(self.camera.world_per_pixel() * 48.0);
+            }
+            "O.S" | "OFFSET SHELL" | "OFFSETSHELL" => {
+                refs.face_plane = self.shell_outer_face(params);
+                refs.plane_dim_length = Some(self.camera.world_per_pixel() * 48.0);
+            }
+            "H" | "HOLE" => refs.hole = self.hole_axis(params),
             _ => {}
         }
         refs
+    }
+
+    /// A fillet's or chamfer's first selected edge, as the scene shows the
+    /// feature's result ([`crate::feature_dimensions::ResolvedRefs::blend`]):
+    /// `(sharp corner, blend face centroid)`. The edge name `{A}|{B}[n]` names
+    /// its two faces, which keep their names through the blend; where both are
+    /// planar and not parallel their planes meet on the edge's line, and the
+    /// corner is the point of that line nearest the blend face's centroid.
+    /// `None` for an edge on a curved face (its corner does not stay put as the
+    /// size changes), a selection that names a face (no one edge to show), a
+    /// boundary edge, or a blend that is not in the scene (the feature refused).
+    fn blend_corner(&self, params: &serde_json::Value) -> Option<([f64; 3], [f64; 3])> {
+        let id = params.get("id").and_then(|v| v.as_str()).filter(|id| !id.is_empty()).unwrap_or("F");
+        let edge = first_reference_name(params.get("edges"))?;
+        let bare = edge.rsplit_once('[').map_or(edge.as_str(), |(head, tail)| if tail.ends_with(']') { head } else { edge.as_str() });
+        let (face_a, face_b) = bare.split_once('|')?;
+        if face_b == "BOUNDARY" || face_b.contains('|') {
+            return None;
+        }
+        let (centroid, _) = self.scene.face_plane_world(&format!("{id}:BLEND:{edge}"))?;
+        if !self.scene.face_is_planar(face_a) || !self.scene.face_is_planar(face_b) {
+            return None;
+        }
+        let (pa, na) = self.scene.face_plane_world(face_a)?;
+        let (pb, nb) = self.scene.face_plane_world(face_b)?;
+        let line = fd_cross3(na, nb);
+        let len2 = fd_dot3(line, line);
+        if len2 < 1e-6 {
+            return None;
+        }
+        // The point of both planes nearest the origin direction-free form:
+        // p0 = (da (nb x l) + db (l x na)) / |l|^2, then slide along the line
+        // to the foot of the blend's centroid.
+        let (da, db) = (fd_dot3(na, pa), fd_dot3(nb, pb));
+        let (u, v) = (fd_cross3(nb, line), fd_cross3(line, na));
+        let p0 = [(da * u[0] + db * v[0]) / len2, (da * u[1] + db * v[1]) / len2, (da * u[2] + db * v[2]) / len2];
+        let dir = fd_normalize3(line);
+        let t = fd_dot3(fd_sub3(centroid, p0), dir);
+        let corner = [p0[0] + dir[0] * t, p0[1] + dir[1] * t, p0[2] + dir[2] * t];
+        Some((corner, centroid))
+    }
+
+    /// The face a shell's thickness is shown on: an outer face of the shelled
+    /// solid with its inner skin `{name}_Offset` beside it, planar, the first
+    /// in the solid's face order. The shelled solid is the one holding the
+    /// shell's first opening face (whose name the opening's wall ring takes),
+    /// else any solid with an inner skin. Any such face shows the same
+    /// thickness; the first is taken so the handle does not wander.
+    fn shell_outer_face(&self, params: &serde_json::Value) -> Option<([f64; 3], [f64; 3])> {
+        let opening = first_reference_name(params.get("faces")).or_else(|| first_reference_name(params.get("solid")));
+        let holds = |solid: &&crate::scene::SolidDisplay| {
+            opening.as_deref().is_some_and(|name| solid.name == name || solid.faces.iter().any(|face| face.name.starts_with(name)))
+        };
+        let solids = self.scene.solids();
+        let solid = solids.iter().find(holds).or_else(|| solids.iter().find(|s| s.faces.iter().any(|f| f.name.ends_with("_Offset"))))?;
+        let face = solid.faces.iter().find(|face| {
+            !face.name.is_empty()
+                && !face.name.ends_with("_Offset")
+                && solid.faces.iter().any(|inner| inner.name == format!("{}_Offset", face.name))
+                && self.scene.face_is_planar(&face.name)
+        })?;
+        self.scene.face_plane_world(&face.name)
+    }
+
+    /// The first hole's axis ([`crate::feature_dimensions::HoleAxis`]), from
+    /// its bore wall `{sketch}:P{n}_Hole_S` (the lowest point number): the
+    /// axis is square to every wall normal (two far-apart triangle normals'
+    /// cross product), its line through the wall's vertex mean. The entry is
+    /// where the axis meets the placement sketch's plane (the frame the run
+    /// publishes under the sketch's id); the wall's end on that side is its top. Without it the
+    /// top is the wall's end away from the hole's bottom face (`_Hole_T` for a
+    /// plain hole, `_Hole_B` otherwise); a through hole with neither is `None`.
+    fn hole_axis(&self, params: &serde_json::Value) -> Option<crate::feature_dimensions::HoleAxis> {
+        let sketch_ref = first_reference_name(params.get("face"))?;
+        let sketch = brep_kernel::feature_pipeline::canonical_sketch_name(&sketch_ref).to_string();
+        let prefix = format!("{sketch}:P");
+        let (solid, face, number) = self
+            .scene
+            .solids()
+            .iter()
+            .flat_map(|solid| solid.faces.iter().map(move |face| (solid, face)))
+            .filter_map(|(solid, face)| {
+                let number = face.name.strip_prefix(&prefix)?.strip_suffix("_Hole_S")?.parse::<u64>().ok()?;
+                Some((solid, face, number))
+            })
+            .min_by_key(|(_, _, number)| *number)?;
+        let positions = &solid.mesh.positions;
+        let indices = &solid.mesh.indices;
+        let start = face.tri_start as usize;
+        let end = (start + face.tri_count as usize).min(indices.len() / 3);
+        let point = |i: usize| -> [f64; 3] {
+            let p = positions[indices[i] as usize];
+            [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]
+        };
+        let normals: Vec<[f64; 3]> = (start..end)
+            .map(|tri| {
+                let (a, b, c) = (point(tri * 3), point(tri * 3 + 1), point(tri * 3 + 2));
+                fd_cross3(fd_sub3(b, a), fd_sub3(c, a))
+            })
+            .filter(|n| fd_norm3(*n) > 1e-18)
+            .map(fd_normalize3)
+            .collect();
+        let first = *normals.first()?;
+        let other = normals.iter().copied().max_by(|a, b| fd_norm3(fd_cross3(first, *a)).total_cmp(&fd_norm3(fd_cross3(first, *b))))?;
+        let across = fd_cross3(first, other);
+        if fd_norm3(across) < 0.2 {
+            return None;
+        }
+        let axis = fd_normalize3(across);
+        let vertices: Vec<[f64; 3]> = (start * 3..end * 3).map(point).collect();
+        let n = vertices.len() as f64;
+        let mean = vertices.iter().fold([0.0; 3], |acc, p| [acc[0] + p[0] / n, acc[1] + p[1] / n, acc[2] + p[2] / n]);
+        let along = |p: [f64; 3]| fd_dot3(fd_sub3(p, mean), axis);
+        let (lo, hi) = vertices.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(along(*p)), hi.max(along(*p))));
+        let at = |t: f64| [mean[0] + axis[0] * t, mean[1] + axis[1] * t, mean[2] + axis[2] * t];
+        // The placement plane, when the sketch's frame is known.
+        // The run publishes every sketch's plane frame under the sketch's id.
+        let frame = self
+            .construction_frames
+            .iter()
+            .find(|(id, _)| id == &sketch)
+            .map(|(_, frame)| (vec3_to_arr(frame.origin), fd_normalize3(vec3_to_arr(frame.z_axis))))
+            .or_else(|| self.sketch_profiles.iter().find(|(id, _)| id == &sketch).map(|(_, profile)| (vec3_to_arr(profile.origin), fd_normalize3(vec3_to_arr(profile.z_axis)))));
+        let entry = frame.and_then(|(origin, normal)| {
+            let denom = fd_dot3(axis, normal);
+            (denom.abs() > 1e-6).then(|| fd_dot3(fd_sub3(origin, mean), normal) / denom)
+        });
+        let top = match entry {
+            Some(t) => {
+                if (t - lo).abs() <= (t - hi).abs() { lo } else { hi }
+            }
+            None => {
+                let plain = matches!(params.get("holeType").and_then(|v| v.as_str()).unwrap_or("SIMPLE"), "SIMPLE" | "THREADED");
+                let bottom = format!("{prefix}{number}{}", if plain { "_Hole_T" } else { "_Hole_B" });
+                let (centroid, _) = self.scene.face_plane_world(&bottom)?;
+                let b = along(centroid);
+                if (b - lo).abs() >= (b - hi).abs() { lo } else { hi }
+            }
+        };
+        let upper = top > (lo + hi) * 0.5;
+        let wall_top = at(if upper { hi } else { lo });
+        let entry = entry.map(at);
+        let offset = fd_sub3(vertices[0], at(along(vertices[0])));
+        let radial = if fd_norm3(offset) > 1e-9 { fd_normalize3(offset) } else { fd_normalize3(fd_cross3(axis, [0.0, 0.0, 1.0])) };
+        // Into the material: from the top toward the wall's other end.
+        let into = if upper { [-axis[0], -axis[1], -axis[2]] } else { axis };
+        Some(crate::feature_dimensions::HoleAxis { entry, wall_top, into, radial })
     }
 
     /// A Draft's resolved pull and neutral point, from the `persistentData.draft`
@@ -508,6 +675,7 @@ impl EngineState {
         use crate::feature_dimensions::FeatureDimKind;
         let annotations = self.feature_dimension_annotations(feature_id);
         let wpp = self.camera.world_per_pixel();
+        let selection = self.transform_gizmo.selection_armed.as_deref() == Some(feature_id);
         let out: Vec<serde_json::Value> = annotations
             .iter()
             .map(|a| {
@@ -521,6 +689,14 @@ impl EngineState {
                         ("angular", crate::feature_dimensions::angular_chip_anchor(a, wpp))
                     }
                 };
+                // Handles a SELECTION shows (no form open): the chip stands past
+                // the arrow's tip, off the leader and off the face, so a tap on
+                // the middle of the selected face (or its neighbour) selects
+                // instead of opening a value (`selection_label_offset`).
+                let (mid, offset) = match (a.kind, selection) {
+                    (FeatureDimKind::Linear, true) => (a.point_b, self.selection_label_offset(a)),
+                    _ => (mid, [0.0, 0.0]),
+                };
                 serde_json::json!({
                     "fieldKey": a.field_key,
                     "pointA": a.point_a,
@@ -528,11 +704,25 @@ impl EngineState {
                     "value": a.value,
                     "label": a.label,
                     "mid": mid,
+                    "labelOffset": offset,
                     "kind": kind,
                 })
             })
             .collect();
         serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    /// Where a SELECTION's handle shows its value chip, in screen points from
+    /// the arrow's tip: [`SELECTION_LABEL_CLEAR`] on along the leader as it
+    /// projects, or up and to the right when the leader is seen end-on (a
+    /// push seen from above stands on the face's middle).
+    fn selection_label_offset(&self, a: &crate::feature_dimensions::FeatureDimAnnotation) -> [f64; 2] {
+        let (ax, ay, _) = self.camera.project(a.point_a);
+        let (bx, by, _) = self.camera.project(a.point_b);
+        let (dx, dy) = (bx - ax, by - ay);
+        let len = (dx * dx + dy * dy).sqrt();
+        let dir = if len > 8.0 { [dx / len, dy / len] } else { [std::f64::consts::FRAC_1_SQRT_2, -std::f64::consts::FRAC_1_SQRT_2] };
+        [dir[0] * SELECTION_LABEL_CLEAR, dir[1] * SELECTION_LABEL_CLEAR]
     }
 
     /// The `{ mode, feature, annotations }` snapshot the headless verifier reads
@@ -657,6 +847,15 @@ impl EngineState {
     /// phone took long enough that users re-opened the feature to see it.
     /// User-invoked cancel (`cancel_run`) remains the way out of a slow run.
     pub fn feature_dimension_release(&mut self, feature_id: &str) {
+        // The drag is over: its edits are one undo step, and the next edit of
+        // this feature (typed or dragged) starts another.
+        if std::mem::take(&mut self.transform_gizmo.dimension_dragging) {
+            self.history.break_coalescing();
+            if self.transform_gizmo.selection_armed.as_deref() == Some(feature_id) {
+                self.transform_gizmo.selection_edited = Some(feature_id.to_string());
+            }
+        }
+        self.transform_gizmo.drag_annotations = None;
         if self.history.index_of(feature_id).is_none() {
             return;
         }
@@ -670,7 +869,45 @@ impl EngineState {
     /// and re-run the history live. Degenerate projections (parallel ray / zero
     /// axis) no-op.
     pub fn feature_dimension_drag(&mut self, feature_id: &str, field_key: &str, x: f64, y: f64) {
-        let annotations = self.feature_dimension_annotations(feature_id);
+        // A drag's first frame ends whatever coalescing run came before it (a
+        // typed value of this same feature shares the `param:{index}` key), so
+        // the drag is an undo step of its own.
+        let first = !self.transform_gizmo.dimension_dragging;
+        if first {
+            self.transform_gizmo.dimension_dragging = true;
+            self.history.break_coalescing();
+        }
+        // A LINEAR drag measures along the leader as it stood when the drag
+        // began. A leader placed from the rebuilt geometry moves as the value
+        // changes (a pushed face's leader starts at the face less the
+        // distance, so a value written before its rebuild lands shifts the
+        // start by the change, and the next frame's projection runs away), and
+        // a size that refuses mid-drag (a fillet too big for its faces) leaves
+        // no blend to place it on at all. Angular sweeps are read live.
+        let kept = self
+            .transform_gizmo
+            .drag_annotations
+            .as_ref()
+            .filter(|(id, kept)| !first && id == feature_id && kept.iter().any(|a| a.field_key == field_key && a.kind != crate::feature_dimensions::FeatureDimKind::Angular))
+            .map(|(_, kept)| kept.clone());
+        let annotations = match kept {
+            Some(kept) => kept,
+            None => {
+                let live = self.feature_dimension_annotations(feature_id);
+                if live.iter().any(|a| a.field_key == field_key) {
+                    self.transform_gizmo.drag_annotations = Some((feature_id.to_string(), live.clone()));
+                } else if let Some((id, kept)) = &self.transform_gizmo.drag_annotations {
+                    if id == feature_id {
+                        return self.feature_dimension_drag_with(feature_id, field_key, x, y, kept.clone());
+                    }
+                }
+                live
+            }
+        };
+        self.feature_dimension_drag_with(feature_id, field_key, x, y, annotations);
+    }
+
+    fn feature_dimension_drag_with(&mut self, feature_id: &str, field_key: &str, x: f64, y: f64, annotations: Vec<crate::feature_dimensions::FeatureDimAnnotation>) {
         let Some(annotation) = annotations.iter().find(|a| a.field_key == field_key) else {
             return;
         };
@@ -712,7 +949,9 @@ impl EngineState {
         // grid step wide so that it survives the drag grid.
         let raw = t_world * scale_recip;
         let snapped = crate::formatting::snap_drag_value(raw);
-        let new_value = if raw >= 0.0 { snapped.max(0.001) } else { snapped.min(-0.001) };
+        // A radius, diameter, depth or setback stops one grid step above zero
+        // instead of passing through it.
+        let new_value = if raw >= 0.0 || annotation.positive { snapped.max(0.001) } else { snapped.min(-0.001) };
         self.write_feature_dimension_param(feature_id, field_key, serde_json::json!(new_value));
         // Live-follow: re-bake the world-space leaders onto the rebuilt geometry so
         // the arrow tracks the pointer this frame (Fix 3).
@@ -890,6 +1129,10 @@ impl EngineState {
 
 fn fd_sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn fd_cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 fn fd_dot3(a: [f64; 3], b: [f64; 3]) -> f64 {

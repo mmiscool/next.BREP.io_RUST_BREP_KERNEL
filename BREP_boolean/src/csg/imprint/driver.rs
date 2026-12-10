@@ -3177,6 +3177,7 @@ fn build_imprints_with_carrier_seeds(
                         first,
                         second,
                         &builder.edges,
+                        [&first_faces[..], &second_faces[..]],
                         options.tolerance,
                         builder.scale,
                     )?;
@@ -3881,10 +3882,11 @@ fn build_imprints_with_carrier_seeds(
         let split = imprint_split_take();
         let ms = |d: Duration| d.as_secs_f64() * 1_000.0;
         profile_line!(
-            "imprint.split pierce={:.3} pierce_edges={} overlap={:.3} overlap_edges={} crossing={:.3} crossing_edges={} recover={:.3} recover_pierces={} lies_whole={:.3} lies_whole_calls={} lies_whole_hits={} lies_span={:.3} lies_span_calls={} reuse_edges={}",
+            "imprint.split pierce={:.3} pierce_edges={} overlap={:.3} overlap_edges={} crossing={:.3} crossing_edges={} recover={:.3} recover_pierces={} lies_whole={:.3} lies_whole_calls={} lies_whole_hits={} lies_span={:.3} lies_span_calls={} reuse_edges={} domain_exit={:.3} carrier_seam={:.3} section_ends={:.3}",
             ms(split.pierce), split.pierce_edges, ms(split.overlap), split.overlap_edges, ms(split.crossing), split.crossing_edges,
             ms(split.recover), split.recover_pierces, ms(split.lies_whole), split.lies_whole_calls, split.lies_whole_hits,
             ms(split.lies_span), split.lies_span_calls, split.reuse_edges,
+            ms(split.domain_exit), ms(split.carrier_seam), ms(split.section_ends),
         );
         let fits = tail_ms
             .iter()

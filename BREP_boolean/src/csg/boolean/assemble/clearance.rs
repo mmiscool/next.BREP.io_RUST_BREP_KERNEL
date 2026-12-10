@@ -365,6 +365,16 @@ impl Drop for FaceRegionScope<'_> {
     }
 }
 
+/// Runs `read` with no [`FaceRegionScope`] open (every region read afresh),
+/// then restores the scope that was open. For the check modes that compare a
+/// scoped reading with a fresh one.
+pub(super) fn without_face_region_scope<R>(read: impl FnOnce() -> R) -> R {
+    let held = FACE_REGIONS.with(|cell| cell.borrow_mut().take());
+    let result = read();
+    FACE_REGIONS.with(|cell| *cell.borrow_mut() = held);
+    result
+}
+
 /// [`carrier_region`], served from the open [`FaceRegionScope`] when `face`
 /// is one of its faces.
 fn face_region(face: &FaceRecord) -> Result<std::rc::Rc<Region>, String> {
@@ -839,14 +849,40 @@ pub(super) fn motion_clear(
     // that needs them: a sweep whose every face is vertex-incident never
     // builds them, exactly as before the hoist.
     let mut prepared: Option<SweptEdge> = None;
+    let (indexed, check) = (motion_clear_edge_index_enabled(), motion_clear_edge_index_check());
+    // The first edge of each id, as `find` reads it.
+    let mut by_id: std::collections::HashMap<u64, &crate::topology::EdgeRecord> = Default::default();
+    if indexed || check {
+        by_id.reserve(edges.len());
+        for edge in edges {
+            by_id.entry(edge.id).or_insert(edge);
+        }
+    }
+    let touches = |e: &crate::topology::EdgeRecord| {
+        [e.start_vertex_id, e.end_vertex_id]
+            .iter()
+            .any(|v| *v == old.start_vertex_id || *v == old.end_vertex_id)
+    };
+    let (mut faces_read, mut disagree) = (0usize, 0usize);
     for face in faces {
-        let vertex_incident = face.loops.iter().flat_map(|l| &l.coedges).any(|c| {
-            edges.iter().find(|e| e.id == c.edge_id).is_some_and(|e| {
-                [e.start_vertex_id, e.end_vertex_id]
-                    .iter()
-                    .any(|v| *v == old.start_vertex_id || *v == old.end_vertex_id)
-            })
-        });
+        let scanned = || {
+            face.loops
+                .iter()
+                .flat_map(|l| &l.coedges)
+                .any(|c| edges.iter().find(|e| e.id == c.edge_id).is_some_and(|e| touches(e)))
+        };
+        let looked_up =
+            || face.loops.iter().flat_map(|l| &l.coedges).any(|c| by_id.get(&c.edge_id).is_some_and(|e| touches(e)));
+        let vertex_incident = if check {
+            let (scan, look) = (scanned(), looked_up());
+            faces_read += 1;
+            disagree += usize::from(scan != look);
+            if indexed { look } else { scan }
+        } else if indexed {
+            looked_up()
+        } else {
+            scanned()
+        };
         // Existing shared-vertex contacts cannot be excluded by disjoint hulls.
         // Carrier residual and assembler soundness checks cover those faces.
         if vertex_incident {
@@ -864,6 +900,7 @@ pub(super) fn motion_clear(
                             Ok::<(bool, usize, &str), String>((false, 0, reason))
                         );
                     }
+                    motion_clear_edge_index_report(check, faces_read, disagree, indexed);
                     return false;
                 }
             }
@@ -885,10 +922,37 @@ pub(super) fn motion_clear(
                     old.id, face.id
                 );
             }
+            motion_clear_edge_index_report(check, faces_read, disagree, indexed);
             return false;
         }
     }
+    motion_clear_edge_index_report(check, faces_read, disagree, indexed);
     true
+}
+
+/// `BREP_MOTION_CLEAR_EDGE_INDEX` (default on since 0.37.0, `=0` restores the old path): [`motion_clear`]'s
+/// vertex-incidence test finds each coedge's edge in a map from id to the
+/// first edge of that id, built once per call, instead of scanning the edge
+/// list for every coedge of every face. The map holds what `find` returns, so
+/// every face reads the same incidence.
+fn motion_clear_edge_index_enabled() -> bool {
+    crate::switch!("BREP_MOTION_CLEAR_EDGE_INDEX", true)
+}
+
+/// `BREP_MOTION_CLEAR_EDGE_INDEX_CHECK=1`: both readings for every face, and
+/// one `MOTION_CLEAR_EDGE_INDEX` line per call with the faces read and how
+/// many disagreed; the answer is the one `BREP_MOTION_CLEAR_EDGE_INDEX`
+/// selects.
+fn motion_clear_edge_index_check() -> bool {
+    crate::switch!("BREP_MOTION_CLEAR_EDGE_INDEX_CHECK", false)
+}
+
+fn motion_clear_edge_index_report(check: bool, faces: usize, disagree: usize, applied: bool) {
+    if check {
+        // One write per line: worker processes share the stream.
+        let line = format!("MOTION_CLEAR_EDGE_INDEX faces={faces} disagree={disagree} applied={applied}\n");
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    }
 }
 
 /// Whole-domain rational derivative bound, translated to a nearby origin to

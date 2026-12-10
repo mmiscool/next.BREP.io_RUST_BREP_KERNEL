@@ -32,6 +32,11 @@ pub const RECOVERY_KEY: &str = "@recovery";
 /// The KiCad library folders the KiCad import last used (`panels::kicad_import`).
 /// Desktop only: the web build cannot read a KiCad library, so it never writes it.
 pub const KICAD_LIBRARY_KEY: &str = "@kicad_library";
+/// The part library sources' settings (`part_library::kicad_online::Settings`):
+/// the KiCad libraries release tag and server Insert component's online source
+/// reads. Kept on this machine (a LOCAL key), beside the cache it names; a
+/// PLM server keeps no copy.
+pub const PART_LIBRARY_KEY: &str = "@part_library";
 /// The adoption importer's ledgers (`plm::adoption::ImportLedgers`), per PLM
 /// server and per imported folder: what a stopped import resumes from. It
 /// never leaves the machine — it records THIS machine's runs against a
@@ -96,6 +101,7 @@ pub const LOCAL_KEYS: &[&str] = &[
     RECENT_THUMBNAILS_KEY,
     RECENT_LABELS_KEY,
     crate::panels::cam_library::CAM_TOOL_LIBRARY_KEY,
+    PART_LIBRARY_KEY,
 ];
 
 /// Which of the three key spaces a store name belongs to (D1, the round 10
@@ -330,6 +336,7 @@ pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8], secret: bool) -
     written
 }
 
+
 /// The application's single persistent-storage abstraction. Reserved application
 /// keys and named model documents are read and written through the same methods.
 /// All methods take `&self`; mutable backend state lives behind interior mutability.
@@ -515,6 +522,14 @@ pub trait ModelStore {
     /// lifecycle verbs). `None` on every file store, and on a PLM configured
     /// but not connected.
     fn plm_client(&self) -> Option<std::rc::Rc<crate::plm::client::PlmClient>> {
+        None
+    }
+
+    /// The folder this store keeps the machine's application state in (a
+    /// desktop file store's `app_dir`), for state that lives beside it rather
+    /// than in a record: the part library's cache. `None`: the user's config
+    /// folder ([`crate::plm::config::app_config_dir`]).
+    fn local_state_dir(&self) -> Option<std::path::PathBuf> {
         None
     }
 
@@ -815,6 +830,14 @@ pub fn default_model_store() -> Box<dyn ModelStore> {
     }
 }
 
+/// Desktop: [`default_model_store`] writing its documents on the caller, for a
+/// worker thread that must know a document is on disk before it records it
+/// as done (the KiCad bulk sweep's ledger).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn in_line_model_store() -> Box<dyn ModelStore> {
+    Box::new(native_model::FileModelStore::new().in_line())
+}
+
 /// wasm: bring up browser persistence and pull the whole key space into memory.
 /// MUST be awaited before `eframe::WebRunner::start`, because everything
 /// downstream of it — [`default_model_store`], every `read` in `BrepApp::new` and
@@ -840,13 +863,27 @@ pub(crate) fn wake_ui() {
     crate::plm::native::request_wake();
 }
 
-/// Desktop: block until the reserved application files written behind
-/// (`@settings`, `@dock_layout`, `@recovery`, ...) are on disk, or `limit`
-/// passed; `true` when every write queued before the call has landed. Called once the window has closed,
+/// Desktop: block until the files written behind (the reserved application
+/// files `@settings`, `@dock_layout`, `@recovery`, ..., documents and exports)
+/// are on disk, or `limit` passed; `true` when every write queued before the call has landed. Called once the window has closed,
 /// and by tests that read those files from disk. Never from the frame.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn flush_writes(limit: std::time::Duration) -> bool {
     native_model::write_behind::flush(limit)
+}
+
+/// Desktop: whether a write (or removal) of `path` is still on its way to the disk.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_pending(path: &std::path::Path) -> bool {
+    native_model::write_behind::pending_put(path).is_some()
+}
+
+/// Desktop: block until the write of `path` queued so far has landed, or
+/// `limit` passed; `true` when nothing is pending for it. For a reader of
+/// that file behind the store, off the frame (a streamed download).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn wait_for_write(path: &std::path::Path, limit: std::time::Duration) -> bool {
+    native_model::write_behind::landed(path, limit)
 }
 
 /// Run a background task (a PLM request, a store write, a thumbnail upload) and
@@ -915,7 +952,7 @@ mod native_boot {
     /// copy of `@recovery`), handed to the PLM client to compose.
     ///
     /// Every call is answered with a resolved future. Documents are written
-    /// synchronously; the reserved keys are handed to the file store's
+    /// synchronously (`FileModelStore::in_line`); the reserved keys are handed to the file store's
     /// write-behind lane, which keeps the newest value per file and lands
     /// writes of one key in call order, so `orders_writes_per_key` holds.
     pub struct NativeFileBackend {
@@ -924,7 +961,7 @@ mod native_boot {
 
     impl NativeFileBackend {
         pub fn rooted_at(root: PathBuf) -> Self {
-            Self { files: FileModelStore::rooted_at(root) }
+            Self { files: FileModelStore::rooted_at(root).in_line() }
         }
 
         /// The store name a mirror key stands for; `None` for an explorer
@@ -1461,31 +1498,45 @@ mod native_model {
         Some(Session { status, keep: Keep::Files(root.to_path_buf()) })
     }
 
-    /// The write-behind lane for the reserved application files (settings,
-    /// dock layout, recovery blob, recents, ...): `FileModelStore::write`
-    /// hands the bytes here and returns, and a writer thread per directory
-    /// (started on demand, gone once that directory is drained) does the
-    /// atomic write and its fsync. On a disk shared with builds one fsync has
-    /// measured seconds, and a settings slider writes on every frame of its
-    /// drag, so this work does not belong in the frame.
+    /// The write-behind lane: every file the native store writes for the UI
+    /// thread — the reserved application files (settings, dock layout,
+    /// recovery blob, recents, ...), a document's Save, a Save into an
+    /// explorer folder and an export. The store hands the bytes here and
+    /// returns, and a writer thread per directory (started on demand, gone
+    /// once that directory is drained) does the atomic write and its fsync. On
+    /// a disk shared with builds one fsync has measured seconds (16 s at host
+    /// load 63-83, 2026-12-03), and a settings slider writes on every frame of
+    /// its drag, so this work does not belong in the frame.
     ///
     /// Process-wide and keyed by the resolved PATH, not per store: a PLM
     /// session holds two `FileModelStore`s over the same root (its file lane
     /// and the local backend), and each must see the other's pending writes.
+    /// Each entry carries the root of the store that queued it (its OWNER):
+    /// counts, failures and settling are a store's own, wherever in the file
+    /// system its documents are (a Save into `~/Documents` is not under the
+    /// root).
     ///
     /// * Latest value wins per path: a write over a pending one replaces it,
     ///   so a burst lands as at most two disk writes (the one in flight, then
-    ///   the newest). Writes of one path therefore still land in call order.
+    ///   the newest). Writes of one path therefore still land in call order,
+    ///   a removal included: a removal queued over a pending write is the
+    ///   last word, never undone by the write landing after it.
     /// * An entry stays readable until its write LANDS: the writer copies it
     ///   out with its sequence number and removes it afterwards only if no
     ///   newer value arrived meanwhile. A read never falls through to the old
     ///   file while the new one is being written.
+    /// * A state file waits for the documents its store queued before it: a
+    ///   Save's document lands before the `@recovery` blob that no longer
+    ///   holds the edit, so a crash between them never loses both.
     /// * The lock is never held across file I/O.
     /// * A failed write is reported through
-    ///   [`ModelStore::take_persistence_errors`]; the entry is dropped, so
-    ///   reads go back to what is on disk.
+    ///   [`ModelStore::take_persistence_errors`]; a failed DOCUMENT write is
+    ///   also named by [`ModelStore::take_failed_writes`] and
+    ///   [`ModelStore::write_failed`] (unless a newer write of it is queued,
+    ///   which then decides), so its tab is unsaved again. The entry is
+    ///   dropped, so reads go back to what is on disk.
     pub(crate) mod write_behind {
-        use std::collections::HashMap;
+        use std::collections::{HashMap, HashSet};
         use std::path::{Path, PathBuf};
         use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
         use std::time::{Duration, Instant};
@@ -1493,7 +1544,34 @@ mod native_model {
         #[derive(Clone)]
         enum Op {
             Put(Arc<str>),
+            Bytes(Arc<[u8]>),
             Remove,
+        }
+
+        /// What a queued write is, for counting and for failures.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub(crate) enum Kind {
+            /// A reserved application file: never a Save the user would
+            /// recognise, and read through the lane by everyone.
+            State,
+            /// A document a Save wrote, under the name it was written as.
+            Document,
+            /// An export or other file written at a path (no tab to mark).
+            Export,
+        }
+
+        /// Who queued a write and under which name.
+        #[derive(Clone)]
+        pub(crate) struct Tag {
+            pub(crate) owner: PathBuf,
+            pub(crate) kind: Kind,
+            pub(crate) name: Arc<str>,
+        }
+
+        impl Tag {
+            pub(crate) fn new(owner: &Path, kind: Kind, name: &str) -> Self {
+                Self { owner: owner.to_path_buf(), kind, name: Arc::from(name) }
+            }
         }
 
         struct Entry {
@@ -1501,22 +1579,29 @@ mod native_model {
             seq: u64,
             /// Copied out by the writer and being written now.
             taken: bool,
+            tag: Tag,
         }
 
         #[derive(Default)]
         struct State {
             pending: HashMap<PathBuf, Entry>,
             next_seq: u64,
-            /// Failed writes with the file each was for: a store drains only
-            /// the failures under its own root.
+            /// Failed writes with the owner each was for: a store drains only
+            /// its own failures.
             errors: Vec<(PathBuf, String)>,
+            /// Documents whose write failed, by owner and name, not yet taken
+            /// by [`take_failed`].
+            failed: Vec<(PathBuf, Arc<str>)>,
+            /// Documents whose LAST landed write failed ([`write_failed`]);
+            /// cleared when a later write of the name lands.
+            failed_names: HashSet<(PathBuf, Arc<str>)>,
             /// Directories with a writer thread running. Each directory has
             /// its own writer, so one app's fsyncs never queue behind another
             /// store's (a test binary or an MCP host runs many apps in one
             /// process); a file always maps to the same directory, so the
             /// writes to it keep their order. A writer exits once its
             /// directory has nothing left.
-            writers: std::collections::HashSet<PathBuf>,
+            writers: HashSet<PathBuf>,
             /// The last text read from each reserved file, with the size and
             /// modification time it had: a frame that reads `@recent_documents`
             /// or `@pinned` pays one stat, not an open and a read. Dropped for
@@ -1539,12 +1624,32 @@ mod native_model {
             lane().state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
         }
 
-        fn enqueue(path: PathBuf, op: Op) {
+        /// How long the write of `path` waits before it starts:
+        /// `BREP_STORE_WRITE_DELAY_MS` (read once; a test sets its own per
+        /// folder). A test and gate hook that stands in for a slow disk: with
+        /// it, every reader that goes to the disk instead of the lane reads
+        /// the old file for the whole delay, where on a fast disk it would
+        /// pass by luck.
+        fn landing_delay(path: &Path) -> Duration {
+            static FROM_ENV: OnceLock<u64> = OnceLock::new();
+            let ms = *FROM_ENV.get_or_init(|| {
+                std::env::var("BREP_STORE_WRITE_DELAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+            });
+            #[cfg(not(test))]
+            let _ = path;
+            Duration::from_millis(ms)
+        }
+
+
+
+
+
+        fn enqueue(path: PathBuf, op: Op, tag: Tag) {
             let mut state = lock();
             state.next_seq += 1;
             let seq = state.next_seq;
             let dir = directory(&path);
-            state.pending.insert(path, Entry { op, seq, taken: false });
+            state.pending.insert(path, Entry { op, seq, taken: false, tag });
             if !state.writers.contains(&dir) {
                 let for_writer = dir.clone();
                 let spawned =
@@ -1557,7 +1662,7 @@ mod native_model {
                         // No thread: write here, as the store always did.
                         drop(state);
                         log::warn!("store writer thread did not start ({e}); writing on the caller");
-                        while write_one(&dir) {}
+                        while matches!(write_one(&dir), Step::Wrote) {}
                         return;
                     }
                 }
@@ -1567,13 +1672,18 @@ mod native_model {
         }
 
         /// Queue `contents` for `path`.
-        pub(crate) fn put(path: PathBuf, contents: &str) {
-            enqueue(path, Op::Put(Arc::from(contents)));
+        pub(crate) fn put(path: PathBuf, contents: &str, tag: Tag) {
+            enqueue(path, Op::Put(Arc::from(contents)), tag);
+        }
+
+        /// Queue `contents` (bytes) for `path`.
+        pub(crate) fn put_bytes(path: PathBuf, contents: &[u8], tag: Tag) {
+            enqueue(path, Op::Bytes(Arc::from(contents)), tag);
         }
 
         /// Queue the removal of `path` (a missing file is not an error).
-        pub(crate) fn remove(path: PathBuf) {
-            enqueue(path, Op::Remove);
+        pub(crate) fn remove(path: PathBuf, tag: Tag) {
+            enqueue(path, Op::Remove, tag);
         }
 
         /// What a pending write says `path` holds: `Some(Some(text))` for a
@@ -1582,12 +1692,43 @@ mod native_model {
         pub(crate) fn pending(path: &Path) -> Option<Option<String>> {
             lock().pending.get(path).map(|entry| match &entry.op {
                 Op::Put(text) => Some(text.to_string()),
+                Op::Bytes(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
                 Op::Remove => None,
             })
         }
 
+        /// [`pending`], as bytes.
+        pub(crate) fn pending_bytes(path: &Path) -> Option<Option<Vec<u8>>> {
+            lock().pending.get(path).map(|entry| match &entry.op {
+                Op::Put(text) => Some(text.as_bytes().to_vec()),
+                Op::Bytes(bytes) => Some(bytes.to_vec()),
+                Op::Remove => None,
+            })
+        }
+
+        /// The files directly in `dir` with a pending write: each path with
+        /// its size when it is a write, `None` when it is a removal. What a
+        /// folder listing merges over what the disk shows.
+        pub(crate) fn pending_in(dir: &Path) -> Vec<(PathBuf, Option<u64>)> {
+            lock()
+                .pending
+                .iter()
+                .filter(|(path, _)| path.parent() == Some(dir))
+                .map(|(path, entry)| {
+                    let size = match &entry.op {
+                        Op::Put(text) => Some(text.len() as u64),
+                        Op::Bytes(bytes) => Some(bytes.len() as u64),
+                        Op::Remove => None,
+                    };
+                    (path.clone(), size)
+                })
+                .collect()
+        }
+
         /// What `path` holds: a pending write's value, else the file (served
         /// from the read cache while its size and modification time match).
+        /// For the small reserved files: a document is read with [`pending`]
+        /// and then the disk, never cached here.
         pub(crate) fn read(path: &Path) -> Option<String> {
             if let Some(pending) = pending(path) {
                 return pending;
@@ -1617,21 +1758,46 @@ mod native_model {
 
         /// Whether `path` has a pending write (not a removal).
         pub(crate) fn pending_put(path: &Path) -> Option<bool> {
-            lock().pending.get(path).map(|entry| matches!(entry.op, Op::Put(_)))
+            lock().pending.get(path).map(|entry| !matches!(entry.op, Op::Remove))
         }
 
-        /// Writes still pending for files under `root`: a store counts its
-        /// own, never another store's (the lane is process-wide).
-        pub(crate) fn count(root: &Path) -> usize {
-            lock().pending.keys().filter(|path| path.starts_with(root)).count()
+        /// Writes still pending that `owner` queued, of the kinds `counted`
+        /// admits (with each entry's name and path): a store counts its own,
+        /// never another store's (the lane is process-wide).
+        pub(crate) fn count_where(owner: &Path, counted: impl Fn(Kind, &str, &Path) -> bool) -> usize {
+            lock()
+                .pending
+                .iter()
+                .filter(|(path, entry)| entry.tag.owner == owner && counted(entry.tag.kind, &entry.tag.name, path))
+                .count()
         }
 
-        /// Failed writes under `root` since the last drain, oldest first.
-        pub(crate) fn take_errors(root: &Path) -> Vec<String> {
+        /// Every write still pending that `owner` queued.
+        pub(crate) fn count(owner: &Path) -> usize {
+            count_where(owner, |_, _, _| true)
+        }
+
+        /// Failed writes `owner` queued, since the last drain, oldest first.
+        pub(crate) fn take_errors(owner: &Path) -> Vec<String> {
             let mut state = lock();
-            let (mine, others) = std::mem::take(&mut state.errors).into_iter().partition(|(path, _)| path.starts_with(root));
+            let (mine, others) = std::mem::take(&mut state.errors).into_iter().partition(|(of, _)| of == owner);
             state.errors = others;
             mine.into_iter().map(|(_, error)| error).collect()
+        }
+
+        /// The documents `owner` wrote whose write failed after it was
+        /// queued, by the name they were written as, each once.
+        pub(crate) fn take_failed(owner: &Path) -> Vec<String> {
+            let mut state = lock();
+            let (mine, others) = std::mem::take(&mut state.failed).into_iter().partition(|(of, _)| of == owner);
+            state.failed = others;
+            mine.into_iter().map(|(_, name)| name.to_string()).collect()
+        }
+
+        /// Whether the last landed write of document `name` that `owner`
+        /// queued failed.
+        pub(crate) fn write_failed(owner: &Path, name: &str) -> bool {
+            lock().failed_names.contains(&(owner.to_path_buf(), Arc::from(name)))
         }
 
         /// Block until every write queued before this call has landed (or
@@ -1640,16 +1806,34 @@ mod native_model {
         /// other tests writing all along cannot starve it. For process exit
         /// and tests — never the frame.
         pub(crate) fn flush(limit: Duration) -> bool {
+            wait_landed(limit, |_, _| true)
+        }
+
+        /// [`flush`], for the write of `path` only: what a reader of that one
+        /// file behind the store (a streamed download) waits for. `true` once
+        /// nothing is pending for it.
+        pub(crate) fn landed(path: &Path, limit: Duration) -> bool {
+            wait_landed(limit, |pending, _| pending == path)
+        }
+
+        /// [`flush`], for the documents and exports `owner` queued only: what
+        /// a caller that reads the disk behind the store (the MCP `files`
+        /// command) waits for first.
+        pub(crate) fn settle(owner: &Path, limit: Duration) -> bool {
+            wait_landed(limit, |_, tag| &tag.owner == owner && tag.kind != Kind::State)
+        }
+
+        fn wait_landed(limit: Duration, of: impl Fn(&Path, &Tag) -> bool) -> bool {
             let deadline = Instant::now() + limit;
             let mut state = lock();
             let upto = state.next_seq;
-            while state.pending.values().any(|entry| entry.seq <= upto) {
+            while state.pending.iter().any(|(path, entry)| entry.seq <= upto && of(path, &entry.tag)) {
                 let now = Instant::now();
                 if now >= deadline {
                     // Exit and tests only: name what did not land, and
                     // whether its write is in flight (a stalled fsync) or
                     // still queued.
-                    for (path, entry) in state.pending.iter().filter(|(_, entry)| entry.seq <= upto) {
+                    for (path, entry) in state.pending.iter().filter(|(path, entry)| entry.seq <= upto && of(path, &entry.tag)) {
                         let at = if entry.taken { "being written" } else { "queued" };
                         eprintln!("write-behind: {} not landed after {limit:?} ({at})", path.display());
                     }
@@ -1668,46 +1852,85 @@ mod native_model {
             path.parent().map(Path::to_path_buf).unwrap_or_default()
         }
 
+        enum Step {
+            /// A write landed (or failed).
+            Wrote,
+            /// The directory has writes, all held behind documents not yet
+            /// landed (see the module's ordering rule).
+            Held,
+            /// Nothing left for the directory.
+            Idle,
+        }
+
         /// Land `dir`'s writes, oldest first, then exit. The exit is decided
         /// under the lock an enqueue takes, so a write queued for `dir` either
         /// is seen here or starts a new writer.
         fn writer(dir: PathBuf) {
             loop {
-                if !write_one(&dir) {
-                    let mut state = lock();
-                    let more = state.pending.iter().any(|(path, entry)| !entry.taken && directory(path) == dir);
-                    if !more {
-                        state.writers.remove(&dir);
-                        return;
+                match write_one(&dir) {
+                    Step::Wrote => {}
+                    Step::Held => {
+                        // Woken by the document landing (every landed write
+                        // signals); the timeout is a backstop, not the rule.
+                        let state = lock();
+                        let _ = lane().changed.wait_timeout(state, Duration::from_millis(200));
+                    }
+                    Step::Idle => {
+                        let mut state = lock();
+                        let more = state.pending.iter().any(|(path, entry)| !entry.taken && directory(path) == dir);
+                        if !more {
+                            state.writers.remove(&dir);
+                            return;
+                        }
                     }
                 }
             }
         }
 
-        /// Write `dir`'s oldest untaken entry; `false` when there was none.
-        fn write_one(dir: &Path) -> bool {
+        /// Whether a state file's write must wait: its owner queued a
+        /// document or export before it that has not landed.
+        fn held(state: &State, entry: &Entry) -> bool {
+            entry.tag.kind == Kind::State
+                && state.pending.values().any(|other| {
+                    other.tag.kind != Kind::State && other.tag.owner == entry.tag.owner && other.seq < entry.seq
+                })
+        }
+
+        /// Write `dir`'s oldest untaken entry that is not held.
+        fn write_one(dir: &Path) -> Step {
             let job = {
                 let mut state = lock();
-                let Some((path, entry)) = state
-                    .pending
-                    .iter_mut()
-                    .filter(|(path, entry)| !entry.taken && directory(path) == dir)
-                    .min_by_key(|(_, entry)| entry.seq)
-                else {
-                    return false;
-                };
-                entry.taken = true;
-                (path.clone(), entry.op.clone(), entry.seq)
-            };
-            let (path, op, seq) = job;
-            let result = match &op {
-                Op::Put(text) => {
-                    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
-                    parent
-                        .map_or(Ok(()), std::fs::create_dir_all)
-                        .and_then(|()| super::super::write_atomic(&path, text.as_bytes(), false))
-                        .map_err(|e| format!("write {}: {e}", path.display()))
+                let mut waiting = false;
+                let mut next: Option<(PathBuf, u64)> = None;
+                for (path, entry) in state.pending.iter().filter(|(path, entry)| !entry.taken && directory(path) == dir) {
+                    if held(&state, entry) {
+                        waiting = true;
+                    } else if next.as_ref().is_none_or(|(_, seq)| entry.seq < *seq) {
+                        next = Some((path.clone(), entry.seq));
+                    }
                 }
+                let Some((path, _)) = next else {
+                    return if waiting { Step::Held } else { Step::Idle };
+                };
+                let entry = state.pending.get_mut(&path).expect("chosen under the lock");
+                entry.taken = true;
+                (path, entry.op.clone(), entry.seq, entry.tag.clone())
+            };
+            let (path, op, seq, tag) = job;
+            let delay = landing_delay(&path);
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let write = |bytes: &[u8]| {
+                let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+                parent
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| super::super::write_atomic(&path, bytes, false))
+                    .map_err(|e| format!("write {}: {e}", path.display()))
+            };
+            let result = match &op {
+                Op::Put(text) => write(text.as_bytes()),
+                Op::Bytes(bytes) => write(bytes),
                 Op::Remove => match std::fs::remove_file(&path) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                         Err(format!("remove {}: {e}", path.display()))
@@ -1717,20 +1940,34 @@ mod native_model {
             };
             {
                 let mut state = lock();
-                if state.pending.get(&path).is_some_and(|entry| entry.seq == seq) {
+                // Superseded: a newer write of this path is queued, and it,
+                // not this one, says what the file holds.
+                let current = state.pending.get(&path).is_some_and(|entry| entry.seq == seq);
+                if current {
                     state.pending.remove(&path);
                 }
                 state.read_cache.remove(&path);
-                if let Err(error) = result {
-                    log::warn!("{error}");
-                    state.errors.push((path.clone(), error));
+                let key = (tag.owner.clone(), tag.name.clone());
+                match result {
+                    Err(error) => {
+                        log::warn!("{error}");
+                        state.errors.push((tag.owner.clone(), error));
+                        if tag.kind == Kind::Document && current {
+                            state.failed.push(key.clone());
+                            state.failed_names.insert(key);
+                        }
+                    }
+                    Ok(()) if tag.kind == Kind::Document => {
+                        state.failed_names.remove(&key);
+                    }
+                    Ok(()) => {}
                 }
             }
             lane().changed.notify_all();
             // The frame loop shows a "Saving" activity while writes are
-            // pending; ask for the frame that clears it.
+            // pending; ask for the frame that clears it (and drains a failure).
             crate::plm::native::request_wake();
-            true
+            Step::Wrote
         }
     }
 
@@ -1754,6 +1991,8 @@ mod native_model {
         listing: RefCell<Option<Listing>>,
         /// The models folder's document names [`ModelStore::list`] last read.
         names: RefCell<Option<Names>>,
+        /// Documents are written on the caller, not behind ([`Self::in_line`]).
+        in_line: bool,
     }
 
     /// The document names `list` read, and what they were taken under. The
@@ -1811,6 +2050,7 @@ mod native_model {
                 plm_source: Cell::new(crate::plm::config::Source::File),
                 listing: RefCell::new(None),
                 names: RefCell::new(None),
+                in_line: false,
             }
         }
 
@@ -1832,6 +2072,7 @@ mod native_model {
                 plm_source: Cell::new(crate::plm::config::Source::File),
                 listing: RefCell::new(None),
                 names: RefCell::new(None),
+                in_line: false,
             }
         }
 
@@ -1854,7 +2095,79 @@ mod native_model {
                 plm_source: Cell::new(crate::plm::config::Source::File),
                 listing: RefCell::new(None),
                 names: RefCell::new(None),
+                in_line: false,
             }
+        }
+
+        /// Write documents on the caller, as before the lane took them: the
+        /// PLM session's LOCAL backend, whose mirror counts a write settled
+        /// the moment `put` answers and has no way to hear of a late failure.
+        /// The reserved files still go behind.
+        pub fn in_line(mut self) -> Self {
+            self.in_line = true;
+            self
+        }
+
+        /// The tag of a write this store queues.
+        fn tag(&self, kind: write_behind::Kind, name: &str) -> write_behind::Tag {
+            write_behind::Tag::new(&self.app_dir, kind, name)
+        }
+
+        /// Queue `contents` for `path` as document `name` (written behind), or
+        /// write it now ([`Self::in_line`]).
+        fn write_document(&self, name: &str, path: PathBuf, contents: &str) -> Result<(), String> {
+            if self.in_line {
+                return super::write_atomic(&path, contents.as_bytes(), false).map_err(|e| format!("write {}: {e}", path.display()));
+            }
+            write_behind::put(path, contents, self.tag(write_behind::Kind::Document, name));
+            Ok(())
+        }
+
+        /// Queue `contents` for `path`, a file with no tab (an export).
+        fn write_file(&self, path: PathBuf, contents: &[u8]) -> Result<(), String> {
+            if self.in_line {
+                return super::write_atomic(&path, contents, false).map_err(|e| format!("write {}: {e}", path.display()));
+            }
+            let name = path.to_string_lossy().into_owned();
+            write_behind::put_bytes(path, contents, self.tag(write_behind::Kind::Export, &name));
+            Ok(())
+        }
+
+        /// The document names in the models folder on disk (see [`Names`]).
+        fn disk_names(&self) -> Vec<String> {
+            let dir_modified = std::fs::metadata(&self.dir).and_then(|meta| meta.modified()).ok();
+            let generation = self.mutations.get();
+            if let Some(cached) = self.names.borrow().as_ref() {
+                if !cached.racy
+                    && cached.dir_modified == dir_modified
+                    && cached.generation == generation
+                    && cached.taken.elapsed() < LISTING_TTL
+                {
+                    return cached.names.clone();
+                }
+            }
+            let mut names: Vec<String> = std::fs::read_dir(&self.dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    crate::document_class::DocumentClass::of_name(&name)
+                        .is_some()
+                        .then(|| model_display_name(&name))
+                })
+                .collect();
+            names.sort();
+            *self.names.borrow_mut() = Some(Names {
+                racy: dir_modified.is_none_or(|modified| {
+                    std::time::SystemTime::now().duration_since(modified).map_or(true, |age| age < RACY_WINDOW)
+                }),
+                dir_modified,
+                generation,
+                taken: std::time::Instant::now(),
+                names: names.clone(),
+            });
+            names
         }
 
         /// Queue `notice` for the first frame's notice drain (see
@@ -1924,6 +2237,7 @@ mod native_model {
                 PINNED_KEY => "pinned.json",
                 RECOVERY_KEY => "recovery.json",
                 KICAD_LIBRARY_KEY => "kicad_library.json",
+                super::PART_LIBRARY_KEY => "part_library.json",
                 crate::panels::cam_library::CAM_TOOL_LIBRARY_KEY => "cam_tools.json",
                 super::RECENT_DOCUMENTS_KEY => "recent_documents.json",
                 super::RECENT_THUMBNAILS_KEY => "recent_thumbnails.json",
@@ -1964,6 +2278,51 @@ mod native_model {
                 .unwrap_or_else(|| PathBuf::from("."))
         }
 
+        /// `entries` (a listing of `dir` from the disk) with the writes still
+        /// on their way over it: a file being saved or exported is listed (at
+        /// its new size), one being removed is not.
+        fn with_pending(dir: &Path, extensions: &[&str], mut entries: Vec<BrowserEntry>) -> Vec<BrowserEntry> {
+            let pending = write_behind::pending_in(dir);
+            if pending.is_empty() {
+                return entries;
+            }
+            // A file being written is as new as the write.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_secs_f64());
+            for (path, size) in pending {
+                let identity = path.to_string_lossy().into_owned();
+                let at = entries.iter().position(|entry| entry.identity == identity);
+                match (size, at) {
+                    (None, Some(at)) => {
+                        entries.remove(at);
+                    }
+                    (Some(size), Some(at)) => {
+                        entries[at].size = Some(size);
+                        entries[at].modified = now;
+                    }
+                    (Some(size), None) if Self::matches_extension(&path, extensions) => {
+                        let modified = now;
+                        entries.push(BrowserEntry {
+                            name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                            identity,
+                            is_dir: false,
+                            size: Some(size),
+                            modified,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            entries.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            });
+            entries
+        }
+
         fn matches_extension(path: &Path, extensions: &[&str]) -> bool {
             extensions.is_empty()
                 || extensions.iter().any(|extension| {
@@ -1979,8 +2338,17 @@ mod native_model {
     }
 
     impl ModelStore for FileModelStore {
+        fn local_state_dir(&self) -> Option<std::path::PathBuf> {
+            Some(self.app_dir.clone())
+        }
+
         #[cfg(feature = "automation")]
         fn files(&self, request: &brep_mcp_core::files::Request) -> Result<brep_mcp_core::files::Reply, String> {
+            // These operations read and change the folders on disk, behind
+            // the store: this store's Saves and exports land first.
+            if !write_behind::settle(&self.app_dir, std::time::Duration::from_secs(600)) {
+                return Err("this session's saves did not reach the disk within 600 s".into());
+            }
             std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
             let backend = brep_mcp_core::files::native::NativeFiles::new([
                 ("documents".into(), self.dir.clone()), ("workspace".into(), self.dir.clone()),
@@ -1998,32 +2366,44 @@ mod native_model {
             Some(self)
         }
 
-        // Documents are written synchronously, so a Save's failure is its
-        // `Err`. The reserved application files go through the write-behind
-        // lane, whose failures arrive here after `write` returned; so does the
-        // boot notice.
+        // A Save's cheap refusals (outside the files root, write-protected)
+        // are its `Err`; the write itself lands behind, as do the reserved
+        // application files and exports, and their failures arrive here after
+        // `write` returned; so does the boot notice.
         fn take_persistence_errors(&self) -> Vec<String> {
             let mut errors = std::mem::take(&mut *self.notices.borrow_mut());
             errors.extend(write_behind::take_errors(&self.app_dir));
             errors
         }
 
-        /// The reserved application files under this store's root still being
-        /// written (the close path waits on this before quitting).
+        fn take_failed_writes(&self) -> Vec<String> {
+            write_behind::take_failed(&self.app_dir)
+        }
+
+        fn write_failed(&self, name: &str) -> bool {
+            write_behind::write_failed(&self.app_dir, name)
+        }
+
+        /// Everything this store queued that has not landed (the close path
+        /// waits on this before quitting).
         fn pending_writes(&self) -> usize {
             write_behind::count(&self.app_dir)
         }
 
-        /// Only the application's own files are written behind here.
+        /// Saves and exports on their way to the disk; the application's own
+        /// state files are not a save the user would recognise.
         fn pending_saves(&self) -> usize {
-            0
+            write_behind::count_where(&self.app_dir, |kind, _, _| kind != write_behind::Kind::State)
         }
 
-        /// Settle never waits on a state file's fsync: documents are
-        /// written before `write` returns, and the state files are read
-        /// through the lane, pending values first.
-        fn pending_writes_except(&self, _names: &[&str]) -> usize {
-            0
+        /// The Saves and exports on their way, less those of the documents
+        /// under `names`. The state files are never counted: everything in
+        /// the process reads them through the lane, pending values first.
+        fn pending_writes_except(&self, names: &[&str]) -> usize {
+            let skipped: Vec<PathBuf> = names.iter().map(|name| self.resolve(name)).collect();
+            write_behind::count_where(&self.app_dir, |kind, name, path| {
+                kind != write_behind::Kind::State && !names.contains(&name) && !skipped.iter().any(|skip| skip == path)
+            })
         }
 
         fn plm_session(&self) -> Option<crate::plm::connection::Session> {
@@ -2054,39 +2434,29 @@ mod native_model {
             Ok(crate::plm::connection::UrlSaved { url, token_dropped })
         }
 
+        // The folder as the disk has it, with the writes still on their way
+        // over it: a document just saved is listed before its file lands, and
+        // one just removed is not.
         fn list(&self) -> Vec<String> {
-            let dir_modified = std::fs::metadata(&self.dir).and_then(|meta| meta.modified()).ok();
-            let generation = self.mutations.get();
-            if let Some(cached) = self.names.borrow().as_ref() {
-                if !cached.racy
-                    && cached.dir_modified == dir_modified
-                    && cached.generation == generation
-                    && cached.taken.elapsed() < LISTING_TTL
-                {
-                    return cached.names.clone();
+            let mut names = self.disk_names();
+            let mut changed = false;
+            for (path, size) in write_behind::pending_in(&self.dir) {
+                let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if crate::document_class::DocumentClass::of_name(&file).is_none() {
+                    continue;
+                }
+                let name = model_display_name(&file);
+                let listed = names.contains(&name);
+                if size.is_some() && !listed {
+                    names.push(name);
+                    changed = true;
+                } else if size.is_none() && listed {
+                    names.retain(|other| *other != name);
                 }
             }
-            let mut names: Vec<String> = std::fs::read_dir(&self.dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|entry| {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    crate::document_class::DocumentClass::of_name(&name)
-                        .is_some()
-                        .then(|| model_display_name(&name))
-                })
-                .collect();
-            names.sort();
-            *self.names.borrow_mut() = Some(Names {
-                racy: dir_modified.is_none_or(|modified| {
-                    std::time::SystemTime::now().duration_since(modified).map_or(true, |age| age < RACY_WINDOW)
-                }),
-                dir_modified,
-                generation,
-                taken: std::time::Instant::now(),
-                names: names.clone(),
-            });
+            if changed {
+                names.sort();
+            }
             names
         }
 
@@ -2097,6 +2467,10 @@ mod native_model {
             let path = self.resolve(name);
             if !crate::files_root::allowed(&path) {
                 return None;
+            }
+            // A Save still on its way is what the document holds.
+            if let Some(pending) = write_behind::pending(&path) {
+                return pending;
             }
             std::fs::read_to_string(path).ok()
         }
@@ -2115,7 +2489,7 @@ mod native_model {
             // The UI's own state (settings, layout, recovery, recents) is
             // written behind: the frame never waits on its fsync.
             if let Some(path) = Self::reserved_path(&self.app_dir, name) {
-                write_behind::put(path, contents);
+                write_behind::put(path, contents, self.tag(write_behind::Kind::State, name));
                 self.bump();
                 return Ok(());
             }
@@ -2133,7 +2507,10 @@ mod native_model {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| format!("create models dir: {e}"))?;
             }
-            super::write_atomic(&path, contents.as_bytes(), false).map_err(|e| format!("write {}: {e}", path.display()))?;
+            // The refusals above answer now; the write and its fsync land
+            // behind the frame, and a failure there names this document in
+            // `take_failed_writes` (its tab is unsaved again).
+            self.write_document(name, path, contents)?;
             self.bump();
             Ok(())
         }
@@ -2146,12 +2523,22 @@ mod native_model {
             if let Some(path) = Self::reserved_path(&self.app_dir, name) {
                 // A delete that finds nothing changes nothing (see below).
                 if write_behind::pending_put(&path).unwrap_or_else(|| path.is_file()) {
-                    write_behind::remove(path);
+                    write_behind::remove(path, self.tag(write_behind::Kind::State, name));
                     self.bump();
                 }
                 return Ok(());
             }
-            match std::fs::remove_file(self.resolve(name)) {
+            let path = self.resolve(name);
+            // A Save of it still on its way: the removal is queued after it,
+            // so the write landing later cannot bring the file back.
+            if write_behind::pending(&path).is_some() {
+                if write_behind::pending_put(&path) == Some(true) || path.is_file() {
+                    write_behind::remove(path, self.tag(write_behind::Kind::Document, name));
+                    self.bump();
+                }
+                return Ok(());
+            }
+            match std::fs::remove_file(path) {
                 // A delete that found nothing changed nothing, so it does not
                 // count: the generation tracks CONTENT, not calls.
                 Ok(()) => {
@@ -2190,7 +2577,7 @@ mod native_model {
                     && listing.generation == generation
                     && listing.taken.elapsed() < LISTING_TTL
                 {
-                    return listing.entries.clone();
+                    return Self::with_pending(&dir, extensions, listing.entries.clone());
                 }
             }
             let mut entries: Vec<BrowserEntry> = std::fs::read_dir(&dir)
@@ -2225,7 +2612,7 @@ mod native_model {
                     .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
             });
             *self.listing.borrow_mut() = Some(Listing {
-                dir,
+                dir: dir.clone(),
                 extensions: extensions.iter().map(|extension| extension.to_string()).collect(),
                 racy: dir_modified.is_none_or(|modified| {
                     std::time::SystemTime::now().duration_since(modified).map_or(true, |age| age < RACY_WINDOW)
@@ -2235,7 +2622,7 @@ mod native_model {
                 taken: std::time::Instant::now(),
                 entries: entries.clone(),
             });
-            entries
+            Self::with_pending(&dir, extensions, entries)
         }
 
         fn browser_enter(&self, identity: &str) -> Result<(), String> {
@@ -2343,12 +2730,14 @@ mod native_model {
                 .into_owned();
             let file_name = super::model_file_name(&file_name);
             let path = self.browser_dir.borrow().join(file_name);
-            super::write_atomic(&path, contents.as_bytes(), false)
-                .map_err(|e| format!("write {}: {e}", path.display()))?;
+            let identity = path.to_string_lossy().into_owned();
+            // A Save into the explorer's folder: the document is named by its
+            // path, the identity this returns and its tab keeps.
+            self.write_document(&identity, path, contents)?;
             // This door writes the file ITSELF rather than going through
             // `write`, so it has to move the generation itself.
             self.bump();
-            Ok(path.to_string_lossy().into_owned())
+            Ok(identity)
         }
 
         fn browser_write_bytes(&self, file_name: &str, contents: &[u8]) -> Result<String, String> {
@@ -2361,9 +2750,9 @@ mod native_model {
             // of a fresh store may not yet (the export lane made it too).
             std::fs::create_dir_all(&folder).map_err(|e| format!("create {}: {e}", folder.display()))?;
             let path = folder.join(file_name);
-            super::write_atomic(&path, contents, false)
-                .map_err(|e| format!("write {}: {e}", path.display()))?;
-            Ok(path.to_string_lossy().into_owned())
+            let identity = path.to_string_lossy().into_owned();
+            self.write_file(path, contents)?;
+            Ok(identity)
         }
 
         fn list_external_files(&self, extensions: &[&str]) -> Vec<String> {
@@ -2389,6 +2778,16 @@ mod native_model {
                     })
                 })
                 .collect();
+            // An export still on its way is listed; a file being removed is not.
+            for (path, size) in write_behind::pending_in(&self.dir) {
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+                if size.is_none() {
+                    names.retain(|listed| *listed != name);
+                } else if extension.is_some_and(|e| wanted.contains(&e)) && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
             names.sort();
             names
         }
@@ -2402,6 +2801,9 @@ mod native_model {
             };
             if !crate::files_root::allowed(&path) {
                 return None;
+            }
+            if let Some(pending) = write_behind::pending_bytes(&path) {
+                return pending;
             }
             std::fs::read(path).ok()
         }
@@ -2418,8 +2820,7 @@ mod native_model {
                 .ok_or("invalid export file name")?
                 .to_owned();
             let path = self.dir.join(name);
-            super::write_atomic(&path, contents, false)
-                .map_err(|e| format!("write {}: {e}", path.display()))
+            self.write_file(path, contents)
         }
     }
 }
@@ -3178,6 +3579,7 @@ pub(crate) mod mirror_store {
                 // document arm would key as `brep-app:model:@kicad_library` and
                 // LIST as a document the day anything wrote it here.
                 KICAD_LIBRARY_KEY => "brep-app:kicad_library".into(),
+                super::PART_LIBRARY_KEY => "brep-app:part_library".into(),
                 crate::panels::cam_library::CAM_TOOL_LIBRARY_KEY => "brep-app:cam_tools".into(),
                 super::RECENT_DOCUMENTS_KEY => "brep-app:recent_documents".into(),
                 super::RECENT_THUMBNAILS_KEY => "brep-app:recent_thumbnails".into(),

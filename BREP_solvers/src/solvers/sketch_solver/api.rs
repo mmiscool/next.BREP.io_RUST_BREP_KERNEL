@@ -177,7 +177,7 @@ fn remove_constraints_duplicated_by_implied_geometry(sketch: &mut Value) {
 // ---------------------------------------------------------------------------
 
 pub fn solve_sketch(request: &SolveSketchRequest) -> Result<Value, String> {
-    solve_sketch_mode(request, false)
+    solve_sketch_mode(request, false, false)
 }
 
 /// [`solve_sketch`] for one frame of an interactive drag: the solve first looks for
@@ -187,10 +187,36 @@ pub fn solve_sketch(request: &SolveSketchRequest) -> Result<Value, String> {
 /// stretching frame by frame. When that cannot meet every constraint, the frame
 /// solves exactly as [`solve_sketch`] does.
 pub fn solve_sketch_min_change(request: &SolveSketchRequest) -> Result<Value, String> {
-    solve_sketch_mode(request, true)
+    solve_sketch_mode(request, true, true)
 }
 
-fn solve_sketch_mode(request: &SolveSketchRequest, min_change: bool) -> Result<Value, String> {
+/// [`solve_sketch`] for one interactive drag frame: the request's `pins` are
+/// the dragged points, and they stay where the caller put them (the cursor) while
+/// everything else solves around them from where it stands (the previous frame).
+/// A plain solve clears the pins before it grounds the `⏚` points. When the
+/// cursor cannot be met (a point held on a fixed line, dragged off it), the
+/// dragged points slide to the nearest place the constraints allow and the rest
+/// moves least; a frame that would move other geometry far, or that meets no row
+/// this way, solves exactly as [`solve_sketch`] does. `BREP_SKETCH_DRAG_HOLD=0`
+/// makes this [`solve_sketch`].
+pub fn solve_sketch_drag(request: &SolveSketchRequest) -> Result<Value, String> {
+    solve_sketch_mode(request, false, true)
+}
+
+fn solve_sketch_mode(request: &SolveSketchRequest, min_change: bool, drag: bool) -> Result<Value, String> {
+    let hold = drag && brep_geometry::switch!("BREP_SKETCH_DRAG_HOLD", true);
+    if hold {
+        let held = solve_sketch_once(request, min_change, true)?;
+        if let Some(solved) = held {
+            return Ok(solved);
+        }
+    }
+    Ok(solve_sketch_once(request, min_change, false)?.expect("an unheld solve always answers"))
+}
+
+/// One solve; `None` when `hold_pins` was asked for and the held solve could not
+/// meet every row.
+fn solve_sketch_once(request: &SolveSketchRequest, min_change: bool, hold_pins: bool) -> Result<Option<Value>, String> {
     let mut settings = SketchSolverSettings::default();
     if let Some(tolerance) = request.tolerance {
         settings.tolerance = tolerance;
@@ -221,12 +247,17 @@ fn solve_sketch_mode(request: &SolveSketchRequest, min_change: bool) -> Result<V
 
     let iterations = request.iterations.unwrap_or(1500);
     let mut engine = Engine::new(&sketch, settings)?;
+    engine.pin(&request.pins);
     engine.min_change = min_change;
+    engine.hold_pins = hold_pins;
     let solved = engine.solve(iterations)?;
+    if hold_pins && engine.pins_failed {
+        return Ok(None);
+    }
 
     let mut response = Map::new();
     response.insert("sketch".into(), solved);
-    Ok(Value::Object(response))
+    Ok(Some(Value::Object(response)))
 }
 
 pub fn solve_sketch_from_json(request_json: &str) -> Result<String, String> {

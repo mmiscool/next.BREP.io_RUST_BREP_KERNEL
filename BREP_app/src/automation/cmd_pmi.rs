@@ -132,6 +132,15 @@ pub struct AnnotationEnabledArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct AnnotationLabelArgs {
+    pub id: String,
+    /// Where the label goes, in world (model) coordinates: the point a drag
+    /// of the label in the viewport sets.
+    pub world: [f64; 3],
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AnnotationMoveArgs {
     pub id: String,
     /// The annotation's new position within its view.
@@ -249,6 +258,10 @@ fn pmi_set_annotation_enabled(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,
     engine_call(ctx, args, |e, a: AnnotationEnabledArgs| e.pmi_set_annotation_enabled(&a.id, a.enabled))
 }
 
+fn pmi_set_label(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    engine_call(ctx, args, |e, a: AnnotationLabelArgs| e.pmi_set_label_world(&a.id, a.world))
+}
+
 fn pmi_move_annotation(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     engine_call(ctx, args, |e, a: AnnotationMoveArgs| e.pmi_move_annotation(&a.id, a.index))
 }
@@ -272,6 +285,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     app_command!("pmi", "pmi_update_annotation", "Replace an annotation's params and re-bake the overlay.", UpdateAnnotationArgs, pmi_update_annotation, Mutate, MUTATE),
     app_command!("pmi", "pmi_remove_annotation", "Delete one annotation.", AnnotationIdArgs, pmi_remove_annotation, Mutate, DESTRUCTIVE),
     app_command!("pmi", "pmi_set_annotation_enabled", "Disable or re-enable one annotation.", AnnotationEnabledArgs, pmi_set_annotation_enabled, Mutate, MUTATE),
+    app_command!("pmi", "pmi_set_label", "Move an annotation's label (or a note's text) to a world point, as dragging it in the viewport does: one undo step, no re-run.", AnnotationLabelArgs, pmi_set_label, Mutate, MUTATE),
     app_command!("pmi", "pmi_move_annotation", "Reorder an annotation within its view.", AnnotationMoveArgs, pmi_move_annotation, Mutate, MUTATE),
     app_command!("pmi", "pmi_move_annotation_to_view", "Move an annotation into another view.", AnnotationToViewArgs, pmi_move_annotation_to_view, Mutate, MUTATE),
 ];

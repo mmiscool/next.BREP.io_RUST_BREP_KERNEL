@@ -471,6 +471,7 @@ pub fn schema() -> serde_json::Value {
         },
         "rotateToGuide": {
             "type": "boolean",
+            "appliesWhen": { "field": "guide", "empty": false },
             "default_value": false,
             "label": "Rotate sections to guide",
             "hint": "With a guide: rotate the sections into the guide's moving frame (like a sweep) instead of keeping their own orientation. Sections are still hit exactly at their own stations."

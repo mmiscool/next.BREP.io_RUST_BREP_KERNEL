@@ -309,14 +309,18 @@ impl SimulationPanel {
                 }
                 self.export_format = format;
             }
-            for (label, value, key) in [("width", &mut self.export_width, "simulation:export:width"), ("height", &mut self.export_height, "simulation:export:height")] {
-                ui.label(label);
-                let drag = ui.add(egui::DragValue::new(value).range(16..=4096).speed(8));
-                self.hits.insert(key.into(), drag.rect);
+            // An HTML export is the study's own frames at its own rate: the
+            // rendered size and fps belong to GIF and MP4 (kept while hidden).
+            if self.export_format != "html" {
+                for (label, value, key) in [("width", &mut self.export_width, "simulation:export:width"), ("height", &mut self.export_height, "simulation:export:height")] {
+                    ui.label(label);
+                    let drag = ui.add(egui::DragValue::new(value).range(16..=4096).speed(8));
+                    self.hits.insert(key.into(), drag.rect);
+                }
+                ui.label("fps");
+                let drag = ui.add(egui::DragValue::new(&mut self.export_fps).range(1..=120));
+                self.hits.insert("simulation:export:fps".into(), drag.rect);
             }
-            ui.label("fps");
-            let drag = ui.add(egui::DragValue::new(&mut self.export_fps).range(1..=120));
-            self.hits.insert("simulation:export:fps".into(), drag.rect);
         });
         ui.horizontal_wrapped(|ui| {
             if self.export_path.is_empty() {
@@ -404,6 +408,7 @@ impl SimulationPanel {
             subtitle: Some(subtitle.as_str()),
             fields: &fields,
             hidden: Some(&hidden),
+            help: None,
             banner: None,
             trailing: None,
             exit_label: "Return to list",

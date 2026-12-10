@@ -289,6 +289,11 @@ pub fn member_document(
             serde_json::to_value(stamp).unwrap_or(serde_json::Value::Null),
         );
     }
+    // A row that changes a count a range point reads (a lead count) gives the
+    // member other points: its pins follow them, as they do when the count is
+    // typed in the family itself. A row whose range cannot be read keeps the
+    // family's pins; the member's pin report says what does not pair.
+    let _ = brep_render::brep_kernel::follow_expression_edit(family, &mut member);
     member
 }
 

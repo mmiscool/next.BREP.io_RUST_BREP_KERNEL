@@ -10,6 +10,154 @@
 use crate::surface::NurbsSurface;
 use crate::Vec3;
 
+/// The control box of each nonempty knot span of a surface. By the strong
+/// convex hull property, with finite controls and finite positive weights the
+/// patch over span `[u_i, u_i+1] x [v_j, v_j+1]` lies in the convex hull of
+/// its `(p + 1) x (q + 1)` local controls, so in their box, and the surface is
+/// the union of its span patches. A long ruled or swept carrier's whole
+/// control box holds much that is far from it; its span boxes hug it. The
+/// boxes are kept in runs of [`SPAN_RUN`] (u major) with each run's box,
+/// whose gap to a point is at most each member's. Held by the surface
+/// ([`NurbsSurface::span_boxes`]).
+#[derive(Debug)]
+pub struct SurfaceSpanBoxes {
+    boxes: Vec<Aabb>,
+    runs: Vec<Aabb>,
+    /// At least the length of every box corner: the absolute largest
+    /// coordinate of the boxes' union on each axis.
+    reach: f64,
+}
+
+/// Span boxes per run in [`SurfaceSpanBoxes`].
+pub(crate) const SPAN_RUN: usize = 16;
+
+impl SurfaceSpanBoxes {
+    /// The span boxes, u major, in the order [`Self::of`] builds them.
+    pub(crate) fn boxes(&self) -> &[Aabb] {
+        &self.boxes
+    }
+
+    /// Each run of [`SPAN_RUN`] span boxes' box, in order.
+    pub(crate) fn runs(&self) -> &[Aabb] {
+        &self.runs
+    }
+
+    /// `None` where the hull property does not hold (a control or weight not
+    /// finite, a weight not positive) or the net is not a valid layout.
+    pub fn of(surface: &NurbsSurface) -> Option<Self> {
+        let net = &surface.control_points;
+        if !net.iter().flatten().all(|c| c.w.is_finite() && c.w > 0.0 && c.x.is_finite() && c.y.is_finite() && c.z.is_finite()) {
+            return None;
+        }
+        let (p, q) = (surface.degree_u, surface.degree_v);
+        let rows = net.len();
+        let columns = net.first().map_or(0, Vec::len);
+        if net.iter().any(|row| row.len() != columns)
+            || surface.knots_u.len() != rows + p + 1
+            || surface.knots_v.len() != columns + q + 1
+            || rows <= p
+            || columns <= q
+        {
+            return None;
+        }
+        let open_u: Vec<usize> = (p..rows).filter(|&i| surface.knots_u[i] < surface.knots_u[i + 1]).collect();
+        let open_v: Vec<usize> = (q..columns).filter(|&j| surface.knots_v[j] < surface.knots_v[j + 1]).collect();
+        if open_u.is_empty() || open_v.is_empty() {
+            return None;
+        }
+        let mut boxes = Vec::with_capacity(open_u.len() * open_v.len());
+        let mut whole = Aabb::empty();
+        for &i in &open_u {
+            for &j in &open_v {
+                let mut bounds = Aabb::empty();
+                for row in &net[i - p..=i] {
+                    for control in &row[j - q..=j] {
+                        bounds.include_point(control.point().ok()?);
+                    }
+                }
+                whole.include(bounds);
+                boxes.push(bounds);
+            }
+        }
+        let runs = boxes
+            .chunks(SPAN_RUN)
+            .map(|run| {
+                let mut bounds = Aabb::empty();
+                for member in run {
+                    bounds.include(*member);
+                }
+                bounds
+            })
+            .collect();
+        let reach = Vec3::new(
+            whole.minimum.x.abs().max(whole.maximum.x.abs()),
+            whole.minimum.y.abs().max(whole.maximum.y.abs()),
+            whole.minimum.z.abs().max(whole.maximum.z.abs()),
+        )
+        .length();
+        reach.is_finite().then_some(Self { boxes, runs, reach })
+    }
+
+    /// A lower bound of `point`'s distance to the surface when it exceeds
+    /// `band`; `None` otherwise. The least box gap is cushioned for the
+    /// rounding of the gap and of an evaluated surface point: relative 1e-9,
+    /// plus 64 ulps of the point's length and twice [`Self::reach`] (each
+    /// box's corner lengths are at most `reach`).
+    pub fn beyond(&self, point: Vec3, band: f64) -> Option<f64> {
+        let cushion = 64.0 * f64::EPSILON * (point.length() + 2.0 * self.reach);
+        // A box nearer than this keeps the point.
+        let keep = (band + cushion) / (1.0 - 1e-9);
+        let gap = |bounds: Aabb| (Aabb { minimum: point, maximum: point }).separation(bounds);
+        let mut least = f64::INFINITY;
+        for (index, run) in self.runs.iter().enumerate() {
+            if gap(*run) >= least {
+                continue;
+            }
+            let end = ((index + 1) * SPAN_RUN).min(self.boxes.len());
+            for member in &self.boxes[index * SPAN_RUN..end] {
+                let distance = gap(*member);
+                if !(distance > keep) {
+                    return None;
+                }
+                least = least.min(distance);
+            }
+        }
+        let reach = least * (1.0 - 1e-9) - cushion;
+        (reach.is_finite() && reach > band).then_some(reach)
+    }
+
+    /// [`Self::beyond`] for a whole box: a bound on how far every point of
+    /// `bounds` is from the surface, when that bound is past `band`; `None`
+    /// when any span box is within `band` (plus rounding) of it. A curve's
+    /// control hull with positive weights holds the curve, so a hull beyond
+    /// the band places every point of the curve beyond it.
+    pub fn beyond_box(&self, bounds: Aabb, band: f64) -> Option<f64> {
+        // The farthest corner: each axis's larger magnitude.
+        let corner = Vec3::new(bounds.minimum.x.abs().max(bounds.maximum.x.abs()), bounds.minimum.y.abs().max(bounds.maximum.y.abs()), bounds.minimum.z.abs().max(bounds.maximum.z.abs())).length();
+        if !corner.is_finite() {
+            return None;
+        }
+        let cushion = 64.0 * f64::EPSILON * (corner + 2.0 * self.reach);
+        let keep = (band + cushion) / (1.0 - 1e-9);
+        let mut least = f64::INFINITY;
+        for (index, run) in self.runs.iter().enumerate() {
+            if bounds.separation(*run) >= least {
+                continue;
+            }
+            let end = ((index + 1) * SPAN_RUN).min(self.boxes.len());
+            for member in &self.boxes[index * SPAN_RUN..end] {
+                let distance = bounds.separation(*member);
+                if !(distance > keep) {
+                    return None;
+                }
+                least = least.min(distance);
+            }
+        }
+        let reach = least * (1.0 - 1e-9) - cushion;
+        (reach.is_finite() && reach > band).then_some(reach)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Aabb {
     pub minimum: Vec3,
@@ -432,4 +580,5 @@ fn build_node(
     nodes[index].right = right as u32;
     index
 }
+
 

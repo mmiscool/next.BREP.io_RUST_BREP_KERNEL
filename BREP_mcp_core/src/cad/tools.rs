@@ -175,7 +175,7 @@ pub fn front_door_tools(service: Arc<CadService>, slot: crate::tools::app::Sessi
                 let empty = crate::tools::ToolSet::default();
                 let guard = match &state { Some(state) => Some(state.tools.read().await), None => None };
                 let surface = service.surface(guard.as_deref().unwrap_or(&empty), state.as_deref()).granted(|g| caller.grants.has(g));
-                surface.answer(&args).map(ToolOutput::json)
+                surface.answer_with_session(&args, || service.code.hot(&caller)).map(ToolOutput::json)
             })
         },
     );

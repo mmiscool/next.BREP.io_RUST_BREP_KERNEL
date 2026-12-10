@@ -24,6 +24,17 @@ fn with_server_facts(db: &crate::db::Db, settings: Settings) -> serde_json::Valu
             "script_editor_locked".into(),
             db.security().config.lock_script_editor.into(),
         );
+        // What the command line says about project workspaces, so the page
+        // can show the switch as the command line's when it is.
+        let host = &db.security().config.project_workspaces;
+        let mode = match host.mode {
+            crate::project_workspaces::Mode::Forced => "forced",
+            crate::project_workspaces::Mode::Forbidden => "forbidden",
+            crate::project_workspaces::Mode::Setting => "setting",
+        };
+        map.insert("project_workspaces_mode".into(), mode.into());
+        map.insert("project_workspaces_executable".into(), host.executable.is_some().into());
+        map.insert("project_workspaces_limits_locked".into(), host.limits.is_some().into());
     }
     value
 }
@@ -36,6 +47,19 @@ pub async fn update(
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, Error> {
     require_admin(&db, &headers)?;
+    let running = db.project_workspaces().running_projects();
     let settings = db.update_settings(&body)?;
-    Ok(Json(with_server_facts(&db, settings)))
+    // Project workspaces turned off: the running ones stop now, each in the
+    // audit log. The page warned how many there were. The ticker may stop
+    // some first (it reads the setting every few seconds), so the answer
+    // counts those that ran before this change and run no more.
+    let mut value = with_server_facts(&db, settings);
+    if super::projects::effective_config(&db).is_none() {
+        super::projects::stop_every_hosted(&db, super::projects::TURNED_OFF).await;
+        let stopped = running.iter().filter(|id| db.project_workspaces().upstream(id).is_none()).count();
+        if let Some(map) = value.as_object_mut() {
+            map.insert("project_workspaces_stopped".into(), stopped.into());
+        }
+    }
+    Ok(Json(value))
 }

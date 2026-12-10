@@ -1591,6 +1591,20 @@ pub fn build_open_surgery_with_tail(
             }
         }
         let [d0, d1] = rail.domain().or_refuse(KernelStage::Refine, "domain")?;
+        // `BREP_BLEND_RULED_SUPPORT_REFIT`: a rail past an exactly ruled
+        // carrier's domain along its ruled direction is fitted and read on
+        // the carrier re-spanned to hold it, not on the clamp.
+        let respanned = if crate::blend::planar_chart::ruled_support_refit_on() {
+            // The march's own bar for a rail off its carrier's extension.
+            let on_bar = 0.5 * crate::KernelTolerances::for_solid(solid, 1e-7).intersection_fit;
+            crate::blend::planar_chart::ruled_support_respan(surface, &|t| rail.evaluate(t), d0, d1, band, on_bar)?
+        } else {
+            None
+        };
+        if respanned.is_some() {
+            crate::blend::record_count("count.surgery.ruled_support_respan", 1);
+        }
+        let surface = respanned.as_ref().unwrap_or(surface);
         // Slice 1b: an exact extrusion row's rail on a
         // plane ships the exact line in uv, read once; the refit road below
         // is for what it declines.
@@ -1774,6 +1788,10 @@ pub fn build_open_surgery_with_tail(
     //
     // Consumed means within `consumed_band` — the slack `check_support_extent`
     // refuses past, so a rail between the two is not possible.
+    // Boundaries whose rail crossing lies PAST their far vertex inside a
+    // boss (`rail_past_far_into_boss`): built through, then trimmed against
+    // the boss by `restrict::restrict_boss_corners`.
+    let into_boss: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
     let classify =
         |boundary_id: u64, boundary_param: f64, corner: u64| -> Result<RimResolution, KernelRefusal> {
             let boundary = result
@@ -1833,6 +1851,12 @@ pub fn build_open_surgery_with_tail(
                 // r = 10.001 pinch past an earlier round (2e-3 past), both of
                 // which refused later in the surgery before.
                 if (boundary_param - far_t) * (far_t - near_t) > 0.0 {
+                    if crate::blend::restrict::boss_restriction_on()
+                        && matches!(rail_past_far_into_boss(result, boundary_id, far_id, far_point, crossing, band), Ok(true))
+                    {
+                        into_boss.borrow_mut().push(boundary_id);
+                        return Ok(RimResolution::Fresh);
+                    }
                     return Err(KernelRefusal::unsupported(KernelStage::Sew, "blend_wider_than_face", format!(
                         "{BLEND_WIDER_THAN_FACE} its rail crosses edge {boundary_id} {past_far:.3e} \
                          past that edge's far vertex, and a rail within {band:.3e} of it is the \
@@ -2326,6 +2350,10 @@ pub fn build_open_surgery_with_tail(
         let Some((boundary_id, boundary_param)) = boundary else {
             continue;
         };
+        if into_boss.borrow().contains(&boundary_id) {
+            extend_boundary_past_far(result, boundary_id, corner, rim)?;
+            continue;
+        }
         trim_edge_at(result, boundary_id, boundary_param, corner, rim)?;
     }
 
@@ -2980,3 +3008,123 @@ fn cs_blend_pcurve_reversed(cs_domain: &[f64; 2]) -> Result<NurbsCurve, KernelRe
 
 
 
+
+/// A free end's rail that crosses its boundary edge PAST the far vertex, into
+/// a BOSS: a cylinder standing out of the
+/// mate takes the end face's lower run, so the end face's boundary with the
+/// mate stops short (its far vertex sits on the boss's rim) and the rail runs
+/// on into the boss's material. The blend there is not wider than its face:
+/// the boss covers it, and its face runs on along its own carrier down to the
+/// blend. Read only for a STRAIGHT boundary whose far vertex is met by exactly
+/// one third face, with the crossing and the run up to it on that face's
+/// material side; the end is then built through the boundary
+/// ([`extend_boundary_past_far`]) and `restrict::restrict_boss_corners`
+/// trims the corner back to the boss. Anything else refuses as before.
+fn rail_past_far_into_boss(
+    solid: &BrepSolid,
+    boundary_id: u64,
+    far_id: u64,
+    far_point: Vec3,
+    crossing: Vec3,
+    band: f64,
+) -> Result<bool, KernelRefusal> {
+    let Some(boundary) = solid.edges.iter().find(|edge| edge.id == boundary_id) else {
+        return Ok(false);
+    };
+    if boundary.curve.degree != 1 || boundary.curve.control_points.len() != 2 {
+        return Ok(false);
+    }
+    let uses = |face: &FaceRecord, test: &dyn Fn(u64) -> bool| {
+        face.loops.iter().flat_map(|l| &l.coedges).any(|coedge| test(coedge.edge_id))
+    };
+    let at_far: Vec<u64> = solid.edges.iter().filter(|edge| edge.start_vertex_id == far_id || edge.end_vertex_id == far_id).map(|edge| edge.id).collect();
+    let third: Vec<&FaceRecord> = solid
+        .shells
+        .iter()
+        .flat_map(|shell| &shell.faces)
+        .filter(|face| !uses(face, &|id| id == boundary_id))
+        .filter(|face| uses(face, &|id| at_far.contains(&id)))
+        .collect();
+    let [boss] = third[..] else {
+        return Ok(false);
+    };
+    for point in [crossing, far_point.add(crossing).scale(0.5)] {
+        if !(crate::blend::restrict::material_side_distance(boss, point)? > band) {
+            return Ok(false);
+        }
+    }
+    // A boss RISES across its rim: the boundary's own run (corner to far
+    // vertex) lies clear of its material, and it meets both faces at the far
+    // vertex at an angle. A tangent neighbour (a round the strip runs into,
+    // whose material holds the rail's run past it) is the rollover's shape,
+    // not this one, and keeps its refusal.
+    let middle = boundary.curve.evaluate(0.5 * (boundary.t0 + boundary.t1)).or_refuse(KernelStage::Refine, "evaluate")?;
+    if !(crate::blend::restrict::material_side_distance(boss, middle)? < -band) {
+        return Ok(false);
+    }
+    // The corner is trimmed back to the boss by `restrict_boss_corner`, which
+    // needs the boss's rim at the far vertex to be one edge on EACH face of
+    // the boundary (the boss closes the corner); a far vertex where the boss
+    // meets only one of them (a sheet's temporary end face, an open rim) is
+    // not this shape and keeps its refusal.
+    let beside: Vec<&FaceRecord> = solid.shells.iter().flat_map(|shell| &shell.faces).filter(|face| uses(face, &|id| id == boundary_id)).collect();
+    if beside.len() != 2 {
+        return Ok(false);
+    }
+    for face in &beside {
+        let rims = at_far.iter().filter(|&&id| id != boundary_id && uses(face, &|other| other == id) && uses(boss, &|other| other == id)).count();
+        if rims != 1 || !crate::blend::restrict::meets_at_an_angle(face, boss, far_point)? {
+            return Ok(false);
+        }
+    }
+    if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
+        eprintln!("boss end: edge {boundary_id} built past its far vertex {far_id} into face {}", boss.id);
+    }
+    Ok(true)
+}
+
+/// Rebuild a straight boundary edge from `corner`–far to `rim`–far, where
+/// `rim` lies on the boundary's line PAST the far vertex (see
+/// [`rail_past_far_into_boss`]): the edge keeps its id, its far vertex and
+/// the side its corner end was on, and every coedge's pcurve is refitted on
+/// its face. The run lies inside the boss and is consumed by the restriction.
+fn extend_boundary_past_far(result: &mut BrepSolid, edge_id: u64, corner: u64, rim: u64) -> Result<(), KernelRefusal> {
+    let band = crate::KernelTolerances::for_solid(result, 1e-7).pcurve_consistency;
+    let rim_point = result
+        .vertices
+        .iter()
+        .find(|vertex| vertex.id == rim)
+        .ok_or(KernelRefusal::internal(KernelStage::Sew, "boss_rim_vertex", "blend: the rim vertex past a boss boundary is missing"))?
+        .point;
+    let edge = result
+        .edges
+        .iter_mut()
+        .find(|edge| edge.id == edge_id)
+        .ok_or(KernelRefusal::internal(KernelStage::Sew, "boss_boundary", "blend: the boundary past a boss is missing"))?;
+    let trims_start = edge.start_vertex_id == corner;
+    let far_id = if trims_start { edge.end_vertex_id } else { edge.start_vertex_id };
+    let far_point = edge.curve.evaluate(if trims_start { edge.t1 } else { edge.t0 }).or_refuse(KernelStage::Refine, "evaluate")?;
+    let (start, end) = if trims_start { (rim_point, far_point) } else { (far_point, rim_point) };
+    let curve = NurbsCurve::new(1, vec![0.0, 0.0, 1.0, 1.0], vec![Vec4::from_point(start, 1.0), Vec4::from_point(end, 1.0)])
+        .or_refuse(KernelStage::Refine, "boss_boundary_line")?;
+    edge.curve = curve.clone();
+    edge.t0 = 0.0;
+    edge.t1 = 1.0;
+    if trims_start {
+        edge.start_vertex_id = rim;
+        edge.end_vertex_id = far_id;
+    } else {
+        edge.start_vertex_id = far_id;
+        edge.end_vertex_id = rim;
+    }
+    for face in result.shells.iter_mut().flat_map(|shell| &mut shell.faces) {
+        let surface = face.surface.clone();
+        for coedge in face.loops.iter_mut().flat_map(|l| &mut l.coedges) {
+            if coedge.edge_id == edge_id {
+                coedge.pcurve = crate::build_pcurve_on_surface_range(&surface, &curve, 0.0, 1.0, coedge.forward, band)
+                    .or_refuse(KernelStage::Refine, "boss_boundary_pcurve")?;
+            }
+        }
+    }
+    Ok(())
+}

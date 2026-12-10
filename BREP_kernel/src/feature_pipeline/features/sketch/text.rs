@@ -67,7 +67,7 @@ pub fn expand_text(sketch: &Value) -> Result<Value, String> {
                 if !point_ids.insert(id.to_string()) {
                     return Err("text: derived point id collision".into());
                 }
-                points.push(json!({"id":id,"x":a[0]+u*(b[0]-a[0])+v*(d[0]-a[0]),"y":a[1]+u*(b[1]-a[1])+v*(d[1]-a[1]),"fixed":true,"construction":true}));
+                points.push(json!({"id":id,"x":a[0]+u*(b[0]-a[0])+v*(d[0]-a[0]),"y":a[1]+u*(b[1]-a[1])+v*(d[1]-a[1]),"construction":true}));
                 ids.push(id);
             }
             // Keep glyph corners as topological vertices, and avoid a single

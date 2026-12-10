@@ -60,8 +60,8 @@ use brep_solvers::*;
 
 // The public root API of the kernel, from the crates below.
 pub use brep_solvers::sketch_solver::{
-    is_sketch_origin_point_id, sketch_id_key, mint_sketch_id, solve_sketch, solve_sketch_from_json,
-    solve_sketch_min_change, SketchSolverSettings, SolveSketchRequest, SKETCH_ORIGIN_POINT_ID,
+    ground_incoming_sketch_fixed_flags, is_sketch_origin_point_id, sketch_id_key, mint_sketch_id, solve_sketch, solve_sketch_from_json,
+    solve_sketch_drag, solve_sketch_min_change, SketchSolverSettings, SolveSketchRequest, SKETCH_ORIGIN_POINT_ID,
 };
 pub use brep_solvers::assembly_solver::{
     solve_assembly, AssemblyBody, AssemblyMate, AssemblySolution, AssemblySolveOptions, BodyFreedom, BodyPose,
@@ -69,7 +69,7 @@ pub use brep_solvers::assembly_solver::{
     SolveStrategy, SymmetricElement,
 };
 pub use brep_solvers::sketch3d_solver::{
-    sketch3d_constraint_type, solve_sketch3d, solve_sketch3d_doc, solve_sketch3d_from_json,
+    ground_incoming_fixed_flags, sketch3d_constraint_type, solve_sketch3d, solve_sketch3d_doc, solve_sketch3d_from_json,
     Sketch3dConstraint, Sketch3dConstraintType, Sketch3dDiagnostics, Sketch3dDoc,
     Sketch3dGeometry, Sketch3dPoint, Sketch3dSolveOptions, SolveSketch3dRequest,
     SKETCH3D_CONSTRAINT_TYPES,
@@ -263,6 +263,9 @@ pub use brep_geometry::diagnostics::{
     KernelStage, OrRefuse, RefusalClass, SoundnessDefect, UndecidedCause,
 };
 pub use brep_geometry::polygon;
+// The unrolled chart of a developable face: the sketch editor rebuilds it
+// from a published [`feature_pipeline::FaceChart`] to draw on the face.
+pub use brep_geometry::{ChartPeriod, FaceMap, FaceMapAnchor, FaceMapKind};
 pub use brep_geometry::curve::{
     make_arc, make_circle, make_hyperbola, make_line, make_parabola, uniform_clamped_knots,
     KnotVector, NurbsCurve, Vec4, KNOT_DEDUP_EPS, KNOT_IDENTITY_TOL,
@@ -356,6 +359,7 @@ pub use brep_topology::solid_codec::{decode_solid, encode_solid, SolidNames, SOL
 pub use brep_topology::topology::{
     make_box_brep, make_cylinder_brep, make_pyramid_brep, topology_kind, BodyKind, BrepSolid, CellRecord, CoedgeRecord,
     FaceRecord, IssueKind, KindReport, LoopRecord, TopologyKind, ValidationReport,
+    zero_area_faces, ZeroAreaFace,
 };
 pub use brep_topology::soundness::{
     face_self_intersections, loop_self_crossings, shell_vector_areas, solid_connectivity,
@@ -440,7 +444,7 @@ pub use draft_roof::{extrude_profile_brep_draft_roof, DRAFT_ROOF_REFUSAL};
 #[path = "feature_pipeline/mod.rs"]
 pub mod feature_pipeline;
 pub use feature_pipeline::execute_history_json;
-pub use feature_pipeline::{first_reference_name, imported_solid_names, is_gear_type, is_weld_type, reference_names};
+pub use feature_pipeline::{feature_ref_id, first_reference_name, imported_solid_names, is_gear_type, is_weld_type, reference_names, FEATURE_REF_PREFIX};
 pub use feature_pipeline::rename::{rename_feature_in_document, rename_name, rename_name_in, validate_name as validate_feature_name, RenameOutcome};
 pub use feature_pipeline::{component_namespace, component_namespace_with_library};
 // Transform Face's default pivot (the selection's boundary centre) over the
@@ -463,7 +467,8 @@ pub use feature_pipeline::wire_harness::{
     RouteStatus,
     WireHarnessBundle, WireHarnessConnection,
     WireHarnessEndpoint, WireHarnessReport, WireHarnessState, BUNDLE_SOLID_PREFIX,
-    WIRE_HARNESS_FEATURE_ID, WIRE_HARNESS_FEATURE_TYPE,
+    WIRE_HARNESS_FEATURE_ID, WIRE_HARNESS_FEATURE_TYPE, held_path_name, held_path_segment,
+    LENGTH_TOLERANCE as WIRE_LENGTH_TOLERANCE,
 };
 // A part's pins ARE its declared connection points, bound BY NAME within one
 // symbol unit and its port group: the report of what does not pair, following
@@ -471,7 +476,8 @@ pub use feature_pipeline::wire_harness::{
 // part's pin resolved to a point ADDRESS (refused by name when it names none).
 pub use feature_pipeline::part_pins::{
     declarations as declared_ports, declared_endpoints as declared_point_endpoints,
-    declared_points, endpoint_occurrence, follow_pin_edit, follow_point_edit, pin_labels,
+    declared_points, declares_range_point, endpoint_occurrence, follow_expression_edit, follow_pin_edit,
+    follow_point_edit, pin_labels,
     pin_point_report, pins,
     point_renames, port_group_for_unit, resolve_component_pin, resolve_part_pin,
     unit_count as symbol_unit_count, unit_groups, DeclaredPin, DeclaredPoint, PinPoint,
@@ -486,7 +492,7 @@ pub use feature_pipeline::ports::{
     address as port_address, contact_body_axis, contact_body_end, contact_body_solid, document_is_boundary,
     seat_of as port_seat_of, seat_point, ContactAxis as PortContactAxis, ContactRule as PortContactRule, PortContactRow,
     seat_vector, seated_direction, split_address, unit_map, unseat_point, unseat_vector,
-    world_seat, PortDeclaration, PortPoint, PortPointRow, PortSeat, PortsReport, UnitProblem,
+    world_seat, expand_points, expand_ports_block, PortDeclaration, PortPoint, PortPointRow, PortSeat, PortsReport, UnitProblem,
     BOUNDARY_KEY, PORTS_BLOCK, PORTS_FEATURE_ID, PORTS_FEATURE_TYPE,
 };
 // PMI: the document's `pmi` block (views + annotations), the type table with
@@ -531,7 +537,7 @@ pub use feature_pipeline::{native_import_payload, native_import_payload_with_app
 pub use feature_pipeline::IsolatedSceneMetadata;
 // The imported-colour read of the name-keyed scene-metadata store. Thread-local
 // like the rest of it, so an off-thread runner reads it and ships the result.
-pub use feature_pipeline::{scene_metadata_colors_json, scene_metadata_part_colors_json, scene_metadata_weld_colors_json};
+pub use feature_pipeline::{scene_copy_sources, scene_metadata_colors_json, scene_metadata_part_colors_json, scene_metadata_weld_colors_json};
 // Family tables (rows, the expression rewrite, the persisted fingerprints): one
 // copy for the CAD app and the PLM server.
 pub use feature_pipeline::family;
@@ -577,7 +583,7 @@ pub use feature_pipeline::part_mount::{
 pub use feature_pipeline::feature_schema_catalogue;
 // The dialog field-visibility hook that pairs with the catalogue: given a feature
 // type + current param values, which params the schema dialog should hide.
-pub use feature_pipeline::feature_hidden_params;
+pub use feature_pipeline::{feature_hidden_params, schema_hidden_params};
 // Selection-context applicability: the context bar's per-feature/-constraint
 // show/no-show predicates, plus the constraint type table they pair with.
 pub use feature_pipeline::assembly::{constraint_type, ConstraintTypeDef, CONSTRAINT_TYPES, FIXED_IS_NOT_A_CONSTRAINT};
@@ -729,4 +735,5 @@ pub(crate) fn clear_reading_memos() {
     crate::boolean::clear_candidate_memo();
     crate::imprint::clear_window_memo();
     crate::imprint::clear_touch_memo();
+    crate::imprint::clear_span_crossing_memo();
 }

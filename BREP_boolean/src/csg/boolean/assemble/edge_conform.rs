@@ -401,8 +401,12 @@ fn conform_overlapping_one_use_edges_pass(
     // This only rejects guides whose FIRST existing narrow-phase sample is
     // provably too far from the carrier. Keep candidate order and every
     // projection/split/weld decision for survivors unchanged.
+    // `BREP_CONFORM_GUIDE_BOUNDS` default on since 2026-12-03 (`=0` off): the
+    // check mode over the 602 bench cases found no rejection the full scan
+    // would have accepted and no STEP change; nist-ctc-02's 1503-face cavity
+    // arrangement conformed in 5 s instead of 89 s.
     let bounds_check = crate::switch!("BREP_CONFORM_GUIDE_BOUNDS_CHECK", false);
-    let bounds_on = bounds_check || crate::switch!("BREP_CONFORM_GUIDE_BOUNDS", false);
+    let bounds_on = bounds_check || crate::switch!("BREP_CONFORM_GUIDE_BOUNDS", true);
     let bounds: HashMap<_, _> = if bounds_on {
         candidates.iter().filter_map(|e| guide_carrier_bounds(e, geometric_tolerance).map(|b| (e.id, b))).collect()
     } else { HashMap::default() };

@@ -75,7 +75,7 @@ impl EngineState {
     /// frame the last run resolved (minus `hidden_datums`) to the datum-plane
     /// widget channel as a screen-constant NAMED plane in the calm datum color — or
     /// the selection accent when it is in `emphasis.selected_datums` / hovered when
-    /// it is in `emphasis.hovered_datums` (hover wins, the `EmphasisState` order).
+    /// it is in `emphasis.hovered_datums` (selected wins, the `EmphasisState` order).
     /// The feed
     /// REPLACES the widget's datum set wholesale, so a departed/hidden/rolled-back
     /// plane is auto-dropped; `shown_datum_names` mirrors what was fed. Marks dirty.
@@ -91,16 +91,16 @@ impl EngineState {
             if Self::datum_feature_of(name, &type_map).is_none() {
                 continue;
             }
-            if self.hidden_datums.contains(name) {
+            if self.hidden_datums.contains(name) || !self.settings.show_datum_planes {
                 continue;
             }
             let selected = self.emphasis.selected_datums.contains(name);
             let hovered = self.emphasis.hovered_datums.contains(name);
-            // Hover WINS over selected — the `EmphasisState` order faces follow.
-            let color = if hovered {
-                DATUM_PLANE_HOVERED_COLOR
-            } else if selected {
+            // Selected WINS over hover — the `EmphasisState` order faces follow.
+            let color = if selected {
                 DATUM_PLANE_SELECTED_COLOR
+            } else if hovered {
+                DATUM_PLANE_HOVERED_COLOR
             } else {
                 DATUM_PLANE_COLOR
             };

@@ -1,0 +1,94 @@
+[
+  {
+    "name": "gear-change-parameters",
+    "title": "Add a spur gear, change its parameters with a patch, and read its volume after each rebuild",
+    "paths": [
+      "capture.wait_idle",
+      "document.doc_new",
+      "features.feature_add",
+      "features.feature_set_params",
+      "history.listing",
+      "scene.mass_properties",
+      "scene.volume"
+    ],
+    "code": "let r;\nconst out = {};\nawait sdk.document.doc_new({});\nawait sdk.capture.wait_idle({});\nr = await sdk.features.feature_add({\"type\": \"GEAR.SPUR\", \"id\": \"G\", \"params\": {}});\nout.addErrors = r?.after?.report?.featureErrors;\nr = await sdk.scene.mass_properties({\"name\": \"G\"});\nout.fullVolume = r?.volume;\n// patch changes only the named parameters; wait for the rebuild before reading\nawait sdk.features.feature_set_params({\"id\": \"G\", \"patch\": {\"sectorTeeth\": 5}});\nawait sdk.capture.wait_idle({\"timeout_ms\": 60000});\nr = await sdk.scene.mass_properties({\"name\": \"G\"});\nout.sectorVolume = r?.volume;\nawait sdk.features.feature_set_params({\"id\": \"G\", \"patch\": {\"lockingArc\": true}});\nawait sdk.capture.wait_idle({\"timeout_ms\": 60000});\nr = await sdk.scene.volume({\"name\": \"G\"});\nout.lockedVolume = r?.volume;\nr = await sdk.history.listing({});\nout.featureErrors = r?.report?.featureErrors;\nreturn out;"
+  },
+  {
+    "name": "feature-schema-then-add",
+    "title": "Read a feature type's schema, add it with its defaults, and see a refused parameter reported in the history",
+    "paths": [
+      "capture.wait_idle",
+      "document.doc_new",
+      "features.feature_add",
+      "features.feature_schema",
+      "features.feature_set_params",
+      "history.listing",
+      "scene.mass_properties",
+      "scene.volume"
+    ],
+    "code": "let r;\nconst out = {};\nawait sdk.document.doc_new({});\nawait sdk.capture.wait_idle({});\nr = await sdk.features.feature_schema({\"type\": \"GEAR.BEVELOID\"});\nout.longName = r?.longName;\nr = await sdk.features.feature_add({\"type\": \"GEAR.SPUR\", \"id\": \"S\", \"params\": {}});\nr = await sdk.scene.mass_properties({\"name\": \"S\"});\nout.spurVolume = r?.volume;\nr = await sdk.features.feature_add({\"type\": \"GEAR.BEVELOID\", \"id\": \"B\", \"params\": {}});\nout.addErrors = r?.after?.report?.featureErrors;\nr = await sdk.scene.volume({\"name\": \"B\"});\nout.beveloidVolume = r?.volume;\n// a cone angle of 0 is refused: the error is in the history report, not thrown\nawait sdk.features.feature_set_params({\"id\": \"B\", \"patch\": {\"coneAngle\": 0}});\nawait sdk.capture.wait_idle({\"timeout_ms\": 60000});\nr = await sdk.history.listing({});\nout.firstError = r?.report?.featureErrors?.[0];\nreturn out;"
+  },
+  {
+    "name": "sketch-from-points",
+    "title": "Add a sketch and give it a rectangle of points and lines with one grounded point, through its persistent data",
+    "paths": [
+      "capture.wait_idle",
+      "document.doc_new",
+      "features.feature_add",
+      "history.feature_params",
+      "history.feature_set_persistent"
+    ],
+    "code": "let r;\nconst out = {};\nawait sdk.document.doc_new({});\nr = await sdk.features.feature_add({\"type\": \"S\"});\nconst sketch = r?.id;\nout.sketch = sketch;\nawait sdk.history.feature_set_persistent({\"id\": sketch, \"key\": \"basis\", \"value\": {\"origin\": [0, 0, 0], \"x\": [1, 0, 0], \"y\": [0, 1, 0], \"z\": [0, 0, 1]}});\nawait sdk.history.feature_set_persistent({\"id\": sketch, \"key\": \"sketch\", \"value\": {\n  \"points\": [{\"id\": 0, \"x\": 0.0, \"y\": 0.0}, {\"id\": 1, \"x\": 20.0, \"y\": 0.0}, {\"id\": 2, \"x\": 20.0, \"y\": 12.0}, {\"id\": 3, \"x\": 0.0, \"y\": 12.0}],\n  \"geometries\": [{\"id\": 10, \"type\": \"line\", \"points\": [0, 1]}, {\"id\": 11, \"type\": \"line\", \"points\": [1, 2]}, {\"id\": 12, \"type\": \"line\", \"points\": [2, 3]}, {\"id\": 13, \"type\": \"line\", \"points\": [3, 0]}],\n  \"constraints\": [{\"id\": 0, \"type\": \"⏚\", \"points\": [0]}]}});\nawait sdk.capture.wait_idle({});\nr = await sdk.history.feature_params({\"id\": sketch});\nout.points = r?.persistentData?.sketch?.points?.length;\nreturn out;"
+  },
+  {
+    "name": "assembly-cam-mate",
+    "title": "Build two parts and an assembly in one batch, then add a cam mate between a roller and a grounded disc and read where the roller ends",
+    "paths": [
+      "assembly.add_constraint",
+      "assembly.component_info",
+      "assembly.state",
+      "capture.wait_idle",
+      "document.doc_new",
+      "features.feature_add_many"
+    ],
+    "code": "let r;\nconst out = {};\nawait sdk.document.doc_new({});\n// parts are built inline; components name them by alias, and the reply maps aliases to ids\nr = await sdk.features.feature_add_many({\"rollback_on_error\": true, \"parts\": [\n  {\"alias\": \"disc\", \"document\": {\"features\": [{\"type\": \"P.CY\", \"alias\": \"Cyl\", \"params\": {\"radius\": 3, \"height\": 5}}]}},\n  {\"alias\": \"wheel\", \"document\": {\"features\": [{\"type\": \"P.CY\", \"alias\": \"Roller\", \"params\": {\"radius\": 1, \"height\": 5}}]}}],\n  \"features\": [{\"type\": \"ACOMP\", \"alias\": \"cam\", \"params\": {\"partName\": \"@disc\", \"isFixed\": true}},\n  {\"type\": \"ACOMP\", \"alias\": \"roller\", \"params\": {\"partName\": \"@wheel\", \"isFixed\": false, \"transform\": {\"translate\": [0, 1, 9]}}}]});\nconst cam = r?.aliases?.cam, roller = r?.aliases?.roller;\nout.success = r?.success;\nawait sdk.capture.wait_idle({});\n// elements are \"<component>:<solid>\" with an optional \"|<face or edge>\"\nawait sdk.assembly.add_constraint({\"type\": \"cam\", \"params\": {\"elements\": [`${roller}:P.CY1_S`, `${cam}:P.CY1_S|P.CY1_T[0]`]}});\nawait sdk.capture.wait_idle({});\nr = await sdk.assembly.state({});\nout.constraint = r?.state?.constraints?.[0]?.type;\nout.status = r?.state?.constraints?.[0]?.persistentData?.status;\nr = await sdk.assembly.component_info({\"id\": roller});\nout.rollerTranslate = r?.translate;\nreturn out;"
+  },
+  {
+    "name": "assembly-path-mate",
+    "title": "Constrain a free block's corner to ride the top circular edge of a grounded cylinder with a path mate",
+    "paths": [
+      "assembly.add_constraint",
+      "assembly.component_info",
+      "assembly.state",
+      "capture.wait_idle",
+      "document.doc_new",
+      "features.feature_add_many"
+    ],
+    "code": "let r;\nconst out = {};\nawait sdk.document.doc_new({});\nr = await sdk.features.feature_add_many({\"rollback_on_error\": true, \"parts\": [\n  {\"alias\": \"cyl\", \"document\": {\"features\": [{\"type\": \"P.CY\", \"alias\": \"Cyl\", \"params\": {\"radius\": 3, \"height\": 5}}]}},\n  {\"alias\": \"block\", \"document\": {\"features\": [{\"type\": \"P.CU\", \"alias\": \"Part\", \"params\": {\"sizeX\": 2, \"sizeY\": 3, \"sizeZ\": 4}}]}}],\n  \"features\": [{\"type\": \"ACOMP\", \"alias\": \"post\", \"params\": {\"partName\": \"@cyl\", \"isFixed\": true}},\n  {\"type\": \"ACOMP\", \"alias\": \"slider\", \"params\": {\"partName\": \"@block\", \"isFixed\": false, \"transform\": {\"translate\": [10, 2, 4]}}}]});\nconst post = r?.aliases?.post, slider = r?.aliases?.slider;\nawait sdk.capture.wait_idle({});\n// \"@x,y,z\" names the block's vertex at that point\nawait sdk.assembly.add_constraint({\"type\": \"path\", \"params\": {\"elements\": [`${slider}:P.CU1@0,0,0`, `${post}:P.CY1_S|P.CY1_T[0]`]}});\nawait sdk.capture.wait_idle({});\nr = await sdk.assembly.state({});\nout.status = r?.state?.constraints?.[0]?.persistentData?.status;\nr = await sdk.assembly.component_info({\"id\": slider});\nout.sliderTranslate = r?.translate;\nreturn out;"
+  },
+  {
+    "name": "metadata-and-attributes",
+    "title": "Set, read and remove an object's metadata (stored as strings), and set the document's own attributes (any JSON)",
+    "paths": [
+      "document.doc_new",
+      "document.part_attribute_set",
+      "document.part_attributes_get",
+      "metadata.all",
+      "metadata.get",
+      "metadata.remove",
+      "metadata.set"
+    ],
+    "code": "let r;\nconst out = {};\nawait sdk.document.doc_new({\"title\": \"Metadata example\"});\nawait sdk.metadata.set({\"name\": \"Bracket\", \"key\": \"quantity\", \"value\": 42});\nawait sdk.metadata.set({\"name\": \"Bracket\", \"key\": \"material\", \"value\": \"6061-T6\"});\nr = await sdk.metadata.get({\"name\": \"Bracket\"});\nout.attributes = r?.attributes;\nr = await sdk.metadata.all({});\nout.all = r?.metadata;\nr = await sdk.metadata.remove({\"name\": \"Bracket\", \"key\": \"quantity\"});\nout.removed = r?.removed;\nr = await sdk.document.part_attribute_set({\"field\": \"custom\", \"value\": {\"codes\": [1, \"A\"], \"enabled\": true}});\nout.custom = r?.attributes?.custom;\nr = await sdk.document.part_attributes_get({});\nout.documentAttributes = r?.attributes;\nreturn out;"
+  },
+  {
+    "name": "drawing-catalogue",
+    "title": "List the annotation and drawing-sheet object types, capture a named view, and see it offered to sheet views",
+    "paths": [
+      "document.doc_new",
+      "pmi.capture_view",
+      "pmi.catalogue",
+      "sheets.sheet_catalogue"
+    ],
+    "code": "let r;\nconst out = {};\nawait sdk.document.doc_new({});\nr = await sdk.pmi.catalogue({});\nout.annotations = r?.annotations?.length;\nr = await sdk.sheets.sheet_catalogue({});\nout.sheetObjects = r?.objects?.length;\nawait sdk.pmi.capture_view({\"name\": \"Front detail\"});\nr = await sdk.sheets.sheet_catalogue({});\nout.viewOptions = r?.objects?.[1]?.inputParamsSchema?.view?.options;\nreturn out;"
+  }
+]

@@ -59,6 +59,35 @@
 //! per-field code, so this file is reusable verbatim by a later `brep-ui` crate.
 
 pub(crate) use brep_render::brep_kernel::reference_names;
+
+thread_local! {
+    /// Feature id -> how many solids a live feature reference to it stands for
+    /// now (the run report's `featureLiveOutputs`), for the chip label.
+    static LIVE_OUTPUT_COUNTS: std::cell::RefCell<std::collections::HashMap<String, usize>> = Default::default();
+}
+
+/// Refresh the live feature reference counts from a run report.
+pub(crate) fn set_live_output_counts(report: &serde_json::Value) {
+    let counts = report
+        .get("featureLiveOutputs")
+        .and_then(serde_json::Value::as_object)
+        .map(|map| map.iter().map(|(id, names)| (id.clone(), names.as_array().map_or(0, Vec::len))).collect())
+        .unwrap_or_default();
+    LIVE_OUTPUT_COUNTS.with(|cell| *cell.borrow_mut() = counts);
+}
+
+/// How a reference entry reads in its field: a live feature reference
+/// (`@feature:Left`) reads `Left (16 solids)`; a name reads as itself.
+pub(crate) fn reference_label(name: &str) -> String {
+    match brep_render::brep_kernel::feature_ref_id(name) {
+        Some(id) => match LIVE_OUTPUT_COUNTS.with(|cell| cell.borrow().get(id).copied()) {
+            Some(1) => format!("{id} (1 solid)"),
+            Some(count) => format!("{id} ({count} solids)"),
+            None => format!("{id} (all its solids)"),
+        },
+        None => name.to_string(),
+    }
+}
 use crate::color::rgb_to_hex;
 use brep_render::style::{parse_css_hex, FieldKind, FormField};
 use eframe::egui;
@@ -507,7 +536,7 @@ pub fn field_input_with(
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
                                         let selected = *multiple && chips.selected.contains(name);
-                                        let mut text = crate::theme::data(format!("• {name}"));
+                                        let mut text = crate::theme::data(format!("• {}", reference_label(name)));
                                         if selected {
                                             text = text
                                                 .background_color(ui.visuals().selection.bg_fill)

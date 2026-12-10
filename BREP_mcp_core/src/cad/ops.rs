@@ -34,6 +34,8 @@ pub const CAPABILITIES: &[&str] = &[
     "catalogue.read", "document.create", "document.read", "document.write", "document.close", "view.read", "view.write",
     "artifact.read", "artifact.write", "cad.export", "cad.import", "operation.read", "operation.cancel", "execution.read",
     "execution.cancel", "code.execute",
+    // Read this caller's own finished programs (`sdk.runs.*`, MCP-049).
+    "runs.read",
     // Call the app's tools (the whole MCP tool registry) as script functions.
     "app.tools",
     // Read a file on the host into an artifact (`cad.artifacts.create` with

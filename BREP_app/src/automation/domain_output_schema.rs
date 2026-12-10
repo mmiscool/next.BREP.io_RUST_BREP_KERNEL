@@ -46,21 +46,43 @@ pub(super) fn kicad_library_search() -> Value {
     }
     json!({"type":"object","oneOf":variants})
 }
+/// The online part library's settings, as cmd_kicad::part_library_settings_json writes them.
+fn part_library_settings_object() -> Value {
+    let text=json!({"type":"string"});
+    closed_object_optional(json!({"tag":text,"server":text,"cache":nullable(text.clone()),"license":text}), &[])
+}
+pub(super) fn part_library_settings() -> Value {
+    closed_object_optional(json!({"settings":part_library_settings_object(),"cleared":{"type":"string"}}), &["cleared"])
+}
+/// part_library_state: the settings, and the picker (panels::part_library_picker::state_json) or null.
+pub(super) fn part_library_state() -> Value {
+    let text=json!({"type":"string"});let count=json!({"type":"integer","minimum":0});let maybe=nullable(text.clone());
+    let review=closed_object_optional(json!({"symbol":maybe,"footprint":maybe,"pads":count,"model":maybe,"notes":array(text.clone()),
+        "fromInstall":array(text.clone()),"downloaded":array(text.clone())}), &[]);
+    let picker=closed_object_optional(json!({"source":{"enum":["kicad-online","kicad-installed"]},"tag":text,
+        "stage":{"enum":["browse","footprint","parsing","review"]},"busy":{"type":"boolean"},"progress":text,
+        "libraries":nullable(count.clone()),"library":maybe,"symbols":nullable(count.clone()),"error":maybe,"status":text,
+        "review":nullable(review)}), &[]);
+    closed_object_optional(json!({"settings":part_library_settings_object(),"picker":nullable(picker)}), &[])
+}
 pub(super) fn bom_wire_lines() -> Value {
     let text=json!({"type":"string"});let number=json!({"type":"number"});
     closed_object_optional(json!({"lines":array(closed_object_optional(json!({"id":text,"connectionId":text,"stockPartNumber":text,
         "length":nullable(number.clone()),"margin":number,"mfQty":nullable(number),
-        "status":{"enum":["current","routing","cancelled","no-run","rolled-back","routed","missing-endpoint","waypoint-endpoint","same-endpoint","no-segments","no-route","port-reuse"]},"reason":text}),&[]))}), &[])
+        "status":{"enum":["current","routing","cancelled","no-run","rolled-back","routed","missing-endpoint","waypoint-endpoint","same-endpoint","no-segments","no-route","port-reuse","length-short","length-conflict","length-bend","length-invalid"]},"reason":text}),&[]))}), &[])
 }
 pub(super) fn wire_harness_state() -> Value {
     let text=json!({"type":"string"});let number=json!({"type":"number"});let boolean=json!({"type":"boolean"});
     let strings=array(text.clone());let count=json!({"type":"integer","minimum":0});let side=json!({"enum":["A","B"]});
-    let connection=closed_object_optional(json!({"id":text,"name":text,"from":text,"to":text,"diameter":number}),&[]);
+    let length_value=json!({"type":["number","string"]});
+    let connection=closed_object_optional(json!({"id":text,"name":text,"from":text,"to":text,"diameter":number,
+        "length":length_value,"bendRadius":length_value}),&["length","bendRadius"]);
     let endpoint=closed_object_optional(json!({"id":text,"port":text,"point":text,"purpose":text,"kind":{"enum":["termination","waypoint"]},"component":text}),&["component"]);
-    let segment=closed_object_optional(json!({"id":text,"first_port":text,"first_side":side,"second_port":text,"second_side":side,"length":number}),&[]);
+    let segment=closed_object_optional(json!({"id":text,"first_port":text,"first_side":side,"second_port":text,"second_side":side,"length":number,"held_by":text}),&["held_by"]);
     let route=closed_object_optional(json!({"connection_id":text,"feasible":boolean,
-        "status":{"enum":["routed","missing-endpoint","waypoint-endpoint","same-endpoint","no-segments","no-route","port-reuse"]},
-        "message":text,"length":nullable(number.clone()),"segment_ids":strings,"node_path":strings,"port_ids":strings}),&[]);
+        "status":{"enum":["routed","missing-endpoint","waypoint-endpoint","same-endpoint","no-segments","no-route","port-reuse","length-short","length-conflict","length-bend","length-invalid"]},
+        "message":text,"length":nullable(number.clone()),"segment_ids":strings,"node_path":strings,"port_ids":strings,
+        "set_length":number,"taut_length":number,"slack":number}),&["set_length","taut_length","slack"]);
     let bundle=closed_object_optional(json!({"segment_id":text,"solid_name":text,"wire_count":count,"diameter":number,"length":number,
         "connection_ids":strings,"status":{"enum":["built","bundles-off","tight-bend","build-failed"]},"error":text}),&[]);
     let report=closed_object_optional(json!({"endpoints":array(endpoint),"segments":array(segment),"routes":array(route),"bundles":array(bundle),"segment_problems":strings}),&[]);

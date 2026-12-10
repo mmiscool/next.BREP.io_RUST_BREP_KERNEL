@@ -81,10 +81,15 @@ impl Engine {
                 [0.0, 1.0]
             };
             let two = l2 > floor && l2 > FREEDOM_REL_TOL * l1;
-            let mut directions = vec![json!([e1[0], e1[1]])];
-            if two {
-                directions.push(json!([-e1[1], e1[0]]));
-            }
+            // A point free in both directions moves anywhere in the plane: the
+            // axes, not an eigenvector pair whose turn the last digits of the
+            // coordinates pick (two solves 6e-9 apart reported a free point's
+            // pair as (1, 0), (0, 1) and as (0, 1), (-1, 0)).
+            let directions = if two {
+                vec![json!([1.0, 0.0]), json!([0.0, 1.0])]
+            } else {
+                vec![json!([e1[0], e1[1]])]
+            };
             points.insert(
                 fmt_id(&self.points[i].id),
                 json!({ "dof": if two { 2 } else { 1 }, "directions": directions }),

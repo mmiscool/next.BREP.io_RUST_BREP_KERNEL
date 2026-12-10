@@ -923,6 +923,18 @@ fn assemble_fragments_impl(
             stage_started.elapsed().as_secs_f64() * 1_000.0
         );
     }
+    // FACES WITH NO AREA (repair-not-refuse): read only under
+    // `BREP_VALIDATE_ZERO_AREA_FACE`. The fold at the boolean's end
+    // (`fold_zero_area_faces`) is the repair; under the report it runs here,
+    // at the gate that reads them, or this gate would refuse what the end
+    // would fold. The re-validate still gates the result.
+    if issues.iter().any(|issue| issue.kind == crate::IssueKind::ZeroAreaFace) {
+        let folded = crate::boolean::fold_zero_area_faces(&mut solid);
+        if folded > 0 {
+            refresh_derived_genus(&mut solid);
+            issues = validate_in(&solid);
+        }
+    }
     if !issues.is_empty() {
         // EDGE-CONFORMANCE RETRY at the validation boundary: the overshoot
         // lanes can leave a hairline one-use sliver bridging an OPEN loop gap

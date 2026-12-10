@@ -31,12 +31,34 @@ thread_local! {
     /// it on its scratch body. `None` outside that call.
     static SIGNED_RADII: std::cell::RefCell<Option<rustc_hash::FxHashMap<(u64, u64, u64), (f64, f64)>>> =
         const { std::cell::RefCell::new(None) };
+    /// How many times the supplied radii were taken since the last install.
+    static SIGNED_RADII_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The signed radii supplied for this edge between these faces, if the ring
 /// lane is driving the network.
 pub(in crate::blend) fn signed_radii_override(edge: u64, first: u64, second: u64) -> Option<(f64, f64)> {
-    SIGNED_RADII.with(|cell| cell.borrow().as_ref().and_then(|map| map.get(&(edge, first, second)).copied()))
+    let found = SIGNED_RADII.with(|cell| cell.borrow().as_ref().and_then(|map| map.get(&(edge, first, second)).copied()));
+    if found.is_some() {
+        SIGNED_RADII_HITS.with(|hits| hits.set(hits.get() + 1));
+    }
+    found
+}
+
+/// Whether signed radii are supplied to the network on this thread now.
+pub(in crate::blend) fn signed_radii_supplied() -> bool {
+    SIGNED_RADII.with(|cell| cell.borrow().is_some())
+}
+
+/// `action` with `radii` supplied to the network in place of its own probe
+/// (another scratch-body lane, `fillet/spanned_sliver.rs`): its value and how
+/// many times a supplied pair was taken.
+pub(crate) fn with_signed_radii<T>(radii: rustc_hash::FxHashMap<(u64, u64, u64), (f64, f64)>, action: impl FnOnce() -> T) -> (T, usize) {
+    let previous = SIGNED_RADII.with(|cell| cell.replace(Some(radii)));
+    let _restore = Restore(previous);
+    SIGNED_RADII_HITS.with(|hits| hits.set(0));
+    let value = action();
+    (value, SIGNED_RADII_HITS.with(|hits| hits.get()))
 }
 
 struct Restore(Option<rustc_hash::FxHashMap<(u64, u64, u64), (f64, f64)>>);

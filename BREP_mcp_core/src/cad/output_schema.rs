@@ -52,7 +52,8 @@ pub fn run() -> Value {
         "executionId":text(),"state":{"enum":["succeeded","failed","cancelled"]},"sequence":sequence(),"finishedAt":text(),
         "output":{"description":"The program's arbitrary JSON return value, or null when unavailable."},"error":nullable(reference("error")),
         "operations":array(operation),"pendingOperationIds":string_list,"artifacts":array(reference("artifact")),"logArtifact":nullable(reference("artifact")),"retainUntil":nullable(text()),
-        "persistence":reference("persistence"),"hostCallEvidence":reference("hostCallEvidence"),"recovery":reference("hostCallEvidence")
+        "persistence":reference("persistence"),"hostCallEvidence":reference("hostCallEvidence"),"recovery":reference("hostCallEvidence"),
+        "writes":array(object(json!({"call":{"type":"integer","minimum":0},"path":text(),"operationId":nullable(text()),"documents":array(json!({"type":"object"}))}), &["call","path","operationId","documents"]))
     }), &["executionId","state","sequence","finishedAt","output","error","operations","pendingOperationIds","artifacts","logArtifact","retainUntil"]);
     let running = object(json!({"running":{"const":true},"status":reference("status")}), &["running","status"]);
     let problem = object(json!({"kind":{"enum":["syntax","unknown_action"]},"message":text(),"path":text(),

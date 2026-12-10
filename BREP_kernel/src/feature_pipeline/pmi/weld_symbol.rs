@@ -21,6 +21,13 @@ use serde_json::{json, Value};
 
 /// The symbol fields of a `weldCallout`, in form order, as schema entries.
 pub fn symbol_fields() -> Vec<(&'static str, Value)> {
+    // TEXT keeps the plain leader and reads none of the symbol's settings.
+    let symbol_only = |(key, mut spec): (&'static str, Value)| {
+        if key != "style" {
+            spec["appliesWhen"] = json!({"field": "style", "is": ["SYMBOL"]});
+        }
+        (key, spec)
+    };
     vec![
         ("style", json!({"type": "options", "label": "Style", "options": ["SYMBOL", "TEXT"], "default_value": "SYMBOL",
             "hint": "SYMBOL draws the standard weld symbol; TEXT keeps the plain text leader."})),
@@ -37,6 +44,9 @@ pub fn symbol_fields() -> Vec<(&'static str, Value)> {
         ("fieldWeld", json!({"type": "boolean", "label": "Field weld", "default_value": false,
             "hint": "Weld made in the field (flag at the elbow)."})),
     ]
+    .into_iter()
+    .map(symbol_only)
+    .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

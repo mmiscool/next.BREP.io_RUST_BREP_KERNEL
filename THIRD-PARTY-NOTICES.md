@@ -166,6 +166,28 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
 
+## KiCad libraries fetched on demand (not bundled)
+
+Parts from the KiCad libraries, CC-BY-SA 4.0 with the KiCad exception
+(<https://www.kicad.org/libraries/license/>).
+
+Insert component's **KiCad libraries (online)** source fetches one part at a time,
+when the user picks it, from KiCad's official repositories
+(<https://gitlab.com/kicad/libraries>: `kicad-symbols`, `kicad-footprints`,
+`kicad-packages3D`) at a pinned release tag (10.0.8 by default). No KiCad library file
+is bundled with the application, its packages or its website, and none is mirrored or
+relayed by this project's servers. What a user fetched is kept in that user's own cache
+(`<app config>/kicad-library/on-demand/`), which Settings › Assemblies › Part libraries
+clears. The **Installed KiCad libraries** source reads the user's own KiCad install.
+
+The KiCad libraries are licensed under CC-BY-SA 4.0 with this exception (from each
+repository's `LICENSE.md`, read 2026-12-06): "To the extent that the creation of
+electronic designs that use 'Licensed Material' can be considered to be 'Adapted
+Material', then the copyright holder waives article 3 of the license with respect to
+these designs and any generated files which use data provided as part of the 'Licensed
+Material'." A part made from them carries its source (repository, tag, files) and this
+license note in its part attributes (`Source`, `License`).
+
 ## PLM frontend vendor bundles
 
 The PLM server embeds self-hosted TOAST UI Editor 3.2.2 JavaScript/CSS and
@@ -239,6 +261,13 @@ OR MIT), `sync_wrapper` (Apache-2.0), and, for its JPEG tiles, `zune-jpeg` and
 obligation like `ring`'s: a binary release ships its licence texts. Nothing in
 the wasm bundle. The client page and `stream.js` are project code.
 
+The Windows file dialogs (2026-12-05, `src/native_dialog.rs`, Windows only) add
+two packages to the shipped `x86_64-pc-windows-gnu` graph of `brep-app` (read with
+`cargo tree --target x86_64-pc-windows-gnu -e normal -p rfd`): `rfd` (MIT), default
+features off, and the `windows-sys` 0.59 line it uses (MIT OR Apache-2.0); its
+`log`, `raw-window-handle` and `windows-targets` 0.52 were already shipped. Not
+linked on Linux, macOS or wasm. No `AND` expression.
+
 To regenerate the inventory after a dependency change:
 
 ```sh
@@ -257,11 +286,17 @@ expression.
 
 ## Network endpoints reached by the application
 
-`brep-app` contacts two of this project's own public services. Neither carries a
-credential and neither is contacted unless the user acts:
+`brep-app` contacts this project's own public services and, for the part library,
+KiCad's GitLab. None carries a credential and none is contacted unless the user acts:
 
 - `https://api.step.parts/v1` — the step.parts model library, queried when the
   user opens the Assembly workbench's library panel (`src/panels/step_parts.rs`).
+- `https://gitlab.com/api/v4/projects/kicad%2Flibraries%2F<project>/repository/...` —
+  KiCad's own library repositories, read only when the user browses or picks a part in
+  Insert component's KiCad libraries (online) source (`src/part_library/kicad_online.rs`).
+  A request names the file or folder and the release tag, and nothing about the user:
+  User-Agent `BREP-part-import`, and in the browser no cookies and no Referer. The
+  server and tag are settings (Settings › Assemblies › Part libraries).
 - `https://next.brep.io/api/report` — the reports endpoint, POSTed to only when the
   user submits the in-app "Submit Bug" form (`src/panels/bug_report.rs`).
 - `https://next.brep.io/public/app/master/web/help-bundle/` — the desktop app's help

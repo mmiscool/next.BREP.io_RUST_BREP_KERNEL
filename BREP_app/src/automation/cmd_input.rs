@@ -146,6 +146,21 @@ fn platform_set(p: &mut Pointer, args: Value, _out: &mut Vec<egui::Event>) -> Re
     p.platform = Some(a.os);
     Ok(empty())
 }
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PointerKindArgs {
+    /// `pen` (a stylus), or `finger` / `mouse` (both: not a pen).
+    kind: String,
+}
+fn pointer_kind(p: &mut Pointer, args: Value, _out: &mut Vec<egui::Event>) -> Result<Value, String> {
+    let a: PointerKindArgs = parse_args(args)?;
+    p.pen = Some(match a.kind.as_str() {
+        "pen" => true,
+        "finger" | "mouse" => false,
+        other => return Err(format!("unknown pointer kind '{other}': pen, finger or mouse")),
+    });
+    Ok(empty())
+}
 fn key(p: &mut Pointer, args: Value, out: &mut Vec<egui::Event>) -> Result<Value, String> {
     let a: KeyArgs = parse_args(args)?;
     p.key(&a.key, a.pressed, a.repeat, out)?;
@@ -239,6 +254,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec { name: "touch", group: "pointer", doc: "Forward one touch-screen event: contact-id `start` / `move` / `end` / `cancel` changes (`touches`), in viewport-relative points by default, delivered in one frame to the 3D view's own touch handler — the one a phone or tablet drives. Two fingers held on one device pan by their midpoint and zoom by their spread at once (a translating pinch), frame to frame; a start, end or cancel in a batch rebases the gesture without moving the camera; `cancel_all` (or a `cancel`) ends the gesture with no click or pick. Send each later event as its own call (await it), and read the camera with `view_frame`. Touches only: a one-finger orbit or pick is the pointer commands' (`pointer_move`/`pointer_down`), as a platform's synthesized mouse is. A whole batch is refused, and nothing sent, if any change is invalid (a start of a held id, a move of an unheld one, no viewport drawn). Returns the device's held contacts.", phase: Phase::Input, annotations: Annotations::INPUT, args_schema: schema_of::<TouchArgs>, result_schema: schema_of::<TouchResult>, handler: Handler::Input(touch) },
     CommandSpec { name: "modifiers_set", group: "pointer", doc: "Set the held modifier keys for every following pointer and key event until changed.", phase: Phase::Input, annotations: Annotations::INPUT, args_schema: schema_of::<Modifiers>, result_schema: crate::automation::command::empty_result_schema, handler: Handler::Input(modifiers_set) },
     CommandSpec { name: "platform_set", group: "pointer", doc: "Emulate an operating system's input conventions from the next frame on (egui's `Context::set_os` and the modifier mapping): on `mac` the `command` modifier is Cmd and `ctrl` is Control alone, so a Ctrl+click is the secondary (right) click and Cmd+click is the additive select; on `windows`/`linux` `ctrl` and `command` are one key. Stays until set again.", phase: Phase::Input, annotations: Annotations::INPUT, args_schema: schema_of::<PlatformArgs>, result_schema: crate::automation::command::empty_result_schema, handler: Handler::Input(platform_set) },
+    CommandSpec { name: "pointer_kind", group: "pointer", doc: "Say what the virtual pointer's clicks and moves are from the next frame on, as a browser's `pointerType` or the stream's `pen` flag says it: `pen` (a stylus), or `finger` / `mouse`. Once a pen has been seen the session keeps knowing it: the pen draws and selects with the mouse's pick radius and draws at its tip, and a finger (`finger`, or a `touch`) navigates: in a sketch's draw tool its tap places nothing and its drag orbits. Stays until set again.", phase: Phase::Input, annotations: Annotations::INPUT, args_schema: schema_of::<PointerKindArgs>, result_schema: crate::automation::command::empty_result_schema, handler: Handler::Input(pointer_kind) },
     CommandSpec { name: "key", group: "keyboard", doc: "Press (pressed=true) or release a key by egui name, with the held modifiers.", phase: Phase::Input, annotations: Annotations::INPUT, args_schema: schema_of::<KeyArgs>, result_schema: crate::automation::command::empty_result_schema, handler: Handler::Input(key) },
     CommandSpec { name: "text", group: "keyboard", doc: "Type text into the focused widget (an egui Text event). Click a field first.", phase: Phase::Input, annotations: Annotations::INPUT, args_schema: schema_of::<TextArgs>, result_schema: crate::automation::command::empty_result_schema, handler: Handler::Input(text) },
     CommandSpec { name: "paste", group: "keyboard", doc: "Paste text into the focused widget, as Ctrl+V delivers it (an egui Paste event, the whole text at once). A spreadsheet's tab-separated rows pasted into a table land as a block.", phase: Phase::Input, annotations: Annotations::INPUT, args_schema: schema_of::<PasteArgs>, result_schema: crate::automation::command::empty_result_schema, handler: Handler::Input(paste) },

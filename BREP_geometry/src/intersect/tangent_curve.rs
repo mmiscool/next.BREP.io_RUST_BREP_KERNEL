@@ -604,6 +604,7 @@ fn grid_count(surface: &NurbsSurface, direction_u: bool) -> usize {
 ///
 /// `None` means no sample refines onto a contact — the carriers do not touch
 /// tangentially anywhere the grids see.
+
 pub fn find_tangent_contact(
     first: &NurbsSurface,
     second: &NurbsSurface,
@@ -617,12 +618,27 @@ pub fn find_tangent_contact(
         let nu = grid_count(grid_surface, true);
         let nv = grid_count(grid_surface, false);
         let mut candidates: Vec<(f64, Station)> = Vec::new();
+        // SSI START SPAN CULL (`BREP_SSI_START_SPAN_CULL`, default off): a
+        // grid point the other carrier's span control boxes place past the
+        // gate is dropped unprojected; its projection's distance cannot be
+        // less than that bound. Only a projection that would refuse differs.
+        let (cull, check) = (crate::surface_surface_intersection::start_span_cull_enabled(), crate::surface_surface_intersection::start_span_cull_check());
+        let spans = if cull || check { other.span_boxes() } else { None };
         for i in 0..=nu {
             for j in 0..=nv {
                 let u = domain_grid.u0 + (domain_grid.u1 - domain_grid.u0) * i as f64 / nu as f64;
                 let v = domain_grid.v0 + (domain_grid.v1 - domain_grid.v0) * j as f64 / nv as f64;
                 let point = grid_surface.evaluate(u, v)?;
+                let beyond = spans.is_some_and(|spans| spans.beyond(point, gate).is_some());
+                if beyond && cull && !check {
+                    continue;
+                }
                 let projection = project_point_to_surface(other, point)?;
+                if beyond {
+                    // One write per line: worker processes share the stream.
+                    let line = format!("SSI_START_SPAN_CULL tangent past_gate={} disagree={} applied={cull}\n", projection.distance > gate, !(projection.distance > gate));
+                    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+                }
                 if projection.distance > gate {
                     continue;
                 }

@@ -461,8 +461,20 @@ impl ViewCamera {
                 self.far = max_d + pad;
             }
             Projection::Perspective { .. } => {
+                // Near is a fixed fraction of far (capped at 1 unit), never
+                // pulled toward the eye to bracket the box: depth precision
+                // falls with far/near. The box always holds the world origin
+                // (`fit_camera_and_overlay`) and is padded by a tenth of its
+                // diagonal, so `min_d - pad` reached zero as soon as the eye
+                // came near a part that sits away from the origin (zoomed in,
+                // or orbited below it). Near then dropped to 1e-4 and far/near
+                // rose from 1000 to millions: a 6 mm lid at z = 210 fought its
+                // own bottom face, and its hidden pins and edges showed
+                // through. Geometry closer
+                // to the eye than far/1000 is clipped instead, as in any
+                // perspective view.
                 let far = (max_d + pad).max(1.0);
-                self.near = (far * 0.001).clamp(1e-4, 1.0).min((min_d - pad).max(1e-4));
+                self.near = (far * 0.001).min(1.0);
                 self.far = far;
             }
         }

@@ -6,6 +6,25 @@ use super::*;
 /// [`EngineState::sketch_point_rows`] / `sketch_geometry_rows` /
 /// `sketch_constraint_rows`; the panel renders them and routes clicks back through
 /// [`EngineState::sketch_select_entity`] / `sketch_hover_entity`.
+/// One row of the sketch's REFERENCES section (owner, 2026-12-09): the part
+/// origin first, then one row per linked model edge. References are not listed
+/// among the sketch's own points, curves or constraints.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SketchReferenceRow {
+    /// `"origin"` for the part origin, else the linked edge's name (the Unlink key).
+    pub key: String,
+    /// Display label: `Origin (x, y)`, or the linked edge's name (its shape is in `kind`).
+    pub label: String,
+    /// The link classification (`line|arc|circle|polyline`; `point` for the origin).
+    pub kind: String,
+    /// The reference's own entity refs (`{kind, id}`), selected together by a row click.
+    pub entities: Vec<serde_json::Value>,
+    /// Whether every one of its entities is in the current selection.
+    pub selected: bool,
+    /// Whether it can be unlinked (every linked edge; never the origin).
+    pub unlinkable: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SketchEntityRow {
     /// Entity ref kind: `"point"` | `"geometry"` | `"constraint"`.
@@ -102,6 +121,182 @@ impl EngineState {
         })
     }
 
+    /// How a point reads inside another row: `Origin`, `⛓{edge}` for a linked
+    /// edge's point, else `P{id}`-style bare id as before.
+    fn sketch_point_label(edit: &super::sketch_mode::SketchEdit, id: &serde_json::Value) -> String {
+        use crate::sketch::doc::id_key;
+        if crate::sketch::external_ref::is_origin_id(id) {
+            return "Origin".to_string();
+        }
+        if edit.session.doc.is_reference_point(id) {
+            let key = id_key(id);
+            if let Some(r) = edit.external_refs.iter().find(|r| r.point_ids.iter().any(|p| id_key(p) == key)) {
+                return format!("\u{26D3}{}", r.edge_name);
+            }
+        }
+        id_key(id)
+    }
+
+    /// The References list: `Origin`, then one row per linked edge.
+    pub fn sketch_reference_rows(&self) -> Vec<SketchReferenceRow> {
+        let Some(edit) = self.sketch_edit.as_ref() else {
+            return Vec::new();
+        };
+        let session = &edit.session;
+        let all_selected = |entities: &[serde_json::Value]| {
+            !entities.is_empty()
+                && entities.iter().all(|e| {
+                    let kind = e.get("kind").and_then(serde_json::Value::as_str).unwrap_or("");
+                    e.get("id").is_some_and(|id| Self::sketch_ref_selected(session, kind, id))
+                })
+        };
+        let mut rows = Vec::new();
+        if let Some(origin) = session.doc.points.iter().find(|p| crate::sketch::external_ref::is_origin_id(&p.id)) {
+            let entities = vec![serde_json::json!({ "kind": "point", "id": origin.id })];
+            rows.push(SketchReferenceRow {
+                key: "origin".to_string(),
+                label: format!("Origin ({:.1}, {:.1})", origin.x, origin.y),
+                kind: "point".to_string(),
+                selected: all_selected(&entities),
+                entities,
+                unlinkable: false,
+            });
+        }
+        for r in &edit.external_refs {
+            // A whole curve selects by its geometry; a chain by every segment.
+            let mut entities: Vec<serde_json::Value> = r
+                .geom_ids
+                .iter()
+                .filter(|id| session.doc.geometry(id).is_some())
+                .map(|id| serde_json::json!({ "kind": "geometry", "id": id }))
+                .collect();
+            if entities.is_empty() {
+                entities = r
+                    .point_ids
+                    .iter()
+                    .filter(|id| session.doc.point(id).is_some())
+                    .map(|id| serde_json::json!({ "kind": "point", "id": id }))
+                    .collect();
+            }
+            rows.push(SketchReferenceRow {
+                key: r.edge_name.clone(),
+                label: r.edge_name.clone(),
+                kind: r.kind.clone(),
+                selected: all_selected(&entities),
+                entities,
+                unlinkable: true,
+            });
+        }
+        rows
+    }
+
+    /// Select a reference row's entities (following the Multi-select setting
+    /// like an entity row).
+    pub fn sketch_select_reference(&mut self, key: &str, additive: bool) {
+        let Some(row) = self.sketch_reference_rows().into_iter().find(|r| r.key == key) else {
+            return;
+        };
+        let toggles = self.settings.multi_select == crate::style::MultiSelectMode::ClickToggles;
+        let Some(edit) = self.sketch_edit.as_mut() else {
+            return;
+        };
+        if !additive && !toggles {
+            edit.session.clear_selection();
+        }
+        // A row toggles as ONE: all on when any is off, else all off.
+        let turn_on = !row.selected;
+        for entity in row.entities {
+            let kind = entity.get("kind").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+            let Some(id) = entity.get("id") else { continue };
+            if Self::sketch_ref_selected(&edit.session, &kind, id) != turn_on {
+                edit.session.toggle_selection(entity.clone());
+            }
+        }
+        self.refresh_sketch_overlay();
+        self.dirty = true;
+    }
+
+    /// Hover a reference row: lights its first entity on the canvas.
+    pub fn sketch_hover_reference(&mut self, key: &str) {
+        let Some(row) = self.sketch_reference_rows().into_iter().find(|r| r.key == key) else {
+            return;
+        };
+        if let Some(entity) = row.entities.into_iter().next() {
+            let kind = entity.get("kind").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+            if let Some(id) = entity.get("id").cloned() {
+                let kind: &'static str = match kind.as_str() {
+                    "geometry" => "geometry",
+                    _ => "point",
+                };
+                self.sketch_hover_entity(kind, id);
+            }
+        }
+    }
+
+    /// UNLINK a linked edge (the one way a reference leaves a sketch): its points,
+    /// curves and hidden holds go, with every constraint that used one of its
+    /// points, and the edge leaves `projectedEdges` on Finish. One undo step.
+    /// `Err` names why nothing happened (no sketch, the origin, an unknown edge).
+    pub fn sketch_unlink_reference(&mut self, edge_name: &str) -> Result<(), String> {
+        if crate::sketch::external_ref::is_origin_id(&serde_json::Value::String(edge_name.to_string())) || edge_name == "origin" {
+            return Err("the part origin is part of every sketch and cannot be unlinked".to_string());
+        }
+        let Some(edit) = self.sketch_edit.as_mut() else {
+            return Err("no sketch is being edited".to_string());
+        };
+        let Some(pos) = edit.external_refs.iter().position(|r| r.edge_name == edge_name) else {
+            return Err(format!("no linked edge named {edge_name} in this sketch"));
+        };
+        edit.record_undo();
+        let r = edit.external_refs.remove(pos);
+        crate::sketch::external_ref::remove_ref_entities(&mut edit.session.doc, &r);
+        edit.listed_unlinked.retain(|name| name != edge_name);
+        edit.session.clear_selection();
+        edit.session.set_hover(None);
+        self.resolve_active_sketch("unlink");
+        self.refresh_sketch_overlay();
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// The refusal a protected reference entity gives a delete / ground /
+    /// construction / trim attempt, naming its reference and Unlink.
+    pub fn sketch_reference_refusal(&self, kind: &str, id: &serde_json::Value) -> Option<String> {
+        use crate::sketch::doc::id_key;
+        let edit = self.sketch_edit.as_ref()?;
+        let doc = &edit.session.doc;
+        if !doc.is_reference_entity(kind, id) {
+            return None;
+        }
+        // The point(s) the entity stands on decide which reference it is.
+        let points: Vec<serde_json::Value> = match kind {
+            "point" => vec![id.clone()],
+            "geometry" => doc.geometry(id).map(|g| g.points.clone()).unwrap_or_default(),
+            _ => doc
+                .constraints
+                .iter()
+                .find(|c| c.raw.get("id").map(id_key) == Some(id_key(id)))
+                .map(|c| c.points().to_vec())
+                .unwrap_or_default(),
+        };
+        let what = match kind {
+            "point" => format!("P{}", id_key(id)),
+            "geometry" => format!("G{}", id_key(id)),
+            _ => format!("constraint {}", id_key(id)),
+        };
+        if points.iter().any(crate::sketch::external_ref::is_origin_id) {
+            return Some(format!("{what} is the part origin reference; it cannot be deleted, moved, un-grounded or converted"));
+        }
+        let keys: Vec<String> = points.iter().map(id_key).collect();
+        let edge = edit
+            .external_refs
+            .iter()
+            .find(|r| r.point_ids.iter().any(|p| keys.contains(&id_key(p))))
+            .map(|r| r.edge_name.clone())
+            .unwrap_or_else(|| "a model edge".to_string());
+        Some(format!("{what} belongs to linked reference {edge}; use Unlink in References to remove it"))
+    }
+
     /// The Points list: `P{id} (x, y)` plus ⛓ external / ◐ construction / ⏚ ground
     /// markers, mirroring the previous Points rows.
     pub fn sketch_point_rows(&self) -> Vec<SketchEntityRow> {
@@ -114,6 +309,8 @@ impl EngineState {
             .doc
             .points
             .iter()
+            // References (the origin, linked edges' points) list in References.
+            .filter(|p| !p.external_reference)
             .map(|p| {
                 let grounded = session.doc.constraints.iter().any(|c| {
                     c.ctype() == Some("⏚")
@@ -129,13 +326,18 @@ impl EngineState {
                 if grounded {
                     marks.push_str(" ⏚");
                 }
+                // A coordinate written as an expression shows its text and value.
+                let coord = |axis: usize, value: f64| match edit.point_exprs.get(&p.id).and_then(|e| e.axis(axis)) {
+                    Some((text, _)) => format!("{text} = {value:.1}"),
+                    None => format!("{value:.1}"),
+                };
                 SketchEntityRow {
                     kind: "point",
                     id: p.id.clone(),
                     label: if crate::sketch::external_ref::is_origin_id(&p.id) {
                         format!("Origin ({:.1}, {:.1}){marks}", p.x, p.y)
                     } else {
-                        format!("P{} ({:.1}, {:.1}){marks}", id_key(&p.id), p.x, p.y)
+                        format!("P{} ({}, {}){marks}", id_key(&p.id), coord(0, p.x), coord(1, p.y))
                     },
                     selected: Self::sketch_ref_selected(session, "point", &p.id),
                     construction: p.construction,
@@ -157,6 +359,7 @@ impl EngineState {
             .doc
             .geometries
             .iter()
+            .filter(|g| !session.doc.is_reference_geometry(g))
             .map(|g| {
                 let pts = g
                     .points
@@ -194,6 +397,8 @@ impl EngineState {
             .doc
             .constraints
             .iter()
+            // A reference's hold is the class's, not the user's: never listed.
+            .filter(|c| !session.doc.is_reference_hold(c))
             .filter_map(|c| {
                 let id = c.raw.get("id")?.clone();
                 let ctype = c.ctype().unwrap_or("?");
@@ -203,10 +408,11 @@ impl EngineState {
                     .and_then(serde_json::Value::as_f64)
                     .map(|v| format!(" {v:.3}"))
                     .unwrap_or_default();
+                // A reference point reads as its reference, not a bare id.
                 let pts = c
                     .points()
                     .iter()
-                    .map(id_key)
+                    .map(|p| Self::sketch_point_label(edit, p))
                     .collect::<Vec<_>>()
                     .join(",");
                 Some(SketchEntityRow {
@@ -434,10 +640,18 @@ impl EngineState {
             .iter()
             .filter(|r| r.get("kind").and_then(|v| v.as_str()) == Some("point"))
             .filter_map(|r| r.get("id").cloned())
-            // The part-origin reference stays grounded.
-            .filter(|id| !crate::sketch::external_ref::is_origin_id(id))
             .collect();
+        // References (the origin, linked points) are held by their class: the
+        // toggle never grounds or un-grounds one.
+        let refused = sel_ids.iter().find(|id| edit.session.doc.is_reference_point(id)).cloned();
+        let sel_ids: Vec<serde_json::Value> =
+            sel_ids.into_iter().filter(|id| !edit.session.doc.is_reference_point(id)).collect();
         if sel_ids.is_empty() {
+            if let Some(id) = refused {
+                if let Some(message) = self.sketch_reference_refusal("point", &id) {
+                    self.push_notice(message);
+                }
+            }
             return false;
         }
         // Selected points → the toggle always adds or removes grounds; snapshot (S6a).
@@ -461,11 +675,6 @@ impl EngineState {
                     None => true,
                 }
             });
-            for id in &sel_ids {
-                if let Some(p) = doc.point_mut(id) {
-                    p.fixed = false;
-                }
-            }
         } else {
             for id in &sel_ids {
                 if has_ground(doc, id) {
@@ -480,9 +689,6 @@ impl EngineState {
                     serde_json::Value::Array(vec![id.clone()]),
                 );
                 doc.constraints.push(crate::sketch::SketchConstraint { raw });
-                if let Some(p) = doc.point_mut(id) {
-                    p.fixed = true;
-                }
             }
         }
         self.resolve_active_sketch("toggle-ground");
@@ -502,23 +708,37 @@ impl EngineState {
         };
         let mut pt_ids: Vec<serde_json::Value> = Vec::new();
         let mut geo_ids: Vec<serde_json::Value> = Vec::new();
+        let mut refused: Option<(&'static str, serde_json::Value)> = None;
         for r in &edit.session.selection.items {
             match r.get("kind").and_then(|v| v.as_str()) {
                 Some("point") => {
-                    // The part-origin reference stays construction.
-                    if let Some(id) = r.get("id").filter(|id| !crate::sketch::external_ref::is_origin_id(id)) {
-                        pt_ids.push(id.clone());
+                    // References (the origin, linked points) stay construction.
+                    if let Some(id) = r.get("id") {
+                        if edit.session.doc.is_reference_point(id) {
+                            refused.get_or_insert(("point", id.clone()));
+                        } else {
+                            pt_ids.push(id.clone());
+                        }
                     }
                 }
                 Some("geometry") => {
                     if let Some(id) = r.get("id") {
-                        geo_ids.push(id.clone());
+                        if edit.session.doc.is_reference_geometry_id(id) {
+                            refused.get_or_insert(("geometry", id.clone()));
+                        } else {
+                            geo_ids.push(id.clone());
+                        }
                     }
                 }
                 _ => {}
             }
         }
         if pt_ids.is_empty() && geo_ids.is_empty() {
+            if let Some((kind, id)) = refused {
+                if let Some(message) = self.sketch_reference_refusal(kind, &id) {
+                    self.push_notice(message);
+                }
+            }
             return false;
         }
         // Selected entities → the flip always changes something; snapshot (S6a).
@@ -1392,6 +1612,107 @@ impl EngineState {
         })
     }
 
+    /// The one selected point's position as the Position dialog shows it: its id
+    /// and each coordinate's text, the expression it was written as or its number.
+    /// `None` unless exactly one point is selected (the origin and a point linked
+    /// to an edge are placed by what they reference, so they have no position to set).
+    pub fn sketch_selected_point_position(&self) -> Option<(serde_json::Value, String, String)> {
+        let edit = self.sketch_edit.as_ref()?;
+        let session = &edit.session;
+        if session.selection.items.len() != 1 { return None; }
+        let r = &session.selection.items[0];
+        if r["kind"] != "point" { return None; }
+        let point = session.doc.point(&r["id"])?;
+        if point.external_reference || crate::sketch::external_ref::is_origin_id(&point.id) { return None; }
+        let expr = edit.point_exprs.get(&point.id);
+        let text = |axis: usize, value: f64| {
+            expr.and_then(|e| e.axis(axis)).map(|(text, _)| text.clone()).unwrap_or_else(|| format_number(value))
+        };
+        Some((point.id.clone(), text(0, point.x), text(1, point.y)))
+    }
+
+    /// Set a point's position from the Position dialog: each coordinate a number or
+    /// an expression over the document's expressions, which the sketch keeps (it is
+    /// written back on Finish, and the SKETCH feature evaluates it on every run).
+    /// One undoable edit. Refused, changing nothing, when a coordinate does not
+    /// evaluate or when the sketch's constraints would move the point off it.
+    pub fn sketch_set_point_position(&mut self, id: &serde_json::Value, x: &str, y: &str) -> Result<(), String> {
+        let expressions = self.history.expressions();
+        let configurator = self.history.configurator();
+        let read = |axis: &str, text: &str| -> Result<(f64, Option<String>), String> {
+            let text = text.trim();
+            if text.is_empty() {
+                return Err(format!("{axis} is empty"));
+            }
+            if let Ok(number) = text.parse::<f64>() {
+                if number.is_finite() {
+                    return Ok((number, None));
+                }
+            }
+            match brep_kernel::eval_expression(&expressions, &configurator, text) {
+                Ok(number) if number.is_finite() => Ok((number, Some(text.to_string()))),
+                Ok(number) => Err(format!("{axis} = `{text}` evaluates to {number}")),
+                Err(error) => Err(format!("{axis} = `{text}`: {error}")),
+            }
+        };
+        let (x_value, x_expr) = read("x", x)?;
+        let (y_value, y_expr) = read("y", y)?;
+        let edit = self.sketch_edit.as_mut().ok_or("no sketch is being edited")?;
+        let point = edit.session.doc.point(id).ok_or("the point no longer exists")?;
+        if point.external_reference || crate::sketch::external_ref::is_origin_id(&point.id) {
+            return Err("this point is placed by what it references".into());
+        }
+        let unchanged_exprs = edit.point_exprs.get(id).map_or((None, None), |e| (e.x.clone(), e.y.clone()));
+        if point.x == x_value && point.y == y_value
+            && unchanged_exprs == (x_expr.clone().map(|t| (t, x_value)), y_expr.clone().map(|t| (t, y_value))) {
+            return Ok(());
+        }
+        edit.record_undo();
+        let point = edit.session.doc.point_mut(id).expect("located above");
+        point.x = x_value;
+        point.y = y_value;
+        edit.point_exprs.set(id, 0, x_expr.map(|t| (t, x_value)));
+        edit.point_exprs.set(id, 1, y_expr.map(|t| (t, y_value)));
+        self.resolve_active_sketch("point-position");
+        // The constraints may pull a free point elsewhere: then the position did
+        // not take, so take the edit back and say why.
+        let moved = self.sketch_edit.as_ref().and_then(|edit| edit.session.doc.point(id)).map_or(true, |p| {
+            (p.x - x_value).abs() > 1e-9 * x_value.abs().max(1.0) || (p.y - y_value).abs() > 1e-9 * y_value.abs().max(1.0)
+        });
+        if moved {
+            self.sketch_undo();
+            if let Some(edit) = self.sketch_edit.as_mut() {
+                edit.redo_stack.clear();
+            }
+            return Err(format!(
+                "the sketch's constraints move P{} away from ({x_value}, {y_value}): fix the point, or remove what holds it",
+                crate::sketch::doc::id_key(id)
+            ));
+        }
+        self.refresh_sketch_overlay();
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// The edited sketch's expression coordinates: `{id, x, y}` per point written
+    /// by expression, each axis its expression text or null (`__brepSketch`).
+    pub fn sketch_point_expressions(&self) -> Vec<serde_json::Value> {
+        let Some(edit) = self.sketch_edit.as_ref() else { return Vec::new() };
+        edit.session
+            .doc
+            .points
+            .iter()
+            .filter_map(|p| {
+                let e = edit.point_exprs.get(&p.id)?;
+                Some(serde_json::json!({
+                    "id": p.id,
+                    "x": e.x.as_ref().map(|(text, _)| text.clone()),
+                    "y": e.y.as_ref().map(|(text, _)| text.clone()),
+                }))
+            })
+            .collect()
+    }
+
     pub fn sketch_selected_text(&self) -> Option<(serde_json::Value, String, String)> {
         let session = &self.sketch_edit.as_ref()?.session;
         if session.selection.items.len() != 1 { return None; }
@@ -1416,4 +1737,12 @@ impl EngineState {
         self.dirty = true;
         Ok(())
     }
+}
+
+/// A coordinate as the Position dialog shows a plain number: up to six
+/// decimals, trailing zeros dropped (`5`, `-3.75`, `0.333333`).
+fn format_number(value: f64) -> String {
+    let text = format!("{value:.6}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" { "0".to_string() } else { text.to_string() }
 }

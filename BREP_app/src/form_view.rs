@@ -42,6 +42,11 @@ pub struct FormViewSpec<'a> {
     /// against the LIVE params each frame, so it reacts to both first display and
     /// every field change with no extra plumbing.
     pub hidden: Option<&'a HashSet<String>>,
+    /// One short HELP line per field, by its dotted path (`bendRadius`): drawn
+    /// muted and wrapping under the field's input, never tooltip-only. A feature
+    /// consumer fills it from [`brep_render::features::feature_help_lines`] (the
+    /// schema's `help`); a field without one is drawn as before.
+    pub help: Option<&'a HashMap<String, String>>,
     /// A message banner drawn under the title — e.g. the feature's run error.
     /// A banner marked as an error also carries the Report problem button.
     pub banner: Option<FormBanner<'a>>,
@@ -189,6 +194,7 @@ pub struct FormViewOut {
 /// | `form:report-problem` | that banner's Report problem button |
 /// | `field:{path}` | a field's input widget |
 /// | `field:{path}#{variant}` | an OPEN enum's items |
+/// | `field:{path}#help` | the field's help line, when it has one |
 /// | `field:{path}#activate` / `#x{i}` | a reference's Select / remove buttons (the focused field's Select is its Done) |
 /// | `field:{path}#line{i}` / `#xsel` | a list reference's line (click selects, Ctrl/Cmd toggles, Shift selects the range) / its Remove selected button |
 /// | `field:{path}#line{i}` | a reference's i-th chosen-entity line |
@@ -203,13 +209,19 @@ const FORM_MARGIN: i8 = 10;
 /// stroke is not flush against the dock border.
 const FORM_OUTER_MARGIN: i8 = 6;
 
-/// Whether the visibility hook hides field `f`: the set names a schema param
-/// (its first path segment, e.g. `offset` hides the whole transform), the
-/// field's own key, or its dotted path (`offset.scale` hides one row of it).
+/// Whether the visibility hook hides field `f`: the set names the field's
+/// dotted path or one of its leading parts. A top-level param (`offset`) hides
+/// the whole group, `linking.leadIn` hides that sub-group, `offset.scale` hides
+/// one row. The match is exact: a bare `feed` never hides `heights.feed`.
 fn field_hidden(hidden: &HashSet<String>, f: &FormField) -> bool {
-    hidden.contains(f.key())
-        || f.path.first().is_some_and(|param| hidden.contains(param))
-        || (f.path.len() > 1 && hidden.contains(&f.path.join(".")))
+    let mut prefix = String::new();
+    f.path.iter().any(|part| {
+        if !prefix.is_empty() {
+            prefix.push('.');
+        }
+        prefix.push_str(part);
+        hidden.contains(&prefix)
+    })
 }
 
 pub fn form_view(
@@ -525,8 +537,16 @@ fn draw_field(
         out.changed |= changed;
         rect = r;
     });
+    let help = spec.help.and_then(|lines| lines.get(&field.path.join(".")));
+    let help_rect = help.map(|line| {
+        ui.add(egui::Label::new(egui::RichText::new(line).weak().small()).wrap_mode(egui::TextWrapMode::Wrap))
+            .rect
+    });
     if let Some(map) = hits.as_deref_mut() {
         let prefix = spec.hits_prefix;
+        if let Some(help_rect) = help_rect {
+            map.insert(format!("{prefix}field:{}#help", field.path.join(".")), help_rect);
+        }
         map.insert(format!("{prefix}field:{}", field.path.join(".")), rect);
         for (key, r) in probe {
             map.insert(format!("{prefix}field:{key}"), r);

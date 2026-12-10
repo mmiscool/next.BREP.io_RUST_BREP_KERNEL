@@ -19,7 +19,7 @@ pub(super) fn point_index(doc: &SketchDoc) -> HashMap<String, &SketchPoint> {
 }
 
 /// A sketch point: a solved 2D coordinate in the plane's `(u, v)` frame, plus the
-/// three role flags the solver tracks. Emitted by the solver as exactly these six
+/// two role flags the solver tracks. Emitted by the solver as exactly these five
 /// fields (`solvers/sketch_solver.rs` solve output).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SketchPoint {
@@ -28,10 +28,6 @@ pub struct SketchPoint {
     pub id: Value,
     pub x: f64,
     pub y: f64,
-    /// Ground/pinned: the solver removes this point's coordinates from the free
-    /// set entirely (always `locked`).
-    #[serde(default)]
-    pub fixed: bool,
     /// Construction point: constrains but never models a profile edge; drawn in
     /// the construction color.
     #[serde(default)]
@@ -131,8 +127,101 @@ impl SketchDoc {
         self.points.iter().find(|p| id_key(&p.id) == key)
     }
 
+    /// Whether a `⏚` ground constraint holds point `id`. A point has no `fixed`
+    /// flag of its own: a saved `fixed: true` is ignored on read and never written.
+    pub fn is_grounded(&self, id: &Value) -> bool {
+        let key = id_key(id);
+        self.constraints
+            .iter()
+            .any(|c| c.ctype() == Some("⏚") && c.points().first().map(id_key) == Some(key.clone()))
+    }
+
+    /// Whether point `id` belongs to a REFERENCE: the part origin or a point a
+    /// linked model edge materialized. References are their own protected class
+    /// (owner, 2026-12-09): never deleted, dragged, un-grounded or converted
+    /// piece by piece; only Unlink removes a linked edge.
+    pub fn is_reference_point(&self, id: &Value) -> bool {
+        self.point(id).is_some_and(|p| p.external_reference)
+    }
+
+    /// Whether geometry `g` is a reference curve: construction geometry every
+    /// point of which is a reference point (what a link materializes).
+    pub fn is_reference_geometry(&self, g: &SketchGeometry) -> bool {
+        g.construction() && !g.points.is_empty() && g.points.iter().all(|p| self.is_reference_point(p))
+    }
+
+    /// [`is_reference_geometry`](Self::is_reference_geometry) by id.
+    pub fn is_reference_geometry_id(&self, id: &Value) -> bool {
+        self.geometry(id).is_some_and(|g| self.is_reference_geometry(g))
+    }
+
+    /// Whether constraint `c` is the hidden HOLD of a reference: a `⏚` on a
+    /// reference point. It stays in the saved document (so the solver input,
+    /// older builds and an unedited Finish are unchanged) but no list, glyph,
+    /// pick or delete ever reaches it.
+    pub fn is_reference_hold(&self, c: &SketchConstraint) -> bool {
+        c.ctype() == Some("⏚") && c.points().first().is_some_and(|p| self.is_reference_point(p))
+    }
+
+    /// [`is_reference_hold`](Self::is_reference_hold) by constraint id.
+    pub fn is_reference_hold_id(&self, id: &Value) -> bool {
+        let key = id_key(id);
+        self.constraints
+            .iter()
+            .any(|c| c.raw.get("id").map(id_key).as_deref() == Some(key.as_str()) && self.is_reference_hold(c))
+    }
+
+    /// Whether `(kind, id)` names a protected reference entity (point, curve or hold).
+    pub fn is_reference_entity(&self, kind: &str, id: &Value) -> bool {
+        match kind {
+            "point" => self.is_reference_point(id),
+            "geometry" => self.is_reference_geometry_id(id),
+            "constraint" => self.is_reference_hold_id(id),
+            _ => false,
+        }
+    }
+
+    /// Give every reference point exactly one `⏚` hold: add one where missing,
+    /// drop extra ones (a user-added ground on a linked point holds nothing the
+    /// class does not). Returns whether the doc changed.
+    pub fn normalize_reference_holds(&mut self) -> bool {
+        use std::collections::HashSet;
+        let refs: HashSet<String> = self.points.iter().filter(|p| p.external_reference).map(|p| id_key(&p.id)).collect();
+        if refs.is_empty() {
+            return false;
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        let before = self.constraints.len();
+        self.constraints.retain(|c| {
+            if c.ctype() != Some("⏚") {
+                return true;
+            }
+            match c.points().first().map(id_key) {
+                Some(k) if refs.contains(&k) => seen.insert(k),
+                _ => true,
+            }
+        });
+        let mut changed = self.constraints.len() != before;
+        let missing: Vec<Value> = self
+            .points
+            .iter()
+            .filter(|p| p.external_reference && !seen.contains(&id_key(&p.id)))
+            .map(|p| p.id.clone())
+            .collect();
+        for id in missing {
+            let cid = self.next_constraint_id();
+            let mut raw = serde_json::Map::new();
+            raw.insert("id".to_string(), cid);
+            raw.insert("type".to_string(), Value::String("⏚".to_string()));
+            raw.insert("points".to_string(), Value::Array(vec![id]));
+            self.constraints.push(SketchConstraint { raw });
+            changed = true;
+        }
+        changed
+    }
+
     /// Mutable lookup of a point by id (used by the interactive point drag to write
-    /// a solved coordinate / toggle the transient `fixed` anchor flag).
+    /// a solved coordinate).
     pub fn point_mut(&mut self, id: &Value) -> Option<&mut SketchPoint> {
         let key = id_key(id);
         self.points.iter_mut().find(|p| id_key(&p.id) == key)
@@ -298,7 +387,6 @@ impl SketchDoc {
             id: id.clone(),
             x: u,
             y: v,
-            fixed: false,
             construction: false,
             external_reference: false,
         });

@@ -31,6 +31,16 @@
 //! back onto the context for eframe's next real frame, and a capture's
 //! `Event::Screenshot` into the next pass's input, as eframe delivers one.
 //!
+//! A minimised window (or one on a hidden workspace) keeps working for the
+//! window mirror and for captures. Once the window has drawn nothing for
+//! `UNDRAWN`, the loop runs the mirror's passes itself: the pages' input goes
+//! in and the pass is screenshotted off screen (`stream::mirror`). A capture
+//! of the window's own frame is drawn off screen as well, because eframe
+//! answers no screenshot of a window it does not present. eframe still runs a
+//! UI-less pass for such a window about every 100 ms; `Shell::raw_input_hook`
+//! leaves the pending events and the mirror's inbox to the loop's passes, and
+//! the app answers a capture in any pass (`AutomationQueue::drain_captures`).
+//!
 //! The loop also keeps an undrawn window idle. eframe arms
 //! `ControlFlow::Poll` whenever it requests a redraw (`check_redraw_requests`)
 //! and disarms it only in the pass that redraw runs, so a redraw the
@@ -48,6 +58,37 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 
 /// Wakes the loop thread (the automation queue's waker).
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// The running loop's waker, for work outside the automation queue that the
+/// loop serves when the window draws nothing (the window mirror).
+static LOOP_WAKER: std::sync::OnceLock<Waker> = std::sync::OnceLock::new();
+
+/// Wake the desktop loop, if one runs. Safe from any thread.
+pub fn wake_loop() {
+    if let Some(wake) = LOOP_WAKER.get() {
+        wake();
+    }
+}
+
+/// The window counts as drawing nothing (minimised, on a hidden workspace)
+/// when it has had no frame for this long; the loop then runs the window
+/// mirror's passes itself.
+const UNDRAWN: Duration = Duration::from_millis(250);
+
+/// When the window last drew a frame of its own (`RedrawRequested`).
+static DRAWN_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether the window is drawing its own frames now. While it is not
+/// (minimised, on a hidden workspace) a capture must be drawn off screen:
+/// eframe still runs a UI-less pass for such a window every 100 ms, and a
+/// screenshot request that pass takes is never answered, because nothing is
+/// presented. Without a desktop loop (tests, headless hosts) this is true.
+pub fn window_drawing() -> bool {
+    if LOOP_WAKER.get().is_none() {
+        return true;
+    }
+    DRAWN_AT.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < UNDRAWN)
+}
 
 /// The pass number the wake event carries. It is never a real pass, and the
 /// event is never forwarded to eframe, so egui's repaint bookkeeping cannot
@@ -132,7 +173,14 @@ impl eframe::App for Shell {
         eframe::App::logic(&mut *self.0.borrow_mut(), ctx, frame)
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        eframe::App::ui(&mut *self.0.borrow_mut(), ui, frame)
+        let mut app = self.0.borrow_mut();
+        eframe::App::ui(&mut *app, ui, frame);
+        // The window streamed to browsers (the project workspace's Open CAD).
+        #[cfg(feature = "mcp")]
+        if let Some(mirror) = crate::stream::mirror::get() {
+            mirror.after_pass(&mut app, ui.ctx());
+        }
+        trace_repaints(ui.ctx());
     }
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::App::save(&mut *self.0.borrow_mut(), storage)
@@ -150,6 +198,13 @@ impl eframe::App for Shell {
         eframe::App::persist_egui_memory(&*self.0.borrow())
     }
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // eframe still runs a pass for a minimised window, without the UI:
+        // input given to it would be lost. The events an on-demand capture
+        // left, and the pages' input, wait for the loop's own pass instead.
+        let runs_ui = raw_input.viewports.get(&egui::ViewportId::ROOT).and_then(|v| v.visible()).unwrap_or(true);
+        if !runs_ui {
+            return eframe::App::raw_input_hook(&mut *self.0.borrow_mut(), ctx, raw_input);
+        }
         {
             // A real pass: an on-demand one continues its clock, and the
             // events an on-demand capture left for "the next pass" are this one's.
@@ -158,6 +213,10 @@ impl eframe::App for Shell {
                 pass.clock = Some((time, Instant::now()));
             }
             raw_input.events.append(&mut pass.events);
+        }
+        #[cfg(feature = "mcp")]
+        if let Some(mirror) = crate::stream::mirror::get() {
+            mirror.before_pass(ctx, raw_input);
         }
         eframe::App::raw_input_hook(&mut *self.0.borrow_mut(), ctx, raw_input)
     }
@@ -241,7 +300,30 @@ fn run_pass(app: &mut BrepApp, installed: &Installed) {
     // before anything else can run, so the window never shows it.
     let no_cube = scaled.is_some_and(|(_, _, no_cube)| no_cube);
     app.set_capture_hides_viewcube(no_cube);
+    // The window mirror sees this pass as it sees a drawn one: the pages'
+    // input goes in, and what it drew is screenshotted (offscreen, below).
+    #[cfg(feature = "mcp")]
+    let mirror = crate::stream::mirror::get();
+    #[cfg(feature = "mcp")]
+    let raw = {
+        let mut raw = raw;
+        if let Some(mirror) = mirror {
+            mirror.before_pass(ctx, &mut raw);
+        }
+        raw
+    };
     let mut pass = crate::on_demand::run(app, ctx, render, raw);
+    #[cfg(feature = "mcp")]
+    if let Some(mirror) = mirror.filter(|_| scaled.is_none()) {
+        // A scaled pass is a capture, not the window: its density is not
+        // the surface the pages show, and its pixels are not the window's.
+        mirror.after_pass(app, ctx);
+        // The mirror's screenshot of a window that draws nothing is this
+        // pass, drawn off screen below.
+        if mirror.take_offscreen_shot() {
+            pass.captures.push(egui::UserData::new(crate::stream::mirror::MirrorShot));
+        }
+    }
     app.set_capture_hides_viewcube(false);
     queue.set_pass_scale(None);
     if let Some((token, _, _)) = scaled {
@@ -313,11 +395,13 @@ pub struct DesktopLoop<H> {
     redrawn: bool,
     /// When the loop last ran a pass on demand ([`PASS_PACE`]).
     last_pass: Option<Instant>,
+    /// When the window last drew a frame of its own ([`UNDRAWN`]).
+    drawn_at: Option<Instant>,
 }
 
 impl<H: ApplicationHandler<UserEvent>> DesktopLoop<H> {
     pub fn new(inner: H, slot: Slot) -> Self {
-        DesktopLoop { inner, slot, busy: false, paced: None, polled: false, redrawn: false, last_pass: None }
+        DesktopLoop { inner, slot, busy: false, paced: None, polled: false, redrawn: false, last_pass: None, drawn_at: None }
     }
 
     fn with_pass(&self, f: impl FnOnce(&mut PassInput)) {
@@ -385,10 +469,23 @@ impl<H: ApplicationHandler<UserEvent>> DesktopLoop<H> {
                 self.busy = app.service_automation(&installed.ctx);
             }
             let events = !installed.pass.borrow().events.is_empty();
+            // A window that draws nothing still streams to the project
+            // workspace's pages: the mirror's passes are run here instead.
+            #[cfg(feature = "mcp")]
+            let mirror = self.drawn_at.is_none_or(|at| at.elapsed() >= UNDRAWN)
+                && crate::stream::mirror::get().is_some_and(|m| m.wants_pass());
+            #[cfg(not(feature = "mcp"))]
+            let mirror = false;
             // A measured spin advances one step per pass.
-            let owed = queue.needs_pass() || events || app.spinning() || queue.wants_scaled_capture();
+            let owed = queue.needs_pass() || events || app.spinning() || queue.wants_scaled_capture() || mirror;
             if !owed || self.last_pass.is_some_and(|at| at.elapsed() < PASS_PACE) {
                 break owed;
+            }
+            if std::env::var_os("BREP_REPAINT_TRACE").is_some() {
+                eprintln!(
+                    "loop: on-demand pass (queue {}, events {}, scaled {}, mirror {}, drawing {})",
+                    queue.needs_pass(), events, queue.wants_scaled_capture(), mirror, window_drawing()
+                );
             }
             run_pass(&mut app, &installed);
             self.last_pass = Some(Instant::now());
@@ -415,7 +512,14 @@ impl<H: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Desktop
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: winit::window::WindowId, event: winit::event::WindowEvent) {
-        self.redrawn |= matches!(event, winit::event::WindowEvent::RedrawRequested);
+        if matches!(event, winit::event::WindowEvent::RedrawRequested) {
+            if std::env::var_os("BREP_REPAINT_TRACE").is_some() && !window_drawing() {
+                eprintln!("loop: the window draws again");
+            }
+            self.redrawn = true;
+            self.drawn_at = Some(Instant::now());
+            *DRAWN_AT.lock().unwrap_or_else(|e| e.into_inner()) = self.drawn_at;
+        }
         // The window's size and scale, for an on-demand pass (eframe keeps
         // its own copy where the loop cannot read it).
         let resized = match &event {
@@ -494,6 +598,7 @@ pub fn run_on<'a, H: ApplicationHandler<UserEvent>>(
     let slot = Slot::default();
     let failure: Rc<RefCell<Option<String>>> = Rc::default();
     let waker = waker(event_loop.create_proxy());
+    let _ = LOOP_WAKER.set(waker.clone());
     let (installer, failed) = (slot.clone(), failure.clone());
     // A history run (or any runner reply) landing wakes the loop to collect
     // it, rather than waiting for the service step's next timed check.
@@ -512,5 +617,26 @@ pub fn run_on<'a, H: ApplicationHandler<UserEvent>>(
     match failed {
         Some(error) => Err(error),
         None => Ok(()),
+    }
+}
+
+/// `BREP_REPAINT_TRACE=1`: every two seconds, print to stderr how many passes
+/// ran and why the latest one did (egui's repaint causes, as file:line), to
+/// find what keeps an idle window drawing.
+fn trace_repaints(ctx: &egui::Context) {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("BREP_REPAINT_TRACE").is_some_and(|v| v != "0")) {
+        return;
+    }
+    static STATE: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let (since, passes) = state.get_or_insert_with(|| (Instant::now(), 0));
+    *passes += 1;
+    if since.elapsed().as_secs_f32() >= 2.0 {
+        let causes: Vec<String> = ctx.repaint_causes().iter().map(|c| c.to_string()).collect();
+        eprintln!("repaint trace: {passes} passes in {:.1} s; this pass: {}", since.elapsed().as_secs_f32(), causes.join(", "));
+        *state = Some((Instant::now(), 0));
     }
 }

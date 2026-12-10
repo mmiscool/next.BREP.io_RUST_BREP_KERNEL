@@ -27,7 +27,7 @@ use crate::ui_kit;
 use super::action_rail::{action_rail, ActionItem};
 use crate::automation::hit_keys::HitKeyDoc;
 use crate::panels::tree::{self, TreeRow};
-use brep_render::engine_state::{EngineState, SketchEntityRow};
+use brep_render::engine_state::{EngineState, SketchEntityRow, SketchReferenceRow};
 use brep_render::sketch::doc::id_key;
 use eframe::egui;
 use std::collections::HashMap;
@@ -38,6 +38,11 @@ pub struct SketchPanel {
     text_dialog: Option<(serde_json::Value, String, String)>,
     text_error: Option<String>,
     text_hits: HashMap<String, egui::Rect>,
+    /// The Position dialog of the one selected point: its id and the X and Y text,
+    /// each a number or an expression over the document's expressions.
+    position_dialog: Option<(serde_json::Value, String, String)>,
+    position_error: Option<String>,
+    position_hits: HashMap<String, egui::Rect>,
     /// Per-frame Sketch-actions card widget rects, published as `__brepSketchHit`.
     ctx_hits: HashMap<String, egui::Rect>,
     /// Per-frame entity-list widget rects, published as `__brepSketchListHit`.
@@ -51,6 +56,8 @@ pub struct SketchPanel {
     tool_hits: HashMap<String, egui::Rect>,
     /// Collapse state for the entity-list sections (default open = false).
     curves_collapsed: bool,
+    /// The References section (origin + linked edges) collapse state.
+    references_collapsed: bool,
     points_collapsed: bool,
     constraints_collapsed: bool,
     /// Solver Settings section starts COLLAPSED (advanced/rarely-touched).
@@ -196,6 +203,7 @@ impl SketchPanel {
             subtitle: Some("Click where two lines meet"),
             fields: &fields,
             hidden: Some(&hidden),
+            help: None,
             banner: message.as_deref().map(|text| FormBanner::error(text, ui_kit::status::danger(ui.ctx()))),
             trailing: None,
             exit_label: "Done",
@@ -247,6 +255,13 @@ impl SketchPanel {
         let mut items: Vec<ActionItem> = Vec::new();
         if state.sketch_selected_text().is_some() {
             items.push(ActionItem::new("text", "Edit text", "Edit text contents and font"));
+        }
+        if state.sketch_selected_point_position().is_some() {
+            items.push(ActionItem::new(
+                "position",
+                "Position",
+                "Set the point's X and Y: a number or an expression over the document's expressions, which the sketch keeps",
+            ));
         }
         for action in &actions {
             items.push(ActionItem::new(
@@ -324,6 +339,10 @@ impl SketchPanel {
                 self.text_dialog = state.sketch_selected_text();
                 self.text_error = None;
             }
+            Some("position") => {
+                self.position_dialog = state.sketch_selected_point_position();
+                self.position_error = None;
+            }
             Some(key) if key.starts_with("constraint:") => {
                 state.sketch_add_constraint(&key["constraint:".len()..]);
             }
@@ -360,6 +379,7 @@ impl SketchPanel {
         let mut apply = false;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::new("sketch-text-dialog")).show(ctx, |ui| {
+            ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ui.ctx(), 320.0));
             ui.heading("Sketch text");
             ui.label("Text");
             self.text_hits.insert("text:contents".into(), ui.text_edit_singleline(text).rect);
@@ -384,6 +404,44 @@ impl SketchPanel {
             }
         }
         if !open || cancel { self.text_dialog = None; self.text_error = None; }
+    }
+
+    /// The Position dialog: the selected point's X and Y, each a number or an
+    /// expression (shown as written). Apply sets both as one undoable edit; a
+    /// refusal (a text that does not evaluate, a point the constraints would move)
+    /// stays open with the reason in red.
+    pub fn show_position_dialog(&mut self, ctx: &egui::Context, state: &mut EngineState) {
+        self.position_hits.clear();
+        if !state.sketch_mode() { self.position_dialog = None; }
+        let Some((id, x, y)) = &mut self.position_dialog else { return; };
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("sketch-position-dialog")).show(ctx, |ui| {
+            ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ui.ctx(), 320.0));
+            ui.heading(format!("Point P{} position", id_key(id)));
+            ui.label("X (a number or an expression)");
+            self.position_hits.insert("position:x".into(), ui.text_edit_singleline(x).rect);
+            ui.label("Y (a number or an expression)");
+            self.position_hits.insert("position:y".into(), ui.text_edit_singleline(y).rect);
+            if let Some(error) = &self.position_error { ui.colored_label(egui::Color32::RED, error); }
+            ui.horizontal(|ui| {
+                let response = ui.add(ui_kit::Button::new("Apply"));
+                apply = response.clicked();
+                self.position_hits.insert("position:apply".into(), response.rect);
+                let response = ui.add(ui_kit::Button::new("Cancel"));
+                cancel = response.clicked();
+                self.position_hits.insert("position:cancel".into(), response.rect);
+            });
+        });
+        if modal.should_close() { open = false; }
+        if apply {
+            match state.sketch_set_point_position(id, x, y) {
+                Ok(()) => open = false,
+                Err(error) => self.position_error = Some(error),
+            }
+        }
+        if !open || cancel { self.position_dialog = None; self.position_error = None; }
     }
 
     /// The sketch-mode LEFT panel: Curves / Points / Constraints as selectable,
@@ -426,6 +484,10 @@ impl SketchPanel {
                 }
             }
             self.issues_reveal = false;
+            // REFERENCES (owner, 2026-12-09): the origin and every linked edge,
+            // sectioned off from the sketch's own points, curves and constraints.
+            let references = state.sketch_reference_rows();
+            reference_section(ui, &mut self.references_collapsed, state, references, hits);
             let curves = state.sketch_geometry_rows();
             let points = state.sketch_point_rows();
             let constraints = state.sketch_constraint_rows();
@@ -470,6 +532,7 @@ impl SketchPanel {
         }
         let mut hits = self.ctx_hits.clone();
         hits.extend(self.text_hits.clone());
+        hits.extend(self.position_hits.clone());
         hits.extend(self.tool_hits.clone());
         hits.extend(self.status_hits.clone());
         crate::automation::hit_rects::hits_json(&hits)
@@ -538,6 +601,9 @@ impl SketchPanel {
             "tool": state.sketch_active_tool(),
             "cameraLocked": state.sketch_camera_locked(),
             "pointCount": session.map(|s| s.doc.points.len()),
+            // The points written by expression (`{id, x, y}`, each axis its text or
+            // null): what the Position dialog shows and Finish writes back.
+            "pointExpressions": state.sketch_point_expressions(),
             "geometryCount": session.map(|s| s.doc.geometries.len()),
             "pendingLen": state.sketch_pending_len(),
             // S4 constraint palette: the active doc's constraint count + the ordered
@@ -576,6 +642,21 @@ impl SketchPanel {
             // S6b-2 pickEdges: the number of linked external-reference edges (the
             // verifier asserts a link landed and round-trips a commit + re-enter).
             "externalRefCount": state.sketch_external_ref_count(),
+            // References (owner 2026-12-09): the origin and every linked edge, in
+            // the References list's order; their points, curves and holds are not
+            // in the Points / Curves / Constraints rows.
+            "references": state
+                .sketch_reference_rows()
+                .iter()
+                .map(|r| serde_json::json!({
+                    "key": r.key,
+                    "label": r.label,
+                    "kind": r.kind,
+                    "entities": r.entities,
+                    "selected": r.selected,
+                    "unlinkable": r.unlinkable,
+                }))
+                .collect::<Vec<_>>(),
             // S6b-3 handdraw: the live freehand stroke sample count (the verifier
             // asserts a stroke captures while dragging, then clears + emits on end).
             "handdrawPoints": state.sketch_handdraw_len(),
@@ -597,7 +678,11 @@ impl SketchPanel {
 /// `sketchConflictColor` display setting, the same entry the engine paints the
 /// glyphs, leaders and dimension text with.
 fn conflict_color(state: &EngineState) -> egui::Color32 {
-    let c = state.settings.sketch_colors().conflict;
+    sketch_hex_color(state.settings.sketch_colors().conflict)
+}
+
+/// A sketch palette entry (`0xRRGGBB`, from the display settings) as an egui colour.
+fn sketch_hex_color(c: u32) -> egui::Color32 {
     egui::Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
@@ -762,6 +847,82 @@ fn entity_section(
     }
 }
 
+/// The References section: one row per reference (`\u{26D3}` link mark, the source
+/// edge and its kind; the origin first). A row click selects the reference's
+/// entities (to constrain or dimension against), hovering lights it, and a linked
+/// edge's `Unlink` removes the whole link — the only way a reference leaves.
+/// Hit keys: `reference:<key>`, `unlink:<key>`, `section:References`.
+fn reference_section(
+    ui: &mut egui::Ui,
+    collapsed: &mut bool,
+    state: &mut EngineState,
+    rows: Vec<SketchReferenceRow>,
+    hits: &mut HashMap<String, egui::Rect>,
+) {
+    let open = !*collapsed;
+    let resp = tree::node(ui, TreeRow::branch(&[], true, open, "References"), |ui| {
+        ui.add_space(6.0);
+        ui.label(crate::theme::data(format!("{}", rows.len())).weak());
+    });
+    hits.insert("section:References".to_string(), resp.label.rect);
+    if resp.toggled || resp.clicked() {
+        *collapsed = !*collapsed;
+    }
+    if !open {
+        return;
+    }
+    let base = tree::child_guides(&[], true);
+    if rows.is_empty() {
+        tree::node(ui, TreeRow::leaf(&base, true, "\u{2014}"), |_| {});
+        return;
+    }
+    let tint = sketch_hex_color(state.settings.sketch_colors().reference);
+    let n = rows.len();
+    let mut unlink: Option<String> = None;
+    for (i, row) in rows.iter().enumerate() {
+        let last = i + 1 == n;
+        let mut unlink_rect = egui::Rect::NOTHING;
+        let mut unlink_clicked = false;
+        let label = format!("\u{26D3} {}", row.label);
+        let resp = tree::node(
+            ui,
+            TreeRow::leaf(&base, last, label.as_str()).selected(row.selected).tint(Some(tint)),
+            |ui| {
+                if row.unlinkable {
+                    let button = crate::ui_kit::Button::new("Unlink").size(crate::ui_kit::Size::Sm);
+                    let resp = ui.add(button).on_hover_text("Remove this link and its geometry from the sketch");
+                    unlink_rect = resp.rect;
+                    unlink_clicked = resp.clicked();
+                }
+            },
+        );
+        let hover = if row.unlinkable {
+            format!("Linked {} from {} \u{2014} held where the model puts it; Unlink removes it", row.kind, row.key)
+        } else {
+            "The part origin \u{2014} in every sketch, held in place".to_string()
+        };
+        resp.label.clone().on_hover_text(hover);
+        hits.insert(format!("reference:{}", row.key), resp.label.rect);
+        if row.unlinkable {
+            hits.insert(format!("unlink:{}", row.key), unlink_rect);
+        }
+        if unlink_clicked {
+            unlink = Some(row.key.clone());
+        } else if resp.clicked() {
+            let additive = crate::select_mods::primary_in(ui.ctx());
+            state.sketch_select_reference(&row.key, additive);
+        }
+        if resp.label.hovered() {
+            state.sketch_hover_reference(&row.key);
+        }
+    }
+    if let Some(key) = unlink {
+        if let Err(message) = state.sketch_unlink_reference(&key) {
+            state.push_notice(message);
+        }
+    }
+}
+
 /// The Solver Settings section (the port of the previous app's "Solver Settings" sidebar): a
 /// couple of the `SolveSketchRequest` knobs (iteration cap + optional tolerance
 /// override), plus Reset. Any change re-solves the sketch immediately. Defaults
@@ -830,6 +991,7 @@ fn solver_settings_section(ui: &mut egui::Ui, collapsed: &mut bool, state: &mut 
 pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "sketch", prefix: "tool:", meaning: "the armed fillet or chamfer tool's options form (tool:field:radius, tool:field:mode with entries tool:field:mode#Equal distance / tool:field:mode#Distance + angle, tool:field:distance, tool:field:angle, tool:form:return puts the tool down, tool:form:error while the last click was refused)", command: None },
     HitKeyDoc { panel: "sketch", prefix: "text", meaning: "edit selected text; text:contents, text:font (its entries text:font#<name> while open), text:apply and text:cancel address the dialog", command: None },
+    HitKeyDoc { panel: "sketch", prefix: "position", meaning: "with one point selected, set its position; position:x and position:y (each a number or an expression), position:apply and position:cancel address the dialog", command: None },
     HitKeyDoc { panel: "sketch", prefix: "constraint:", meaning: "apply the offered sketch constraint to the selection (constraint:glyph, e.g. constraint:⌒)", command: None },
     HitKeyDoc { panel: "sketch", prefix: "fix", meaning: "ground the selected points, or unground them when all are grounded", command: None },
     HitKeyDoc { panel: "sketch", prefix: "construction", meaning: "flip the selection between construction and regular geometry", command: None },
@@ -838,7 +1000,9 @@ pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "sketch", prefix: "cleanup", meaning: "remove points no geometry or constraint uses", command: None },
     HitKeyDoc { panel: "sketch", prefix: "delete", meaning: "delete the selected sketch entities", command: None },
     HitKeyDoc { panel: "sketch", prefix: "issues", meaning: "the constraint-status readout (DOF / fully constrained / redundant / conflicting): opens the entity list's Issues section and scrolls it into view", command: None },
-    HitKeyDoc { panel: "sketchlist", prefix: "section:", meaning: "collapse or expand an entity-list section (section:Issues while a constraint is redundant or conflicting / section:Curves / section:Points / section:Constraints)", command: None },
+    HitKeyDoc { panel: "sketchlist", prefix: "section:", meaning: "collapse or expand an entity-list section (section:Issues while a constraint is redundant or conflicting / section:References / section:Curves / section:Points / section:Constraints)", command: None },
+    HitKeyDoc { panel: "sketchlist", prefix: "reference:", meaning: "select a References row's entities (reference:origin, or reference:<linked edge name>) to constrain or dimension against; hold ctrl to add to the selection", command: None },
+    HitKeyDoc { panel: "sketchlist", prefix: "unlink:", meaning: "unlink a linked edge from the sketch (unlink:<linked edge name>): its points, curves and holds go in one undo step; the origin has none", command: Some("unlink_reference") },
     HitKeyDoc { panel: "sketchlist", prefix: "issue:", meaning: "select the redundant or conflicting constraint an Issues row names (issue:<constraint id>; its delete is del:issue:<id>)", command: None },
     HitKeyDoc { panel: "sketchlist", prefix: "geometry:", meaning: "select a curve row by entity id; hold ctrl (modifiers_set) to add to the selection", command: None },
     HitKeyDoc { panel: "sketchlist", prefix: "point:", meaning: "select a point row by entity id; hold ctrl to add to the selection", command: None },

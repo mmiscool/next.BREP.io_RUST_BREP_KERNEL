@@ -120,7 +120,11 @@ fn intersect_volume(a: u32, b: u32, mesh_lod: Option<f64>) -> Result<(f64, Vec<[
         brep_kernel::BooleanOperation::Intersect,
         &brep_kernel::BooleanOptions::default(),
     )?;
-    let volume = brep_kernel::mass_properties_handle_native(result, 1.0).map(|p| p.volume);
+    // The volume alone: the full entry would read the nine moment integrands
+    // as well, as much work again on a curved result, for numbers this check
+    // never reads. The volume is bit for bit the full entry's (both read the
+    // same `solid_mass_properties`), and an empty result is refused the same.
+    let volume = brep_kernel::mass_measures_handle_native(result).map(|p| p.volume);
     let mut triangles = Vec::new();
     if let (Ok(v), Some(lod)) = (&volume, mesh_lod) {
         if *v > VOLUME_EPSILON {

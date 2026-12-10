@@ -100,8 +100,12 @@ pub struct Sketch3dPoint {
     pub x: f64,
     pub y: f64,
     pub z: f64,
-    /// Grounded: excluded from the unknowns, never moves.
-    #[serde(default)]
+    /// The saved `fixed` flag from before Ground. Reading a document turns a
+    /// `true` into the `fixed` ground constraint ([`Sketch3dDoc`]'s reader), so
+    /// after a read it is always `false`; it is never written, and the solver
+    /// never reads it. Hold a point with the `fixed` constraint, or for one
+    /// solve with [`Sketch3dSolveOptions::pins`].
+    #[serde(default, skip_serializing)]
     pub fixed: bool,
     /// Construction point: constrains but never models an edge or a vertex.
     #[serde(default)]
@@ -178,7 +182,14 @@ impl Sketch3dConstraint {
 }
 
 /// The editable 3D sketch document.
+///
+/// Reading one turns every saved point `fixed: true` into the `fixed` ground
+/// constraint on that point (owner 2026-12-07: Ground is the one way to hold a
+/// point), so a saved sketch holds the same points it always did, and saving it
+/// writes the constraint, not the flag. Geometry coming IN from outside (MCP,
+/// generators, import) is screened first by [`ground_incoming_fixed_flags`].
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(from = "Sketch3dDocRead")]
 pub struct Sketch3dDoc {
     #[serde(default)]
     pub points: Vec<Sketch3dPoint>,
@@ -188,7 +199,108 @@ pub struct Sketch3dDoc {
     pub constraints: Vec<Sketch3dConstraint>,
 }
 
+/// [`Sketch3dDoc`] as written, before its saved `fixed` flags become grounds.
+#[derive(Deserialize)]
+struct Sketch3dDocRead {
+    #[serde(default)]
+    points: Vec<Sketch3dPoint>,
+    #[serde(default)]
+    geometries: Vec<Sketch3dGeometry>,
+    #[serde(default)]
+    constraints: Vec<Sketch3dConstraint>,
+}
+
+impl From<Sketch3dDocRead> for Sketch3dDoc {
+    fn from(read: Sketch3dDocRead) -> Self {
+        let mut doc = Sketch3dDoc { points: read.points, geometries: read.geometries, constraints: read.constraints };
+        let flagged: Vec<Value> = doc.points.iter().filter(|p| p.fixed).map(|p| p.id.clone()).collect();
+        for id in flagged {
+            doc.set_grounded(&id, true);
+        }
+        for point in &mut doc.points {
+            point.fixed = false;
+        }
+        doc
+    }
+}
+
+/// Screen sketch JSON coming IN (MCP and automation add/update, generators,
+/// import) for the retired point flag `fixed: true` (owner 2026-12-07, option
+/// 1): on a point no constraint names it becomes a `fixed` ground; on a
+/// constrained point it is dropped, and the returned notice says so. Every flag
+/// is removed, so the reader ([`Sketch3dDoc`]) finds none left to convert.
+/// A saved document is NOT screened: opening one keeps every flag as a ground.
+pub fn ground_incoming_fixed_flags(sketch: &mut Value) -> Vec<String> {
+    let mut notices = Vec::new();
+    let constrained: std::collections::HashSet<String> = sketch
+        .get("constraints")
+        .and_then(Value::as_array)
+        .map(|constraints| {
+            constraints
+                .iter()
+                .filter(|c| c.get("type").and_then(Value::as_str) != Some("fixed"))
+                .filter_map(|c| c.get("points").and_then(Value::as_array))
+                .flatten()
+                .map(id_key)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut grounds = Vec::new();
+    if let Some(points) = sketch.get_mut("points").and_then(Value::as_array_mut) {
+        for point in points.iter_mut() {
+            let Some(map) = point.as_object_mut() else { continue };
+            let flagged = map.remove("fixed").is_some_and(|v| v.as_bool() == Some(true));
+            let Some(id) = map.get("id").cloned() else { continue };
+            if !flagged {
+                continue;
+            }
+            if constrained.contains(&id_key(&id)) {
+                notices.push(format!(
+                    "fixed ignored on point {}: it is constrained; add a Ground to hold it",
+                    id_key(&id)
+                ));
+            } else {
+                grounds.push(id);
+            }
+        }
+    }
+    if !grounds.is_empty() {
+        let mut doc: Sketch3dDoc = match serde_json::from_value(sketch.clone()) {
+            Ok(doc) => doc,
+            Err(_) => return notices,
+        };
+        for id in &grounds {
+            doc.set_grounded(id, true);
+        }
+        if let (Some(map), Ok(constraints)) = (sketch.as_object_mut(), serde_json::to_value(&doc.constraints)) {
+            map.insert("constraints".into(), constraints);
+        }
+    }
+    notices
+}
+
 impl Sketch3dDoc {
+    /// Whether a `fixed` ground constraint holds point `id`.
+    pub fn is_grounded(&self, id: &Value) -> bool {
+        let key = id_key(id);
+        self.constraints
+            .iter()
+            .any(|c| c.ctype() == Some("fixed") && c.points().first().map(id_key) == Some(key.clone()))
+    }
+
+    /// Add (`true`) or remove (`false`) the `fixed` ground on point `id`.
+    pub fn set_grounded(&mut self, id: &Value, grounded: bool) {
+        if grounded {
+            if !self.is_grounded(id) {
+                self.add_constraint("fixed", vec![id.clone()], None);
+            }
+        } else {
+            let key = id_key(id);
+            self.constraints
+                .retain(|c| !(c.ctype() == Some("fixed") && c.points().first().map(id_key) == Some(key.clone())));
+        }
+    }
+
     pub fn point(&self, id: &Value) -> Option<&Sketch3dPoint> {
         let key = id_key(id);
         self.points.iter().find(|p| id_key(&p.id) == key)
@@ -365,7 +477,7 @@ pub fn sketch3d_constraint_type(name: &str) -> Option<&'static Sketch3dConstrain
 // Request / options / diagnostics
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Sketch3dSolveOptions {
     /// Convergence target for the maximum residual, relative to the sketch's
     /// length scale.
@@ -374,6 +486,10 @@ pub struct Sketch3dSolveOptions {
     /// Maximum accepted Levenberg-Marquardt steps.
     #[serde(default = "default_max_iterations")]
     pub max_iterations: usize,
+    /// Points held where they are for this solve only, and never saved: the
+    /// point being dragged, or a linked reference the feature has just placed.
+    #[serde(default)]
+    pub pins: Vec<Value>,
 }
 
 impl Default for Sketch3dSolveOptions {
@@ -381,6 +497,7 @@ impl Default for Sketch3dSolveOptions {
         Self {
             tolerance: default_tolerance(),
             max_iterations: default_max_iterations(),
+            pins: Vec::new(),
         }
     }
 }
@@ -661,7 +778,12 @@ fn prepare(doc: &Sketch3dDoc, options: &Sketch3dSolveOptions) -> Result<Prepared
         // A duplicate id: the later one wins (matches the 2D solver's map).
         index.insert(id_key(&point.id), i);
         coords.push(point.position());
-        fixed.push(point.fixed);
+        fixed.push(false);
+    }
+    for pin in &options.pins {
+        if let Some(&i) = index.get(&id_key(pin)) {
+            fixed[i] = true;
+        }
     }
     let lookup = |what: &str, id: &Value| -> Result<usize, String> {
         index
@@ -1222,6 +1344,7 @@ pub fn solve_sketch3d(request: &SolveSketch3dRequest) -> Result<Value, String> {
     let options = Sketch3dSolveOptions {
         tolerance: request.tolerance.unwrap_or_else(default_tolerance),
         max_iterations: request.max_iterations.unwrap_or_else(default_max_iterations),
+        pins: Vec::new(),
     };
     let diagnostics = solve_sketch3d_doc(&mut doc, &options)?;
     let mut sketch = serde_json::to_value(&doc).map_err(|e| format!("sketch3d: {e}"))?;

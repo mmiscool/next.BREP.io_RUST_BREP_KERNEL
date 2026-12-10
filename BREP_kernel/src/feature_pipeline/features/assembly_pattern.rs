@@ -451,6 +451,11 @@ pub fn schema() -> serde_json::Value {
     let params = schema["inputParamsSchema"].as_object_mut().expect("the Pattern schema has params");
     params.remove("solids");
     params.remove("booleanMode");
+    // instances are named from the pattern's id (`APAT1.ACOMP2.i4`); the
+    // Pattern's body-name template has no meaning here
+    for key in ["nameTemplate", "nameStart", "namePadTo"] {
+        params.remove(key);
+    }
     let mut ordered = serde_json::Map::new();
     ordered.insert("id".into(), serde_json::json!({
         "type": "string",

@@ -914,6 +914,17 @@ impl Drop for FilletDepth {
     }
 }
 
+/// Run `action` as an outermost `fillet_edges` call: the depth reads 0
+/// inside it and is restored after. For a round asked afresh on a scratch
+/// body from inside another round (`consumed_edge_trim`), which needs the
+/// outer call's rescues; its own guard keeps it from asking again.
+pub(super) fn as_outer_fillet<T>(action: impl FnOnce() -> T) -> T {
+    let previous = FILLET_DEPTH.with(|d| d.replace(0));
+    let result = action();
+    FILLET_DEPTH.with(|d| d.set(previous));
+    result
+}
+
 /// Resolve a point within 1e-3 of a trimmed edge.
 pub fn resolve_edge_by_point(solid: &BrepSolid, point: Vec3) -> Result<u64, KernelRefusal> {
     let nearest = crate::topology::nearest_edge(solid, point);
@@ -1017,6 +1028,41 @@ pub fn fillet_edges(
         Some((points, names)) => (&points[..], names.as_deref()),
         None => (edge_points, edge_names),
     };
+    // The periodic re-seam asked first (`periodic_reseam.rs`,
+    // `BREP_FILLET_PERIODIC_RESEAM_FIRST`, default off): a seam vertex inside a
+    // corner's reach is moved before the plain round, which runs only if the
+    // re-seamed round refused.
+    if outer && !chamfer {
+        if let Some(built) = super::periodic_reseam::round_first(solid, edge_points, edge_names, radius, name) {
+            return Ok(built);
+        }
+        // A seam vertex inside a corner's reach, and the plain round's flush
+        // join cannot seat its seam ball: the plain round stops there and the
+        // re-seamed round is asked (`periodic_reseam.rs`,
+        // `BREP_FILLET_RESEAM_STOP`); when that refuses, the plain round runs
+        // in full as before.
+        if let Some(stop) = super::periodic_reseam::stop_mode(solid, edge_points, radius) {
+            return super::periodic_reseam::round_with_stop(stop, solid, edge_points, edge_names, radius, name, || {
+                fillet_edges_plain(solid, edge_points, edge_names, radius, chamfer, name, outer)
+            });
+        }
+    } else if !outer && crate::blend::network::seam_ball_stopped() {
+        return Err(super::periodic_reseam::stopped_refusal());
+    }
+    fillet_edges_plain(solid, edge_points, edge_names, radius, chamfer, name, outer)
+}
+
+/// [`fillet_edges`] past the picks and the re-seam asked first: the round on
+/// the body as it came, then the rescues after its refusal.
+fn fillet_edges_plain(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    radius: f64,
+    chamfer: bool,
+    name: Option<&str>,
+    outer: bool,
+) -> Result<BrepSolid, KernelRefusal> {
     // Two G1 extrusion supports at a flush join of the selection are one
     // support (`g1_support.rs`, `BREP_FILLET_G1_SUPPORT_MERGE`), but only for
     // a selection that REFUSES on the body as it came: the merge fuses the two
@@ -1025,16 +1071,45 @@ pub fn fillet_edges(
     // merged round refuses too, the plain refusal is the answer.
     let merged_supports = if outer { super::g1_support::merge_g1_supports(solid, edge_points, radius) } else { None };
     let Some(merged) = merged_supports else {
-        return fillet_edges_on_supports(solid, edge_points, edge_names, radius, chamfer, name, outer);
+        let consumed_mode = consumed_skips_reseam_mode();
+        if consumed_mode != crate::env_read::Mode::Off {
+            CONSUMED_REFUSAL.with(|last| *last.borrow_mut() = None);
+        }
+        let refusal = match fillet_edges_on_supports(solid, edge_points, edge_names, radius, chamfer, name, outer) {
+            Ok(built) => return Ok(built),
+            Err(refusal) => refusal,
+        };
+        if crate::blend::network::seam_ball_stopped() {
+            return Err(refusal);
+        }
+        // Exactly the consumed-face refusal of this round, not one a nested
+        // round made for another body or selection.
+        let consumed = consumed_mode != crate::env_read::Mode::Off
+            && CONSUMED_REFUSAL.with(|last| last.borrow_mut().take()).is_some_and(|message| message == refusal.message);
+        // The rescues run with the seam-ball stop off: it reads the plain
+        // round alone (`periodic_reseam.rs`).
+        let (rescued, _) = crate::blend::network::with_seam_ball_stop(crate::blend::network::SeamBallStop::Off, || {
+            rescues_after_refusal(solid, edge_points, edge_names, radius, chamfer, name, outer, consumed.then_some(consumed_mode))
+        });
+        if let Some(built) = rescued {
+            return Ok(built);
+        }
+        return Err(refusal);
     };
     let refusal = match fillet_edges_on_supports(solid, edge_points, edge_names, radius, chamfer, name, outer) {
         Ok(built) => return Ok(built),
         Err(refusal) => refusal,
     };
+    if crate::blend::network::seam_ball_stopped() {
+        return Err(refusal);
+    }
     // The merge joins the two selected edges at a flush join into one: their
     // picks then name one edge, which is selected once.
     let (points, names) = super::g1_support::dedup_picks(&merged, edge_points, edge_names);
-    fillet_edges_on_supports(&merged, &points, names.as_deref(), radius, chamfer, name, outer).map_err(|merged_refusal| {
+    let (merged_round, _) = crate::blend::network::with_seam_ball_stop(crate::blend::network::SeamBallStop::Off, || {
+        fillet_edges_on_supports(&merged, &points, names.as_deref(), radius, chamfer, name, outer)
+    });
+    merged_round.map_err(|merged_refusal| {
         if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             eprintln!("g1 support merge: the merged round refused too ({merged_refusal})");
         }
@@ -1042,8 +1117,105 @@ pub fn fillet_edges(
     })
 }
 
+/// `BREP_FILLET_CONSUMED_SKIPS_RESEAM` (default on since 0.37.0;
+/// `=0` off, `=check` compares). When the plain round's
+/// refusal is the one that names a planar face the selection's own blends use
+/// up ([`crate::blend::consumed_face_limit`]: no part of that face is left
+/// between them at this radius), the periodic re-seam rescue is not asked.
+/// Moving a periodic support's seam changes no geometry: the planar face, the
+/// selected edges and their balls are the same on the scratch body, so the
+/// round there has no valid fillet to build either, and the rescue's own
+/// refusal is discarded for the plain one in every case. The one output it
+/// can change: a re-seamed round that BUILDS (and validates) a body the limit
+/// says cannot exist; `=check` still asks the rescue and prints a
+/// `fillet.consumed_skips_reseam_check` line saying whether it built.
+pub(super) fn consumed_skips_reseam_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_FILLET_CONSUMED_SKIPS_RESEAM", true)
+}
+
+thread_local! {
+    /// The text of the last refusal [`check_mixed_corner_convexity`] made
+    /// with the consumed-face limit named (recorded only with
+    /// [`consumed_skips_reseam_mode`] on or in check), so the round that
+    /// returns exactly that refusal knows it is the limit's.
+    static CONSUMED_REFUSAL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The rescues [`fillet_edges_plain`] asks after the body as it came refused,
+/// in order; the first body one builds, or `None`.
+fn rescues_after_refusal(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    radius: f64,
+    chamfer: bool,
+    name: Option<&str>,
+    outer: bool,
+    consumed: Option<crate::env_read::Mode>,
+) -> Option<BrepSolid> {
+    // Two revolved supports tangent along a parallel are one support too
+    // (`revolved_support.rs`, `BREP_FILLET_REVOLVED_SUPPORT_MERGE`), under
+    // the same rule: only after the body as it came refused, and the plain
+    // refusal stands when the merged round refuses as well.
+    let revolved = if outer && !chamfer {
+        let _timing = crate::blend::BlendTimer::start("timing.revolved_support_merge_ms");
+        super::revolved_support::merge_revolved_supports(solid, edge_points, radius)
+    } else {
+        None
+    };
+    if let Some(merged) = &revolved {
+        let _timing = crate::blend::BlendTimer::start("timing.revolved_support_round_ms");
+        match fillet_edges_on_supports(merged, edge_points, edge_names, radius, chamfer, name, outer) {
+            Ok(built) => return Some(built),
+            Err(merged_refusal) => {
+                if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
+                    eprintln!("revolved support merge: the merged round refused too ({merged_refusal})");
+                }
+            }
+        }
+    }
+    // A planar sliver the ball spans between the selection's wall and
+    // the face beyond it (`spanned_sliver.rs`, `BREP_FILLET_SPANNED_SLIVER`)
+    // is taken out of a scratch body the round is built on: on the merged
+    // body first, then on the body as it came. Anything but an accepted
+    // body leaves the plain refusal.
+    if outer && !chamfer {
+        for body in revolved.iter().chain(std::iter::once(solid)) {
+            if let Some(built) = super::spanned_sliver::round_over(body, edge_points, edge_names, radius, name) {
+                return Some(built);
+            }
+        }
+        // A periodic support's seam vertex inside a corner's reach
+        // (`periodic_reseam.rs`, `BREP_FILLET_PERIODIC_RESEAM`): the
+        // round is built on a scratch body with the seam moved by whole
+        // spans to the chart's knot line farthest from the selection's
+        // ends; a refusal there leaves the plain refusal.
+        // With the plain refusal the consumed-face limit's
+        // ([`consumed_skips_reseam_mode`]), not asked.
+        match consumed {
+            Some(crate::env_read::Mode::On) => {
+                crate::blend::record_count("count.consumed_skips_reseam.skipped", 1);
+            }
+            consumed => {
+                let built = super::periodic_reseam::round_over(solid, edge_points, edge_names, radius, name);
+                if consumed == Some(crate::env_read::Mode::Check) {
+                    crate::blend::record_count("count.consumed_skips_reseam.checked", 1);
+                    eprintln!(
+                        "fillet.consumed_skips_reseam_check r {radius} rescue {}",
+                        if built.is_some() { "BUILT: DISAGREE" } else { "did not build: agree" }
+                    );
+                }
+                if let Some(built) = built {
+                    return Some(built);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// [`fillet_edges`] on `solid` as given (the G1 support merge decided).
-fn fillet_edges_on_supports(
+pub(super) fn fillet_edges_on_supports(
     solid: &BrepSolid,
     edge_points: &[Vec3],
     edge_names: Option<&[String]>,
@@ -1397,6 +1569,37 @@ fn relieve_fold(
     if debug {
         eprintln!("radius relief: ceilings measured in {:.1} ms", started.elapsed().as_secs_f64() * 1e3);
     }
+    // The ball that JUST fits: every station reads the requested radius, yet
+    // the wall folded (the media elbow's port round at r 1.5 under a tube 3
+    // above its flange: the ball touches the tube and the flange at once, the
+    // two contacts' normals are opposite and the centre curve has no
+    // direction there). Where a ball a little larger would not fit, the
+    // requested one is at its limit: those stations read as short, by a hair,
+    // and the attempts' margins take the radius down from there.
+    const JUST_FITS: f64 = 1.05;
+    let mut limit_case = false;
+    let measured = if measured.iter().flatten().all(|(_, ceiling)| *ceiling >= radius) {
+        match crate::blend::relief::measure_ceilings(solid, &ids, radius * JUST_FITS) {
+            Ok(wider) if wider.iter().flatten().any(|(_, ceiling)| *ceiling < radius * JUST_FITS) => {
+                limit_case = true;
+                if debug {
+                    eprintln!("radius relief: every station fits r {radius}, a ball of {} does not: the limit case", radius * JUST_FITS);
+                }
+                wider
+                    .into_iter()
+                    .map(|stations| {
+                        // The largest ball there is the requested one (it fitted
+                        // at the first reading), whatever the wider probe's
+                        // bisection stopped at.
+                        stations.into_iter().map(|(fraction, ceiling)| (fraction, if ceiling < radius * JUST_FITS { radius * (1.0 - 1e-9) } else { radius })).collect()
+                    })
+                    .collect()
+            }
+            _ => measured,
+        }
+    } else {
+        measured
+    };
     // A relief is LOCAL: the requested radius stands where it fits. Where it
     // fits nowhere on the selection (a ball wider than a rod's rim, the whole
     // rim short alike) a radius lowered everywhere is a different request,
@@ -1445,6 +1648,13 @@ fn relieve_fold(
                              on them (where they turn tightest the largest ball that fits is {:.2})",
                             near.join(", "),
                             zone.ceiling,
+                        )
+                    } else if limit_case {
+                        format!(
+                            "radius reduced to {:.2} locally near {}: r {radius} is the largest ball that fits there, the limiting case, \
+                             and a wall is not built at the limit",
+                            zone.radius,
+                            near.join(", "),
                         )
                     } else {
                         format!(
@@ -1995,6 +2205,23 @@ fn fillet_edges_reported_inner(
         || crate::blend::is_ball_does_not_fit(&group_err)
     {
         return Err(group_err);
+    }
+    // A partly selected apex of straight edges between planes, which the
+    // network does not close and the cutter cannot reach past a free-form
+    // edge of the selection: the body is split at a plane across that apex
+    // and the pieces rounded apart (`apex_split.rs`,
+    // `BREP_FILLET_APEX_SPLIT`). Asked before the subset search, which could
+    // only drop edges the user asked for.
+    // Not while the seam-ball stop is armed: a stopped plain round is not
+    // today's refusal, and the re-seamed round after it answers first.
+    if !chamfer && !crate::blend::network::seam_ball_stopped() {
+        if let Some(built) = super::apex_split::round_over(solid, edge_points, edge_names, radius, name) {
+            // Every picked edge grew a wall, counted as the group's are.
+            if walls_missing(solid, &built, edge_points, &(0..n).collect::<Vec<_>>(), radius, chamfer, entry)?.is_empty() {
+                return Ok((built, complete((0..n).collect())));
+            }
+            super::apex_split::census("declined", "a picked edge carries no wall in the united body");
+        }
     }
     // Fewer than two edges: nothing to drop, so the group error is final.
     // Cap the combinatorial search so a large malformed selection cannot
@@ -3452,11 +3679,33 @@ fn check_mixed_corner_convexity(
             if let Some(error) = composition_error {
                 message.push_str(&format!(" The runout composition was tried on this selection and refused: {error}"));
             }
-            Err(KernelRefusal::unsupported(
+            // A face the selection's own blends use up: the radius is the
+            // cause, and the refusal says so first, with the limit
+            // (`BREP_FILLET_CONSUMED_FACE_LIMIT`).
+            let mut consumed_named = false;
+            if let Some(consumed) = crate::blend::consumed_face_limit(solid, edge_ids, radius) {
+                consumed_named = true;
+                let face = consumed.face_name.clone().unwrap_or_else(|| format!("#{}", consumed.face_id));
+                let edges: Vec<String> = consumed.edges.iter().map(|index| selection_label(*index, edge_points, edge_names, name)).collect();
+                message = format!(
+                    "fillet_edges: r = {radius} is too large for this selection: the fillets of {} would use up \
+                     the whole of face {face}, leaving no part of it between them for the fillets to stand on. \
+                     The largest radius that leaves part of {face} is about {:.3} (measured {:.4}); use a \
+                     radius below that. In detail: {message}",
+                    edges.join(", "),
+                    consumed.limit,
+                    consumed.limit,
+                );
+            }
+            let refusal = KernelRefusal::unsupported(
                 KernelStage::Classify,
                 "mixed_corner_convexity",
                 message,
-            ))
+            );
+            if consumed_named && consumed_skips_reseam_mode() != crate::env_read::Mode::Off {
+                CONSUMED_REFUSAL.with(|last| *last.borrow_mut() = Some(refusal.message.clone()));
+            }
+            Err(refusal)
         }
         None => Ok(()),
     }
@@ -3798,6 +4047,8 @@ fn fillet_edges_group_with_corner_policy(
     }
     // Every scan below, and the volume, takes a face's sense as given.
     super::analyze::check_face_senses(&result, solid, entry)?;
+    // A re-trimmed face's loops against each other (a rail past a hole).
+    super::analyze::check_loop_nesting(&result, solid, entry)?;
     let soundness = crate::blend::BlendTimer::start("timing.soundness_ms");
     // The BODY's own soundness, beside the loop's. A blend wall is a FITTED
     // surface and a fit can carry two parameters of one wall to one point in
@@ -4085,6 +4336,9 @@ fn fillet_edges_group_lanes(
 ) -> Result<GroupBody, KernelRefusal> {
     use rustc_hash::FxHashSet as HashSet;
 
+    if crate::blend::network::seam_ball_stopped() {
+        return Err(super::periodic_reseam::stopped_refusal());
+    }
     // Fuse-first operand heal (Lever A) before the multi-edge surgery: snap the
     // input's near-coincident / off-plane vertices (e.g. a revolve pole apex
     // sitting a few microns off the axis) to exact and re-anchor incident
@@ -4478,6 +4732,34 @@ fn fillet_edges_group_lanes(
                 if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                     eprintln!("network refused: {refusal}");
                 }
+                // The seam-ball stop (`periodic_reseam.rs`): nothing below
+                // is asked.
+                if crate::blend::network::seam_ball_stopped() {
+                    return Err(refusal);
+                }
+                // The corner ball landed past the end of an extruded arc: the
+                // group again, on the body whose arc faces are carried by
+                // their whole cylinders (`arc_carrier.rs`). A refusal there
+                // is the answer.
+                if super::arc_carrier::is_carrier_extension(&refusal) && super::arc_carrier::on() {
+                    let rebuilt = super::arc_carrier::rebuilt_on_whole_cylinders(solid, &selected_edge_ids, |wide| {
+                        fillet_edges_group_lanes(wide, edge_points, edge_names, radius, chamfer, name, None, wrap_concave)
+                    });
+                    match rebuilt {
+                        Some(Ok(body)) => return Ok(body),
+                        Some(Err(error)) => {
+                            if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
+                                eprintln!("arc carrier: on whole cylinders the group refused: {error}");
+                            }
+                            // What the ladder below builds behind a refused corner is each
+                            // edge's own blend with no joint between them (the flat's arc
+                            // and one crown curve added the sum of the two alone, to 5e-6):
+                            // the selection is refused as it is on a body of primitives.
+                            return Err(error);
+                        }
+                        None => {}
+                    }
+                }
                 // `BREP_FILLET_ROLLOVER_BUILD`: one open edge recorded
                 // rollover-only may stand over a planar strip the ball
                 // consumes whole, riding the tangent round beyond it
@@ -4770,7 +5052,33 @@ fn fillet_edges_group_lanes(
         let mut chain: Vec<SequentialKey> = Vec::with_capacity(sequential_order.len());
         for &index in &sequential_order {
             let point = &edge_points[index];
-            let edge_id = resolve_edge_by_point(&sequential, *point)?;
+            let edge_id = match resolve_edge_by_point(&sequential, *point) {
+                Ok(edge_id) => edge_id,
+                // An earlier step's blend took this edge's pick point: the
+                // edges doing its work are blended and trimmed back to the
+                // selection's end (`consumed_edge_trim`, default off).
+                Err(miss) if !chain.is_empty() && !chamfer && super::consumed_edge_trim::enabled() => {
+                    let edge_name = per_edge_name(edge_names, name, index);
+                    match super::consumed_edge_trim::round_consumed(
+                        solid,
+                        &sequential,
+                        selected_edge_ids[index],
+                        radius,
+                        edge_name,
+                        name,
+                    ) {
+                        Some(built) => {
+                            // This step is not memoised; the steps after it key
+                            // on a chain that marks it.
+                            chain.push(([point.x.to_bits(), point.y.to_bits(), point.z.to_bits()], edge_name.map(str::to_string), ToolEnds::default().key_bits(), 2));
+                            sequential = built;
+                            continue;
+                        }
+                        None => return Err(miss),
+                    }
+                }
+                Err(miss) => return Err(miss),
+            };
             // Earlier cutters in this loop TRIM the edges that share a corner
             // with them; extend this cutter back over what they took so the
             // two removal volumes union through the corner (§6.9.6 miter)
@@ -4904,7 +5212,7 @@ fn fillet_edges_group_lanes(
                 Err(e) => Err(e),
                 Ok(None) => Ok(Some(blended)),
                 Ok(Some(previous)) => {
-                    crate::boolean_operation(&previous, &blended, operation, &options)
+                    miter_union(&previous, &blended, operation, &options)
                         .map(Some)
                         .map_err(|error| {
                             // The boolean's own class survives the wrap.
@@ -5145,6 +5453,67 @@ fn drop_slit_shells(body: &mut BrepSolid) -> usize {
         body.edges.iter().flat_map(|edge| [edge.start_vertex_id, edge.end_vertex_id]).collect();
     body.vertices.retain(|vertex| used_vertices.contains(&vertex.id));
     dropped
+}
+
+/// Whether the miter composition's union or intersection of two per-edge
+/// blends runs on the exact lane only: on unless
+/// `BREP_FILLET_MITER_EXACT_UNION=0`/`off`.
+fn miter_exact_union_on() -> bool {
+    switch!(live "BREP_FILLET_MITER_EXACT_UNION", true)
+}
+
+/// Compose two per-edge blends of the miter (`operation` is the union of two
+/// concave pads or the intersection of two convex cuts).
+///
+/// The miter has its own answer to a composition the exact lane refuses: the
+/// sequential build below it, and after that the subset search. A
+/// perturbation ladder here only delays that answer. On a cylinder with a
+/// sphere through its bottom cap, filleted along the three edges round the
+/// cap (two bug reports, app 0.38.0), the union of the two concave blends was
+/// refused by the exact lane (`DegenerateArrangement`), and `boolean_operation`
+/// then walked its whole perturbation ladder twice (once more inside its
+/// window retry): 40 nudged booleans of about 0.7 s each, every one refused,
+/// about 29 s a composition and 58 of the fillet's 75 s. With the switch on, the
+/// composition runs under [`crate::without_perturbation`]: the exact lane and
+/// the window retry's exact attempts are asked as before, and a refusal goes
+/// straight to the sequential build.
+///
+/// `BREP_MITER_LADDER_CENSUS=<file>` (diagnostic, decides nothing): for each
+/// composition the exact lane refuses, also run the ladder version and append
+/// whether it built to `<file>`. That counts the miters the old order rescued.
+fn miter_union(
+    previous: &BrepSolid,
+    blended: &BrepSolid,
+    operation: crate::BooleanOperation,
+    options: &crate::BooleanOptions,
+) -> Result<BrepSolid, KernelRefusal> {
+    if !miter_exact_union_on() {
+        return crate::boolean_operation(previous, blended, operation, options);
+    }
+    let exact = crate::without_perturbation(|| crate::boolean_operation(previous, blended, operation, options));
+    match &exact {
+        Ok(_) => crate::blend::record_count("count.miter.exact_union_built", 1),
+        Err(refusal) => {
+            crate::blend::record_count("count.miter.exact_union_refused", 1);
+            if let Ok(path) = brep_geometry::env_read::var("BREP_MITER_LADDER_CENSUS") {
+                let laddered = crate::boolean_operation(previous, blended, operation, options);
+                let verdict = match &laddered {
+                    Ok(body) => format!(
+                        "ladder BUILT valid={} volume={:?}",
+                        body.validate().is_empty(),
+                        crate::solid_mass_properties(body).map(|mass| mass.volume).ok()
+                    ),
+                    Err(error) => format!("ladder refused {:?}", error.class),
+                };
+                let line = format!("miter {operation:?} exact refused {:?}; {verdict}\n", refusal.class);
+                use std::io::Write;
+                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                    let _ = file.write_all(line.as_bytes());
+                }
+            }
+        }
+    }
+    exact
 }
 
 /// Whether the miter composition blends a TANGENT run of the selection as

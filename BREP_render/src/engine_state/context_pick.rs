@@ -266,7 +266,25 @@ impl EngineState {
 
     /// "Sketch on this face": [`Self::datum_on_context`], then a new sketch on
     /// its XY plane. Returns the sketch's id.
+    ///
+    /// A FLAT context face only (owner 2026-12-07): a sketch tangent to a
+    /// curved face is never made by sketching on the face. A sketch on a curved
+    /// face of the part itself is drawn on the face unrolled, but a context
+    /// face belongs to another part, whose exact surface this part's kernel
+    /// cannot see, so it cannot be unrolled here: the request is refused, and
+    /// the message names the two deliberate ways to a tangent plane.
     pub fn sketch_on_context(&mut self) -> Result<String, String> {
+        if let Some(picked) = self.context_selected.as_ref() {
+            if !self.context_scene.face_is_planar(&picked.name) {
+                return Err(format!(
+                    "Sketch on this face: that face of {} is curved, and a sketch is never placed tangent to a curved face \
+                     by sketching on it. To sketch tangent to it, place a plane on purpose: Datum here copies the plane \
+                     touching it at the picked point (or, on this part's own faces, use Plane > Tangent to face), then \
+                     sketch on that plane.",
+                    part_label(&picked.solid)
+                ));
+            }
+        }
         let (origin, normal) = self.context_tangent_plane()?;
         let datum = self.datum_on_context()?;
         // The datum's own XY frame (its base axes turned by Rx(a)·Ry(b)), so

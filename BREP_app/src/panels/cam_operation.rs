@@ -269,17 +269,76 @@ pub fn operation_form_fields(operation: &Operation, tools: &[Tool]) -> Vec<FormF
     fields
 }
 
-/// The field keys the overrides in `params` hide.
+/// The field paths (`form_view` matches a path or its leading parts) that
+/// the choices in `params` leave unused: the feeds and heights without their
+/// override, a chain's start point without Start at a point, each lead's
+/// sizes its kind does not read, a plunge's ramp angle and helix, the drill
+/// cycle's settings other cycles take, and the rest source's reference tool.
+/// Each rule follows what the toolpath code reads (`BREP_cam` `link` and
+/// `strategy::drill`).
 pub fn hidden_fields(params: &Value) -> HashSet<String> {
     let mut hidden = HashSet::new();
-    if !params.get("feedsOverride").and_then(Value::as_bool).unwrap_or(false) {
-        for key in ["spindleRpm", "cuttingFeed", "plungeFeed"] {
-            hidden.insert(key.to_string());
+    let text = |path: &[&str]| -> Option<&str> { path.iter().try_fold(params, |v, key| v.get(*key)).and_then(Value::as_str) };
+    let flag = |path: &[&str]| -> Option<bool> { path.iter().try_fold(params, |v, key| v.get(*key)).and_then(Value::as_bool) };
+    let mut hide = |path: &str| {
+        hidden.insert(path.to_string());
+    };
+    if !flag(&["feedsOverride"]).unwrap_or(false) {
+        hide("feeds");
+    }
+    if !flag(&["heightsOverride"]).unwrap_or(false) {
+        hide("heights");
+    }
+    if let Some(chains) = params.get("targets").and_then(|t| t.get("chains")).and_then(Value::as_object) {
+        for (i, chain) in chains {
+            if chain.get("startSet").and_then(Value::as_bool) != Some(true) {
+                hide(&format!("targets.chains.{i}.start"));
+            }
         }
     }
-    if !params.get("heightsOverride").and_then(Value::as_bool).unwrap_or(false) {
-        for key in ["clearance", "retract", "feed"] {
-            hidden.insert(key.to_string());
+    for lead in ["leadIn", "leadOut"] {
+        if params.get("linking").and_then(|l| l.get(lead)).is_none() {
+            continue;
+        }
+        let unused: &[&str] = match text(&["linking", lead, "kind"]).unwrap_or("none") {
+            "linear" => &["sweepDeg", "verticalRadius"],
+            "arc" => &["verticalRadius"],
+            "vertical" => &["sweepDeg", "linearLength"],
+            _ => &["radius", "sweepDeg", "linearLength", "verticalRadius"],
+        };
+        for key in unused {
+            hide(&format!("linking.{lead}.{key}"));
+        }
+    }
+    if params.get("linking").and_then(|l| l.get("ramp")).is_some() && text(&["linking", "ramp", "kind"]).unwrap_or("plunge") == "plunge" {
+        hide("linking.ramp.angleDeg");
+        hide("linking.ramp.helixDiameter");
+    }
+    match text(&["strategyKind"]) {
+        Some("drill") => {
+            let cycle = text(&["strategy", "cycle"]).unwrap_or("drill");
+            let uses = |key: &str| match key {
+                "peckDepth" => matches!(cycle, "peck" | "chip-break"),
+                "dwellSeconds" => matches!(cycle, "drill-dwell" | "bore" | "bore-fine" | "bore-dwell"),
+                "chipBreakRetract" => cycle == "chip-break",
+                "boreShift" => matches!(cycle, "bore-fine" | "back-bore"),
+                _ => cycle == "back-bore",
+            };
+            for key in ["peckDepth", "dwellSeconds", "chipBreakRetract", "boreShift", "backBoreClearance"] {
+                if !uses(key) {
+                    hide(&format!("strategy.{key}"));
+                }
+            }
+        }
+        _ => {
+            // Rest finishing: the reference tool is read only for a
+            // reference-tool source. Rest roughing: no source without rest machining.
+            if text(&["strategy", "source"]) == Some("stock") {
+                hide("strategy.referenceTool");
+            }
+            if flag(&["strategy", "restMachining"]) == Some(false) {
+                hide("strategy.restSource");
+            }
         }
     }
     hidden

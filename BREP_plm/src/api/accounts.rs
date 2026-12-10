@@ -210,13 +210,15 @@ pub async fn me(State(db): State<Shared>, headers: HeaderMap) -> Result<Json<Pub
     public.min_client_version = Some(db.security().config.min_client_version().to_string());
     public.features = Some(crate::version::FEATURES);
     if let Some(token) = identity.session {
-        let csrf = db.mutate(move |state| {
-            let session = state
+        // A read: it used to go through `mutate`, so every page load made a
+        // disk commit and waited behind anyone else's (the 2026-12-03 freeze).
+        let csrf = db.read(|state| {
+            state
                 .sessions
-                .iter_mut()
+                .iter()
                 .find(|s| s.token == token)
-                .ok_or_else(|| Error::unauthorized("session has expired"))?;
-            Ok(session.csrf.clone())
+                .map(|session| session.csrf.clone())
+                .ok_or_else(|| Error::unauthorized("session has expired"))
         })?;
         public.csrf = Some(csrf);
         public.via = Some("session");

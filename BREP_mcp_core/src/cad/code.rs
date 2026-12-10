@@ -31,6 +31,11 @@ use std::time::{Duration, Instant};
 pub const MAX_ACTIVE: usize = 4;
 pub const MAX_ACTIVE_PER_SCOPE: usize = 2;
 pub const MAX_RETAINED: usize = 128;
+/// A running program with no call into the app started or finished for this
+/// long is stalled: when a new program would be refused for capacity, stalled
+/// ones are halted to free their slots (their calls may never return, e.g. a
+/// capture of a window that draws no frames, and the wall limit is minutes).
+pub const STALL_RECLAIM: Duration = Duration::from_secs(5 * 60);
 
 /// The §12 limits, as configured for one execution.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -222,6 +227,10 @@ struct Exec {
     wake: Option<mpsc::SyncSender<Wake>>,
     result: Option<Value>,
     retain_until: Option<Instant>,
+    /// When a call into the app last started or finished (or the program was accepted).
+    last_activity: Instant,
+    /// The calls into the app now outstanding: (call id, `<namespace>.<action>`).
+    open_calls: Vec<(u64, String)>,
 }
 
 struct InputWaiter {
@@ -262,6 +271,13 @@ struct State {
 pub struct Executions {
     service: Weak<CadService>,
     state: Mutex<State>,
+    /// Each key scope's finished programs, for `sdk.runs.*` (MCP-049).
+    /// In memory only. Locked after `state` when both are held.
+    log: Mutex<crate::session_log::SessionLog>,
+    /// Whether each called name writes, as the surface said the first time:
+    /// a name's annotations do not change, and the surface is costly to build
+    /// once per host call (a gate script makes thousands).
+    writes: Mutex<HashMap<String, bool>>,
 }
 
 fn reject_unknown(req: &Value, allowed: &[&str]) -> Result<(), ApiError> {
@@ -274,7 +290,7 @@ fn reject_unknown(req: &Value, allowed: &[&str]) -> Result<(), ApiError> {
 
 impl Executions {
     pub fn new(service: Weak<CadService>) -> Self {
-        Executions { service, state: Mutex::new(State::default()) }
+        Executions { service, state: Mutex::new(State::default()), log: Mutex::new(crate::session_log::SessionLog::new()), writes: Mutex::new(HashMap::new()) }
     }
 
     /// Opt in before serving requests. Reopening never starts a worker: an
@@ -328,6 +344,36 @@ impl Executions {
     }
 
     pub fn persistent(&self) -> bool { self.state.lock().unwrap().journal.is_some() }
+
+    /// `sdk.runs.<action>`: the caller's key scope's finished programs.
+    pub fn runs(&self, caller: &Caller, action: &str, req: &Value) -> Result<Value, ApiError> {
+        caller.require(&[crate::session_log::GRANT])?;
+        self.log.lock().unwrap().answer(&caller.key_scope, action, req).map_err(|message| {
+            let code = if message.starts_with("no finished") || message.contains("has not finished") { "execution_unknown" } else { "invalid_arguments" };
+            ApiError::new(code, "lookup", message)
+        })
+    }
+
+    /// The `session` block of the caller's `sdk({})` (its key scope's last
+    /// executions), or `None` without the log grant or any execution.
+    pub fn hot(&self, caller: &Caller) -> Option<Value> {
+        if !caller.grants.has(crate::session_log::GRANT) { return None; }
+        let mut block = self.log.lock().unwrap().hot(&caller.key_scope);
+        // Every program running in the app, whoever started it: two run at a
+        // time, so a stuck one blocks everyone, and this is how to find it.
+        let running = self.running();
+        if !running.is_empty() {
+            let block = block.get_or_insert_with(|| json!({ "runs": [], "read": crate::session_log::HOT_READ }));
+            block["running"] = Value::Array(running);
+            block["halt"] = json!("run({executionId, halt: true}) stops a running program; one with no call into the app for 5 minutes is halted when a new program needs its slot");
+        }
+        block
+    }
+
+    /// One host call of execution `caller.execution`, for its ledger.
+    fn note_call(&self, caller: &Caller, call: crate::session_log::Call) {
+        if let Some(id) = caller.execution.as_deref() { self.log.lock().unwrap().call(id, call); }
+    }
 
     fn envelope(req: &Value, trusted: bool) -> Result<String, ApiError> {
         if req.to_string().len() > (1 << 20) + (256 << 10) {
@@ -543,7 +589,16 @@ impl Executions {
         let active = st.execs.values().filter(|e| !e.terminal());
         let (total, scoped) = active.fold((0, 0), |(t, s), e| (t + 1, s + usize::from(e.scope == caller.scope)));
         if total >= MAX_ACTIVE || scoped >= MAX_ACTIVE_PER_SCOPE || st.execs.len() >= MAX_RETAINED {
-            return Err(ApiError::new("overloaded", "admission", "too many executions are running; retry the same key shortly"));
+            // Stalled programs hold slots they will not give back for minutes:
+            // halt them, and the retry this refusal asks for finds the slots free.
+            let halted = self.service.upgrade().map(|service| Self::halt_stalled(&mut st, &service)).unwrap_or_default();
+            let message = if halted.is_empty() {
+                "too many executions are running; retry the same key shortly".to_string()
+            } else {
+                format!("too many executions are running; halted {} stalled (no call into the app for {} s): {}; retry the same key shortly",
+                    halted.len(), STALL_RECLAIM.as_secs(), halted.join(", "))
+            };
+            return Err(ApiError::new("overloaded", "admission", message));
         }
         let id = wire::mint("exec");
         let cancel = Arc::new(AtomicBool::new(false));
@@ -568,6 +623,8 @@ impl Executions {
             wake: Some(wake_tx.clone()),
             result: None,
             retain_until: None,
+            last_activity: Instant::now(),
+            open_calls: Vec::new(),
         };
         let status = exec.status(&[]);
         if let Some(journal) = &mut st.journal {
@@ -580,6 +637,7 @@ impl Executions {
         st.execs.insert(id.clone(), exec);
         st.bindings.insert(binding, id.clone());
         drop(st);
+        self.log.lock().unwrap().begin(&caller.key_scope, &id, &source, &wire::timestamp(Instant::now()));
 
         let program_caller = Caller { scope: caller.scope.clone(), actor: caller.actor.clone(), execution: Some(id.clone()), grants, key_scope: caller.key_scope.clone() };
         // The granted names are all a worker is told of the SDK.
@@ -671,6 +729,18 @@ impl Executions {
             "logArtifact": log,
             "retainUntil": e.retain_until.map(wire::timestamp),
         }));
+        {
+            // The session log keeps the finished program; a failed one's
+            // reply lists the writes it completed, so an agent repeats only
+            // what is not there (MCP-049).
+            let mut log = self.log.lock().unwrap();
+            let result = e.result.as_mut().unwrap();
+            if state != "succeeded" {
+                let writes = log.writes(id);
+                if !writes.is_empty() { result["writes"] = Value::Array(writes); }
+            }
+            log.finish(id, state, &result["output"], &result["error"], &outcome.logs.join("\n"), result["finishedAt"].as_str().unwrap_or_default());
+        }
         let result = e.result.clone().unwrap();
         if let Some(journal) = &mut st.journal {
             if let Err(error) = journal.finish(id, result) {
@@ -698,6 +768,72 @@ impl Executions {
             return Err(unknown());
         }
         Ok(e)
+    }
+
+    /// Halt every running program stalled for [`STALL_RECLAIM`]; their ids.
+    fn halt_stalled(st: &mut State, service: &CadService) -> Vec<String> {
+        let now = Instant::now();
+        let mut halted = Vec::new();
+        for e in st.execs.values_mut() {
+            if e.terminal() || e.cancel.load(Ordering::Relaxed) || now.duration_since(e.last_activity) < STALL_RECLAIM {
+                continue;
+            }
+            Self::request_stop(e, service);
+            halted.push(e.id.clone());
+        }
+        halted
+    }
+
+    /// Ask a running program to stop (`run`'s halt; the admission reclaim).
+    fn request_stop(e: &mut Exec, service: &CadService) {
+        if e.cancel.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if let Some(mut input) = e.input.take() {
+            let resolution = input.form.cancel(Instant::now()).clone();
+            let _ = input.reply.send(resolution);
+        }
+        e.updated_at = Instant::now();
+        e.sequence += 1;
+        service.event("cancel_requested", Some(e.id.as_str()), Some(e.state), None, Some(e.sequence));
+        if let Some(w) = &e.wake {
+            let _ = w.try_send(Wake::Stop); // the atomic flag remains authoritative when the mailbox is full
+        }
+    }
+
+    /// A call of execution `caller.execution` into the app began.
+    fn call_began(&self, caller: &Caller, call: u64, path: &str) {
+        let Some(id) = caller.execution.as_deref() else { return };
+        if let Some(e) = self.state.lock().unwrap().execs.get_mut(id) {
+            e.last_activity = Instant::now();
+            e.open_calls.push((call, path.to_string()));
+        }
+    }
+
+    /// A call of execution `caller.execution` into the app answered.
+    fn call_ended(&self, caller: &Caller, call: u64) {
+        let Some(id) = caller.execution.as_deref() else { return };
+        if let Some(e) = self.state.lock().unwrap().execs.get_mut(id) {
+            e.last_activity = Instant::now();
+            e.open_calls.retain(|(c, _)| *c != call);
+        }
+    }
+
+    /// Every program running in this server, whoever started it: the probe
+    /// for a stuck one (halt it with `run({executionId, halt: true})`).
+    pub fn running(&self) -> Vec<Value> {
+        let now = Instant::now();
+        let st = self.state.lock().unwrap();
+        let mut rows: Vec<&Exec> = st.execs.values().filter(|e| !e.terminal()).collect();
+        rows.sort_by_key(|e| e.accepted_at);
+        rows.into_iter().map(|e| json!({
+            "executionId": e.id,
+            "state": e.state,
+            "runningMs": now.duration_since(e.accepted_at).as_millis() as u64,
+            "idleMs": now.duration_since(e.last_activity).as_millis() as u64,
+            "waitingOn": e.open_calls.iter().map(|(_, path)| path.clone()).collect::<Vec<_>>(),
+            "haltRequested": e.cancel.load(Ordering::Relaxed),
+        })).collect()
     }
 
     pub fn status(&self, caller: &Caller, req: &Value) -> Result<Value, ApiError> {
@@ -749,18 +885,7 @@ impl Executions {
             drop(st);
             return self.status(caller, req);
         }
-        if !e.cancel.swap(true, Ordering::Relaxed) {
-            if let Some(mut input) = e.input.take() {
-                let resolution = input.form.cancel(Instant::now()).clone();
-                let _ = input.reply.send(resolution);
-            }
-            e.updated_at = Instant::now();
-            e.sequence += 1;
-            service.event("cancel_requested", Some(id), Some(e.state), None, Some(e.sequence));
-            if let Some(w) = &e.wake {
-                let _ = w.try_send(Wake::Stop); // the atomic flag remains authoritative when the mailbox is full
-            }
-        }
+        Self::request_stop(e, &service);
         let ops = service.ops.of_execution(id);
         Ok(e.status(&ops))
     }
@@ -870,7 +995,33 @@ async fn dispatch(service: Arc<CadService>, caller: Caller, mut rx: tokio::sync:
         let client = caller.execution.as_deref().map(crate::host::client_of);
         tokio::spawn(crate::host::with_client(client, async move {
             let id = call.call;
-            let body = serve_recorded(service.clone(), caller, call).await;
+            // The ledger keeps the call's path and bounded arguments, taken
+            // before the body moves into the call.
+            let path: String = call.method.chars().take(128).collect();
+            let args = crate::session_log::bounded(&call.body, crate::session_log::CALL_ARGS);
+            service.code.call_began(&caller, id, &path);
+            let body = serve_recorded(service.clone(), caller.clone(), call).await;
+            service.code.call_ended(&caller, id);
+            let known = service.code.writes.lock().unwrap().get(&path).copied();
+            let write = match known {
+                Some(write) => write,
+                None => match service.script_writes(&path).await {
+                    Some(write) => {
+                        let mut memo = service.code.writes.lock().unwrap();
+                        if memo.len() < 4096 { memo.insert(path.clone(), write); }
+                        write
+                    }
+                    None => false,
+                },
+            };
+            // A large reply (a mesh, a scene) is a read: the ledger needs only
+            // whether it succeeded, not a second parse of megabytes.
+            let reply = match body.as_ref() {
+                Ok(s) if s.len() > 256 << 10 => json!({ "ok": s.starts_with("{\"ok\":true") }),
+                Ok(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({ "ok": false })),
+                Err(_) => json!({ "ok": false, "error": { "code": "host_call_failed" } }),
+            };
+            service.code.note_call(&caller, crate::session_log::Call::observed(&path, &args, &reply, write));
             // A realm that has gone away simply never reads this.
             let mut reply = Wake::Reply { call: id, body };
             loop {

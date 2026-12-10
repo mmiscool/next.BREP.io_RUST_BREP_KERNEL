@@ -231,6 +231,9 @@ pub struct Palette {
     /// verifier. Keys include `"input"`, `"display"`, `"top"`, and `"item:<id>"`.
     /// Rebuilt each show; visible dropdown options use `"display#<mode>"`.
     hits: HashMap<String, egui::Rect>,
+    /// Touch layout: the disabled row last tapped and its reason, shown in a
+    /// line above the list (a finger has no hover to show the tooltip).
+    tapped_reason: Option<(String, String)>,
 }
 
 impl Palette {
@@ -254,12 +257,19 @@ impl Palette {
         self.query.clear();
         self.open = true;
         self.want_focus = true;
+        self.tapped_reason = None;
     }
 
     /// Refresh live action offers without resetting the search/display state.
     pub(crate) fn refresh_items(&mut self, mut items: Vec<PaletteItem>, disabled: HashMap<String, String>) {
         sort_by_label(&mut items);
         self.items = items;
+        self.disabled = disabled;
+    }
+
+    /// Mark rows disabled, with their reasons, without touching the items or
+    /// the query (right after [`open`](Palette::open), which clears them).
+    pub(crate) fn refresh_items_disabled(&mut self, disabled: HashMap<String, String>) {
         self.disabled = disabled;
     }
 
@@ -277,6 +287,7 @@ impl Palette {
         self.items.clear();
         self.disabled.clear();
         self.hits.clear();
+        self.tapped_reason = None;
     }
 
     /// The per-frame widget rects (text input + visible rows) for the headed
@@ -303,6 +314,7 @@ impl Palette {
         self.hits.clear();
 
         let mut selected: Option<String> = None;
+        let mut tapped: Option<(String, String)> = None;
         let mut enter_no_match = false;
         let mut cancel = false;
 
@@ -382,6 +394,14 @@ impl Palette {
 
             ui.add_space(4.0);
             ui.separator();
+            // A finger cannot hover: the disabled row it tapped says why here.
+            // ... while that row is still listed: a new query drops it.
+            let listed = |id: &str| filter_items(&self.items, &self.query).iter().any(|item| item.id == id);
+            if let Some((_, reason)) = self.tapped_reason.as_ref().filter(|(id, _)| self.disabled.contains_key(id) && listed(id)) {
+                let ink = crate::theme::Theme::of(ui).colors.warning;
+                let line = ui.add(egui::Label::new(egui::RichText::new(reason).color(ink)).wrap());
+                self.hits.insert("reason".into(), line.rect);
+            }
 
             // --- filtered, ranked list ---------------------------------------
             let filtered = filter_items(&self.items, &self.query);
@@ -473,7 +493,11 @@ impl Palette {
                                         })
                                         .inner;
                                     let row = if let Some(reason) = self.disabled.get(&item.id) {
-                                        ui.add_enabled_ui(false, draw).inner.on_disabled_hover_text(reason)
+                                        let row = ui.add_enabled_ui(false, draw).inner.on_disabled_hover_text(reason);
+                                        if tapped_on(ui, row.rect) {
+                                            tapped = Some((item.id.clone(), reason.clone()));
+                                        }
+                                        row
                                     } else { draw(ui) };
                                     if ui.is_rect_visible(row.rect) {
                                         let visible = row.rect.intersect(ui.clip_rect());
@@ -492,6 +516,7 @@ impl Palette {
             });
         });
 
+        if tapped.is_some() { self.tapped_reason = tapped; ctx.request_repaint(); }
         // A pick closes + reports; a cancel (Esc / backdrop / mobile Close) just closes.
         if cancel { self.close(); return None; }
         if let Some(id) = selected {
@@ -520,6 +545,14 @@ fn sort_key(label: &str) -> String {
 }
 
 /// Sort items alphabetical (case-insensitive) by label — the resting list order.
+/// Touch layout only: a finger lifted inside `rect` this frame (a press and
+/// release a disabled widget does not report as a click).
+pub(crate) fn tapped_on(ui: &egui::Ui, rect: egui::Rect) -> bool {
+    crate::viewport::touch::enabled(ui.ctx())
+        && ui.is_rect_visible(rect)
+        && ui.input(|i| i.pointer.any_click() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p)))
+}
+
 pub(crate) fn sort_by_label(items: &mut [PaletteItem]) {
     items.sort_by(|a, b| sort_key(&a.label).cmp(&sort_key(&b.label)));
 }

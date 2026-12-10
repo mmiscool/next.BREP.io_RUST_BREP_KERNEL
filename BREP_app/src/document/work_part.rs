@@ -948,6 +948,7 @@ impl Documents {
                 let (part, revision) = (part.clone(), revision.clone());
                 let mut answer = None;
                 let modal = egui::Modal::new(egui::Id::new("brep-work-part-checkout")).show(ui.ctx(), |ui| {
+                    ui.set_width(crate::ui_kit::chrome_parts::dialog_width(ui.ctx(), 380.0));
                     ui.heading("Check out before editing?");
                     ui.label(format!("{name} is not checked out to you. Check it out now, so Save can write it?"));
                     ui.horizontal(|ui| {

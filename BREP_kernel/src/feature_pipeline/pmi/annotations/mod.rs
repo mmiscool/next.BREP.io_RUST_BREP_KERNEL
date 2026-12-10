@@ -201,6 +201,12 @@ pub(super) fn dimension_fields(params: &mut Map<String, Value>, decimals_default
         "tolLower".into(),
         number_field("Lower (−)", 0.0, 0.01, "The lower deviation (deviation / limits modes)"),
     );
+    // A reference dimension has no tolerance; a mode of none draws no value, and
+    // symmetric draws one (the ± upper).
+    let not_reference = serde_json::json!({ "field": "isReference", "is": [false] });
+    params["tolMode"]["appliesWhen"] = not_reference.clone();
+    params["tolUpper"]["appliesWhen"] = serde_json::json!([not_reference, { "field": "tolMode", "isNot": ["none"] }]);
+    params["tolLower"]["appliesWhen"] = serde_json::json!([not_reference, { "field": "tolMode", "isNot": ["none", "symmetric"] }]);
 }
 
 /// The annotation-plane field every drawn type carries (explode draws

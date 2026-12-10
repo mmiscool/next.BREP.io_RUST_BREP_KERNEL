@@ -1132,6 +1132,17 @@ pub(super) fn clear_rollover_only() {
     ROLLOVER_ONLY.with(|cell| cell.borrow_mut().clear());
 }
 
+/// Run `action` with its own, empty rollover-only record, and give the
+/// caller's back after: for a round asked afresh on a scratch body inside
+/// another round (`consumed_edge_trim`), whose records name that body's edge
+/// ids and must not reach the caller's checks, nor a later operation's.
+pub(super) fn with_own_rollover_only<T>(action: impl FnOnce() -> T) -> T {
+    let previous = ROLLOVER_ONLY.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    let result = action();
+    ROLLOVER_ONLY.with(|cell| *cell.borrow_mut() = previous);
+    result
+}
+
 /// The reach refusal of a selected edge that only a rollover can build, if
 /// any of `edge_ids` is one: the lanes that ride the mates' own carriers
 /// (the exact cutter's tool) would build the pad on the mate's extension
@@ -3442,6 +3453,65 @@ pub(super) fn check_loop_self_crossings(
             } else {
                 String::new()
             },
+        ),
+    ))
+}
+
+/// `BREP_BLEND_LOOP_NESTING_CHECK` (default on; =0 skips): the loops of every
+/// face the blend re-trimmed still bound a face together.
+///
+/// A contact rail that runs past a HOLE in its support (or past any loop of
+/// the support the selection does not touch) is spliced in as it was marched,
+/// and the support comes back with its new loop inside, or across, the other
+/// one (`crate::soundness::loop_nesting_faults`). The elbow's bore ledge, 1
+/// wide around a 5 mm outlet, rounded at radius 1: a valid body 61.4 mm3 over
+/// its input where 10.4 is the round (2026-12-04). The shape asked for needs
+/// the round carried over the hole's edge, which no lane builds; this is the
+/// refusal. A face whose loops read wrong on the INPUT already is not judged.
+pub fn check_loop_nesting(result: &BrepSolid, input: &BrepSolid, entry: &str) -> Result<(), KernelRefusal> {
+    if !switch!("BREP_BLEND_LOOP_NESTING_CHECK", true) {
+        return Ok(());
+    }
+    let _timing = crate::blend::BlendTimer::start("timing.loop_nesting_ms");
+    let edges_of = |face: &FaceRecord| -> Vec<Vec<u64>> {
+        face.loops.iter().map(|lp| lp.coedges.iter().map(|coedge| coedge.edge_id).collect()).collect()
+    };
+    let before: rustc_hash::FxHashMap<u64, &FaceRecord> = input.shells.iter().flat_map(|shell| &shell.faces).map(|face| (face.id, face)).collect();
+    let changed: Vec<u64> = result
+        .shells
+        .iter()
+        .flat_map(|shell| &shell.faces)
+        .filter(|face| face.loops.len() >= 2)
+        .filter(|face| before.get(&face.id).is_some_and(|twin| edges_of(twin) != edges_of(face)))
+        .map(|face| face.id)
+        .collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let faults = crate::soundness::loop_nesting_faults(result, &changed);
+    if faults.is_empty() {
+        return Ok(());
+    }
+    let already = crate::soundness::loop_nesting_faults(input, &changed);
+    let Some(fault) = faults.iter().find(|fault| !already.iter().any(|old| old.face == fault.face)) else {
+        return Ok(());
+    };
+    Err(KernelRefusal::unsupported(
+        KernelStage::Validate,
+        "loop_nesting",
+        format!(
+            "{entry}: the result's face {}{} has two boundary loops that do not bound a face together ({}: the loop of edge {} \
+             against the loop of edge {}, near ({:.6}, {:.6}, {:.6})). The round's contact rail runs past another boundary of \
+             its support (a hole, or the far side of a ledge narrower than the round reaches); the round would have to be \
+             carried over that boundary, which is not built. Use a smaller radius.",
+            fault.face,
+            fault.face_name.as_ref().map(|name| format!(" '{name}'")).unwrap_or_default(),
+            fault.kind,
+            fault.edge_a,
+            fault.edge_b,
+            fault.point.x,
+            fault.point.y,
+            fault.point.z,
         ),
     ))
 }

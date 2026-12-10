@@ -33,10 +33,11 @@ pub(super) fn sheet_state_schema() -> Value {
     defs["AnnotationDrawing"]=closed_object_optional(json!({"id":text,"type":text,"text":text,"lines":lines,"texts":texts,"note":text}), &["note"]);
     defs["Anchor"]=closed_object_optional(json!({"ref":text,"kind":text,"at":v2,"model":vector(3),"dir":v2,"radius":number,"u":v2,"v":v2,"sweep":number}), &["dir","radius","u","v","sweep"]);
     defs["ViewDrawing"]=closed_object_optional(json!({"id":text,"view":text,"name":text,"position":v2,"scale":number,"error":text,"solids":strings,
-        "edges":lines,"highlighted":lines,"annotations":array(reference("AnnotationDrawing")),"anchors":array(reference("Anchor")),"textMm":number,
+        "edges":lines,"highlighted":lines,"annotations":array(reference("AnnotationDrawing")),"undrawn":array(reference("UndrawnAnnotation")),"anchors":array(reference("Anchor")),"textMm":number,
         "section":reference("SectionDrawing"),"sectionMarks":array(reference("SectionMark")),"detail":reference("DetailDrawing"),
         "detailMarks":array(reference("DetailMark")),"bounds":vector(4),"hiddenLine":text}),
-        &["error","solids","highlighted","section","sectionMarks","detail","detailMarks","hiddenLine"]);
+        &["error","solids","highlighted","undrawn","section","sectionMarks","detail","detailMarks","hiddenLine"]);
+    defs["UndrawnAnnotation"]=closed_object_optional(json!({"id":text,"message":text}), &[]);
     // serde_json writes non-finite f64 values as null: unresolved measurements retain their rows.
     let measured=json!({"type":["number","null"]});
     defs["DimensionDrawing"]=closed_object_optional(json!({"id":text,"type":text,"text":text,"value":measured,"lines":lines,"texts":texts,"label":v2,

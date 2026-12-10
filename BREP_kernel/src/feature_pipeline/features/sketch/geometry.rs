@@ -157,6 +157,43 @@ fn ellipse_half_curve(
     NurbsCurve::new(2, vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0], points)
 }
 
+/// A whole circle or ellipse, given one of its two halves, as ONE closed exact
+/// rational-quadratic NURBS (the 9-control-point full circle, four 90° spans,
+/// mapped affinely as in [`ellipse_half_curve`]), starting at θ = 0 and running
+/// counter-clockwise like the halves. `None` for any other segment.
+pub(super) fn whole_curve(half: &Segment, frame: &Frame) -> Option<Result<NurbsCurve, String>> {
+    let (center, major, minor) = match &half.kind {
+        SegKind::Arc { center, radius, .. } => (*center, [*radius, 0.0], [0.0, *radius]),
+        SegKind::EllipseHalf { center, major, minor, .. } => (*center, *major, *minor),
+        _ => return None,
+    };
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let unit: [([f64; 2], f64); 9] = [
+        ([1.0, 0.0], 1.0),
+        ([1.0, 1.0], w),
+        ([0.0, 1.0], 1.0),
+        ([-1.0, 1.0], w),
+        ([-1.0, 0.0], 1.0),
+        ([-1.0, -1.0], w),
+        ([0.0, -1.0], 1.0),
+        ([1.0, -1.0], w),
+        ([1.0, 0.0], 1.0),
+    ];
+    let points = unit
+        .iter()
+        .map(|&([cu, cv], weight)| {
+            let u = center[0] + cu * major[0] + cv * minor[0];
+            let v = center[1] + cu * major[1] + cv * minor[1];
+            Vec4::from_point(frame.to_3d(u, v), weight)
+        })
+        .collect();
+    Some(NurbsCurve::new(
+        2,
+        vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0],
+        points,
+    ))
+}
+
 /// A point on the ellipse `center + cos(θ)·major + sin(θ)·minor` (UV).
 pub(super) fn ellipse_point(center: [f64; 2], major: [f64; 2], minor: [f64; 2], theta: f64) -> [f64; 2] {
     [

@@ -171,11 +171,11 @@ const bytes = (n) => (n ? `${n.toLocaleString()} B` : '—');
 
 // ------------------------------------------------------------------- routing
 
-const VIEWS = ['workflows', 'workflow-editor', 'workflow-run', 'setup', 'file', 'empty', 'native-import', 'parts', 'workspace', 'part', 'reviews', 'catalog', 'sourcing', 'tools', 'jobs', 'bake', 'bom-columns', 'occurrence-fields', 'types', 'users', 'scripts', 'settings', 'account', 'security', 'audit', 'backups'];
+const VIEWS = ['workflows', 'workflow-editor', 'workflow-run', 'setup', 'file', 'empty', 'native-import', 'parts', 'workspace', 'part', 'reviews', 'catalog', 'sourcing', 'tools', 'jobs', 'projects', 'bake', 'bom-columns', 'occurrence-fields', 'types', 'users', 'scripts', 'settings', 'account', 'security', 'audit', 'backups'];
 
 let visiblePage = null;
 function show(view) {
-  const names = { workflows: 'Workflows', 'workflow-editor': 'Workflow editor', 'workflow-run': 'Workflow process', setup: 'Server setup', 'native-import': 'Import native files', tools: 'Tools library', jobs: 'Jobs', parts: 'Parts', part: currentPart?.number || 'Part', workspace: 'Home', reviews: 'Review inbox', catalog: 'Classification', sourcing: 'Sourcing', bake: 'Bake queue', 'bom-columns':'BOM column configurations', 'occurrence-fields':'Occurrence fields', types: 'Part types', users: 'Users', scripts: 'Scripts', settings: 'Settings', account: 'My account', security: 'Security', audit: 'Audit', backups: 'Backups' };
+  const names = { workflows: 'Workflows', 'workflow-editor': 'Workflow editor', 'workflow-run': 'Workflow process', setup: 'Server setup', 'native-import': 'Import native files', tools: 'Tools library', jobs: 'Jobs', projects: 'Projects', parts: 'Parts', part: currentPart?.number || 'Part', workspace: 'Home', reviews: 'Review inbox', catalog: 'Classification', sourcing: 'Sourcing', bake: 'Bake queue', 'bom-columns':'BOM column configurations', 'occurrence-fields':'Occurrence fields', types: 'Part types', users: 'Users', scripts: 'Scripts', settings: 'Settings', account: 'My account', security: 'Security', audit: 'Audit', backups: 'Backups' };
   visiblePage = {view, title:names[view] || view};
   for(const menu of document.querySelectorAll('.top-nav details[open]'))menu.open=false;
   $('shell-status').textContent = names[view] || 'Ready';
@@ -237,6 +237,10 @@ async function renderRoute(hash) {
     } else if (section === 'tools') {
       await renderTools();
       show('tools');
+    } else if (section === 'projects') {
+      await Projects.render(id || null);
+      show('projects');
+      if (id) visiblePage.title = Projects.title() || 'Project';
     } else if (section === 'jobs') {
       await renderJobs(id ? decodeURIComponent(id) : null);
       show('jobs');
@@ -273,6 +277,7 @@ async function renderRoute(hash) {
       if (!me.is_admin) { location.hash = '#/parts'; return; }
       await renderSettings();
       await renderCadSessions();
+      await renderProjectWorkspaces();
       show('settings');
     } else if (section === 'audit') {
       if (!me.is_admin) { location.hash = '#/parts'; return; }
@@ -366,22 +371,166 @@ document.addEventListener('click', async (event) => {
   if (!button) return;
   event.preventDefault();
   // Opened now, inside the click, so a popup blocker lets it through; it is
-  // pointed at the session once the server answers.
-  const tab = window.open('about:blank', '_blank');
+  // pointed at the session once the server answers. One session per user, in
+  // one tab: an empty URL with the session tab's name finds that tab when it
+  // is open (without reloading it) and opens a blank one when it is not.
+  const tab = window.open('', 'brep-cad-session');
   button.disabled = true;
   const was = button.textContent;
   button.textContent = 'Starting…';
   try {
     const session = await api('POST', '/api/cad/sessions', { part: button.dataset.part, revision: button.dataset.revision });
-    if (tab) tab.location = session.url; else location.href = session.url;
+    let there = false;
+    try { there = !!tab && tab.location.pathname === session.url; } catch { /* not ours yet */ }
+    if (tab && there) tab.focus();
+    else if (tab) tab.location = session.url;
+    else location.href = session.url;
+    refreshMySessions();
   } catch (error) {
-    if (tab) tab.close();
+    // A tab this click opened goes; the session's own tab stays.
+    let blank = false;
+    try { blank = !!tab && tab.location.href === 'about:blank'; } catch { /* not ours */ }
+    if (blank) tab.close();
     banner(error.message);
   } finally {
     button.disabled = false;
     button.textContent = was;
   }
 });
+
+// ------------------------------------------------ your CAD session, in the top bar
+
+// Owner 2026-12-07: a user sees their own running CAD session on every page's
+// top bar, opens it again or ends it there. Read from their own list (never
+// anyone else's), every few seconds while the page is in view, so a start, an
+// end and an idle stop show without a reload.
+const mySessions = { list: [], enabled: true, asking: null, busy: false, html: '' };
+
+function sessionAge(startedAt) {
+  const minutes = Math.max(0, Math.floor((Date.now() / 1000 - startedAt) / 60));
+  if (minutes < 1) return 'started just now';
+  if (minutes < 60) return `running ${minutes} min`;
+  return `running ${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+// What ending it would lose: the documents the app reports unsaved, or, when
+// the app did not answer, that the server cannot tell.
+function sessionLoss(session) {
+  const documents = session.documents || [];
+  if (!documents.length) return { ask: true, text: 'The server cannot tell whether this session has unsaved changes. Anything not saved in it is lost.' };
+  const dirty = documents.filter((d) => d.dirty).map((d) => d.title);
+  if (!dirty.length) return { ask: false, text: '' };
+  return { ask: true, text: `Unsaved changes in ${dirty.join(', ')} will be lost.` };
+}
+
+function renderMySessions() {
+  const menu = $('cad-session-menu');
+  const list = mySessions.list;
+  menu.hidden = list.length === 0;
+  if (!list.length) {
+    menu.open = false;
+    mySessions.asking = null;
+    return;
+  }
+  $('cad-session-text').textContent = list.length === 1 ? 'CAD session running' : `${list.length} CAD sessions running`;
+  $('cad-session-count').hidden = list.length < 2;
+  $('cad-session-count').textContent = list.length;
+  const rows = list.map((s) => {
+    const documents = s.documents || [];
+    const active = documents.find((d) => d.active) || documents[0];
+    const name = active ? active.title : s.label;
+    const more = documents.length > 1 ? ` and ${documents.length - 1} more` : '';
+    const dirty = documents.some((d) => d.dirty);
+    const loss = sessionLoss(s);
+    const asking = mySessions.asking === s.id;
+    return `<div class="cad-session-row" data-cad-session-row="${escape(s.id)}">`
+      + `<strong>${escape(name)}${escape(more)}</strong>`
+      + `<span class="muted">${escape(sessionAge(s.started_at))}${dirty ? ' · unsaved changes' : ''}</span>`
+      + (asking
+        ? `<p class="cad-session-confirm" role="alert">End this CAD session? ${escape(loss.text)}</p>`
+          + `<div class="cad-session-actions"><button type="button" data-my-cad-end-confirm="${escape(s.id)}">End session</button>`
+          + `<button type="button" class="ghost" data-my-cad-keep>Keep it</button></div>`
+        : `<div class="cad-session-actions"><button type="button" data-my-cad-open="${escape(s.url)}">Open</button>`
+          + `<button type="button" class="ghost" data-my-cad-end="${escape(s.id)}">End session</button></div>`)
+      + '</div>';
+  });
+  // Unchanged rows are left alone, so a refresh never swaps a button under the pointer.
+  const html = rows.join('');
+  if (mySessions.html !== html) {
+    $('cad-session-panel').innerHTML = html;
+    mySessions.html = html;
+  }
+}
+
+async function refreshMySessions() {
+  if (!me || !mySessions.enabled || mySessions.busy) return;
+  mySessions.busy = true;
+  try {
+    const answer = await api('GET', '/api/cad/sessions');
+    mySessions.enabled = !!answer.enabled;
+    mySessions.list = answer.sessions || [];
+    if (mySessions.asking && !mySessions.list.some((s) => s.id === mySessions.asking)) mySessions.asking = null;
+  } catch {
+    // A failed read leaves the bar as it was; the next one tries again.
+  } finally {
+    mySessions.busy = false;
+  }
+  renderMySessions();
+}
+
+async function endMySession(id) {
+  try {
+    await api('DELETE', `/api/cad/sessions/${encodeURIComponent(id)}`);
+  } catch (error) {
+    banner(error.message);
+  }
+  mySessions.asking = null;
+  await refreshMySessions();
+}
+
+// On the panel itself, stopped there: a command menu closes on any button
+// click inside it (and on a click whose target a re-render detached), but End
+// and Keep it keep the panel open for the question and its answer.
+$('cad-session-panel').addEventListener('click', async (event) => {
+  const target = event.target.closest && event.target.closest('[data-my-cad-open],[data-my-cad-end],[data-my-cad-end-confirm],[data-my-cad-keep]');
+  if (!target) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (target.dataset.myCadOpen) {
+    // The session's own tab when it is open (not reloaded), a new one when it
+    // is not: the same named tab "Open in CAD (on the server)" uses.
+    const url = target.dataset.myCadOpen;
+    const tab = window.open('', 'brep-cad-session');
+    let there = false;
+    try { there = !!tab && tab.location.pathname === url; } catch { /* not ours yet */ }
+    if (tab && !there) tab.location = url;
+    else if (!tab) location.href = url;
+    if (tab) tab.focus();
+    $('cad-session-menu').open = false;
+    return;
+  }
+  if (target.dataset.myCadEnd) {
+    const session = mySessions.list.find((s) => s.id === target.dataset.myCadEnd);
+    if (session && sessionLoss(session).ask) {
+      mySessions.asking = session.id;
+      renderMySessions();
+      return;
+    }
+    target.disabled = true;
+    await endMySession(target.dataset.myCadEnd);
+    return;
+  }
+  if (target.dataset.myCadEndConfirm) {
+    target.disabled = true;
+    await endMySession(target.dataset.myCadEndConfirm);
+    return;
+  }
+  mySessions.asking = null;
+  renderMySessions();
+});
+
+setInterval(() => { if (me && !document.hidden) refreshMySessions(); }, 10000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshMySessions(); });
 
 async function renderCadSessions() {
   let answer;
@@ -394,11 +543,26 @@ async function renderCadSessions() {
   $('cad-sessions-state').textContent = answer.enabled
     ? 'Turned on by the server\'s operator (--cad-sessions-executable). The limits are set there too.'
     : 'Turned off. The server\'s operator turns them on with --cad-sessions-executable.';
-  const rows = answer.sessions.map((s) => `<tr><td>${escape(s.username)}</td><td>${escape(s.label)}</td>`
+  $('cad-sessions-sandboxed').hidden = answer.sandbox !== true;
+  $('cad-sessions-unsandboxed').hidden = answer.sandbox !== false;
+  // The graphics adapter each session renders with, as its app reported it. A CPU rasteriser
+  // works but is slow: say so plainly, so a broken graphics driver on the server is seen.
+  const software = answer.sessions.filter((s) => s.adapter && s.adapter.software === true);
+  const warning = $('cad-sessions-software');
+  warning.hidden = software.length === 0;
+  warning.textContent = software.length === 0 ? '' : `${software.length === 1 ? 'One CAD session renders' : `${software.length} CAD sessions render`}`
+    + ` on the CPU (${[...new Set(software.map((s) => s.adapter.name))].join(', ')}), not on a graphics card,`
+    + ' so the picture is slow. The server\'s graphics card is missing or its driver cannot be used by new programs'
+    + ' (after a driver update the machine may need a restart). Sessions started after it is fixed use the card.';
+  const graphics = (s) => (!s.adapter ? '—' : `${s.adapter.name}${s.adapter.software ? ' (CPU, slow)' : ''}`);
+  // One row per user's session, with every part open in it.
+  const parts = (s) => (s.documents && s.documents.length ? s.documents.map((d) => d.title + (d.dirty ? ' •' : '')).join(', ') : s.label);
+  const rows = answer.sessions.map((s) => `<tr><td>${escape(s.username)}</td><td>${escape(parts(s))}</td>`
     + `<td>${escape(new Date(s.started_at * 1000).toLocaleString())}</td><td>${s.clients}</td>`
     + `<td>${(s.memory_bytes / 1048576).toFixed(0)} MB</td>`
+    + `<td>${escape(graphics(s))}</td>`
     + `<td><button type="button" data-stop-cad-session="${escape(s.id)}">Stop</button></td></tr>`);
-  $('cad-sessions-table').querySelector('tbody').innerHTML = rows.join('') || '<tr><td colspan="6" class="muted">None running.</td></tr>';
+  $('cad-sessions-table').querySelector('tbody').innerHTML = rows.join('') || '<tr><td colspan="7" class="muted">None running.</td></tr>';
 }
 
 document.addEventListener('click', async (event) => {
@@ -411,7 +575,137 @@ document.addEventListener('click', async (event) => {
     banner(error.message);
   }
   await renderCadSessions();
+  refreshMySessions();
 });
+
+// -------------------------------------------------------- project workspaces
+
+// The Settings page's Project workspaces card: the switch and limits (the
+// administrator's, unless the server's command line decides them), and every
+// running workspace with Stop. `pw.running` is the count the off-warning names.
+const pw = { settings: null, overview: null, running: 0 };
+
+function pwSince(startedAt) {
+  return new Date(startedAt * 1000).toLocaleString();
+}
+
+function pwConnected(w, recent) {
+  if (w.connected.length) return w.connected.map(escape).join(', ');
+  const last = w.members_seen[0];
+  if (!last) return '<span class="muted">nobody yet</span>';
+  const minutes = Math.floor(last.seconds_ago / 60);
+  return `<span class="muted">nobody in the last ${Math.round(recent / 60 * 10) / 10} min (last: ${escape(last.username)}, ${minutes < 1 ? 'under a minute' : `${minutes} min`} ago)</span>`;
+}
+
+async function renderProjectWorkspacesTable() {
+  let overview;
+  try {
+    overview = await api('GET', '/api/admin/project-workspaces');
+  } catch (error) {
+    $('pw-status').textContent = error.message;
+    return null;
+  }
+  pw.overview = overview;
+  pw.running = overview.workspaces.length;
+  const rows = overview.workspaces.map((w) => `<tr><td><a href="#/projects/${encodeURIComponent(w.project)}">${escape(w.name || w.project)}</a></td>`
+    + `<td>${pwConnected(w, overview.member_recent_seconds)}</td>`
+    + `<td>${escape(pwSince(w.started_at))}</td>`
+    + `<td>${(w.memory_bytes / 1048576).toFixed(0)} MB</td>`
+    + `<td><button type="button" data-stop-project-workspace="${escape(w.project)}">Stop</button></td></tr>`);
+  $('pw-table').querySelector('tbody').innerHTML = rows.join('') || '<tr><td colspan="5" class="muted">None running.</td></tr>';
+  return overview;
+}
+
+async function renderProjectWorkspaces() {
+  const [settings, overview] = await Promise.all([api('GET', '/api/settings'), renderProjectWorkspacesTable()]);
+  if (!overview) return;
+  pw.settings = settings;
+  const mode = settings.project_workspaces_mode;
+  const box = $('pw-enabled');
+  const note = $('pw-enabled-note');
+  box.checked = overview.on;
+  box.disabled = mode !== 'setting' || !overview.has_executable;
+  if (mode === 'forced') {
+    note.textContent = 'On by the server\'s command line (--project-workspaces), so this switch is read-only.';
+  } else if (mode === 'forbidden') {
+    note.textContent = 'Off by the server\'s command line (--no-project-workspaces), so this switch is read-only.';
+  } else if (!overview.has_executable) {
+    note.textContent = 'This server has no brep-app to run them, so they cannot be turned on. The server\'s operator names one on its command line (--project-workspaces-executable or --cad-sessions-executable).';
+  } else {
+    note.textContent = 'Off by default. Turning them off stops the ones running; their canvases are kept.';
+  }
+  const client = $('pw-client');
+  client.hidden = !overview.has_executable || mode === 'forbidden';
+  client.className = overview.hosts_rooms ? 'muted' : 'warn';
+  client.textContent = overview.hosts_rooms
+    ? 'This server\'s brep-app can host project workspaces (it lists brep-app --workspace PROJECT).'
+    : 'This server\'s brep-app does not list the workspace host (brep-app --workspace PROJECT): it is probably an older build, and workspaces may not start. The server\'s operator installs a newer one.';
+  const limits = settings.project_workspaces_limits_locked && overview.limits
+    ? { total: overview.limits.total, idle: overview.limits.idle_minutes, memory: overview.limits.memory_mb, nice: overview.limits.nice }
+    : { total: settings.project_workspaces_total, idle: settings.project_workspaces_idle_minutes, memory: settings.project_workspaces_memory_mb, nice: settings.project_workspaces_nice };
+  $('pw-total').value = limits.total;
+  $('pw-idle').value = limits.idle;
+  $('pw-memory').value = limits.memory;
+  $('pw-nice').value = limits.nice;
+  const locked = settings.project_workspaces_limits_locked || mode === 'forbidden' || !overview.has_executable;
+  for (const id of ['pw-total', 'pw-idle', 'pw-memory', 'pw-nice']) $(id).disabled = locked;
+  $('pw-limits-note').hidden = !settings.project_workspaces_limits_locked;
+  $('pw-save').disabled = box.disabled && locked;
+  $('pw-confirm').hidden = true;
+}
+
+async function saveProjectWorkspaces(confirmed) {
+  const body = {};
+  if (!$('pw-enabled').disabled) body.project_workspaces_enabled = $('pw-enabled').checked;
+  if (!$('pw-total').disabled) {
+    Object.assign(body, {
+      project_workspaces_total: Number($('pw-total').value),
+      project_workspaces_idle_minutes: Number($('pw-idle').value),
+      project_workspaces_memory_mb: Number($('pw-memory').value),
+      project_workspaces_nice: Number($('pw-nice').value),
+    });
+  }
+  // Turning them off stops the running ones: say how many, once, first.
+  await renderProjectWorkspacesTable();
+  if (body.project_workspaces_enabled === false && pw.overview && pw.overview.on && pw.running > 0 && !confirmed) {
+    $('pw-confirm-text').textContent = pw.running === 1
+      ? 'One project workspace is running. Turning project workspaces off stops it now; anyone in it is disconnected. Its canvas is kept.'
+      : `${pw.running} project workspaces are running. Turning project workspaces off stops them all now; anyone in them is disconnected. Their canvases are kept.`;
+    $('pw-confirm-yes').textContent = pw.running === 1 ? 'Turn off and stop it' : `Turn off and stop all ${pw.running}`;
+    $('pw-confirm-no').textContent = pw.running === 1 ? 'Keep it on' : 'Keep them on';
+    $('pw-confirm').hidden = false;
+    return;
+  }
+  const answer = await api('PATCH', '/api/settings', body);
+  await renderProjectWorkspaces();
+  const stopped = answer.project_workspaces_stopped || 0;
+  $('pw-status').textContent = stopped ? `Saved. ${stopped === 1 ? 'One workspace was' : `${stopped} workspaces were`} stopped.` : 'Saved.';
+}
+
+$('pw-save').addEventListener('click', () => act(() => saveProjectWorkspaces(false)));
+$('pw-confirm-yes').addEventListener('click', () => act(() => saveProjectWorkspaces(true)));
+$('pw-confirm-no').addEventListener('click', () => {
+  $('pw-confirm').hidden = true;
+  $('pw-enabled').checked = true;
+  $('pw-status').textContent = 'Not changed.';
+});
+
+document.addEventListener('click', async (event) => {
+  const button = event.target.closest && event.target.closest('[data-stop-project-workspace]');
+  if (!button) return;
+  button.disabled = true;
+  try {
+    await api('DELETE', `/api/projects/${encodeURIComponent(button.dataset.stopProjectWorkspace)}/workspace`);
+  } catch (error) {
+    banner(error.message);
+  }
+  await renderProjectWorkspacesTable();
+});
+
+// The running list stays current while the Settings page is shown.
+setInterval(() => {
+  if (me && me.is_admin && !document.hidden && location.hash.startsWith('#/settings')) renderProjectWorkspacesTable();
+}, 10000);
 
 document.addEventListener('click', (event) => {
   const button = event.target.closest && event.target.closest('[data-open-cad]');
@@ -522,6 +816,7 @@ async function boot() {
   lifecycleOptions = setupSettings.status_options;
   if (me.is_admin && !setupSettings.setup_completed && !location.hash) location.hash = '#/setup';
   await loadCadConfig();
+  refreshMySessions();
   OpenPages.restoreSession();
   await route();
 }
@@ -4531,7 +4826,13 @@ async function loadSummaryFields(detail=currentPart, selectedRevision=$('summary
         if (input.checked !== (value === true)) input.checked = value === true;
       } else {
         const shown = field.encoding === 'comma-list' && Array.isArray(value) ? value.join(', ') : value == null ? '' : String(value);
-        if (input.value !== shown) input.value = shown;
+        // A redraw (the reload after another field's save, a background
+        // read) must not overwrite what the person is typing: an input whose
+        // value differs from what was last drawn holds an edit whose change
+        // event has not fired yet, and that change sends it.
+        const typing = input._summaryShown !== undefined && input.value !== input._summaryShown;
+        if (!typing && input.value !== shown) input.value = shown;
+        input._summaryShown = shown;
       }
       input.onchange = () => act(async () => {
         const value = editedFieldValue(field, input);
@@ -4543,7 +4844,11 @@ async function loadSummaryFields(detail=currentPart, selectedRevision=$('summary
             const fresh = await api('GET', path);
             if (currentPart?.id === detail.id) { currentPart = fresh; $('part-name').textContent = fresh.name; }
           }
-        } finally { await loadSummaryFields(currentPart, revision); }
+        } finally {
+          // Saved or refused, the server's value is drawn into this input again.
+          input._summaryShown = undefined;
+          await loadSummaryFields(currentPart, revision);
+        }
       });
     }
   };

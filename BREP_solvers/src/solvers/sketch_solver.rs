@@ -101,9 +101,16 @@ pub fn is_sketch_origin_point_id(id: &Value) -> bool {
     id.as_str() == Some(SKETCH_ORIGIN_POINT_ID)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct SolveSketchRequest {
+    /// The sketch. A point's `fixed` key is not read (a saved `fixed: true` is
+    /// ignored) and the solved sketch never carries one: a point is held by a
+    /// `⏚` ground constraint, or for one solve by [`Self::pins`].
     pub sketch: Value,
+    /// Point ids held where the sketch has them, for this solve only (a drag's
+    /// grabbed points); never saved.
+    #[serde(default)]
+    pub pins: Vec<Value>,
     #[serde(default)]
     pub iterations: Option<u32>,
     #[serde(default)]
@@ -382,6 +389,15 @@ struct Engine {
     /// An interactive drag frame ([`solve_sketch_min_change`]): try the smallest
     /// change from the given coordinates first, relaxation only if that fails.
     min_change: bool,
+    /// A drag frame ([`solve_sketch_drag`], [`solve_sketch_min_change`]): the
+    /// caller's `fixed` points are the dragged points, held at the cursor while the
+    /// polish solves from where the points stand (`BREP_SKETCH_DRAG_HOLD`, see
+    /// `Engine::held_drag_step`).
+    hold_pins: bool,
+    /// Set by a solve with `hold_pins` when the held step did not meet every row (a
+    /// cursor the constraints cannot reach): the caller solves again without
+    /// holding, so the dragged points slide as they always have.
+    pins_failed: bool,
 }
 
 #[path = "sketch_solver/jsnum.rs"]
@@ -403,6 +419,8 @@ mod dof_polish;
 mod api;
 #[path = "sketch_solver/drag.rs"]
 mod drag;
+#[path = "sketch_solver/continuation.rs"]
+mod continuation;
 #[path = "sketch_solver/freedom.rs"]
 mod freedom;
 
@@ -420,7 +438,60 @@ use constraints_shape::{
 };
 use jsnum::*;
 
-pub use api::{solve_sketch, solve_sketch_from_json, solve_sketch_min_change};
+pub use api::{solve_sketch, solve_sketch_drag, solve_sketch_from_json, solve_sketch_min_change};
+
+/// Screen a planar sketch coming IN (automation, plugins, generators) for the
+/// retired point flag `fixed: true`. A flagged point a `⏚` already grounds keeps
+/// its ground (the flag is dropped silently: old solves wrote it on every ground);
+/// a flagged point no other constraint names gets a `⏚`; on a constrained point
+/// the flag is dropped and the returned notice says so. Every `fixed` key is
+/// removed. A saved document is NOT screened: opening one ignores the flag.
+pub fn ground_incoming_sketch_fixed_flags(sketch: &mut Value) -> Vec<String> {
+    let mut notices = Vec::new();
+    let constraints: Vec<Value> = sketch.get("constraints").and_then(Value::as_array).cloned().unwrap_or_default();
+    let is_ground = |c: &Value| c.get("type").and_then(Value::as_str) == Some("⏚");
+    let grounded: std::collections::HashSet<String> = constraints
+        .iter()
+        .filter(|c| is_ground(c))
+        .filter_map(|c| c.get("points").and_then(Value::as_array).and_then(|p| p.first()))
+        .map(sketch_id_key)
+        .collect();
+    let constrained: std::collections::HashSet<String> = constraints
+        .iter()
+        .filter(|c| !is_ground(c))
+        .filter_map(|c| c.get("points").and_then(Value::as_array))
+        .flatten()
+        .map(sketch_id_key)
+        .collect();
+    let mut grounds: Vec<Value> = Vec::new();
+    if let Some(points) = sketch.get_mut("points").and_then(Value::as_array_mut) {
+        for point in points.iter_mut() {
+            let Some(map) = point.as_object_mut() else { continue };
+            let flagged = map.remove("fixed").is_some_and(|v| v.as_bool() == Some(true));
+            let Some(id) = map.get("id").cloned() else { continue };
+            let key = sketch_id_key(&id);
+            if !flagged || grounded.contains(&key) {
+                continue;
+            }
+            if constrained.contains(&key) {
+                notices.push(format!("fixed ignored on point {key}: it is constrained; add a Ground to hold it"));
+            } else {
+                grounds.push(id);
+            }
+        }
+    }
+    if !grounds.is_empty() {
+        let mut list = constraints;
+        for id in grounds {
+            let cid = mint_sketch_id(list.iter().filter_map(|c| c.get("id")), |_| false);
+            list.push(serde_json::json!({ "id": cid, "type": "⏚", "points": [id] }));
+        }
+        if let Some(map) = sketch.as_object_mut() {
+            map.insert("constraints".into(), Value::Array(list));
+        }
+    }
+    notices
+}
 
 /// Mint a collision-free sketch ID, with caller-selected reserved IDs omitted.
 pub fn mint_sketch_id<'a>(ids: impl Iterator<Item = &'a Value>, skip: impl Fn(&Value) -> bool) -> Value {

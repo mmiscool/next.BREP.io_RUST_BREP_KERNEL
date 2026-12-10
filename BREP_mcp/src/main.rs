@@ -375,7 +375,7 @@ fn main() {
                         let args = json!({
                             "backend": "headless",
                             "width": script.size[0], "height": script.size[1], "ppp": script.ppp,
-                            "seed": script.seed, "document": script.document, "record": false,
+                            "seed": script.seed, "touch": script.touch, "document": script.document, "record": false,
                             "store_root": store.display().to_string(),
                         });
                         if let Err(e) = rt.block_on(start_session(&server, args)) {

@@ -453,7 +453,16 @@ fn emit_loop(
     out: &mut FlatPattern,
 ) -> Result<(), String> {
     let points = sample_loop(curves)?;
-    push_clipped(&points, true, region, place, LoopRole::Cut, out);
+    for (run, run_closed) in region.clip_hole(&points) {
+        if run.len() < 2 || (run_closed && run.len() < 3) {
+            continue;
+        }
+        out.polylines.push(Polyline {
+            points: run.iter().map(|p| place.map(*p)).collect(),
+            closed: run_closed,
+            role: LoopRole::Cut,
+        });
+    }
     Ok(())
 }
 
@@ -956,6 +965,39 @@ impl Region {
     /// same vertices, same order, same closed flag — so a hole that sits inside
     /// its blank, and a blank nothing overhangs, are drawn exactly as before.
     fn clip(&self, points: &[[f64; 2]], closed: bool) -> Vec<(Vec<[f64; 2]>, bool)> {
+        self.clip_with(points, closed, false)
+    }
+
+    /// [`Self::clip`] for a hole loop: a piece lying ON the outline (within
+    /// [`CLIP_TOL`]) bounds no more than a sliver of material and is not a cut of
+    /// its own. The outline line there already carries the boundary (a cut, or a
+    /// fold edge whose tangent the bend draws). A relief slot an earlier flange
+    /// cut to the depth of a later flange's fold line ends exactly there.
+    fn clip_hole(&self, points: &[[f64; 2]]) -> Vec<(Vec<[f64; 2]>, bool)> {
+        self.clip_with(points, true, true)
+    }
+
+    /// Whether every point of `a -> b` lies within [`CLIP_TOL`] of one outline
+    /// segment.
+    fn hugs_outline(&self, a: [f64; 2], b: [f64; 2]) -> bool {
+        let distance = |p: [f64; 2], c: [f64; 2], d: [f64; 2]| {
+            let e = [d[0] - c[0], d[1] - c[1]];
+            let len2 = e[0] * e[0] + e[1] * e[1];
+            let t = if len2 > 0.0 {
+                (((p[0] - c[0]) * e[0] + (p[1] - c[1]) * e[1]) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (p[0] - c[0] - e[0] * t).hypot(p[1] - c[1] - e[1] * t)
+        };
+        let poly = &self.outline.points;
+        (0..poly.len()).any(|i| {
+            let (c, d) = (poly[i], poly[(i + 1) % poly.len()]);
+            distance(a, c, d) <= CLIP_TOL && distance(b, c, d) <= CLIP_TOL
+        })
+    }
+
+    fn clip_with(&self, points: &[[f64; 2]], closed: bool, hole: bool) -> Vec<(Vec<[f64; 2]>, bool)> {
         let n = points.len();
         if n < 2 || (closed && n < 3) {
             return Vec::new();
@@ -968,7 +1010,7 @@ impl Region {
             let parts = self.split(a, b);
             split_any |= parts.len() != 1;
             for (pa, pb) in parts {
-                let keep = self.bounds_material(pa, pb);
+                let keep = self.bounds_material(pa, pb) && !(hole && self.hugs_outline(pa, pb));
                 pieces.push((pa, pb, keep));
             }
         }

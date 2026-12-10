@@ -40,7 +40,7 @@
 
 pub use super::face_split::FragmentIndex;
 pub use super::loops::{edge_for, interior_points_in_polygons, pcurve_for, point_in_polygon, vertex_point};
-use super::sampling::sample_chain;
+use super::sampling::{point_segment_distance, sample_boundary_chain, sample_chain};
 use super::*;
 use crate::tolerance::WELD_FLOOR;
 use crate::{KernelRefusal, KernelStage, OrRefuse};
@@ -59,6 +59,32 @@ pub fn loop_split_mode() -> LoopSplitMode {
         crate::env_read::Mode::Check => LoopSplitMode::Check,
         crate::env_read::Mode::On => LoopSplitMode::On,
     }
+}
+
+/// `BREP_LOOP_SPLIT_COSURFACE` (default on since 0.37.0,
+/// `=0` off):
+/// whether a face with a cosurface partner may take the loop split. Off: such
+/// a face is declined ([`Decline::Cosurface`]) and arranged, as before. On:
+/// it is held to every other condition of the split (simple pieces, no graze
+/// within the chart band, no piece on an existing edge, no seam hop), and
+/// two more: no cut may be the other operand's copy of a boundary edge
+/// ([`Decline::CosurfaceCopy`]), no boundary coedge may be collapsed in the
+/// chart ([`Decline::CosurfaceCollapsedEdge`]), and each region's test points must be sound
+/// against its loops drawn to the arrangement tolerance
+/// ([`Decline::CoarseChart`]); where it meets them it is split loop by loop. Check: the split runs on such a
+/// face, the arrangement's fragments are returned, and the comparison goes to
+/// the `BREP_LOOP_SPLIT_CENSUS` file as for `BREP_LOOP_SPLIT=check`.
+/// Measured on the brep-bench middle band (host, 2026-12-06): faces declined
+/// for a cosurface partner hold 61% of fragment time, nearly all of it coplanar
+/// caps whose cut is a circle near the rim, sampled into thousands of chords.
+pub fn cosurface_mode() -> crate::env_read::Mode {
+    mode_switch!("BREP_LOOP_SPLIT_COSURFACE", true)
+}
+
+
+/// Whether `face_key` pairs with a face of the other operand read as one surface.
+pub(crate) fn has_cosurface_partner(index: &FragmentIndex, face_key: FaceKey) -> bool {
+    index.cosurface_pairs.iter().any(|(a, b)| *a == face_key || *b == face_key)
 }
 
 /// Why the loop split left a face to the arrangement. Named so the census
@@ -98,6 +124,18 @@ pub enum Decline {
     RingOutside(u64),
     /// A region has no interior point, or its point reads outside the face.
     NoInterior,
+    /// Under `BREP_LOOP_SPLIT_COSURFACE`: a cut of the face may be the other
+    /// operand's copy of one of its boundary edges, which the arrangement
+    /// reads at the weld band and the split cannot.
+    CosurfaceCopy,
+    /// Under `BREP_LOOP_SPLIT_COSURFACE`: a boundary coedge of the face is no
+    /// longer in the chart than the arrangement tolerance; the arrangement
+    /// drops such a chain from its cycle, the split would keep it.
+    CosurfaceCollapsedEdge,
+    /// Under `BREP_LOOP_SPLIT_COSURFACE`: no interior point of a cosurface
+    /// face's region is sound against its loops sampled to the arrangement
+    /// tolerance ([`sound_test_points`]). The arrangement resolves such a strip.
+    CoarseChart,
     /// The imprint lacks a vertex or pcurve the face needs.
     Incomplete,
 }
@@ -460,8 +498,12 @@ fn loop_split_face_impl(
     touch_rings: bool,
     junction_chords: bool,
 ) -> Result<Result<Vec<FaceFragmentRecord>, Decline>, KernelRefusal> {
-    if index.cosurface_pairs.iter().any(|(a, b)| *a == face_key || *b == face_key) {
+    let cosurface = has_cosurface_partner(index, face_key);
+    if cosurface && cosurface_mode() == crate::env_read::Mode::Off {
         return Ok(Err(Decline::Cosurface));
+    }
+    if cosurface && super::face_split::cosurface_copy_possible(solid, face, face_key, piece_ids, index) {
+        return Ok(Err(Decline::CosurfaceCopy));
     }
     let u_domain = KnotVector::new(face.surface.knots_u.clone(), face.surface.degree_u).or_refuse(KernelStage::Fragment, "new")?.domain();
     let v_domain = KnotVector::new(face.surface.knots_v.clone(), face.surface.degree_v).or_refuse(KernelStage::Fragment, "new")?.domain();
@@ -472,6 +514,18 @@ fn loop_split_face_impl(
     // under any feature of the chart.
     let arrangement_tolerance = 1e-7f64.max(diagonal * 1e-6);
     let uv_match = (arrangement_tolerance * 100.0).max(diagonal * 1e-5);
+    // Under `BREP_LOOP_SPLIT_COSURFACE`: a boundary coedge no longer in the
+    // chart than the arrangement's resolution (a collapsed edge) is a chain
+    // the arrangement drops from its cycle and the split would keep.
+    if cosurface {
+        for coedge in face.loops.iter().flat_map(|lp| &lp.coedges) {
+            let samples = sample_chain(&coedge.pcurve)?;
+            let length: f64 = samples.windows(2).map(|pair| pair[1].sub(pair[0]).length()).sum();
+            if length <= arrangement_tolerance {
+                return Ok(Err(Decline::CosurfaceCollapsedEdge));
+            }
+        }
+    }
     let domain_slack = arrangement_tolerance * 100.0;
     let in_domain = |samples: &[Vec2]| {
         samples.iter().all(|point| {
@@ -1196,6 +1250,19 @@ fn loop_split_face_impl(
         }
         let area = region.outer.area() + region.holes.iter().map(|hole| hole.area()).sum::<f64>();
         let candidates = interior_points_in_polygons(&outer_polygon, &hole_polygons, area, 3);
+        // A cosurface face (`BREP_LOOP_SPLIT_COSURFACE`): the coarse chart
+        // polygons can put a point of a thin strip outside it (two concentric
+        // rims 1e-4 apart drawn at the same 96 angles nest, and a chord's
+        // middle stands inside the inner rim). Keep only points sound against
+        // the loops drawn to the arrangement tolerance.
+        let candidates = if cosurface {
+            match sound_test_points(&region, (&outer_polygon, &hole_polygons), candidates, arrangement_tolerance)? {
+                Some(sound) => sound,
+                None => return Ok(Err(Decline::CoarseChart)),
+            }
+        } else {
+            candidates
+        };
         let debug_no_interior = |candidates: &[Vec2], class: Option<PolygonClass>| {
             if brep_geometry::env_read::var_os("BREP_DEBUG_LOOP_SPLIT").is_some() {
                 eprintln!(
@@ -1282,6 +1349,363 @@ fn loop_key(loop_record: &FragmentLoop) -> String {
         .unwrap_or_default()
 }
 
+/// The largest distance from a chord of [`sample_chain`]'s polygon of
+/// `curve` to the curve, probed at a quarter, half and three quarters of the
+/// chord's parameter span (a single midpoint probe reads an S-shaped span as
+/// flat).
+fn chain_sag(curve: &NurbsCurve) -> Result<f64, KernelRefusal> {
+    let points = sample_chain(curve)?;
+    let count = points.len().saturating_sub(1);
+    if count < 2 {
+        return Ok(0.0);
+    }
+    let [start, end] = curve.domain().or_refuse(KernelStage::Fragment, "domain")?;
+    let mut worst = 0.0f64;
+    for index in 0..count {
+        for fraction in [0.25, 0.5, 0.75] {
+            let at = curve.evaluate(start + (end - start) * (index as f64 + fraction) / count as f64).or_refuse(KernelStage::Fragment, "evaluate")?;
+            worst = worst.max(point_segment_distance(Vec2 { x: at.x, y: at.y }, points[index], points[index + 1]));
+        }
+    }
+    Ok(worst)
+}
+
+/// The chart polygons of `region`'s loops with every pcurve sampled until its
+/// chords stay within `bound` of it ([`sample_boundary_chain`]), outer first,
+/// counter-clockwise.
+fn fine_region_polygons(region: &Region<'_>, bound: f64) -> Result<(Vec<Vec2>, Vec<Vec<Vec2>>), KernelRefusal> {
+    let polygon = |l: &LoopUnderConstruction<'_>| -> Result<Vec<Vec2>, KernelRefusal> {
+        let mut polygon = Vec::new();
+        for entry in &l.entries {
+            let curve = match &entry.side {
+                Side::Boundary { coedge } => &coedge.pcurve,
+                Side::Cut { pcurve, .. } => *pcurve,
+            };
+            let mut points = sample_boundary_chain(curve, bound, 1 << 16)?;
+            let first = entry.samples[0];
+            if points.last().map(|p| p.sub(first).length()) < points.first().map(|p| p.sub(first).length()) {
+                points.reverse();
+            }
+            polygon.extend_from_slice(&points[..points.len().saturating_sub(1)]);
+        }
+        Ok(polygon)
+    };
+    let mut outer = polygon(&region.outer)?;
+    let mut holes = region.holes.iter().map(polygon).collect::<Result<Vec<_>, _>>()?;
+    if signed_area(&outer) < 0.0 {
+        outer.reverse();
+        for hole in &mut holes {
+            hole.reverse();
+        }
+    }
+    Ok((outer, holes))
+}
+
+/// One pcurve of a region loop with its [`sample_chain`] points (uniform in
+/// parameter over `domain`) and whether the loop runs it backwards.
+struct LoopCurve<'c> {
+    curve: &'c NurbsCurve,
+    domain: [f64; 2],
+    points: Vec<Vec2>,
+    reversed: bool,
+    /// The largest distance from a [`sample_chain`] chord to the curve,
+    /// probed at a quarter, half and three quarters of each chord's span:
+    /// the floor of every pruning margin on this curve.
+    floor: f64,
+}
+
+/// Every pcurve of `region`'s loops, outer loop first, with the loops' extents.
+fn region_curves<'c>(region: &'c Region<'_>) -> Result<(Vec<LoopCurve<'c>>, Vec<usize>), KernelRefusal> {
+    let mut curves = Vec::new();
+    let mut ends = Vec::new();
+    for l in std::iter::once(&region.outer).chain(region.holes.iter()) {
+        for entry in &l.entries {
+            let curve: &NurbsCurve = match &entry.side {
+                Side::Boundary { coedge } => &coedge.pcurve,
+                Side::Cut { pcurve, .. } => pcurve,
+            };
+            let points = sample_chain(curve)?;
+            let first = entry.samples[0];
+            let reversed = points.last().map(|p| p.sub(first).length()) < points.first().map(|p| p.sub(first).length());
+            let domain = curve.domain().or_refuse(KernelStage::Fragment, "domain")?;
+            let count = points.len() - 1;
+            let mut floor = 0.0f64;
+            for span in 0..count {
+                for fraction in [0.25, 0.5, 0.75] {
+                    let t = domain[0] + (domain[1] - domain[0]) * (span as f64 + fraction) / count as f64;
+                    let at = curve.evaluate(t).or_refuse(KernelStage::Fragment, "evaluate")?;
+                    floor = floor.max(point_segment_distance(Vec2 { x: at.x, y: at.y }, points[span], points[span + 1]));
+                }
+            }
+            curves.push(LoopCurve { curve, domain, points, reversed, floor });
+        }
+        ends.push(curves.len());
+    }
+    Ok((curves, ends))
+}
+
+/// The deepest bisection of one [`sample_chain`] span: 2^16 sub-chords, the
+/// cap [`fine_region_polygons`] draws a whole pcurve to.
+const LOCAL_DEPTH: u32 = 16;
+
+/// Appends to `out` the chain of `curve` over `[t0, t1]` (from `a` to `b`,
+/// `b` included) as `point` needs it: a chord standing more than twice the
+/// larger of its midpoint sag and the curve's `floor` (its coarse chords'
+/// worst probed sag), plus `bound`, from `point` stands for its span; a nearer one
+/// is bisected until its sag is within `bound`, and must then stand more than
+/// twice `bound` from `point`, or `clear` is cleared.
+#[allow(clippy::too_many_arguments)]
+fn refine_span(curve: &NurbsCurve, t0: f64, t1: f64, a: Vec2, b: Vec2, point: Vec2, bound: f64, floor: f64, depth: u32, out: &mut Vec<Vec2>, clear: &mut bool) -> Result<(), KernelRefusal> {
+    let middle_t = 0.5 * (t0 + t1);
+    let middle = curve.evaluate(middle_t).or_refuse(KernelStage::Fragment, "evaluate")?;
+    let middle = Vec2 { x: middle.x, y: middle.y };
+    let sag = point_segment_distance(middle, a, b);
+    let distance = point_segment_distance(point, a, b);
+    if distance > 2.0 * (sag.max(floor) + bound) {
+        out.push(b);
+        return Ok(());
+    }
+    if sag <= bound || depth == 0 {
+        if sag > bound || distance <= 2.0 * bound {
+            *clear = false;
+        }
+        out.push(b);
+        return Ok(());
+    }
+    refine_span(curve, t0, middle_t, a, middle, point, bound, floor, depth - 1, out, clear)?;
+    refine_span(curve, middle_t, t1, middle, b, point, bound, floor, depth - 1, out, clear)
+}
+
+/// Whether `point` is a sound test point of the region whose pcurves are
+/// `curves` (loops ending at `ends`, outer first): inside the outer loop and
+/// outside every hole, read against the loops drawn to `bound` NEAR the
+/// point and by their [`sample_chain`] chords away from it, and more than
+/// twice `bound` from every chord drawn to `bound`. The same reading as
+/// [`fine_region_polygons`] gives where it matters, without drawing whole
+/// loops to `bound`.
+fn locally_sound(curves: &[LoopCurve<'_>], ends: &[usize], point: Vec2, bound: f64) -> Result<bool, KernelRefusal> {
+    let mut begin = 0;
+    for (index, &end) in ends.iter().enumerate() {
+        let mut polygon: Vec<Vec2> = Vec::new();
+        for item in &curves[begin..end] {
+            let count = item.points.len() - 1;
+            let mut part = Vec::with_capacity(item.points.len());
+            part.push(item.points[0]);
+            let mut clear = true;
+            for span in 0..count {
+                let t0 = item.domain[0] + (item.domain[1] - item.domain[0]) * span as f64 / count as f64;
+                let t1 = item.domain[0] + (item.domain[1] - item.domain[0]) * (span + 1) as f64 / count as f64;
+                refine_span(item.curve, t0, t1, item.points[span], item.points[span + 1], point, bound, item.floor, LOCAL_DEPTH, &mut part, &mut clear)?;
+            }
+            if !clear {
+                return Ok(false);
+            }
+            if item.reversed {
+                part.reverse();
+            }
+            polygon.extend_from_slice(&part[..part.len() - 1]);
+        }
+        let inside = point_in_polygon(point, &polygon);
+        if inside != (index == 0) {
+            return Ok(false);
+        }
+        begin = end;
+    }
+    Ok(true)
+}
+
+/// The nearest point to `point` of `curve` over `[t0, t1]` (chord `a`..`b`),
+/// by bisection down to chords within `bound` of the curve, a span skipped
+/// when its chord, less its midpoint sag, is no nearer than `best`.
+#[allow(clippy::too_many_arguments)]
+fn nearest_on_span(curve: &NurbsCurve, t0: f64, t1: f64, a: Vec2, b: Vec2, point: Vec2, bound: f64, depth: u32, best: &mut (f64, Vec2)) -> Result<(), KernelRefusal> {
+    let middle_t = 0.5 * (t0 + t1);
+    let middle = curve.evaluate(middle_t).or_refuse(KernelStage::Fragment, "evaluate")?;
+    let middle = Vec2 { x: middle.x, y: middle.y };
+    let sag = point_segment_distance(middle, a, b);
+    if point_segment_distance(point, a, b) - sag > best.0 {
+        return Ok(());
+    }
+    if sag <= bound || depth == 0 {
+        let chord = b.sub(a);
+        let length = chord.dot(chord);
+        let t = if length > 0.0 { (point.sub(a).dot(chord) / length).clamp(0.0, 1.0) } else { 0.0 };
+        let foot = a.add(chord.scale(t));
+        let distance = foot.sub(point).length();
+        if distance < best.0 {
+            *best = (distance, foot);
+        }
+        return Ok(());
+    }
+    let halves = [(t0, middle_t, a, middle), (middle_t, t1, middle, b)];
+    let order = if point_segment_distance(point, a, middle) <= point_segment_distance(point, middle, b) { [0, 1] } else { [1, 0] };
+    for index in order {
+        let (s0, s1, p0, p1) = halves[index];
+        nearest_on_span(curve, s0, s1, p0, p1, point, bound, depth - 1, best)?;
+    }
+    Ok(())
+}
+
+/// [`sound_test_points`] without drawing whole loops to `bound`: the
+/// candidates that are [`locally_sound`]; when none is, the midpoints between
+/// sixteen vertices spaced round the coarse outer polygon (points of its
+/// pcurves) and their nearest points on the holes' pcurves, kept when locally
+/// sound, at most three. `None` when neither gives a point.
+fn locally_sound_test_points(region: &Region<'_>, coarse_outer: &[Vec2], candidates: &[Vec2], bound: f64) -> Result<Option<Vec<Vec2>>, KernelRefusal> {
+    let (curves, ends) = region_curves(region)?;
+    let mut sound = Vec::new();
+    for point in candidates {
+        if locally_sound(&curves, &ends, *point, bound)? {
+            sound.push(*point);
+        }
+    }
+    if !sound.is_empty() {
+        return Ok(Some(sound));
+    }
+    if ends.len() < 2 || coarse_outer.is_empty() {
+        return Ok(None);
+    }
+    let step = (coarse_outer.len() / 16).max(1);
+    for index in (0..coarse_outer.len()).step_by(step) {
+        let vertex = coarse_outer[index];
+        let mut best = (f64::INFINITY, vertex);
+        for item in &curves[ends[0]..] {
+            let count = item.points.len() - 1;
+            for span in 0..count {
+                let t0 = item.domain[0] + (item.domain[1] - item.domain[0]) * span as f64 / count as f64;
+                let t1 = item.domain[0] + (item.domain[1] - item.domain[0]) * (span + 1) as f64 / count as f64;
+                nearest_on_span(item.curve, t0, t1, item.points[span], item.points[span + 1], vertex, bound, LOCAL_DEPTH, &mut best)?;
+            }
+        }
+        if !best.0.is_finite() {
+            continue;
+        }
+        let point = vertex.add(best.1).scale(0.5);
+        if locally_sound(&curves, &ends, point, bound)? {
+            sound.push(point);
+            if sound.len() == 3 {
+                break;
+            }
+        }
+    }
+    Ok((!sound.is_empty()).then_some(sound))
+}
+
+/// `BREP_LOOP_SPLIT_COSURFACE_LOCAL` (default on under the cosurface switch;
+/// `=0` draws whole loops to the tolerance as before; `=check` reads both,
+/// writes a `local-check` line to the `BREP_LOOP_SPLIT_CENSUS` file and keeps
+/// the whole-loop reading): read test points against the loops refined only
+/// near them.
+fn cosurface_local_mode() -> crate::env_read::Mode {
+    mode_switch!("BREP_LOOP_SPLIT_COSURFACE_LOCAL", true)
+}
+
+/// Whether `point` is sound against whole loops drawn to `bound`: inside the
+/// outer polygon, outside every hole, and more than twice `bound` from every
+/// chord.
+fn fine_sound(outer: &[Vec2], holes: &[Vec<Vec2>], point: Vec2, bound: f64) -> bool {
+    let clear = |polygon: &[Vec2]| (0..polygon.len()).all(|i| point_segment_distance(point, polygon[i], polygon[(i + 1) % polygon.len()]) > 2.0 * bound);
+    point_in_polygon(point, outer)
+        && !holes.iter().any(|hole| point_in_polygon(point, hole))
+        && clear(outer)
+        && holes.iter().all(|hole| clear(hole))
+}
+
+/// The `candidates` that lie inside `region` against its loops drawn to
+/// `bound` ([`fine_region_polygons`]) and stand more than twice `bound` from
+/// every chord, so their side of each loop is the side of its pcurve. When
+/// none is, the interior-point search runs on the fine polygons and its sound
+/// points are returned; `None` when there are none either.
+///
+/// First, without resampling: a candidate that stands farther from every
+/// chord of the coarse polygons (`coarse`, the ones it was found in) than
+/// twice the coarse chords' largest sag, read at their midpoints, is on the
+/// same side of every pcurve as of its polygon, and the candidates are kept
+/// (those that are sound this way).
+fn sound_test_points(
+    region: &Region<'_>,
+    coarse: (&[Vec2], &[Vec<Vec2>]),
+    candidates: Vec<Vec2>,
+    bound: f64,
+) -> Result<Option<Vec<Vec2>>, KernelRefusal> {
+    let mut sag = 0.0f64;
+    for l in std::iter::once(&region.outer).chain(region.holes.iter()) {
+        for entry in &l.entries {
+            let curve = match &entry.side {
+                Side::Boundary { coedge } => &coedge.pcurve,
+                Side::Cut { pcurve, .. } => *pcurve,
+            };
+            sag = sag.max(chain_sag(curve)?);
+        }
+    }
+    let clear_of = |point: Vec2, polygon: &[Vec2], margin: f64| {
+        (0..polygon.len()).all(|i| point_segment_distance(point, polygon[i], polygon[(i + 1) % polygon.len()]) > margin)
+    };
+    let (coarse_outer, coarse_holes) = coarse;
+    let margin = 2.0 * (sag + bound);
+    let coarse_sound = |point: &Vec2| clear_of(*point, coarse_outer, margin) && coarse_holes.iter().all(|hole| clear_of(*point, hole, margin));
+    if candidates.first().is_some_and(&coarse_sound) {
+        return Ok(Some(candidates.into_iter().filter(|point| coarse_sound(point)).collect()));
+    }
+    let local_mode = cosurface_local_mode();
+    let local = match local_mode {
+        crate::env_read::Mode::Off => None,
+        _ => locally_sound_test_points(region, coarse_outer, &candidates, bound)?,
+    };
+    if local_mode == crate::env_read::Mode::On {
+        if let Some(sound) = local {
+            return Ok(Some(sound));
+        }
+    }
+    let (outer, holes) = fine_region_polygons(region, bound)?;
+    let sound = |point: &Vec2| fine_sound(&outer, &holes, *point, bound);
+    if local_mode == crate::env_read::Mode::Check {
+        let verdict = match &local {
+            Some(points) if points.iter().all(sound) => format!("agree {} local points sound", points.len()),
+            Some(points) => format!("MISMATCH {} of {} local points unsound", points.iter().filter(|point| !sound(point)).count(), points.len()),
+            None => "none (whole-loop reading follows)".to_string(),
+        };
+        loop_split_census(|| format!("local-check {verdict}"));
+    }
+    if candidates.first().is_some_and(&sound) {
+        return Ok(Some(candidates.into_iter().filter(|point| sound(point)).collect()));
+    }
+    let area = signed_area(&outer) - holes.iter().map(|hole| signed_area(hole).abs()).sum::<f64>();
+    let fine: Vec<Vec2> = interior_points_in_polygons(&outer, &holes, area, 3).into_iter().filter(|point| sound(point)).collect();
+    if !fine.is_empty() {
+        return Ok(Some(fine));
+    }
+    // A strip narrower than the search's probe (its offsets scale with the
+    // square root of the area): the midpoint between an outer vertex and the
+    // nearest point of a hole, at sixteen vertices spaced round the outer.
+    let nearest_on = |point: Vec2, polygon: &[Vec2]| -> Option<Vec2> {
+        (0..polygon.len())
+            .map(|i| {
+                let (a, b) = (polygon[i], polygon[(i + 1) % polygon.len()]);
+                let chord = b.sub(a);
+                let length = chord.dot(chord);
+                let t = if length > 0.0 { (point.sub(a).dot(chord) / length).clamp(0.0, 1.0) } else { 0.0 };
+                a.add(chord.scale(t))
+            })
+            .min_by(|p, q| p.sub(point).length().total_cmp(&q.sub(point).length()))
+    };
+    let step = (outer.len() / 16).max(1);
+    let strip: Vec<Vec2> = (0..outer.len())
+        .step_by(step)
+        .filter_map(|i| {
+            let vertex = outer[i];
+            holes
+                .iter()
+                .filter_map(|hole| nearest_on(vertex, hole))
+                .min_by(|p, q| p.sub(vertex).length().total_cmp(&q.sub(vertex).length()))
+                .map(|foot| vertex.add(foot).scale(0.5))
+        })
+        .filter(|point| sound(point))
+        .take(3)
+        .collect();
+    Ok((!strip.is_empty()).then_some(strip))
+}
+
 fn fragment_key(fragment: &FaceFragmentRecord) -> String {
     let mut loops: Vec<String> = fragment.loops.iter().map(loop_key).collect();
     loops.sort();
@@ -1306,9 +1730,36 @@ fn record_polygons(fragment: &FaceFragmentRecord) -> Result<(Vec<Vec2>, Vec<Vec<
     Ok((outer_polygon, polygons))
 }
 
+///
+/// The coarse polygons decide only for a point standing more than twice the
+/// pcurves' largest chord sag from every chord; nearer, the loops are drawn
+/// again to a millionth of that sag (at most 2^16 chords a pcurve), so a
+/// point in a ring thinner than one coarse chord's sag is read against the
+/// ring itself.
 fn record_contains(fragment: &FaceFragmentRecord, point: Vec2) -> Result<bool, KernelRefusal> {
     let (outer, holes) = record_polygons(fragment)?;
-    Ok(point_in_polygon(point, &outer) && !holes.iter().any(|hole| point_in_polygon(point, hole)))
+    let mut sag = 0.0f64;
+    for coedge in fragment.loops.iter().flat_map(|l| &l.coedges) {
+        sag = sag.max(chain_sag(&coedge.pcurve)?);
+    }
+    let clear = |polygon: &[Vec2]| (0..polygon.len()).all(|i| point_segment_distance(point, polygon[i], polygon[(i + 1) % polygon.len()]) > 2.0 * sag);
+    if sag == 0.0 || (clear(&outer) && holes.iter().all(|hole| clear(hole))) {
+        return Ok(point_in_polygon(point, &outer) && !holes.iter().any(|hole| point_in_polygon(point, hole)));
+    }
+    let mut polygons = Vec::with_capacity(fragment.loops.len());
+    for loop_record in &fragment.loops {
+        let mut polygon = Vec::new();
+        for coedge in &loop_record.coedges {
+            let samples = sample_boundary_chain(&coedge.pcurve, sag * 1e-6, 1 << 16)?;
+            polygon.extend_from_slice(&samples[..samples.len().saturating_sub(1)]);
+        }
+        polygons.push(polygon);
+    }
+    let outer_index = (0..polygons.len())
+        .max_by(|a, b| signed_area(&polygons[*a]).abs().total_cmp(&signed_area(&polygons[*b]).abs()))
+        .unwrap_or(0);
+    let fine_outer = polygons.swap_remove(outer_index);
+    Ok(point_in_polygon(point, &fine_outer) && !polygons.iter().any(|hole| point_in_polygon(point, hole)))
 }
 
 /// What [`fragments_agree`] found beyond agreement: how many of the split's

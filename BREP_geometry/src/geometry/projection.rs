@@ -662,7 +662,7 @@ fn surface_newton(
     closed_v: bool,
 ) -> Result<NewtonResult, String> {
     surface_newton_impl(surface, point, seed_u, seed_v, domains, closed_u, closed_v,
-        switch!("BREP_PROJECTION_LAZY_DERIVATIVES", false), LINEAR_TOLERANCE)
+        switch!("BREP_PROJECTION_LAZY_DERIVATIVES", false), LINEAR_TOLERANCE, false)
 }
 
 /// Most seeded verification queries are already on the carrier. Row zero
@@ -679,6 +679,7 @@ fn surface_newton_impl(
     closed_v: bool,
     lazy: bool,
     linear_tolerance: f64,
+    rounding_exit: bool,
 ) -> Result<NewtonResult, String> {
     let [u0, u1, v0, v1] = domains;
     let mut u = seed_u;
@@ -759,6 +760,25 @@ fn surface_newton_impl(
         }
         let mut du = (-f * j11 + g * j01) / determinant;
         let mut dv = (-g * j00 + f * j01) / determinant;
+        // `rounding_exit`: the step would move the image by no more than the
+        // rounding of the point and its image, so no later iterate can be
+        // resolved from this one; stop here, on the best iterate, as the stall
+        // does. The angle test above asks for 1e-10 of the residual, which for
+        // a point 1e-7 off the carrier is below the rounding of coordinates of
+        // a few units: such calls walk the noise to the stall or the cap.
+        // Measured on benchy's pcurve native reads (2026-12-04): of
+        // 1.58M calls, 88.6k ran all 50 iterations and 728k ended in the stall,
+        // 9.5M of 10.7M iterations, nearly all 1e-7..1e-6 off the carrier. The
+        // step's image, not the residual's tangent components, is the measure:
+        // on a skewed parameterization both components can be small while the
+        // foot is not. `converged` is not set: a stall's caller reads the same.
+        if rounding_exit {
+            let noise = 64.0 * f64::EPSILON * (point.length() + derivatives[0][0].length());
+            let image_step = derivatives[1][0].scale(du).add(derivatives[0][1].scale(dv)).length();
+            if image_step <= noise {
+                break;
+            }
+        }
         du = du.clamp(-(u1 - u0) / 4.0, (u1 - u0) / 4.0);
         dv = dv.clamp(-(v1 - v0) / 4.0, (v1 - v0) / 4.0);
         let next_u = fit_parameter(u + du, u0, u1, closed_u);
@@ -791,7 +811,7 @@ pub fn refine_trim_foot(
     let [v0, v1] = surface.domain_v()?;
     let (cu, cv) = surface.closed_directions()?;
     let result = surface_newton_impl(surface, point, foot.u, foot.v,
-        [u0, u1, v0, v1], cu, cv, false, 1e-11)?;
+        [u0, u1, v0, v1], cu, cv, false, 1e-11, false)?;
     let projected = surface.evaluate(result.u, result.v)?;
     Ok(SurfaceProjection { u: result.u, v: result.v, point: projected,
         distance: projected.sub(point).length() })
@@ -884,18 +904,23 @@ pub fn project_point_to_surface_seeded(
             return Ok(projection);
         }
     }
+    seeded_newton(surface, point, seed_u, seed_v, false)
+}
+
+/// [`project_point_to_surface_seeded`]'s Newton, with `rounding_exit` passed to
+/// `surface_newton_impl`.
+fn seeded_newton(
+    surface: &NurbsSurface,
+    point: Vec3,
+    seed_u: f64,
+    seed_v: f64,
+    rounding_exit: bool,
+) -> Result<SurfaceProjection, String> {
     let [u0, u1] = surface.domain_u()?;
     let [v0, v1] = surface.domain_v()?;
     let (closed_u, closed_v) = surface.closed_directions()?;
-    let result = surface_newton(
-        surface,
-        point,
-        seed_u,
-        seed_v,
-        [u0, u1, v0, v1],
-        closed_u,
-        closed_v,
-    )?;
+    let result = surface_newton_impl(surface, point, seed_u, seed_v, [u0, u1, v0, v1], closed_u, closed_v,
+        switch!("BREP_PROJECTION_LAZY_DERIVATIVES", false), LINEAR_TOLERANCE, rounding_exit)?;
     let projected = surface.evaluate(result.u, result.v)?;
     Ok(SurfaceProjection {
         u: result.u,
@@ -944,6 +969,32 @@ pub fn project_point_to_surface_from_seed(
     point: Vec3,
     seed: [f64; 2],
 ) -> Result<SurfaceProjection, String> {
+    from_seed_at(surface, point, seed, std::panic::Location::caller(), false)
+}
+
+/// [`project_point_to_surface_from_seed`] for a caller that reads the foot's
+/// distance and position only to compare them, not to place geometry: Newton
+/// stops once a step would move the image by no more than rounding
+/// (`surface_newton_impl`'s `rounding_exit`) instead of walking the noise to
+/// the stall or the cap. Taken only where `BREP_PROJECTION_NEWTON_NOISE_EXIT`
+/// is on (default; `=0` answers as [`project_point_to_surface_from_seed`]).
+/// The pcurve fit's native reads ([`crate::pcurve`]) are its one caller.
+#[track_caller]
+pub fn project_point_to_surface_from_seed_resolved(
+    surface: &NurbsSurface,
+    point: Vec3,
+    seed: [f64; 2],
+) -> Result<SurfaceProjection, String> {
+    from_seed_at(surface, point, seed, std::panic::Location::caller(), switch!("BREP_PROJECTION_NEWTON_NOISE_EXIT", true))
+}
+
+fn from_seed_at(
+    surface: &NurbsSurface,
+    point: Vec3,
+    seed: [f64; 2],
+    caller: &'static std::panic::Location<'static>,
+    rounding_exit: bool,
+) -> Result<SurfaceProjection, String> {
     crate::work_counts::add(|c| c.projection_from_seed += 1);
     let _wall = crate::wall_profile::Scope::enter(crate::wall_profile::SEEDED);
     let _lap = crate::projection_profile::Lap::enter(crate::projection_profile::LANE_FROM_SEED, surface);
@@ -957,11 +1008,20 @@ pub fn project_point_to_surface_from_seed(
             return Ok(projection);
         }
     }
-    let caller = std::panic::Location::caller();
     if !seeded_answer_admitted(caller) {
         return project_point_to_surface_general(surface, point);
     }
-    let seeded = project_point_to_surface_seeded(surface, point, seed[0], seed[1])?;
+    let seeded = if rounding_exit {
+        crate::work_counts::add(|c| c.projection_seeded += 1);
+        let _wall = crate::wall_profile::Scope::enter(crate::wall_profile::SEEDED);
+        let _lap = crate::projection_profile::Lap::enter(crate::projection_profile::LANE_SEEDED, surface);
+        match surface.affine_sphere().and_then(|ellipsoid| ellipsoid.project(surface, point)) {
+            Some(projection) => projection,
+            None => seeded_newton(surface, point, seed[0], seed[1], true)?,
+        }
+    } else {
+        project_point_to_surface_seeded(surface, point, seed[0], seed[1])?
+    };
     if seed_audit_enabled() {
         let nearest = project_point_to_surface_general(surface, point)?;
         if seeded.point.sub(nearest.point).length() > LINEAR_TOLERANCE {
@@ -1052,7 +1112,7 @@ fn seed_audit_record(
 /// entry point in the kernel.
 fn projection_seed_grid(surface: &NurbsSurface) -> Result<&SampleGrid, String> {
     if let Some(grid) = surface.projection_grid.get() {
-        return Ok(grid);
+        return Ok(&**grid);
     }
     tables_within_limit(surface)?;
     let [u0, u1] = surface.domain_u()?;
@@ -1086,7 +1146,7 @@ fn projection_seed_grid(surface: &NurbsSurface) -> Result<&SampleGrid, String> {
             }
         }
     }
-    Ok(surface.projection_grid.get_or_init(|| SampleGrid::new(grid)))
+    Ok(&**surface.projection_grid.get_or_init(|| std::sync::Arc::new(SampleGrid::new(grid))))
 }
 
 /// The dense fallback grid for degenerate general projection: (u, v, point)
@@ -1097,7 +1157,7 @@ fn projection_seed_grid(surface: &NurbsSurface) -> Result<&SampleGrid, String> {
 /// pure distance scan over reused points (bit-identical seed).
 fn projection_dense_grid(surface: &NurbsSurface) -> Result<&SampleGrid, String> {
     if let Some(grid) = surface.projection_dense_grid.get() {
-        return Ok(grid);
+        return Ok(&**grid);
     }
     tables_within_limit(surface)?;
     let [u0, u1] = surface.domain_u()?;
@@ -1118,7 +1178,7 @@ fn projection_dense_grid(surface: &NurbsSurface) -> Result<&SampleGrid, String> 
             grid.push((u, v, surface.evaluate(u, v)?));
         }
     }
-    Ok(surface.projection_dense_grid.get_or_init(|| SampleGrid::with_tree(grid)))
+    Ok(&**surface.projection_dense_grid.get_or_init(|| std::sync::Arc::new(SampleGrid::with_tree(grid))))
 }
 
 /// Samples per block of a [`SampleGrid`].
@@ -3418,6 +3478,7 @@ pub fn curve_foot_newton(
     let (_, nearest, squared) = curve_foot_newton_state(curve, point, seed, bracket, policy)?;
     Ok((nearest, squared))
 }
+
 
 
 

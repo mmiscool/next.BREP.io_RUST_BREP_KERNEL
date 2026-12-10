@@ -39,7 +39,7 @@ fn common_fields(fields: &mut serde_json::Value) {
         "generateSolid": {"type": "boolean", "label": "Generate weld solid", "default_value": true,
             "hint": "On by default: build the bead as a separate solid. Off keeps the weld and its callout."},
         "weldColor": {"type": "color", "label": "Weld colour", "default_value": "#d9822b",
-            "hint": "Colour of the bead solid in the 3D view and exports."},
+            "appliesWhen": {"field": "generateSolid", "is": [true]}, "hint": "Colour of the bead solid in the 3D view and exports."},
         "process": {"type": "string", "label": "Process / specification", "default_value": "", "hint": "Optional process or specification shown in linked weld callouts."}
     });
     for (key, value) in more.as_object().expect("fields") {

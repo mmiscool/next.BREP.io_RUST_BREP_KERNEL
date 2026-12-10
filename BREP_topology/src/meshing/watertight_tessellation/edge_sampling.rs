@@ -20,7 +20,45 @@ pub(super) const MAX_REFINE_PASSES: usize = 12;
 /// independent of edge iteration order — the serial==parallel face-stride
 /// fingerprint holds. `MAX_REFINE_PASSES` bounds the total work (each pass
 /// halves an edge's normal swing, so it converges in a few passes).
-pub(super) const ANGULAR_TOL: f64 = 0.35;
+pub(super) const ANGULAR_TOL_LEGACY: f64 = 0.35;
+
+/// `BREP_TESS_ANGULAR_CAP` (default off): the
+/// display angular caps fall from 0.35 rad (20 deg) to 10 deg per segment on curved edges
+/// ([`edge_angular_tol`]) and face interiors ([`angular_tol`]), and the interior sag floor
+/// from 1/4 to 1/16 of the chord, IN ADDITION to the chord. The chord comes from the
+/// solid's distance from the origin, so a small bend far from it (a lead at 5 units with a
+/// 0.1 bend) got a chord near its own sagitta and showed 17 deg facets. Floors: the edge
+/// spans stay under [`MAX_EDGE_SPANS`] and face refinement under `MAX_REFINE_PASSES`;
+/// the sag floor stops angular splitting once a segment sags under chord/16.
+pub(super) const ANGULAR_CAP_DEFAULT: bool = false;
+pub(super) const ANGULAR_CAP_DEGREES: f64 = 10.0;
+
+/// The cap in radians: [`ANGULAR_CAP_DEGREES`], or `BREP_TESS_ANGULAR_CAP_DEG`
+/// (a measurement knob for the cost of other caps; frozen builds take the const).
+pub(super) fn angular_cap_radians() -> f64 {
+    static CELL: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *CELL.get_or_init(|| {
+        let degrees = if brep_geometry::env_read::FROZEN {
+            ANGULAR_CAP_DEGREES
+        } else {
+            brep_geometry::env_read::var("BREP_TESS_ANGULAR_CAP_DEG")
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|degrees| *degrees >= 1.0 && *degrees <= 30.0)
+                .unwrap_or(ANGULAR_CAP_DEGREES)
+        };
+        degrees.to_radians()
+    })
+}
+
+pub(super) fn angular_cap_enabled() -> bool {
+    crate::switch!("BREP_TESS_ANGULAR_CAP", ANGULAR_CAP_DEFAULT)
+}
+
+/// The face-interior angular threshold (radians): see [`ANGULAR_TOL_LEGACY`].
+pub(super) fn angular_tol() -> f64 {
+    if angular_cap_enabled() { angular_cap_radians() } else { ANGULAR_TOL_LEGACY }
+}
 
 /// Lower bound, as a fraction of the chord tolerance, on the 3D chord sag an
 /// interior edge must still have for the angular criterion to keep splitting
@@ -31,7 +69,12 @@ pub(super) const ANGULAR_TOL: f64 = 0.35;
 /// stops there — bounding it to roughly one subdivision beyond the chord-driven
 /// mesh (the primitives whose seed grid sits at ≈ chord sag keep their
 /// curvature win; a pathological face cannot explode).
-pub(super) const ANGULAR_SAG_FLOOR: f64 = 0.25;
+pub(super) const ANGULAR_SAG_FLOOR_LEGACY: f64 = 0.25;
+
+/// The interior sag floor (fraction of the chord): see [`ANGULAR_SAG_FLOOR_LEGACY`].
+pub(super) fn angular_sag_floor() -> f64 {
+    if angular_cap_enabled() { 0.0625 } else { ANGULAR_SAG_FLOOR_LEGACY }
+}
 
 /// Curvature-adaptive (angular) EDGE-sampling threshold, in radians — the edge
 /// analog of OpenCASCADE's scale-independent angular deflection.
@@ -56,7 +99,12 @@ pub(super) const ANGULAR_SAG_FLOOR: f64 = 0.25;
 /// parallel face-stride fingerprint holds. Bounded by `MAX_EDGE_SPANS`: the
 /// total tangent rotation of an edge is finite (2π for a full circle → ~32
 /// bisected segments), so a tiny high-curvature edge cannot explode.
-pub(super) const EDGE_ANGULAR_TOL: f64 = 0.35;
+pub(super) const EDGE_ANGULAR_TOL_LEGACY: f64 = 0.35;
+
+/// The edge angular threshold (radians): see [`EDGE_ANGULAR_TOL_LEGACY`].
+pub(super) fn edge_angular_tol() -> f64 {
+    if angular_cap_enabled() { angular_cap_radians() } else { EDGE_ANGULAR_TOL_LEGACY }
+}
 
 /// Perpendicular distance from `point` to the segment [a, b] — the true
 /// chordal deflection. Distance-to-midpoint would add the tangential offset
@@ -111,7 +159,7 @@ fn edge_fractions_with_guard(
     // first derivative degenerates (a pole/cusp). A degenerate tangent is
     // treated as "within angle" below so a zero-length tangent never
     // force-splits — there the chord criterion governs.
-    let angular_cos = EDGE_ANGULAR_TOL.cos();
+    let angular_cos = edge_angular_tol().cos();
     let tangent = |fraction: f64| -> Result<Option<Vec3>, String> {
         let parameter = edge.t0 + (edge.t1 - edge.t0) * fraction;
         let (_, derivative) = edge.curve.deriv1(parameter)?;

@@ -206,8 +206,10 @@ impl RenderCore {
             rgba[3] *= opacity.max(EMPHASIS_EDGE_MIN_OPACITY);
             rgba
         };
-        style.selected.write(q, emphasis(settings.edge_selected_color), params);
-        style.hovered.write(q, emphasis(settings.hover_color), params);
+        // Wider than at rest, as the theme's own selected edge (`edge_selected`).
+        let emphasised = [settings.edge_width_px + SELECTED_EDGE_EXTRA_PX, EDGE_NUDGE * 1.5, 0.0, 0.0];
+        style.selected.write(q, emphasis(settings.edge_selected_color), emphasised);
+        style.hovered.write(q, emphasis(settings.hover_color), emphasised);
     }
 
     /// Build this solid's per-edge style palette and the per-edge index into it.
@@ -610,8 +612,14 @@ impl RenderCore {
         self.context_hovered.write(q, translucent(settings.hover_color, 0.45), [0.0; 4]);
         let edge_params = [settings.edge_width_px, EDGE_NUDGE, 0.0, 0.0];
         s.edge_base.write(q, settings.edge_color, edge_params);
-        s.edge_selected.write(q, settings.edge_selected_color, edge_params);
-        s.edge_hovered.write(q, settings.hover_color, edge_params);
+        // A selected or hovered edge is drawn WIDER than an edge at rest, with
+        // the selected-face outline's extra nudge, so it reads at a glance:
+        // at the shipped 1 px edge width it was a 1 px line that only its
+        // colour told apart (owner 2026-12-06: "you can no longer see what
+        // you have clicked on and selected", an edge or a corner).
+        let emphasised_edge = [settings.edge_width_px + SELECTED_EDGE_EXTRA_PX, EDGE_NUDGE * 1.5, 0.0, 0.0];
+        s.edge_selected.write(q, settings.edge_selected_color, emphasised_edge);
+        s.edge_hovered.write(q, settings.hover_color, emphasised_edge);
         let mut hidden = settings.edge_color;
         hidden[3] = settings.hidden_edge_alpha;
         s.edge_hidden.write(q, hidden, edge_params);
@@ -630,10 +638,11 @@ impl RenderCore {
         );
         let point_params = [settings.vertex_size_px, 0.0, 0.0, 0.0];
         s.point_base.write(q, settings.vertex_color, point_params);
-        s.point_selected
-            .write(q, settings.vertex_selected_color, [settings.vertex_size_px + 1.0, 0.0, 0.0, 0.0]);
-        s.point_hovered
-            .write(q, settings.hover_color, [settings.vertex_size_px + 1.0, 0.0, 0.0, 0.0]);
+        // A selected or hovered vertex: a dot clearly bigger than the dots at
+        // rest (it was one pixel bigger, the same size to the eye).
+        let emphasised_point = [settings.vertex_size_px + SELECTED_VERTEX_EXTRA_PX, 0.0, 0.0, 0.0];
+        s.point_selected.write(q, settings.vertex_selected_color, emphasised_point);
+        s.point_hovered.write(q, settings.hover_color, emphasised_point);
         let axis_params = [2.0, EDGE_NUDGE, 0.0, 0.0];
         s.axis_x.write(q, [0.91, 0.30, 0.32, 1.0], axis_params);
         s.axis_y.write(q, [0.27, 0.80, 0.42, 1.0], axis_params);

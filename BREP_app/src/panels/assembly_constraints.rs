@@ -912,6 +912,7 @@ impl AssemblyConstraintsPanel {
             // Conditional fields (a limit mate's range vs its target), from
             // the kernel's one rule.
             hidden: Some(&hidden),
+            help: None,
             // The panel shows ONE form at a time, but its hit map holds the
             // tree's `acon:*` keys too AND is scanned alongside the history
             // panel's by the headed verifier — so the form's keys stay

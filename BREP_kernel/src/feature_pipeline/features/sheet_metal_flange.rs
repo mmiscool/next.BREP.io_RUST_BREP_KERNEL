@@ -250,12 +250,14 @@ pub fn schema() -> serde_json::Value {
             "type": "number",
             "default_value": 0,
             "min": 0,
+            "appliesWhen": { "field": "reliefType", "isNot": ["none"] },
             "hint": "Relief slot width along the edge, cut into the rim flush with the band end. 0 = default: the sheet thickness."
         },
         "reliefDepth": {
             "type": "number",
             "default_value": 0,
             "min": 0,
+            "appliesWhen": { "field": "reliefType", "isNot": ["none"] },
             "hint": "How far the relief reaches past the fold line into the web. 0 = default: the neutral-fiber bend allowance |angle|·(R + k·t)."
         },
         "cornerType": {

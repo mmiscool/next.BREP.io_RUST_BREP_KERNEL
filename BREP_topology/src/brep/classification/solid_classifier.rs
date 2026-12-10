@@ -88,6 +88,19 @@ fn metric_trim_enabled() -> bool {
     switch!("BREP_CLASSIFY_METRIC_TRIM", true)
 }
 
+/// `BREP_CLASSIFY_PREPARED_HOLD` (default off): the classifier holds each
+/// face's prepared trim record instead of finding it by content hash on every
+/// trim test (see `SolidClassifier::trim_test`).
+fn prepared_hold_enabled() -> bool {
+    switch!("BREP_CLASSIFY_PREPARED_HOLD", false)
+}
+
+/// `BREP_CLASSIFY_PREPARED_HOLD_CHECK` (default off): every trim test read
+/// both ways, one line each, `disagree=true` where they differ.
+fn prepared_hold_check() -> bool {
+    switch!("BREP_CLASSIFY_PREPARED_HOLD_CHECK", false)
+}
+
 /// `BREP_CLASSIFY_METRIC_TRIM_CHECK` (default off): compute the old read and
 /// the metric read side by side and print each ray hit where they differ.
 fn metric_trim_check() -> bool {
@@ -109,9 +122,15 @@ fn metric_trim_check() -> bool {
 /// ellipse misses all nine only if it cuts off a cap between two tips, at
 /// least `cos 22.5°` (0.92) of the band from the hit. Hits on a near-isotropic
 /// chart and hits the old band reads `Inside` or `Outside` read as before.
-fn metric_trim(face: &FaceRecord, u: f64, v: f64, spatial: f64) -> Result<PolygonClass, String> {
+fn metric_trim(
+    face: &FaceRecord,
+    u: f64,
+    v: f64,
+    spatial: f64,
+    trim: &dyn Fn(Vec2, f64) -> Result<PolygonClass, String>,
+) -> Result<PolygonClass, String> {
     let band = face_uv_tolerance(face, u, v, spatial);
-    let old = parameter_point_in_face(face, Vec2 { x: u, y: v }, band)?;
+    let old = trim(Vec2 { x: u, y: v }, band)?;
     let check = metric_trim_check();
     if old != PolygonClass::Boundary || !(metric_trim_enabled() || check) {
         return Ok(old);
@@ -129,13 +148,13 @@ fn metric_trim(face: &FaceRecord, u: f64, v: f64, spatial: f64) -> Result<Polygo
     if !(minor > 0.0) || along_u.max(along_v) <= 4.0 * minor {
         return Ok(old);
     }
-    let centre = parameter_point_in_face(face, Vec2 { x: u, y: v }, minor)?;
+    let centre = trim(Vec2 { x: u, y: v }, minor)?;
     let mut answer = centre;
     if centre != PolygonClass::Boundary {
         for step in 0..8 {
             let angle = step as f64 * std::f64::consts::FRAC_PI_4;
             let tip = Vec2 { x: u + along_u * angle.cos(), y: v + along_v * angle.sin() };
-            if parameter_point_in_face(face, tip, minor)? != centre {
+            if trim(tip, minor)? != centre {
                 answer = PolygonClass::Boundary;
                 break;
             }
@@ -291,11 +310,11 @@ fn ray_face_intersections(
     crate::curve_surface_intersection::intersect_ray_surface(sub_ray, surface, tolerance)
 }
 
-/// `BREP_CLASSIFY_RAY_CLEAR` (default on since its promotion; `=0` restores the search alone): a ray the sampled search would take against a freeform
+/// `BREP_CLASSIFY_RAY_CLEAR` (default off since 0.37.0, the ray hull seeds having made the pre-test redundant; `=1` restores it): a ray the sampled search would take against a freeform
 /// face is first proved clear of it by hull boxes (`crate::curve_clear`); most such searches find
 /// nothing, each after many Newton starts that open with a global projection.
 fn ray_clear_enabled() -> bool {
-    switch!("BREP_CLASSIFY_RAY_CLEAR", true)
+    switch!("BREP_CLASSIFY_RAY_CLEAR", false)
 }
 
 /// Point-in-solid classification with per-solid precomputation: face
@@ -312,6 +331,21 @@ pub struct SolidClassifier<'a> {
     /// at most `cap` (the feature-scale design's B6/B6′; empty unless the boolean's
     /// `BREP_FEATURE_SCALE_SELECT` sets it with [`Self::with_coincident_caps`]).
     coincident_caps: Vec<(Aabb, f64)>,
+    /// Each face's prepared trim record and the lane switches it was taken
+    /// under, held for the classifier's life (`BREP_CLASSIFY_PREPARED_HOLD`).
+    prepared: std::cell::RefCell<Vec<Option<(u64, std::rc::Rc<PreparedFace>)>>>,
+    /// `BREP_CLASSIFY_PREPARED_HOLD_CHECK`: trim tests read both ways, and how
+    /// many of them differed; printed once when the classifier is dropped.
+    hold_check: std::cell::Cell<(usize, usize)>,
+}
+
+impl Drop for SolidClassifier<'_> {
+    fn drop(&mut self) {
+        let (tests, differ) = self.hold_check.get();
+        if tests > 0 {
+            eprintln!("CLASSIFY_PREPARED_HOLD tests={tests} disagree={differ} applied={}", prepared_hold_enabled());
+        }
+    }
 }
 
 /// Clip the segment `start + s·direction, s ∈ [0, length]` to `bounds`
@@ -406,7 +440,52 @@ impl<'a> SolidClassifier<'a> {
             bvh,
             tolerance,
             coincident_caps: Vec::new(),
+            prepared: std::cell::RefCell::new(Vec::new()),
+            hold_check: std::cell::Cell::new((0, 0)),
         })
+    }
+
+    /// The trim test of face `index` (`face`) at `point`: [`parameter_point_in_face`],
+    /// or, with `BREP_CLASSIFY_PREPARED_HOLD`, the same read on the face's
+    /// prepared record held by this classifier. `prepared_face` hashes the
+    /// whole face to find that record on every call (3.1% of kernel CPU on
+    /// the conformance cases around the board's median, S1's prof6); the
+    /// record is the one the cache returns, taken again whenever the lane
+    /// switches it was taken under change, so the answer is the same.
+    /// `BREP_CLASSIFY_PREPARED_HOLD_CHECK=1` reads both, counts the tests whose
+    /// answers differ and prints the counts once when the classifier is
+    /// dropped (`disagree=` the count), keeping the switch's answer.
+    fn trim_test(&self, index: usize, face: &FaceRecord, point: Vec2, tolerance: f64) -> Result<PolygonClass, String> {
+        let (hold, check) = (prepared_hold_enabled(), prepared_hold_check());
+        if !hold && !check {
+            return parameter_point_in_face(face, point, tolerance);
+        }
+        let switches = lane_switches().to_bits();
+        let prepared = {
+            let mut held = self.prepared.borrow_mut();
+            if held.len() != self.faces.len() {
+                held.resize(self.faces.len(), None);
+            }
+            match &held[index] {
+                Some((bits, record)) if *bits == switches => record.clone(),
+                _ => {
+                    let record = prepared_face(face);
+                    held[index] = Some((switches, record.clone()));
+                    record
+                }
+            }
+        };
+        let held = parameter_point_in_face_prepared(face, &prepared, point, tolerance);
+        if check {
+            let fresh = parameter_point_in_face(face, point, tolerance);
+            let disagree = format!("{held:?}") != format!("{fresh:?}");
+            let (tests, differ) = self.hold_check.get();
+            self.hold_check.set((tests + 1, differ + usize::from(disagree)));
+            if !hold {
+                return fresh;
+            }
+        }
+        held
     }
 
     /// The orientation a chord through `through` along `direction` reads, or
@@ -457,7 +536,7 @@ impl<'a> SolidClassifier<'a> {
                     return Ok(None);
                 }
                 let uv = Vec2 { x: intersection.u, y: intersection.v };
-                match parameter_point_in_face(face, uv, face_uv_tolerance(face, uv.x, uv.y, on_tolerance))? {
+                match self.trim_test(index, face, uv, face_uv_tolerance(face, uv.x, uv.y, on_tolerance))? {
                     PolygonClass::Outside => continue,
                     PolygonClass::Boundary => return Ok(None),
                     PolygonClass::Inside => {}
@@ -598,7 +677,7 @@ impl<'a> SolidClassifier<'a> {
                 continue;
             }
             let uv = Vec2 { x: projection.u, y: projection.v };
-            if parameter_point_in_face(face, uv, face_uv_tolerance(face, projection.u, projection.v, band))? == PolygonClass::Outside {
+            if self.trim_test(index, face, uv, face_uv_tolerance(face, projection.u, projection.v, band))? == PolygonClass::Outside {
                 continue;
             }
             let Ok(normal) = face_normal(face, projection.u, projection.v) else { continue };
@@ -623,7 +702,7 @@ impl<'a> SolidClassifier<'a> {
                     if !(distance > offset) || distance > reach {
                         continue;
                     }
-                    let trim = parameter_point_in_face(
+                    let trim = self.trim_test(other,
                         other_face,
                         Vec2 { x: hit.u, y: hit.v },
                         face_uv_tolerance(other_face, hit.u, hit.v, resolution),
@@ -666,7 +745,7 @@ impl<'a> SolidClassifier<'a> {
             }
             let uv_tolerance = face_uv_tolerance(face, projection.u, projection.v, on_tolerance);
             let trim_started = classify_profile_started();
-            let trim = parameter_point_in_face(
+            let trim = self.trim_test(index,
                 face,
                 Vec2 {
                     x: projection.u,
@@ -777,7 +856,7 @@ impl<'a> SolidClassifier<'a> {
                 for intersection in intersections {
                     if intersection.point.sub(point).length() <= on_tolerance {
                         let trim_started = classify_profile_started();
-                        let trim = parameter_point_in_face(
+                        let trim = self.trim_test(index,
                             face,
                             Vec2 {
                                 x: intersection.u,
@@ -801,7 +880,7 @@ impl<'a> SolidClassifier<'a> {
                         continue 'directions;
                     }
                     let trim_started = classify_profile_started();
-                    let trim_class = metric_trim(face, intersection.u, intersection.v, on_tolerance)?;
+                    let trim_class = metric_trim(face, intersection.u, intersection.v, on_tolerance, &|uv, band| self.trim_test(index, face, uv, band))?;
                     classify_profile(|p| {
                         p.ray_trim_tests += 1;
                         p.ray_trim_ms += classify_elapsed_ms(trim_started);
@@ -915,7 +994,7 @@ impl<'a> SolidClassifier<'a> {
                 continue;
             }
             let uv_tolerance = face_uv_tolerance(face, projection.u, projection.v, band);
-            if let PolygonClass::Inside = parameter_point_in_face(
+            if let PolygonClass::Inside = self.trim_test(index,
                 face,
                 Vec2 {
                     x: projection.u,
@@ -951,6 +1030,7 @@ pub fn classify_point(
     classify_profile_report("classify_point");
     result
 }
+
 
 
 

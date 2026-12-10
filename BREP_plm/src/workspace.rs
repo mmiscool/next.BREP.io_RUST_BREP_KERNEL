@@ -210,6 +210,14 @@ fn may_see(state: &State, viewer: &User, e: &WorkspaceEntry) -> Result<(), Error
     may_read_folder(state, viewer, entry(state, &e.parent)?)
 }
 
+/// The entry `id`, if `viewer` may read it: what a project link to a
+/// workspace entry is checked against when it is added ([`crate::projects`]).
+pub(crate) fn readable<'a>(state: &'a State, viewer: &User, id: &str) -> Result<&'a WorkspaceEntry, Error> {
+    let e = entry(state, id)?;
+    may_see(state, viewer, e)?;
+    Ok(e)
+}
+
 /// Who may change what is in the folder or Home `parent` (empty: the Home
 /// of `home`): the folder's owner, or the Home's user.
 fn container_owner(state: &State, parent: &str, home: &str) -> Result<String, Error> {

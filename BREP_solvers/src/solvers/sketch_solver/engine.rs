@@ -26,7 +26,9 @@ impl Engine {
                 .unwrap_or(Value::Null);
             let x = coerce_coord(obj.and_then(|o| o.get("x")));
             let y = coerce_coord(obj.and_then(|o| o.get("y")));
-            let fixed = truthy(obj.and_then(|o| o.get("fixed")));
+            // A point's `fixed` key is never read: `⏚` grounds and the request's
+            // pins are the only holds.
+            let fixed = false;
             let construction = obj.and_then(|o| o.get("construction")) == Some(&Value::Bool(true));
             let external_reference =
                 obj.and_then(|o| o.get("externalReference")) == Some(&Value::Bool(true));
@@ -74,7 +76,18 @@ impl Engine {
             sig_scratch_before: Vec::new(),
             sig_scratch_after: Vec::new(),
             min_change: false,
+            hold_pins: false,
+            pins_failed: false,
         })
+    }
+
+    /// Hold these points where they are for this solve (the request's pins).
+    pub(super) fn pin(&mut self, ids: &[Value]) {
+        for id in ids {
+            if let Some(&i) = self.point_index.get(&point_key(id)) {
+                self.points[i].fixed = true;
+            }
+        }
     }
 
     pub(super) fn tolerance(&self) -> f64 {
@@ -493,131 +506,181 @@ impl Engine {
         // the full relaxation below runs as before.
         self.pass_token = format!("{cycle_id}:drag");
         let min_changed = self.min_change && self.min_change_solve()?;
-        let polish_complete = if min_changed {
-            // The min-change solve met every row to the polish's own exactness.
+        // HELD DRAG (`BREP_SKETCH_DRAG_HOLD`, default on, `0` restores relaxing a
+        // drag frame like any solve): see `held_drag_step`. A frame it cannot
+        // answer is reported through `pins_failed`, and the caller solves it again
+        // unheld.
+        let held = !min_changed && self.hold_pins && self.held_drag_step()?;
+        if self.hold_pins && !min_changed && !held {
+            self.pins_failed = true;
+        }
+        let polish_complete = if min_changed || held {
+            // The min-change solve and the held step met every row to the polish's
+            // own exactness.
             true
         } else {
-            // The coordinates as the caller stored them, before the tidy below
-            // rounds them onto the relaxation's six-decimal grid. The polish starts
-            // from these wherever relaxation never moved a coordinate off that grid.
-            let stored: Vec<(f64, f64)> = self.points.iter().map(|p| (p.x, p.y)).collect();
-            self.tidy_decimals_of_points(decimals_places, true);
+            'relax: {
+                // The coordinates as the caller stored them, before the tidy below
+                // rounds them onto the relaxation's six-decimal grid. The polish starts
+                // from these wherever relaxation never moved a coordinate off that grid.
+                let stored: Vec<(f64, f64)> = self.points.iter().map(|p| (p.x, p.y)).collect();
+                self.tidy_decimals_of_points(decimals_places, true);
 
-            // Ground first, then everything.
-            self.pass_token = format!("{cycle_id}:pre");
-            self.process_constraints_of_type(&Filter::Type(CType::Ground, "⏚"))?;
-            self.process_constraints_of_type(&Filter::All)?;
+                // Ground first, then everything.
+                self.pass_token = format!("{cycle_id}:pre");
+                self.process_constraints_of_type(&Filter::Type(CType::Ground, "⏚"))?;
 
-            let order = [
-                Filter::Type(CType::PointOnLine, "⏛"),
-                Filter::Type(CType::Horizontal, "━"),
-                Filter::Type(CType::Vertical, "│"),
-                Filter::Type(CType::Midpoint, "⋯"),
-                Filter::Type(CType::Distance, "⟺"),
-                Filter::Type(CType::PointLine, POINT_LINE_DISTANCE_TYPE),
-                Filter::Type(CType::EqualDistance, "⇌"),
-                Filter::Type(CType::Angle, "∠"),
-                Filter::Type(CType::Perpendicular, "⟂"),
-                Filter::Type(CType::Parallel, "∥"),
-                Filter::Type(CType::Collinear, COLLINEAR_TYPE),
-                Filter::Type(CType::Concentric, CONCENTRIC_TYPE),
-                Filter::Type(CType::EqualRadius, EQUAL_RADIUS_TYPE),
-                Filter::Type(CType::Symmetric, SYMMETRIC_TYPE),
-                Filter::Type(CType::Tangent, TANGENT_TYPE),
-                // Curvature AFTER tangency: a `ϰ` carries its own G1 stage, and
-                // running it behind `⌒` lets a sketch that states both on one anchor
-                // settle on the tangent direction first.
-                Filter::Type(CType::SplineCurvature, SPLINE_CURVATURE_TYPE),
-                // Foot-parameter tangency behind both: `∿` states where a curve
-                // TOUCHES something, and running it after the anchor lanes lets a
-                // sketch that states both settle the anchor's direction first — the
-                // same reasoning that put `ϰ` behind `⌒`.
-                Filter::Type(CType::SplineFootTangent, SPLINE_FOOT_TANGENT_TYPE),
-                Filter::Type(CType::EqualDistance, "⇌"),
-                Filter::Type(CType::Distance, "⟺"),
-                Filter::Type(CType::PointLine, POINT_LINE_DISTANCE_TYPE),
-                Filter::Type(CType::EqualDistance, "⇌"),
-                Filter::Type(CType::Distance, "⟺"),
-                Filter::Type(CType::PointLine, POINT_LINE_DISTANCE_TYPE),
-                Filter::Type(CType::PointOnLine, "⏛"),
-                Filter::Type(CType::Horizontal, "━"),
-                Filter::Type(CType::Vertical, "│"),
-            ];
-            let coincident = Filter::Type(CType::Coincident, "≡");
-            let horizontal = Filter::Type(CType::Horizontal, "━");
-            let ascii_pipe = Filter::Type(CType::Other, "|");
-
-            let mut prev = self.all_points_signature();
-            for iteration in 0..iterations {
-                self.pass_token = format!("{cycle_id}:{iteration}");
-                for step in &order {
-                    self.process_constraints_of_type(step)?;
-                    self.process_constraints_of_type(&coincident)?;
-                    self.process_constraints_of_type(&horizontal)?;
-                    self.process_constraints_of_type(&ascii_pipe)?;
-                    self.tidy_decimals_of_points(decimals_places, false);
-                    self.process_constraints_of_type(&horizontal)?;
-                    self.process_constraints_of_type(&ascii_pipe)?;
-                    self.tidy_decimals_of_points(decimals_places, false);
+                // WALK FIRST (`BREP_SKETCH_CONTINUATION`, see `continuation.rs`): a
+                // solved sketch whose dimension values were edited walks to the new
+                // values from the caller's own coordinates, and relaxation runs only
+                // when that walk cannot meet every row. The walk keeps the shape the
+                // user drew (no tangent changes side, no arc closes), and it is
+                // cheap where relaxation is not: on a keyhole sketch
+                // relaxation runs to its iteration cap.
+                let walk_on = self.settings.newton_polish
+                    && brep_geometry::switch!("BREP_SKETCH_NEAREST_SOLUTION", true)
+                    && brep_geometry::switch!("BREP_SKETCH_CONTINUATION", true);
+                let walked_first = walk_on && self.is_a_dimension_edit(&stored);
+                if walked_first && self.walk_from(&stored) {
+                    break 'relax true;
                 }
-                let current = self.all_points_signature();
-                if current == prev && !self.has_pending_distance_target_slides() {
-                    break;
-                }
-                prev = current;
-            }
+                self.process_constraints_of_type(&Filter::All)?;
 
-            // Global least-squares polish. Relaxation above only reaches its ~1e-5
-            // residual floor (and the per-iteration 6-decimal `tidy` snaps points to
-            // that floor); this drives the constraint residuals to machine precision
-            // so downstream features receive exact geometry. It runs AFTER the final
-            // `tidy` pass and its result is deliberately NOT re-rounded, so the gained
-            // precision survives into the emitted points below.
-            //
-            // The tidy also ROUNDS THE INPUT, and the polish cannot recover a digit
-            // it was never given. When relaxation moved NOTHING — every coordinate
-            // is still bit for bit its stored value rounded — the sketch was already
-            // at rest on the grid, and the polish starts from the stored digits
-            // instead. Without that, a sketch already consistent to machine
-            // precision comes out on a DIFFERENT consistent configuration: an arc
-            // drawn through (7, 0), (6, −√3), (5, 0) had −√3 rounded to −1.732051,
-            // its implied equal-radius row read 1.66e-7, and the polish settled on a
-            // circle of radius 2 + 8.3e-8 about a centre 5.6e-8 away — which moved
-            // the thicken-torus-fold-band-full-revolution row 4.0e-6 off a closed
-            // form its lib fixture reads to 1.3e-8.
-            //
-            // All or nothing, never coordinate by coordinate. Once relaxation has
-            // moved a point, it moved it to satisfy a row against its partners'
-            // ROUNDED values, and handing those partners back their stored digits
-            // reopens that row by up to half a grid step: restored per coordinate,
-            // two spline fixtures ended with an anchor 2.1e-7 and 2.5e-7 off its
-            // rim. Such a sketch keeps the grid start it always had.
-            //
-            // The relaxation itself is unchanged, so only the polish's starting
-            // point moves, by at most the grid's half step — inside relaxation's own
-            // floor, which is also why a polish SKIPPED for cost leaves the restored
-            // points standing unpolished without harm. A sketch whose every stored
-            // coordinate is on the grid restores to itself, and so does any sketch
-            // this solver saved: its output rounds back to the grid point it was
-            // polished from.
-            if self.settings.newton_polish {
-                let k = 10f64.powi(decimals_places);
-                let on_grid = |stored: f64, now: f64| {
-                    stored.is_finite() && (js_round(stored * k) / k).to_bits() == now.to_bits()
-                };
-                let at_rest = self
-                    .points
-                    .iter()
-                    .zip(&stored)
-                    .all(|(point, &(x, y))| on_grid(x, point.x) && on_grid(y, point.y));
-                if at_rest {
-                    for (point, (x, y)) in self.points.iter_mut().zip(stored) {
-                        point.x = x;
-                        point.y = y;
+                let order = [
+                    Filter::Type(CType::PointOnLine, "⏛"),
+                    Filter::Type(CType::Horizontal, "━"),
+                    Filter::Type(CType::Vertical, "│"),
+                    Filter::Type(CType::Midpoint, "⋯"),
+                    Filter::Type(CType::Distance, "⟺"),
+                    Filter::Type(CType::PointLine, POINT_LINE_DISTANCE_TYPE),
+                    Filter::Type(CType::EqualDistance, "⇌"),
+                    Filter::Type(CType::Angle, "∠"),
+                    Filter::Type(CType::Perpendicular, "⟂"),
+                    Filter::Type(CType::Parallel, "∥"),
+                    Filter::Type(CType::Collinear, COLLINEAR_TYPE),
+                    Filter::Type(CType::Concentric, CONCENTRIC_TYPE),
+                    Filter::Type(CType::EqualRadius, EQUAL_RADIUS_TYPE),
+                    Filter::Type(CType::Symmetric, SYMMETRIC_TYPE),
+                    Filter::Type(CType::Tangent, TANGENT_TYPE),
+                    // Curvature AFTER tangency: a `ϰ` carries its own G1 stage, and
+                    // running it behind `⌒` lets a sketch that states both on one anchor
+                    // settle on the tangent direction first.
+                    Filter::Type(CType::SplineCurvature, SPLINE_CURVATURE_TYPE),
+                    // Foot-parameter tangency behind both: `∿` states where a curve
+                    // TOUCHES something, and running it after the anchor lanes lets a
+                    // sketch that states both settle the anchor's direction first — the
+                    // same reasoning that put `ϰ` behind `⌒`.
+                    Filter::Type(CType::SplineFootTangent, SPLINE_FOOT_TANGENT_TYPE),
+                    Filter::Type(CType::EqualDistance, "⇌"),
+                    Filter::Type(CType::Distance, "⟺"),
+                    Filter::Type(CType::PointLine, POINT_LINE_DISTANCE_TYPE),
+                    Filter::Type(CType::EqualDistance, "⇌"),
+                    Filter::Type(CType::Distance, "⟺"),
+                    Filter::Type(CType::PointLine, POINT_LINE_DISTANCE_TYPE),
+                    Filter::Type(CType::PointOnLine, "⏛"),
+                    Filter::Type(CType::Horizontal, "━"),
+                    Filter::Type(CType::Vertical, "│"),
+                ];
+                let coincident = Filter::Type(CType::Coincident, "≡");
+                let horizontal = Filter::Type(CType::Horizontal, "━");
+                let ascii_pipe = Filter::Type(CType::Other, "|");
+
+                let mut prev = self.all_points_signature();
+                for iteration in 0..iterations {
+                    self.pass_token = format!("{cycle_id}:{iteration}");
+                    for step in &order {
+                        self.process_constraints_of_type(step)?;
+                        self.process_constraints_of_type(&coincident)?;
+                        self.process_constraints_of_type(&horizontal)?;
+                        self.process_constraints_of_type(&ascii_pipe)?;
+                        self.tidy_decimals_of_points(decimals_places, false);
+                        self.process_constraints_of_type(&horizontal)?;
+                        self.process_constraints_of_type(&ascii_pipe)?;
+                        self.tidy_decimals_of_points(decimals_places, false);
+                    }
+                    let current = self.all_points_signature();
+                    if current == prev && !self.has_pending_distance_target_slides() {
+                        break;
+                    }
+                    prev = current;
+                }
+
+                // Global least-squares polish. Relaxation above only reaches its ~1e-5
+                // residual floor (and the per-iteration 6-decimal `tidy` snaps points to
+                // that floor); this drives the constraint residuals to machine precision
+                // so downstream features receive exact geometry. It runs AFTER the final
+                // `tidy` pass and its result is deliberately NOT re-rounded, so the gained
+                // precision survives into the emitted points below.
+                //
+                // The tidy also ROUNDS THE INPUT, and the polish cannot recover a digit
+                // it was never given. When relaxation moved NOTHING — every coordinate
+                // is still bit for bit its stored value rounded — the sketch was already
+                // at rest on the grid, and the polish starts from the stored digits
+                // instead. Without that, a sketch already consistent to machine
+                // precision comes out on a DIFFERENT consistent configuration: an arc
+                // drawn through (7, 0), (6, −√3), (5, 0) had −√3 rounded to −1.732051,
+                // its implied equal-radius row read 1.66e-7, and the polish settled on a
+                // circle of radius 2 + 8.3e-8 about a centre 5.6e-8 away — which moved
+                // the thicken-torus-fold-band-full-revolution row 4.0e-6 off a closed
+                // form its lib fixture reads to 1.3e-8.
+                //
+                // All or nothing, never coordinate by coordinate. Once relaxation has
+                // moved a point, it moved it to satisfy a row against its partners'
+                // ROUNDED values, and handing those partners back their stored digits
+                // reopens that row by up to half a grid step: restored per coordinate,
+                // two spline fixtures ended with an anchor 2.1e-7 and 2.5e-7 off its
+                // rim. Such a sketch keeps the grid start it always had.
+                //
+                // The relaxation itself is unchanged, so only the polish's starting
+                // point moves, by at most the grid's half step — inside relaxation's own
+                // floor, which is also why a polish SKIPPED for cost leaves the restored
+                // points standing unpolished without harm. A sketch whose every stored
+                // coordinate is on the grid restores to itself, and so does any sketch
+                // this solver saved: its output rounds back to the grid point it was
+                // polished from.
+                if self.settings.newton_polish {
+                    let k = 10f64.powi(decimals_places);
+                    let on_grid = |stored: f64, now: f64| {
+                        stored.is_finite() && (js_round(stored * k) / k).to_bits() == now.to_bits()
+                    };
+                    let at_rest = self
+                        .points
+                        .iter()
+                        .zip(&stored)
+                        .all(|(point, &(x, y))| on_grid(x, point.x) && on_grid(y, point.y));
+                    if at_rest {
+                        for (point, &(x, y)) in self.points.iter_mut().zip(&stored) {
+                            point.x = x;
+                            point.y = y;
+                        }
                     }
                 }
+                // NEAREST SOLUTION (`BREP_SKETCH_NEAREST_SOLUTION`, default on, `0`
+                // restores polishing only from where relaxation stopped). Relaxation
+                // that ends with a row still unmet has not found the sketch's
+                // configuration: on a closed loop of tangent arcs and lines its passes
+                // undo one another, and the shape slides further on every pass (a
+                // keyhole of two tangent arcs and two lines
+                // slid 3.2 in one solve whose input sat 0.07
+                // from a solution, and the polish then finished it on the far branch
+                // with the small arc below the large one). The polish is the exact
+                // solver, so it also runs from the caller's own coordinates, and the
+                // solution that moves the sketch least from them is kept. Relaxation
+                // that meets every row can still land on a DEGENERATE solution: a user
+                // set a keyhole's centre distance from 5 to
+                // 10 and relaxation closed the small arc (its two ends met, which
+                // every row allows), so a result that collapses an arc the caller's
+                // sketch had open is answered the same way, preferring a solution that
+                // keeps every arc open. Any other sketch keeps exactly its old result.
+                let relaxation_unmet = self.constraints.iter().any(|c| {
+                    c.error.as_ref().map_or(false, |error| !error.is_null())
+                });
+                if self.settings.newton_polish && brep_geometry::switch!("BREP_SKETCH_NEAREST_SOLUTION", true) {
+                    self.polish_nearest_of_relaxed_and(&stored, relaxation_unmet, walk_on && !walked_first)
+                } else {
+                    self.newton_polish()
+                }
             }
-            self.newton_polish()
         };
 
         // The polish moved the points, so every `∿` constraint's persisted touch
@@ -640,7 +703,6 @@ impl Engine {
                 map.insert("id".into(), p.id.clone());
                 map.insert("x".into(), json_num(p.x));
                 map.insert("y".into(), json_num(p.y));
-                map.insert("fixed".into(), Value::Bool(p.fixed));
                 map.insert("construction".into(), Value::Bool(p.construction));
                 map.insert(
                     "externalReference".into(),

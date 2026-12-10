@@ -18,6 +18,8 @@ pub struct HeadlessConfig {
     pub height: f32,
     pub ppp: f32,
     pub seed: bool,
+    /// The phone/tablet (compact, touch) layout (`session_start`'s `touch`).
+    pub touch: bool,
     /// The session's private store directory.
     pub store_dir: PathBuf,
     /// Frames to step while waiting for one command's reply before giving up.
@@ -58,6 +60,7 @@ impl Default for HeadlessConfig {
             height: 960.0,
             ppp: 1.0,
             seed: true,
+            touch: false,
             store_dir: std::env::temp_dir().join("brep-mcp-store"),
             max_steps: 600,
             settle_limit: Duration::from_secs(60),
@@ -68,7 +71,7 @@ impl Default for HeadlessConfig {
 
 impl From<HostConfig> for HeadlessConfig {
     fn from(c: HostConfig) -> Self {
-        Self { width: c.width, height: c.height, ppp: c.ppp, seed: c.seed, store_dir: c.store_dir, scripts: c.scripts, ..Self::default() }
+        Self { width: c.width, height: c.height, ppp: c.ppp, seed: c.seed, touch: c.touch, store_dir: c.store_dir, scripts: c.scripts, ..Self::default() }
     }
 }
 
@@ -386,6 +389,7 @@ fn build(cfg: &HeadlessConfig) -> Result<(App, HostInfo), String> {
     let store_dir = cfg.store_dir.clone();
     let scripts = cfg.scripts.clone();
     let seed = cfg.seed;
+    let touch = cfg.touch;
     let adapter = Arc::new(Mutex::new(String::new()));
     let adapter_out = adapter.clone();
     let builder = Harness::builder()
@@ -408,6 +412,9 @@ fn build(cfg: &HeadlessConfig) -> Result<(App, HostInfo), String> {
                      symbols only the OS font draws may not match the recorded layouts"
                 );
             }
+            // The compact layout through the same switch a streamed phone's
+            // page sets (`brep_app::set_touch_layout`).
+            brep_app::set_touch_layout(&cc.egui_ctx, touch);
             let store = brep_app::store::native_store_at(store_dir.clone());
             let mut app = BrepApp::new_with(cc, AppOptions { store: Some(store), seed })
                 .expect("BrepApp::new_with under kittest");

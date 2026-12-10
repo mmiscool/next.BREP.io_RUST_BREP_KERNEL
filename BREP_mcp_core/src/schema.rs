@@ -262,7 +262,48 @@ fn param_schema(name: &str, spec: &Value) -> Option<Value> {
         schema["default"] = default.clone();
     }
     schema["x-paramType"] = json!(ty);
+    // When the param takes effect at all: the form does not draw it otherwise
+    // and the feature ignores it (the kernel's `declared_hidden_params`).
+    if let Some(rule) = spec.get("appliesWhen") {
+        schema["x-appliesWhen"] = rule.clone();
+    }
+    if let Some(parts) = spec.get("appliesWhenParts") {
+        schema["x-appliesWhenParts"] = parts.clone();
+    }
     Some(schema)
+}
+
+/// An `appliesWhen` rule in words, for the docs: `section is Rectangle`,
+/// `datum is empty and placement is not Tangent to face`.
+pub fn applies_when_text(rule: &Value) -> String {
+    let words = |condition: &Value| -> String {
+        let field = condition["field"].as_str().unwrap_or("?");
+        let list = |values: &Value| {
+            values
+                .as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .map(|value| value.as_str().map(str::to_string).unwrap_or_else(|| value.to_string()))
+                        .collect::<Vec<_>>()
+                        .join(" or ")
+                })
+                .unwrap_or_default()
+        };
+        if condition.get("is").is_some() {
+            format!("{field} is {}", list(&condition["is"]))
+        } else if condition.get("isNot").is_some() {
+            format!("{field} is not {}", list(&condition["isNot"]))
+        } else if let Some(empty) = condition["empty"].as_bool() {
+            format!("{field} is {}", if empty { "empty" } else { "set" })
+        } else {
+            condition.to_string()
+        }
+    };
+    match rule {
+        Value::Array(all) => all.iter().map(words).collect::<Vec<_>>().join(" and "),
+        one => words(one),
+    }
 }
 
 /// The keys a MODELING `transform` param (`{position, rotationEuler, scale}`)
@@ -290,7 +331,9 @@ pub fn defaults(feature_type: &str) -> Value {
 /// Defaults from a document-owned schema, including an installed plugin.
 pub fn defaults_from_entry(entry: &Value) -> Value {
     let params = entry["inputParamsSchema"].as_object();
-    Value::Object(params.into_iter().flatten().map(|(key, spec)| {
+    // The common `suppress` field is written only once it is set (as in
+    // `feature_default_params`).
+    Value::Object(params.into_iter().flatten().filter(|(key, _)| key.as_str() != "suppress").map(|(key, spec)| {
         (key.clone(), spec.get("default_value").cloned().unwrap_or(Value::Null))
     }).collect())
 }
@@ -342,7 +385,7 @@ pub fn sketch_persistent_schema() -> Value {
                                 "id": { "description": "Stable id, referenced by `geometries[].points`. A number in practice; a string is legal." },
                                 "x": { "type": "number", "description": "u, in mm" },
                                 "y": { "type": "number", "description": "v, in mm" },
-                                "fixed": { "type": "boolean", "description": "Pinned: the solver never moves it. True is the right default for authored geometry." },
+                                "fixed": { "type": "boolean", "description": "Retired: a point is held by a `⏚` ground constraint, never by a flag, and the flag is never written back. On input, `true` adds a `⏚` to a point no constraint names; on a constrained point it is dropped with a notice." },
                                 "construction": { "type": "boolean" },
                                 "externalReference": { "type": "boolean", "description": "Adopted from a picked edge endpoint." }
                             },
@@ -365,7 +408,7 @@ pub fn sketch_persistent_schema() -> Value {
                     },
                     "constraints": {
                         "type": "array",
-                        "description": "Solver constraints. `[]` is valid and is what authored-by-coordinate geometry uses — every point `fixed: true` needs no solving.",
+                        "description": "Solver constraints, each `{id, type, points, value?}`. `[]` is valid for geometry authored by coordinates: the solve does not move an unconstrained point. `{\"id\": 1, \"type\": \"⏚\", \"points\": [pointId]}` grounds a point where it is.",
                         "items": { "type": "object" }
                     }
                 },
@@ -384,10 +427,10 @@ pub fn sketch_example() -> Value {
         "basis": { "origin": [0.0, 0.0, 0.0], "x": [1.0, 0.0, 0.0], "y": [0.0, 1.0, 0.0], "z": [0.0, 0.0, 1.0] },
         "sketch": {
             "points": [
-                { "id": 1, "x": 0.0, "y": 0.0, "fixed": true, "construction": false, "externalReference": false },
-                { "id": 2, "x": 10.0, "y": 0.0, "fixed": true, "construction": false, "externalReference": false },
-                { "id": 3, "x": 10.0, "y": 10.0, "fixed": true, "construction": false, "externalReference": false },
-                { "id": 4, "x": 0.0, "y": 10.0, "fixed": true, "construction": false, "externalReference": false }
+                { "id": 1, "x": 0.0, "y": 0.0, "construction": false, "externalReference": false },
+                { "id": 2, "x": 10.0, "y": 0.0, "construction": false, "externalReference": false },
+                { "id": 3, "x": 10.0, "y": 10.0, "construction": false, "externalReference": false },
+                { "id": 4, "x": 0.0, "y": 10.0, "construction": false, "externalReference": false }
             ],
             "geometries": [
                 { "id": 10, "type": "line", "points": [1, 2], "construction": false },

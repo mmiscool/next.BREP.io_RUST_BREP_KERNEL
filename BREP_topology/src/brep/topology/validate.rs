@@ -814,6 +814,22 @@ impl BrepSolid {
                 pcurve_limit,
             );
         }
+        // `BREP_VALIDATE_ZERO_AREA_FACE` (default on since 2026-12-03, `=0`
+        // off; every suite passed with it on once the boolean's assembly
+        // gate and the blend's join and spoke gates took these faces as the
+        // repair's, `IssueKind::ZeroAreaFace`):
+        // a face whose only loop is two edges on one curve bounds no region
+        // of its surface (`zero_area_faces`), and a face with no area is not
+        // a valid face. The other checks pass it: it closes, each edge is used
+        // twice, the Euler count holds.
+        if crate::switch!("BREP_VALIDATE_ZERO_AREA_FACE", true) {
+            for face in super::zero_area_faces(self, crate::tolerance::COINCIDENCE_DISTANCE_FLOOR) {
+                issues.push(ValidationIssue::error_kind(IssueKind::ZeroAreaFace, format!(
+                    "face {} has no area: its only loop is edges {} and {}, one running along the other",
+                    face.face_id, face.kept_edge, face.along_edge
+                )));
+            }
+        }
         ValidationReport {
             issues,
             wire_warnings,

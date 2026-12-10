@@ -125,6 +125,97 @@ pub fn margin_at(tool: &ThreadTool, motion: &TwoTurns, x: Vec3, t: f64) -> (f64,
     tool.margin(carried_back(motion, x, t))
 }
 
+/// `BREP_THREAD_MARGIN_HOISTED` (default off; `=check` reads both and prints a
+/// `thread.margin_hoisted DISAGREE` line where their bits differ, the old reading deciding):
+/// the sampling and refinement reads of [`swept_holds`] and [`swept_margin`] take the turns'
+/// unit axes and the tool's quarter-turn direction once per point rather than once per read,
+/// and read the least slack without the binding set. The same operations on the same values,
+/// so the same bits.
+fn margin_hoisted_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_THREAD_MARGIN_HOISTED", false)
+}
+
+/// Reads compared, and of them read differently, under `BREP_THREAD_MARGIN_HOISTED=check`.
+static MARGIN_HOISTED_TALLY: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// [`margin_at`]'s value with what every read of one thread under one motion shares read once
+/// (`BREP_THREAD_MARGIN_HOISTED`).
+#[derive(Clone, Copy)]
+struct MarginReader<'a> {
+    tool: &'a ThreadTool,
+    motion: &'a TwoTurns,
+    /// The gear's turn and the tool's own, their axes unit as [`carried_back`] takes them.
+    gear: (Vec3, Vec3),
+    own: (Vec3, Vec3),
+    /// `axis_direction × reference`, as [`ThreadTool::margin`] takes it.
+    across: Vec3,
+    mode: crate::env_read::Mode,
+}
+
+impl<'a> MarginReader<'a> {
+    fn new(tool: &'a ThreadTool, motion: &'a TwoTurns) -> Self {
+        let unit = |d: Vec3| d.normalized().unwrap_or(d);
+        MarginReader {
+            tool,
+            motion,
+            gear: (motion.axes[1].0, unit(motion.axes[1].1)),
+            own: (motion.axes[0].0, unit(motion.axes[0].1)),
+            across: tool.axis_direction.cross(tool.reference),
+            mode: margin_hoisted_mode(),
+        }
+    }
+
+    /// `margin_at(tool, motion, x, t).0`.
+    fn value(&self, x: Vec3, t: f64) -> f64 {
+        use crate::env_read::Mode;
+        match self.mode {
+            Mode::Off => margin_at(self.tool, self.motion, x, t).0,
+            Mode::On => self.hoisted(x, t),
+            Mode::Check => {
+                let (old, new) = (margin_at(self.tool, self.motion, x, t).0, self.hoisted(x, t));
+                MARGIN_HOISTED_TALLY[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if old.to_bits() != new.to_bits() {
+                    MARGIN_HOISTED_TALLY[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("thread.margin_hoisted DISAGREE x={x:?} t={t:e} old={old:e} new={new:e}");
+                }
+                old
+            }
+        }
+    }
+
+    /// [`carried_back`] and [`ThreadTool::margin`]'s least slack, in their own order of
+    /// operations.
+    fn hoisted(&self, x: Vec3, t: f64) -> f64 {
+        let back = |p: Vec3, (point, direction): (Vec3, Vec3), angle: f64| point.add(p.sub(point).rotate_about(direction, angle));
+        let y = back(x, self.gear, -self.motion.rates[1] * t);
+        let y = back(y, self.own, -self.motion.rates[0] * t);
+        let tool = self.tool;
+        let d = y.sub(tool.axis_point);
+        let s = d.dot(tool.axis_direction);
+        let radial = d.sub(tool.axis_direction.scale(s));
+        let r = radial.length();
+        let theta = radial.dot(self.across).atan2(radial.dot(tool.reference));
+        let pitch = tool.pitch_radius + tool.taper * s;
+        let along = s - tool.lead * theta / TAU;
+        let offset = along - tool.lead.abs() * (along / tool.lead.abs()).round();
+        let half = tool.half_width - (r - pitch) * tool.flank_tan;
+        let slack = [half - offset, half + offset, pitch + tool.tip - r, r - (pitch - tool.root), s - tool.start, tool.end - s];
+        slack.iter().copied().fold(f64::INFINITY, f64::min)
+    }
+}
+
+/// The check mode's tally of [`MarginReader`] reads, one line per traced space.
+fn margin_hoisted_report() {
+    if matches!(margin_hoisted_mode(), crate::env_read::Mode::Check) {
+        let tally = |k: usize| MARGIN_HOISTED_TALLY[k].load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!("thread.margin_hoisted compared={} disagree={}", tally(0), tally(1));
+    }
+    if matches!(holds_warm_mode(), crate::env_read::Mode::Check) {
+        let tally = |k: usize| HOLDS_WARM_TALLY[k].load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!("thread.holds_warm compared={} disagree={}", tally(0), tally(1));
+    }
+}
+
 /// Samples of the gear's turn in [`window`].
 const WINDOW_SAMPLES: usize = 720;
 
@@ -300,12 +391,13 @@ const MAX_SAMPLES: usize = 2_000_000;
 /// farther out. The tool must pass [`ThreadTool::check`].
 pub fn swept_margin(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> (f64, u32) {
     let (step, _) = time_scale(tool, motion, x);
+    let reader = MarginReader::new(tool, motion);
     let mut top = (-1.0, 0u32);
     let mut first = true;
     for (a, b) in window(tool, motion, x) {
         // A thread `check` admits never needs more; the cap only bounds one it refuses.
         let n = ((b - a) / step).ceil().clamp(2.0, MAX_SAMPLES as f64) as usize;
-        let samples: Vec<f64> = (0..=n).map(|i| margin_at(tool, motion, x, a + (b - a) * i as f64 / n as f64).0).collect();
+        let samples: Vec<f64> = (0..=n).map(|i| reader.value(x, a + (b - a) * i as f64 / n as f64)).collect();
         let mut order: Vec<usize> = (0..=n).collect();
         order.sort_by(|&i, &j| samples[j].total_cmp(&samples[i]));
         for &i in order.iter().take(3) {
@@ -318,18 +410,18 @@ pub fn swept_margin(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> (f64, u32)
             let (mut l, mut h) = (a + (b - a) * i.saturating_sub(1) as f64 / n as f64, a + (b - a) * (i + 1).min(n) as f64 / n as f64);
             let ratio = 0.5 * (5f64.sqrt() - 1.0);
             let (mut c, mut d) = (h - ratio * (h - l), l + ratio * (h - l));
-            let (mut fc, mut fd) = (margin_at(tool, motion, x, c).0, margin_at(tool, motion, x, d).0);
+            let (mut fc, mut fd) = (reader.value(x, c), reader.value(x, d));
             for _ in 0..48 {
                 if fc > fd {
                     h = d;
                     (d, fd) = (c, fc);
                     c = h - ratio * (h - l);
-                    fc = margin_at(tool, motion, x, c).0;
+                    fc = reader.value(x, c);
                 } else {
                     l = c;
                     (c, fc) = (d, fd);
                     d = l + ratio * (h - l);
-                    fd = margin_at(tool, motion, x, d).0;
+                    fd = reader.value(x, d);
                 }
             }
             let found = margin_at(tool, motion, x, 0.5 * (l + h));
@@ -347,74 +439,130 @@ pub fn swept_margin(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> (f64, u32)
 /// neighbours, by the bound on the margin's rate of change ([`time_scale`]).
 pub fn swept_holds(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> bool {
     let (step, rate) = time_scale(tool, motion, x);
+    let reader = MarginReader::new(tool, motion);
     // (`BREP_THREAD_HOLDS_BOUND`) The same bound, taken twice over and less a rounding margin,
     // passes what cannot change the answer: the samples it shows below `-reach` (neither
     // positive nor refined), and a refinement once its bracket is shown below zero.
     let bound = holds_bound_on();
     let (fast, slack) = (2.0 * rate, 1e-9 * (1.0 + x.length() + tool.axis_point.length() + tool.reach()));
-    for (a, b) in window(tool, motion, x) {
-        let n = ((b - a) / step).ceil().clamp(2.0, MAX_SAMPLES as f64) as usize;
-        let time = |i: usize| a + (b - a) * i as f64 / n as f64;
-        // Between neighbouring samples the margin rises at most `rate` times half their spacing
-        // above the higher of them.
-        let reach = rate * (b - a) / n as f64;
-        let spacing = (b - a) / n as f64;
-        let mut samples = Vec::with_capacity(n + 1);
-        let mut i = 0;
-        while i <= n {
-            let m = margin_at(tool, motion, x, time(i)).0;
-            if m > 0.0 {
-                return true;
-            }
-            samples.push(m);
-            if bound && fast > 0.0 && spacing > 0.0 {
-                // Each of the next k samples reads at most m + 2·rate·k·spacing, below -reach.
-                let room = -reach - slack - m;
-                let k = (room / (fast * spacing)).floor();
-                if k >= 1.0 {
-                    let k = (k as usize).min(n - i);
-                    samples.extend(std::iter::repeat(f64::NEG_INFINITY).take(k));
-                    i += k;
-                }
-            }
-            i += 1;
-        }
-        let mut order: Vec<usize> = (0..=n).filter(|&i| samples[i] + reach >= 0.0).collect();
-        order.sort_by(|&i, &j| samples[j].total_cmp(&samples[i]));
-        for &i in order.iter().take(3) {
-            let (mut l, mut h) = (time(i.saturating_sub(1)), time((i + 1).min(n)));
-            let ratio = 0.5 * (5f64.sqrt() - 1.0);
-            let (mut c, mut d) = (h - ratio * (h - l), l + ratio * (h - l));
-            let (mut fc, mut fd) = (margin_at(tool, motion, x, c).0, margin_at(tool, motion, x, d).0);
-            let mut below = false;
-            for _ in 0..48 {
-                if fc > 0.0 || fd > 0.0 {
+    let windows = window(tool, motion, x);
+    // (`BREP_THREAD_HOLDS_WARM`) First the sample nearest the time the last point read held at.
+    let warm = holds_warm_mode();
+    let mut warmed = false;
+    if warm != crate::env_read::Mode::Off {
+        if let Some(t) = HOLDS_WARM.with(|w| w.get()) {
+            if let Some(&(a, b)) = windows.iter().find(|&&(a, b)| a <= t && t <= b) {
+                let n = ((b - a) / step).ceil().clamp(2.0, MAX_SAMPLES as f64) as usize;
+                let i = (((t - a) / (b - a)) * n as f64).round().clamp(0.0, n as f64) as usize;
+                let at = a + (b - a) * i as f64 / n as f64;
+                warmed = reader.value(x, at) > 0.0;
+                if warmed && warm == crate::env_read::Mode::On {
+                    HOLDS_WARM.with(|w| w.set(Some(at)));
                     return true;
                 }
-                // Every margin in [l, h] is below zero: no read of this bracket is positive.
-                if bound && fc.max(fd) + fast * (h - l) < -slack {
-                    below = true;
-                    break;
-                }
-                if fc > fd {
-                    h = d;
-                    (d, fd) = (c, fc);
-                    c = h - ratio * (h - l);
-                    fc = margin_at(tool, motion, x, c).0;
-                } else {
-                    l = c;
-                    (c, fc) = (d, fd);
-                    d = l + ratio * (h - l);
-                    fd = margin_at(tool, motion, x, d).0;
-                }
-            }
-            if !below && (fc > 0.0 || fd > 0.0 || margin_at(tool, motion, x, 0.5 * (l + h)).0 > 0.0) {
-                return true;
             }
         }
     }
-    false
+    let held = |at: f64| {
+        if warm != crate::env_read::Mode::Off {
+            HOLDS_WARM.with(|w| w.set(Some(at)));
+        }
+        true
+    };
+    let scanned = (|| {
+        for &(a, b) in &windows {
+            let n = ((b - a) / step).ceil().clamp(2.0, MAX_SAMPLES as f64) as usize;
+            let time = |i: usize| a + (b - a) * i as f64 / n as f64;
+            // Between neighbouring samples the margin rises at most `rate` times half their spacing
+            // above the higher of them.
+            let reach = rate * (b - a) / n as f64;
+            let spacing = (b - a) / n as f64;
+            let mut samples = Vec::with_capacity(n + 1);
+            let mut i = 0;
+            while i <= n {
+                let m = reader.value(x, time(i));
+                if m > 0.0 {
+                    return held(time(i));
+                }
+                samples.push(m);
+                if bound && fast > 0.0 && spacing > 0.0 {
+                    // Each of the next k samples reads at most m + 2·rate·k·spacing, below -reach.
+                    let room = -reach - slack - m;
+                    let k = (room / (fast * spacing)).floor();
+                    if k >= 1.0 {
+                        let k = (k as usize).min(n - i);
+                        samples.extend(std::iter::repeat(f64::NEG_INFINITY).take(k));
+                        i += k;
+                    }
+                }
+                i += 1;
+            }
+            let mut order: Vec<usize> = (0..=n).filter(|&i| samples[i] + reach >= 0.0).collect();
+            order.sort_by(|&i, &j| samples[j].total_cmp(&samples[i]));
+            for &i in order.iter().take(3) {
+                let (mut l, mut h) = (time(i.saturating_sub(1)), time((i + 1).min(n)));
+                let ratio = 0.5 * (5f64.sqrt() - 1.0);
+                let (mut c, mut d) = (h - ratio * (h - l), l + ratio * (h - l));
+                let (mut fc, mut fd) = (reader.value(x, c), reader.value(x, d));
+                let mut below = false;
+                for _ in 0..48 {
+                    if fc > 0.0 || fd > 0.0 {
+                        return held(if fc > 0.0 { c } else { d });
+                    }
+                    // Every margin in [l, h] is below zero: no read of this bracket is positive.
+                    if bound && fc.max(fd) + fast * (h - l) < -slack {
+                        below = true;
+                        break;
+                    }
+                    if fc > fd {
+                        h = d;
+                        (d, fd) = (c, fc);
+                        c = h - ratio * (h - l);
+                        fc = reader.value(x, c);
+                    } else {
+                        l = c;
+                        (c, fc) = (d, fd);
+                        d = l + ratio * (h - l);
+                        fd = reader.value(x, d);
+                    }
+                }
+                if !below && (fc > 0.0 || fd > 0.0 || reader.value(x, 0.5 * (l + h)) > 0.0) {
+                    return held(if fc > 0.0 { c } else if fd > 0.0 { d } else { 0.5 * (l + h) });
+                }
+            }
+        }
+        false
+    })();
+    if warm == crate::env_read::Mode::Check {
+        HOLDS_WARM_TALLY[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if warmed && !scanned {
+            HOLDS_WARM_TALLY[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("thread.holds_warm DISAGREE x={x:?}: the warm sample holds and the scan does not");
+        }
+    }
+    scanned
 }
+
+/// `BREP_THREAD_HOLDS_WARM` (default off; `=check` reads the warm sample and the whole scan and
+/// prints a `thread.holds_warm DISAGREE` line where the warm sample holds and the scan does not,
+/// the scan deciding): [`swept_holds`] first reads the one sample of its grid nearest the time
+/// at which the last point it read held (kept per thread), and answers true if it holds there.
+/// The scan answers true at any sample that holds, whatever the order it reads them in, and
+/// that sample is one of its own (the same time, to the bit), so the answer is the same: only
+/// the reads before it are passed. A bisection to the sweep's boundary reads points a hair
+/// apart, which hold at the same time.
+fn holds_warm_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_THREAD_HOLDS_WARM", false)
+}
+
+thread_local! {
+    /// The time at which the last point [`swept_holds`] read held (`BREP_THREAD_HOLDS_WARM`).
+    static HOLDS_WARM: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Points compared, and of them the warm sample holding where the scan did not, under
+/// `BREP_THREAD_HOLDS_WARM=check`.
+static HOLDS_WARM_TALLY: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
 /// The same reading with no window and no refinement: every sample of the whole motion at
 /// `samples` steps. The check mode's oracle for [`swept_margin`] (it shares only the tool's
@@ -1199,6 +1347,7 @@ fn traced_space(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, family:
             *q = o.add(along).add(flat.scale(distance / flat.dot(normal)));
         }
     }
+    margin_hoisted_report();
     let profiles: Vec<Vec<crate::NurbsCurve>> = sections.iter().map(|s| closed_profile(s, &breaks)).collect::<Result<_, _>>().map_err(fail)?;
     // The end slices (on their planes, so not turned copies at their two ends) are lofted on
     // their own, so the skin between the inner slices, all of the ring, is theirs alone.

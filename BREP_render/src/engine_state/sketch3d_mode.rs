@@ -827,7 +827,6 @@ impl EngineState {
                         point.x = p.x;
                         point.y = p.y;
                         point.z = p.z;
-                        point.fixed = true;
                         point.construction = true;
                         point.external_reference = true;
                     }
@@ -872,7 +871,6 @@ impl EngineState {
         for p in &positions {
             let id = edit.session.doc.add_point(*p);
             if let Some(point) = edit.session.doc.point_mut(&id) {
-                point.fixed = true;
                 point.construction = true;
                 point.external_reference = true;
             }
@@ -1196,9 +1194,9 @@ impl EngineState {
         true
     }
 
-    /// Drag the grabbed points to the cursor: each is pinned at its original
-    /// position plus the cursor delta on the drag plane, the sketch re-solved,
-    /// and the original fixed flags restored.
+    /// Drag the grabbed points to the cursor: each is pinned (for this solve
+    /// only) at its original position plus the cursor delta on the drag plane,
+    /// and the sketch re-solved.
     pub fn sketch3d_drag_to(&mut self, x: f64, y: f64) {
         let ray = self.camera.pick_ray(x, y);
         let Some(edit) = self.sketch3d_edit.as_mut() else { return };
@@ -1214,25 +1212,17 @@ impl EngineState {
                 p.x = orig[0] + delta[0];
                 p.y = orig[1] + delta[1];
                 p.z = orig[2] + delta[2];
-                p.fixed = true;
             }
         }
-        match session.resolve() {
-            Ok(()) => {
-                for (id, _, fixed) in &drag.points {
-                    if let Some(p) = session.doc.point_mut(id) {
-                        p.fixed = *fixed;
-                    }
-                }
-            }
-            Err(_) => {
-                for (id, orig, fixed) in &drag.points {
-                    if let Some(p) = session.doc.point_mut(id) {
-                        p.x = orig[0];
-                        p.y = orig[1];
-                        p.z = orig[2];
-                        p.fixed = *fixed;
-                    }
+        session.pins = drag.points.iter().map(|(id, _, _)| id.clone()).collect();
+        let solved = session.resolve();
+        session.pins.clear();
+        if solved.is_err() {
+            for (id, orig, _) in &drag.points {
+                if let Some(p) = session.doc.point_mut(id) {
+                    p.x = orig[0];
+                    p.y = orig[1];
+                    p.z = orig[2];
                 }
             }
         }
@@ -1271,9 +1261,7 @@ impl EngineState {
         edit.record_undo();
         if ctype == "fixed" {
             for id in &offer.points {
-                if let Some(p) = edit.session.doc.point_mut(id) {
-                    p.fixed = true;
-                }
+                edit.session.doc.set_grounded(id, true);
             }
             let _ = edit.session.resolve();
             self.refresh_sketch3d_overlay();
@@ -1396,8 +1384,8 @@ impl EngineState {
         self.dirty = true;
     }
 
-    /// Toggle the `fixed` flag of every selected point (a linked reference
-    /// point stays fixed).
+    /// Ground every selected point, or remove their grounds when all are
+    /// grounded (a linked reference point is skipped: its link holds it).
     pub fn sketch3d_toggle_fixed(&mut self) {
         let Some(edit) = self.sketch3d_edit.as_mut() else { return };
         let (points, _, _) = edit.session.selection_by_kind();
@@ -1405,13 +1393,12 @@ impl EngineState {
             return;
         }
         edit.record_undo();
+        let ground = !points.iter().all(|pid| edit.session.doc.is_grounded(pid));
         for pid in &points {
-            if let Some(p) = edit.session.doc.point_mut(pid) {
-                if p.external_reference {
-                    continue;
-                }
-                p.fixed = !p.fixed;
+            if edit.session.doc.point(pid).is_some_and(|p| p.external_reference) {
+                continue;
             }
+            edit.session.doc.set_grounded(pid, ground);
         }
         let _ = edit.session.resolve();
         self.refresh_sketch3d_overlay();

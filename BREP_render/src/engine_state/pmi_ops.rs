@@ -717,6 +717,11 @@ impl EngineState {
     pub fn pmi_activate_view(&mut self, id: &str) -> Result<(), String> {
         let state = self.pmi_state();
         let view = state.find_view(id).ok_or_else(|| format!("no PMI view '{id}'"))?.clone();
+        // A view is shown in the 3D viewport: a drawing sheet left open there
+        // would keep covering it (from the UI or a script alike).
+        if self.sheet_open.is_some() {
+            let _ = self.sheet_set_open(None);
+        }
         if self.pmi_active_view.as_deref() != Some(id) {
             // Switching views keeps the snapshot: deactivating restores the
             // modeling state, and the new view starts from it.

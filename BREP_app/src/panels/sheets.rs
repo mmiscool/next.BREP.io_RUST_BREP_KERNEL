@@ -98,6 +98,7 @@ const ACT_CLOSE: &str = "close";
 const ACT_EDIT: &str = "edit";
 const ACT_DELETE_SHEET: &str = "delete-sheet";
 const ACT_DELETE_VIEW: &str = "delete-view";
+const ACT_SHOW_PMI: &str = "show-pmi-view";
 const ACT_DELETE_DIM: &str = "delete-dimension";
 const ACT_DELETE_ORD: &str = "delete-ordinate";
 
@@ -108,6 +109,8 @@ enum Action {
     Rename(String, String),
     Open(Option<String>),
     Edit(Option<String>),
+    /// A placed view's **Show PMI view in 3D**: Modeling, its PMI view active.
+    ShowPmiView(String),
     /// A single click on a placement, dimension or ordinate row.
     Select(String),
     DeleteSheet(String),
@@ -164,6 +167,10 @@ fn apply(state: &mut EngineState, action: Action) -> Result<(), String> {
             state.sheet_update(&id, &serde_json::json!({ "name": name }).to_string())
         }
         Action::Open(id) => state.sheet_set_open(id.as_deref()),
+        Action::ShowPmiView(id) => {
+            state.sheet_set_object_open(None);
+            state.sheet_show_pmi_view(&id)
+        }
         Action::Edit(id) => {
             state.sheet_set_object_open(id.as_deref());
             Ok(())
@@ -226,6 +233,7 @@ fn sheet_actions(is_open: bool) -> Vec<RowAction> {
 fn placement_actions() -> Vec<RowAction> {
     vec![
         RowAction::new(ACT_EDIT, "Edit placement").tooltip("Which view, where, at what scale, whether its text lies flat on the sheet, and — on a section or a detail — its letter"),
+        RowAction::new(ACT_SHOW_PMI, "Show PMI view in 3D").tooltip("Switch to Modeling with the PMI view this placement draws active"),
         RowAction::new(ACT_DELETE_VIEW, "Remove from sheet").separator_above().destructive(),
     ]
 }
@@ -275,6 +283,7 @@ fn menu_action(id: String, action: &str) -> Option<Action> {
         ACT_EDIT => Some(Action::Edit(Some(id))),
         ACT_DELETE_SHEET => Some(Action::DeleteSheet(id)),
         ACT_DELETE_VIEW => Some(Action::DeleteView(id)),
+        ACT_SHOW_PMI => Some(Action::ShowPmiView(id)),
         ACT_DELETE_DIM => Some(Action::DeleteDimension(id)),
         ACT_DELETE_ORD => Some(Action::DeleteOrdinate(id)),
         _ => None,
@@ -536,6 +545,18 @@ impl SheetsPanel {
                         let is_section = placed.section.as_ref();
                         let is_detail = placed.detail.as_ref();
                         let (glyph, color, tooltip, status) = match projected {
+                            // Drawn, but an annotation of the view did not
+                            // resolve and draws nothing: the row says which
+                            // and why instead of letting it vanish.
+                            Some(view) if view.error.is_empty() && !view.undrawn.is_empty() => {
+                                let why = view.undrawn.iter().map(|row| format!("{}: {}", row.id, row.message)).collect::<Vec<_>>().join("\n");
+                                (
+                                    "\u{26A0}",
+                                    ERROR_COLOR,
+                                    format!("{} not drawn\n{why}", crate::panels::count(view.undrawn.len(), "annotation", "annotations")),
+                                    String::new(),
+                                )
+                            }
                             Some(view) if view.error.is_empty() => (
                                 "\u{2713}",
                                 OK_COLOR,
@@ -797,6 +818,11 @@ impl SheetsPanel {
         };
         let fields = form_fields_from_schema(&schema);
         let mut params = seed.clone();
+        // What the chosen options leave unread (the schema's `appliesWhen`): a
+        // preset paper's size, a radial leader angle on a linear dimension, a
+        // reference dimension's tolerance.
+        let hidden: std::collections::HashSet<String> =
+            brep_render::brep_kernel::schema_hidden_params(&schema["inputParamsSchema"], &params).into_iter().collect();
         let title = format!("{label} {id}");
         // The SHEET's revision rows: a list of records, drawn as the form's
         // own section. Intent-out like the rest of the form — the drawer edits
@@ -849,6 +875,33 @@ impl SheetsPanel {
             ui.label("Revisions");
             draw_revision_rows(ui, id, &revision_rows, &revision_intents, &revision_hits);
         };
+        // A placed view (a placement, a section or a detail) leads back to the
+        // PMI view it draws, in 3D.
+        let pmi_view = seed
+            .get("view")
+            .and_then(Value::as_str)
+            .filter(|view| !is_sheet && !matches!(catalogue_index, 2 | 3) && !view.is_empty())
+            .map(str::to_owned);
+        let show_pmi = std::cell::Cell::new(false);
+        let show_pmi_hit = std::cell::Cell::new(None);
+        let draw_pmi_view = |ui: &mut egui::Ui| {
+            let view = pmi_view.as_deref().unwrap_or_default();
+            let exists = state.pmi_state().find_view(view).is_some();
+            let response = ui_kit::button::add_enabled(ui, exists, ui_kit::Button::new("Show PMI view in 3D"))
+                .on_hover_text(format!("Switch to Modeling with {view} active"))
+                .on_disabled_hover_text(format!("The PMI view {view} no longer exists"));
+            show_pmi_hit.set(Some(response.rect));
+            if response.clicked() {
+                show_pmi.set(true);
+            }
+        };
+        let extra: Option<(&str, &dyn Fn(&mut egui::Ui))> = if is_sheet {
+            Some(("Tables", &draw_revisions))
+        } else if pmi_view.is_some() {
+            Some(("PMI view", &draw_pmi_view))
+        } else {
+            None
+        };
         // The pick running in THIS object's form, if one is: that field draws
         // focused and lists the anchors picked so far.
         let picking = state
@@ -861,9 +914,10 @@ impl SheetsPanel {
             banner: note.map(|note| FormBanner::note(note, ui_kit::status::color(ui.ctx(), ui_kit::surface::Kind::Info))),
             trailing: None,
             exit_label: "Return to tree",
-            extra: is_sheet.then_some(("Tables", &draw_revisions as &dyn Fn(&mut egui::Ui))),
+            extra,
             rollback: false,
-            hidden: None,
+            hidden: Some(&hidden),
+            help: None,
             hits_prefix: "sheets:",
             read_only: state.history.locked(),
             picking: picking.as_ref().map(|f| crate::form::ActivePick { path: &f.path, names: &f.names }),
@@ -885,6 +939,12 @@ impl SheetsPanel {
                     RevisionIntent::Remove(index) => Action::RemoveRevision(id.to_string(), index),
                 });
             }
+        }
+        if let Some(rect) = show_pmi_hit.get() {
+            self.hits.insert("sheets:form:show-pmi-view".into(), rect);
+        }
+        if show_pmi.get() {
+            *action = Some(Action::ShowPmiView(id.to_string()));
         }
         let anchor = self.hits.get("sheets:form:feature").map(|rect| rect.min).unwrap_or(egui::Pos2::ZERO);
         self.hits.insert(format!("sheets:form:object:{id}"), egui::Rect::from_min_size(anchor, egui::Vec2::ZERO));

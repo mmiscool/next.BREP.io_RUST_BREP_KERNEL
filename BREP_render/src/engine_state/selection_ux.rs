@@ -214,7 +214,7 @@ impl EngineState {
     /// an earlier Pattern made brings that Pattern's whole set), a Pattern
     /// Component's seeds and every instance (a pattern of a pattern: the whole
     /// tree). `None` for any other feature.
-    fn pattern_controlled_solids(&self, id: &str) -> Option<Vec<String>> {
+    pub(super) fn pattern_controlled_solids(&self, id: &str) -> Option<Vec<String>> {
         let index = self.history.index_of(id)?;
         match self.history.feature_type(index)?.as_str() {
             "APAT" | "PATTERN COMPONENT" => Some(self.component_member_solids(id)),
@@ -450,7 +450,8 @@ impl EngineState {
         let Some(state) = self.ref_select.as_ref() else {
             return;
         };
-        let filter = state.filter.clone();
+        // A held letter the field admits narrows its kinds for this click.
+        let filter = self.ref_select_effective_filter(&state.filter);
         let target = state.target;
         // A SHEET pick is an anchor on the paper, never a 3D hit: the sheet
         // viewport feeds `ref_select_pick_sheet_anchor` instead.
@@ -508,7 +509,8 @@ impl EngineState {
         if !instructions_pick && self.context_hit_at(x, y).is_some() {
             return Vec::new();
         }
-        let filter = &state.filter;
+        let narrowed = self.ref_select_effective_filter(&state.filter);
+        let filter = &narrowed;
         let raw = self.pick_candidates_at(x, y);
         let mut out: Vec<pick::PickCandidate> = raw
             .iter()
@@ -600,6 +602,17 @@ impl EngineState {
                     return;
                 }
                 hit.name.clone()
+            }
+            // Group by feature: a solid in a multiple-solid field lands as
+            // the live reference to the feature owning it (one entry).
+            hit if hit.kind == pick::PickKind::Solid
+                && self.group_active()
+                && target == RefSelectTarget::Feature
+                && self.ref_select.as_ref().is_some_and(|state| {
+                    state.multiple && state.filter.iter().any(|kind| kind.eq_ignore_ascii_case("SOLID"))
+                }) =>
+            {
+                self.grouped_reference_name(&self.candidate_solid_name(hit))
             }
             hit if !hit.name.trim().is_empty() => hit.name.clone(),
             hit => {
@@ -885,7 +898,16 @@ impl EngineState {
             };
             set_json_at(&mut params, &state.path, value);
             self.stamp_face_transform_pivot(index, &mut params);
+            // A Tube's path picked (again): the stored whole-sketch marker.
+            let path_pick = state.path.len() == 1 && state.path[0] == "path";
+            self.stamp_tube_whole_sketch(index, &mut params, path_pick);
+            // A sketch's plane picked on a curved face gets the chart mark,
+            // like a typed edit (`update_feature_params`), in the same step.
+            let face_map = self.sketch_face_map_edit(index, &params);
             self.history.set_feature_params(index, params);
+            if let Some(face_map) = face_map {
+                self.history.set_feature_persistent_field_coalesced(index, "faceMap", face_map, Some(&format!("param:{index}")));
+            }
         }
         self.end_ref_select(state.restore_index);
     }
@@ -1049,7 +1071,13 @@ impl EngineState {
         }
         let json = match &self.ref_select {
             Some(state) => {
-                let names = serde_json::json!(state.names);
+                // A live feature reference lights as its group's solids.
+                let expanded: Vec<String> = state
+                    .names
+                    .iter()
+                    .flat_map(|name| self.reference_entry_solids(name))
+                    .collect();
+                let names = serde_json::json!(expanded);
                 let mut selected = serde_json::Map::new();
                 for kind in &state.filter {
                     // Case-INSENSITIVE match, mirroring `SelectionFilter::set` (which
@@ -1410,7 +1438,7 @@ impl EngineState {
     /// (VERTEX > EDGE > FACE > PLANE > SOLID > COMPONENT), nearest first within
     /// each category.
     pub fn candidates_filtered_at(&self, x: f64, y: f64) -> Vec<pick::PickCandidate> {
-        let kinds = self.selection_filter.enabled_kinds();
+        let kinds = self.viewport_pick_kinds();
         let component_on = self.selection_filter.component;
         if kinds.is_empty() && !component_on {
             return Vec::new();
@@ -1479,10 +1507,17 @@ impl EngineState {
         let now_selected = match candidate.kind {
             PickKind::Solid => {
                 let name = self.candidate_solid_name(candidate);
-                if self.emphasis.selected_solids.remove(&name) {
+                // Group by feature toggles the whole group, by the picked one.
+                let group = self.grouped_solids(&name);
+                if self.emphasis.selected_solids.contains(&name) {
+                    for member in &group {
+                        self.emphasis.selected_solids.remove(member);
+                    }
                     false
                 } else {
-                    self.emphasis.selected_solids.insert(name);
+                    for member in group {
+                        self.emphasis.selected_solids.insert(member);
+                    }
                     true
                 }
             }
@@ -1562,9 +1597,10 @@ impl EngineState {
         self.emphasis.hovered_datums.clear();
         match candidate.kind {
             PickKind::Solid => {
-                self.emphasis
-                    .hovered_solids
-                    .insert(self.candidate_solid_name(candidate));
+                // Group by feature: the hover shows the whole group the click takes.
+                for member in self.grouped_solids(&self.candidate_solid_name(candidate)) {
+                    self.emphasis.hovered_solids.insert(member);
+                }
             }
             PickKind::Face => {
                 self.emphasis.hovered_faces.insert(candidate.name.clone());
@@ -1611,6 +1647,15 @@ impl EngineState {
                 && self.emphasis.hovered_datums.is_empty()
                 && self.emphasis.hovered_solids.len() == members.len()
                 && members.iter().all(|m| self.emphasis.hovered_solids.contains(m));
+        }
+        if candidate.kind == PickKind::Solid {
+            let group = self.grouped_solids(&self.candidate_solid_name(candidate));
+            return self.emphasis.hovered_faces.is_empty()
+                && self.emphasis.hovered_edges.is_empty()
+                && self.emphasis.hovered_vertices.is_empty()
+                && self.emphasis.hovered_datums.is_empty()
+                && self.emphasis.hovered_solids.len() == group.len()
+                && group.iter().all(|m| self.emphasis.hovered_solids.contains(m));
         }
         let total = self.emphasis.hovered_solids.len()
             + self.emphasis.hovered_faces.len()
@@ -1697,7 +1742,7 @@ impl EngineState {
     /// overlay groups are left untouched).
     pub fn clear_sketch_overlay(&mut self) {
         let _ = self.set_overlay_json(
-            "{\"groups\":[{\"name\":\"sketch-geometry\"},{\"name\":\"sketch-points\"},{\"name\":\"sketch-preview\"},{\"name\":\"sketch-dim-leaders\"},{\"name\":\"sketch-constraint-glyphs\"},{\"name\":\"sketch-dof-arrows\"}]}",
+            "{\"groups\":[{\"name\":\"sketch-geometry\"},{\"name\":\"sketch-points\"},{\"name\":\"sketch-preview\"},{\"name\":\"sketch-dim-leaders\"},{\"name\":\"sketch-constraint-glyphs\"},{\"name\":\"sketch-dof-arrows\"},{\"name\":\"sketch-face-boundary\"},{\"name\":\"sketch-face-preview\"}]}",
         );
         self.sketch_overlay_wpp = 0.0;
     }

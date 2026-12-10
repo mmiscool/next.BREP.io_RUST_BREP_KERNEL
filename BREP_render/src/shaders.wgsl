@@ -273,7 +273,12 @@ fn vs_overlay_tri(
 @fragment
 fn fs_overlay_tri(in: OverlayTriOut) -> @location(0) vec4<f32> {
     // Soft two-sided sRGB-space shade so widget faces read without swimming;
-    // preserves the vertex color at full light so lines and tris match.
+    // preserves the vertex color at full light so lines and tris match. A zero
+    // normal asks for the colour unshaded (a sketch reference's casing, which must
+    // be exactly the viewport background).
+    if (dot(in.normal, in.normal) < 1e-12) {
+        return in.color;
+    }
     var n = normalize(in.normal);
     let v = -globals.forward.xyz;
     if (dot(n, v) < 0.0) {
