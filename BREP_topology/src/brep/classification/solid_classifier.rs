@@ -88,11 +88,12 @@ fn metric_trim_enabled() -> bool {
     switch!("BREP_CLASSIFY_METRIC_TRIM", true)
 }
 
-/// `BREP_CLASSIFY_PREPARED_HOLD` (default off): the classifier holds each
+/// `BREP_CLASSIFY_PREPARED_HOLD` (default on since the 2026-12-10 promotion;
+/// `=0` finds the record by content hash per test as before): the classifier holds each
 /// face's prepared trim record instead of finding it by content hash on every
 /// trim test (see `SolidClassifier::trim_test`).
 fn prepared_hold_enabled() -> bool {
-    switch!("BREP_CLASSIFY_PREPARED_HOLD", false)
+    switch!("BREP_CLASSIFY_PREPARED_HOLD", true)
 }
 
 /// `BREP_CLASSIFY_PREPARED_HOLD_CHECK` (default off): every trim test read

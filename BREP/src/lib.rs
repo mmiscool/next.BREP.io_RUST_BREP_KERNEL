@@ -17,9 +17,9 @@
 //! kernel's rayon parallelism (tessellation and STEP import).
 //!
 //! ```toml
-//! BREP = "0.40"                                     # kernel only
-//! BREP = { version = "0.40", features = ["render"] } # + the wgpu render engine
-//! BREP = { version = "0.40", features = ["full"] }   # the eframe app, render and gizmos
+//! BREP = "0.41"                                     # kernel only
+//! BREP = { version = "0.41", features = ["render"] } # + the wgpu render engine
+//! BREP = { version = "0.41", features = ["full"] }   # the eframe app, render and gizmos
 //! ```
 //!
 //! ```no_run

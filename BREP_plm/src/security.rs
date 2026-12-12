@@ -114,6 +114,9 @@ pub struct ServerConfig {
     /// `--cad-connect-src`: origins the hosted CAD app may call besides this
     /// server ([`crate::cad::policy`]).
     pub cad_connect_src: Vec<String>,
+    /// How the server runs Codex for the AI agents card
+    /// ([`crate::agents`]): `--codex-executable`.
+    pub codex: crate::agents::Config,
 }
 
 /// 100 MB: a scanned drawing set or a long datasheet, not a video.

@@ -3056,13 +3056,23 @@ fn boolean_operation_nary_arranged(
         .enumerate()
         .map(|(index, solid)| (index as u8, solid))
         .collect();
+    // `BREP_BOOLEAN_KEEP_OPERAND_SPLITS`: the operand face each result
+    // face's fragment came from, for the face merge.
+    let read_sources = crate::face_merge::keep_operand_splits_read();
+    let mut fragment_sources: HashMap<u64, FaceKey> = HashMap::default();
     let solid = if nary_scoped_on() {
         // NARY SCOPED: the inherited-trim challenger reads the faces the
         // operation touched and their ring only; every other pass reads the
         // whole result as before.
         let prepared: Vec<&BrepSolid> = healed.iter().collect();
         let touch = touch::TouchCensus::build_all(&prepared, &imprint, &cosurface);
-        assemble::assemble_fragments_inherited_scoped(selected, &solids, &imprint, tolerance, &touch)?
+        if read_sources {
+            assemble::assemble_fragments_with_sources(selected, &solids, &imprint, tolerance, Some(&touch), &mut fragment_sources)?
+        } else {
+            assemble::assemble_fragments_inherited_scoped(selected, &solids, &imprint, tolerance, &touch)?
+        }
+    } else if read_sources {
+        assemble::assemble_fragments_with_sources(selected, &solids, &imprint, tolerance, None, &mut fragment_sources)?
     } else {
         assemble_fragments(selected, &solids, &imprint, tolerance)?
     };
@@ -3070,11 +3080,17 @@ fn boolean_operation_nary_arranged(
     let solid = if options.merge_coplanar_faces
         && brep_geometry::env_read::var("BREP_COPLANAR_MERGE").as_deref() != Ok("0")
     {
-        let merged = merge_same_surface_faces_excluding(
-            &solid,
-            tolerance,
-            &options.keep_unmerged_name_substrs,
-        )?;
+        let merged = if read_sources {
+            let sources: HashMap<u64, (u8, u64)> =
+                fragment_sources.iter().map(|(face, source)| (*face, (source.operand, source.face_id))).collect();
+            crate::face_merge::merge_same_surface_faces_with_sources(&solid, tolerance, &options.keep_unmerged_name_substrs, None, &sources)?
+        } else {
+            merge_same_surface_faces_excluding(
+                &solid,
+                tolerance,
+                &options.keep_unmerged_name_substrs,
+            )?
+        };
         let merged = merge_curve_continuation_edges(&merged, tolerance).map_err(|refusal| KernelRefusal { stage: KernelStage::Validate, ..refusal })?;
         rejoin::rejoin_unless_referenced(merged, options, tolerance)
     } else {
@@ -4631,15 +4647,28 @@ fn boolean_pipeline(
     let cellular_result = matches!(operation, BooleanOperation::Union)
         && cellular::enabled(options)
         && cellular::complete_contact(first, second, &selected, tolerance);
+    // `BREP_BOOLEAN_KEEP_OPERAND_SPLITS`: the operand face each result
+    // face's fragment came from, for the face merge.
+    let read_sources = crate::face_merge::keep_operand_splits_read();
+    let mut fragment_sources: HashMap<u64, FaceKey> = HashMap::default();
     let (solid, scope) = if cellular_result {
         (assemble::assemble_cellular_fragments(selected, &solids, &imprint, tolerance)
             .map_err(attribute)?, None)
     } else if untouched_passthrough(options) {
         assemble_fragments_scoped(selected, &solids, &imprint, tolerance, &touch, touched_assembly(options))
             .map_err(attribute)?
+    } else if read_sources {
+        (assemble::assemble_fragments_with_sources(selected, &solids, &imprint, tolerance, None, &mut fragment_sources)
+            .map_err(attribute)?, None)
     } else {
         (assemble_fragments(selected, &solids, &imprint, tolerance).map_err(attribute)?, None)
     };
+    let merge_sources: Option<HashMap<u64, (u8, u64)>> = read_sources.then(|| {
+        scope.as_ref().map_or(&fragment_sources, |scope| &scope.source_of)
+            .iter()
+            .map(|(face, source)| (*face, (source.operand, source.face_id)))
+            .collect()
+    });
     if let Some(scope) = &scope {
         diagnostics.count_n("passthrough.faces_examined", scope.examined.len() as u64);
     }
@@ -4666,17 +4695,26 @@ fn boolean_pipeline(
     let solid = if solid.kind != crate::BodyKind::Cellular && options.merge_coplanar_faces
         && brep_geometry::env_read::var("BREP_COPLANAR_MERGE").as_deref() != Ok("0")
     {
-        let merged = match &scope {
+        let merged = match (&scope, &merge_sources) {
+            // `BREP_BOOLEAN_KEEP_OPERAND_SPLITS`: the same merge, leaving
+            // apart two different faces of one operand.
+            (_, Some(sources)) => crate::face_merge::merge_same_surface_faces_with_sources(
+                &solid,
+                tolerance,
+                &options.keep_unmerged_name_substrs,
+                scope.as_ref().map(|scope| &scope.examined),
+                sources,
+            )?,
             // Every pair merges as before (an operand's own coplanar
             // neighbours included); the closing validation reads the
             // examined faces and the merged ones.
-            Some(scope) => merge_same_surface_faces_scoped(
+            (Some(scope), None) => merge_same_surface_faces_scoped(
                 &solid,
                 tolerance,
                 &options.keep_unmerged_name_substrs,
                 &scope.examined,
             )?,
-            None => merge_same_surface_faces_excluding(
+            (None, None) => merge_same_surface_faces_excluding(
                 &solid,
                 tolerance,
                 &options.keep_unmerged_name_substrs,

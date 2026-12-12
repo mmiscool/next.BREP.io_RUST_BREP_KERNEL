@@ -254,6 +254,40 @@ pub fn field_input_with(
             }
             (r.changed(), r.rect)
         }
+        FieldKind::ColourExpression { shown } => {
+            // A swatch (picking a colour writes the literal) beside the text,
+            // which takes `#RRGGBB` or an expression; the host fills `shown`
+            // with what an expression reads as. Emptying the text clears it.
+            let stored = value_at(current, path).and_then(Value::as_str).unwrap_or("").to_string();
+            let swatch = shown.clone().or_else(|| stored.trim().starts_with('#').then(|| stored.trim().to_string()));
+            let mut committed = false;
+            let inner = ui.horizontal(|ui| {
+                let mut rgb = read_rgb(swatch.as_ref().map(|hex| Value::String(hex.clone())).as_ref());
+                let picked = ui.color_edit_button_srgb(&mut rgb);
+                if picked.changed() {
+                    set_at(current, path, Value::String(rgb_to_hex(rgb)));
+                    committed = true;
+                }
+                let buf_id = ui.make_persistent_id(("colour-edit", path.join(".")));
+                let mut buf = ui.data_mut(|d| d.get_temp::<String>(buf_id)).unwrap_or_else(|| stored.clone());
+                let width = if ui.layout().prefer_right_to_left() { 120.0 } else { ui.available_width() };
+                let text = crate::ui_kit::input::text_input(&mut buf).id(buf_id).width(width).data(true).show(ui).framed();
+                if text.gained_focus() {
+                    buf = stored.clone();
+                }
+                if text.has_focus() {
+                    ui.data_mut(|d| d.insert_temp(buf_id, buf.clone()));
+                } else {
+                    ui.data_mut(|d| d.remove::<String>(buf_id));
+                    if text.lost_focus() && buf.trim() != stored.trim() {
+                        set_at(current, path, Value::String(buf.trim().to_string()));
+                        committed = true;
+                    }
+                }
+                picked.rect.union(text.rect)
+            });
+            (committed, inner.inner)
+        }
         FieldKind::Bool => {
             let mut b = value_at(current, path).and_then(Value::as_bool).unwrap_or(false);
             let r = crate::ui_kit::toggle::checkbox(ui, &mut b, "");

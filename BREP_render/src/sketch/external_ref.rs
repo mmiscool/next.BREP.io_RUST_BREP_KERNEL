@@ -10,9 +10,9 @@
 //! materialized here on the next enter, through the same classifier. The
 //! `persistentData.externalRefs` entries only remember which points and
 //! geometry each listed edge became. When a listed edge stops resolving (its
-//! feature was deleted, or a regeneration lost the edge) the link is RELEASED:
-//! the geometry stays in the sketch as ordinary fixed construction geometry
-//! ([`release_ref`]), the entry and the list item go.
+//! feature was deleted, or a regeneration lost the edge) the link is BROKEN: the
+//! document keeps it as it was, and the editor offers Relink or Release; Release
+//! keeps the geometry as ordinary fixed construction geometry ([`release_ref`]).
 
 use crate::geometry2d::{distance as dist, point_segment_distance};
 
@@ -364,7 +364,8 @@ pub fn prune_dead_refs(doc: &SketchDoc, refs: &mut Vec<ExternalRef>) -> bool {
 /// never listed, so they are adopted into the list, never released.
 pub const LINKS_LISTED_KEY: &str = "linksInProjectedEdges";
 
-/// Release a linked edge whose source edge is gone: its materialized points stay
+/// Release a BROKEN linked edge (its source edge is gone; the user's Release, or a
+/// link the feature dialog no longer lists): its materialized points stay
 /// where they are, grounded (`⏚`, added if a point lacks one), but stop being external
 /// references, so the line / arc / circle becomes an ordinary sketch entity the
 /// user owns. It stays CONSTRUCTION: flipping that on a feature deletion would

@@ -32,12 +32,14 @@ pub mod player;
 pub mod tools;
 pub mod parts;
 pub mod preferences;
+pub mod project_store;
 pub mod projects;
 mod proxy;
 pub mod review;
 pub mod scripts;
 pub mod credentials;
 pub mod desktop_link;
+pub mod agents;
 pub mod settings;
 pub mod setup;
 pub mod workflow;
@@ -108,6 +110,16 @@ pub fn router(db: Shared) -> Router {
             get(projects::workspace_status).post(projects::workspace_start).delete(projects::workspace_stop),
         )
         .route("/api/admin/project-workspaces", get(projects::admin_overview))
+        // -- a hosted room's work in the PLM (its room token only) --
+        .route("/api/projects/:id/store/manifest", get(project_store::manifest))
+        .route("/api/projects/:id/store/file", get(project_store::read).put(project_store::write).delete(project_store::remove))
+        .route("/api/projects/:id/store/attach", put(project_store::attach))
+        .route("/api/projects/:id/store/rename", post(project_store::rename))
+        .route("/api/projects/:id/store/updates", get(project_store::updates))
+        .route("/api/projects/:id/store/update-child", post(project_store::update_child))
+        .route("/api/admin/agents", get(agents::get))
+        .route("/api/admin/agents/codex/sign-in", post(agents::sign_in).delete(agents::cancel))
+        .route("/api/admin/agents/codex/sign-out", post(agents::sign_out))
         .route("/projects/:id/workspace", get(projects::room_redirect))
         .route("/projects/:id/workspace/", any(projects::room_root))
         .route("/projects/:id/workspace/*rest", any(projects::room))
@@ -457,6 +469,9 @@ pub fn clear_cookie(db: &Db, headers: &HeaderMap) -> String {
 ///
 /// The request then runs as its [`Actor`], so the audit log can say who made
 /// every change it causes ([`crate::audit`]).
+/// An API request that takes this long is logged.
+const SLOW_REQUEST: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub async fn guard(State(db): State<Shared>, request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
     let api = path.starts_with("/api/");
@@ -470,7 +485,16 @@ pub async fn guard(State(db): State<Shared>, request: Request, next: Next) -> Re
     }
     let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|ConnectInfo(addr)| addr.ip());
     let actor = actor_of(&db, request.headers(), peer);
+    let method = request.method().clone();
+    let started = std::time::Instant::now();
     let mut response = audit::scope(actor, next.run(request)).await;
+    // A slow answer is logged with its time, so a client's timeout can be
+    // matched to what the server was doing (the path only: a query can
+    // carry file names).
+    let took = started.elapsed();
+    if api && took >= SLOW_REQUEST {
+        eprintln!("brep-plm: slow request: {method} {path} answered {} after {} ms", response.status().as_u16(), took.as_millis());
+    }
     // The hosted CAD app and the instructions player ([`crate::player`])
     // answer with their own policy; every other response gets the PLM's,
     // whatever its handler set.

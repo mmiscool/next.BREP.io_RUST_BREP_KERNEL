@@ -9,6 +9,21 @@ use crate::feature_pipeline::features::common;
 use crate::feature_pipeline::{AddedSolid, FeatureContext, FeatureResult};
 use crate::{transform_brep, AffineTransform, BrepSolid};
 
+/// The `pivot` dropdown: absent or null is its stated default `ORIGIN`;
+/// `ORIGIN` and `BBOX_CENTER` match in any case. Any other value is refused by
+/// name: turning about the origin instead would build a solid the user did not
+/// ask for and say nothing.
+fn bbox_pivot(value: Option<&serde_json::Value>) -> Result<bool, String> {
+    const KNOWN: &str = "ORIGIN, BBOX_CENTER";
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::String(mode)) if mode.eq_ignore_ascii_case("ORIGIN") => Ok(false),
+        Some(serde_json::Value::String(mode)) if mode.eq_ignore_ascii_case("BBOX_CENTER") => Ok(true),
+        Some(serde_json::Value::String(mode)) => Err(format!("unknown pivot '{mode}' ({KNOWN})")),
+        Some(other) => Err(format!("pivot must be one of {KNOWN}, not {other}")),
+    }
+}
+
 pub fn execute(ctx: &FeatureContext) -> FeatureResult {
     match build(ctx) {
         Ok(result) => result,
@@ -41,10 +56,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         rotate_deg[1].to_radians(),
         rotate_deg[2].to_radians(),
     ];
-    let pivot_bbox = matches!(
-        ctx.param("pivot").and_then(|value| value.as_str()),
-        Some(mode) if mode.eq_ignore_ascii_case("BBOX_CENTER")
-    );
+    let pivot_bbox = bbox_pivot(ctx.param("pivot"))?;
     let copy = ctx
         .param("copy")
         .and_then(|value| value.as_bool())

@@ -81,6 +81,24 @@ pub fn tessellate_with_state(
     hovered: Option<&Value>,
     selection: &[Value],
 ) -> SketchTessellation {
+    tessellate_with_marks(doc, diag, plane, world_per_pixel, colors, hovered, selection, &std::collections::HashSet::new())
+}
+
+/// [`tessellate_with_state`], drawing the reference curves whose geometry id is
+/// in `broken` (a linked edge whose source is gone) in the conflict colour with
+/// a short broken dash and no link mark, so a broken link reads apart from a
+/// live one without relying on colour alone.
+#[allow(clippy::too_many_arguments)]
+pub fn tessellate_with_marks(
+    doc: &SketchDoc,
+    diag: &SketchDiagnostics,
+    plane: &PlaneFrame,
+    world_per_pixel: f64,
+    colors: &SketchColors,
+    hovered: Option<&Value>,
+    selection: &[Value],
+    broken: &std::collections::HashSet<String>,
+) -> SketchTessellation {
     let mut out = SketchTessellation::default();
 
     let by_id = point_index(doc);
@@ -113,9 +131,19 @@ pub fn tessellate_with_state(
         // A REFERENCE curve (a linked model edge) has its own colour, a dash-dot
         // line and a link mark, so it never reads as construction (owner 2026-12-09).
         if doc.is_reference_geometry(geo) {
-            let color = interaction_color(colors, colors.reference, hovered, selection, "geometry", &geo.id);
+            let is_broken = broken.contains(&id_key(&geo.id));
+            let base = if is_broken { colors.conflict } else { colors.reference };
+            let color = interaction_color(colors, base, hovered, selection, "geometry", &geo.id);
             let rgb = rgb(color);
             let px = world_per_pixel.max(1e-9);
+            if is_broken {
+                // BROKEN (its source edge is gone): cased like a live reference, but
+                // in the conflict colour, dashed short and even, with no link mark —
+                // the link is what is missing.
+                push_casing(&mut out, &pts, plane, CASING_HALF_PX * px, rgb_of(colors.background));
+                push_pattern(&mut out, &pts, rgb, &[(true, 4.0 * px), (false, 4.0 * px)]);
+                continue;
+            }
             // A continuous casing in the viewport background colour sits under the
             // dash-dot so it reads on a light face as on the background (master
             // 2026-12-09: violet is 1.9:1 on the face fill, the casing 12:1). It is
@@ -244,7 +272,23 @@ pub fn overlay_json_with_state(
     hovered: Option<&Value>,
     selection: &[Value],
 ) -> String {
-    let tess = tessellate_with_state(doc, diag, plane, world_per_pixel, colors, hovered, selection);
+    overlay_json_with_marks(doc, diag, plane, world_per_pixel, colors, hovered, selection, &std::collections::HashSet::new())
+}
+
+/// [`overlay_json_with_state`] with the broken references marked (see
+/// [`tessellate_with_marks`]).
+#[allow(clippy::too_many_arguments)]
+pub fn overlay_json_with_marks(
+    doc: &SketchDoc,
+    diag: &SketchDiagnostics,
+    plane: &PlaneFrame,
+    world_per_pixel: f64,
+    colors: &SketchColors,
+    hovered: Option<&Value>,
+    selection: &[Value],
+    broken: &std::collections::HashSet<String>,
+) -> String {
+    let tess = tessellate_with_marks(doc, diag, plane, world_per_pixel, colors, hovered, selection, broken);
     serde_json::json!({
         "groups": [
             {
@@ -403,7 +447,7 @@ fn push_solid(out: &mut SketchTessellation, pts: &[[f64; 3]], rgb: [f32; 3]) {
 /// overlay's dashed-polyline builder).
 /// Stroke `pts` with a repeating on/off `pattern` of world lengths (a reference's
 /// dash-dot: long dash, gap, dot, gap).
-fn push_pattern(out: &mut SketchTessellation, pts: &[[f64; 3]], rgb: [f32; 3], pattern: &[(bool, f64)]) {
+pub(crate) fn push_pattern(out: &mut SketchTessellation, pts: &[[f64; 3]], rgb: [f32; 3], pattern: &[(bool, f64)]) {
     if pattern.is_empty() || pattern.iter().any(|(_, len)| !(*len > 0.0)) {
         push_solid(out, pts, rgb);
         return;

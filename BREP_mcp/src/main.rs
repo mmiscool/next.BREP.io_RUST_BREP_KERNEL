@@ -272,6 +272,8 @@ fn main() {
                 eprintln!("brep-mcp: backend `{backend}` is not available yet; using headless");
             }
             let server = BrepServer::new(session_root(root), brep_mcp::headless_backend()).with_commands(&brep_mcp::command_descriptions());
+            // The scripts' TEST HOOK commands (history.run_hold) act only here.
+            brep_app::automation::registry::set_test_hooks(true);
             let store_tmpfs = brep_mcp::runner::store_tmpfs();
             if let Some(dir) = &store_tmpfs {
                 let swept = brep_mcp::runner::sweep_stale_stores(dir);

@@ -42,6 +42,7 @@ use crate::panels::tree::{self, TreeRow};
 use brep_render::engine_state::EngineState;
 use brep_render::engine_state::RefSelectTarget;
 use brep_render::features;
+use brep_render::style::FieldKind;
 use eframe::egui;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -514,6 +515,18 @@ impl HistoryPanel {
         }
         let mut params: Value =
             serde_json::from_str(&state.feature_params_json(index)).unwrap_or(Value::Null);
+        // The Colour field's swatch shows what its text reads as now, an
+        // expression evaluated against the sheet (its error is the row's).
+        if fields.iter().any(|field| matches!(field.kind, FieldKind::ColourExpression { .. })) {
+            let configurator: Value = serde_json::from_str(&state.configurator_json()).unwrap_or(Value::Null);
+            let shown = brep_render::brep_kernel::colour_field_value(&params, &state.expressions_json(), &configurator)
+                .and_then(Result::ok);
+            for field in &mut fields {
+                if let FieldKind::ColourExpression { shown: slot } = &mut field.kind {
+                    *slot = shown.clone();
+                }
+            }
+        }
         // The schema-driven field-visibility hook: which params this feature's
         // dialog should hide for its CURRENT values (e.g. a SIMPLE hole hides the
         // countersink/counterbore fields). Recomputed every frame from the live

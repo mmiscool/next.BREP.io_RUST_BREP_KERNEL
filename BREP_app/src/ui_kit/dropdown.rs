@@ -207,6 +207,22 @@ impl<'a> Dropdown<'a> {
                 });
             });
         out.open = popup.is_some();
+        // Keep the open list directly above the layer it was opened from. egui
+        // brings to the front, at the end of a pass, every area pressed in it
+        // and every area newly shown, keeping their old order among
+        // themselves: a click whose press and release land in ONE pass (a
+        // page's batched click on a loaded remote session, or a desktop pass
+        // that took both from a slow frame) on a dropdown inside a modal raises the
+        // modal and the reopened list together, and a list first shown earlier
+        // stayed UNDER the modal: its rows drew, but a click on one hit the
+        // modal and closed the list without choosing (the Save As class,
+        // read by an agent's click). Sublayers are set per pass.
+        if let Some(shown) = &popup {
+            let (parent, child) = (ui.layer_id(), shown.response.layer_id);
+            if parent != child && parent.order == child.order {
+                ui.ctx().set_sublayer(parent, child);
+            }
+        }
         if let Some(i) = pick {
             if *selected != i {
                 *selected = i;

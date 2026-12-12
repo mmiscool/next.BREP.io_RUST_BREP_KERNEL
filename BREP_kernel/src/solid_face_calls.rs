@@ -183,10 +183,22 @@ pub fn offset_faces(solid: &BrepSolid, face_points: &[Vec3], distance: f64) -> R
         ));
     }
     let mut notes = Vec::new();
-    crate::feature_pipeline::features::push_face::push_faces(solid.clone(), &faces, distance, &mut notes, false).map_err(|refusal| match refusal {
+    let pushed = crate::feature_pipeline::features::push_face::push_faces(solid.clone(), &faces, distance, &mut notes, false).map_err(|refusal| match refusal {
         crate::feature_pipeline::FeatureRefusal::Typed(refusal) => refusal,
         crate::feature_pipeline::FeatureRefusal::Text(message) => KernelRefusal::unsupported(KernelStage::Collect, "offset_faces", message),
-    })
+    });
+    // Every face of the solid named: each moved along its normal with the faces round it
+    // extended or trimmed to meet it is the whole body offset with sharp joins, which the
+    // offset body builds all at once where the pushes, taken one face at a time, refuse (a
+    // face pushed first against a neighbour not yet moved, which it no longer reaches). Only
+    // a refused push is answered so; the push's refusal stands where the body refuses too.
+    let whole = solid.shells.iter().flat_map(|shell| &shell.faces).all(|face| faces.contains(&face.id));
+    match pushed {
+        Err(refusal) if whole => crate::offset_solid(solid, distance, OffsetCorners::Sharp)
+            .and_then(|body| crate::accept_sound(body.solid, "offset_faces"))
+            .map_err(|_| refusal),
+        pushed => pushed,
+    }
 }
 
 /// The turn a rotation matrix makes: its unit axis and angle in (0, π], or

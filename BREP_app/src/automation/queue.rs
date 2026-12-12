@@ -103,7 +103,33 @@ struct Inner {
     /// Passes whose input included the automation's own (an agent driving
     /// the pointer or keys): the remote stream's "agent is driving" badge.
     agent_input_passes: u64,
+    /// See [`AgentHold`].
+    agent_hold: Option<AgentHold>,
 }
+
+/// egui's click limits raised while an AGENT holds a pointer button
+/// ([`AutomationQueue::drain_input`]). egui counts a release as a click only
+/// within `max_click_duration` of its press, and a second click as a double
+/// only within `max_double_click_delay` of the first, both on its own clock;
+/// a host that runs egui on the wall clock (the desktop app, the remote
+/// stream) can take longer than either between two passes under load, and an
+/// agent's press and release are two commands, one pass each. So from an
+/// agent's press to its release the click limit is the hold's own limit, and
+/// for a press that continues the agent's multi-click so is the double-click
+/// window. The saved limits come back on the agent's release (in the pass
+/// after it, once egui has read the release), on a human's pointer input
+/// (before that input is read, so a human drag or long press reads as one),
+/// on another client's pointer input, on the pointer leaving, and after
+/// [`AGENT_HOLD_LIMIT`] if no release comes.
+struct AgentHold {
+    client: Option<u64>,
+    since: web_time::Instant,
+    saved: (f64, f64),
+    released: bool,
+}
+
+/// The longest an agent's press may raise egui's click limits.
+pub const AGENT_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Inner {
     /// The last pass's layout still stands ([`Need::Layout`]).
@@ -524,12 +550,17 @@ impl AutomationQueue {
         // Input-phase commands, in order.
         let mut keep = VecDeque::new();
         let mut events = Vec::new();
+        let mut input_clients: Vec<Option<u64>> = Vec::new();
         while let Some(p) = inner.pending.pop_front() {
             if p.expired(frame) { continue; }
             let Some(spec) = lookup(&p.envelope.cmd) else { continue };
             match (&spec.handler, spec.phase) {
                 (Handler::Input(f), Phase::Input) => {
+                    let before = events.len();
                     let result = f(&mut inner.pointer, p.envelope.args.clone(), &mut events);
+                    if events.len() > before {
+                        input_clients.push(p.client);
+                    }
                     let notices = inner.reply_notices();
                     let reply = match result {
                         Ok(v) => Reply::ok(p.envelope.id, frame, v, notices),
@@ -568,9 +599,53 @@ impl AutomationQueue {
                 ctx.set_os(platform.os());
             }
         }
+        Self::agent_hold(&mut inner, raw, &events, &input_clients, ctx);
         inner.input_this_pass = !events.is_empty();
         inner.agent_input_passes += u64::from(inner.input_this_pass);
         raw.events.extend(events);
+    }
+
+    /// Raise or restore egui's click limits for this pass (see [`AgentHold`]).
+    /// `raw.events` are the host's own input (a person's), `events` the
+    /// agent's for this pass, `clients` who sent them.
+    fn agent_hold(inner: &mut Inner, raw: &egui::RawInput, events: &[egui::Event], clients: &[Option<u64>], ctx: &egui::Context) {
+        let pointer_event = |e: &egui::Event| {
+            matches!(e, egui::Event::PointerButton { .. } | egui::Event::PointerMoved(_) | egui::Event::PointerGone | egui::Event::Touch { .. })
+        };
+        let human = raw.events.iter().any(pointer_event);
+        let press = events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }));
+        let release = events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. }));
+        let gone = events.iter().any(|e| matches!(e, egui::Event::PointerGone | egui::Event::Touch { .. }));
+        if let Some(hold) = &inner.agent_hold {
+            let other = clients.iter().any(|c| *c != hold.client);
+            if hold.released || human || other || gone || hold.since.elapsed() > AGENT_HOLD_LIMIT {
+                let (duration, delay) = hold.saved;
+                ctx.options_mut(|o| {
+                    o.input_options.max_click_duration = duration;
+                    o.input_options.max_double_click_delay = delay;
+                });
+                inner.agent_hold = None;
+            }
+        }
+        if press && !human && !gone {
+            if inner.agent_hold.is_none() {
+                let saved = ctx.options(|o| (o.input_options.max_click_duration, o.input_options.max_double_click_delay));
+                inner.agent_hold = Some(AgentHold { client: clients.last().copied().flatten(), since: web_time::Instant::now(), saved, released: false });
+            }
+            let limit = AGENT_HOLD_LIMIT.as_secs_f64();
+            let continues = inner.pointer.continues_click;
+            ctx.options_mut(|o| {
+                o.input_options.max_click_duration = limit;
+                if continues {
+                    o.input_options.max_double_click_delay = limit;
+                }
+            });
+        }
+        if release {
+            if let Some(hold) = &mut inner.agent_hold {
+                hold.released = true;
+            }
+        }
     }
 
     /// Phases 2 and 3 of the frame. Runs every pending command registered for

@@ -190,6 +190,14 @@ fn check_kind(
                 v.errors.push(format!("`{key}` must be a colour `#rrggbb`"));
             }
         }
+        "colour_expression" => {
+            // A feature's Colour field: empty or null for none, `#rrggbb`, or an
+            // expression such as `rgb(r, 40, 40)`. Only the shape is checked here;
+            // a value that is not a colour is the feature's own error when it runs.
+            if !(value.is_string() || value.is_null()) {
+                v.errors.push(format!("`{key}` must be a colour: `#rrggbb` or an expression such as `rgb(200, 40, 40)`"));
+            }
+        }
         "boolean" => {
             if !value.is_boolean() {
                 v.errors.push(format!("`{key}` must be a boolean"));

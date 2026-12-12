@@ -158,8 +158,8 @@ impl Drop for SplineForceScope {
     }
 }
 
-/// `BREP_SCAN_MESH_APEX_EXEMPT` (default off;
-/// `=1` on, `=check` compares): whether a cone face whose mesh reaches its
+/// `BREP_SCAN_MESH_APEX_EXEMPT` (default on since the 2026-12-10 promotion;
+/// `=0` off, `=check` compares): whether a cone face whose mesh reaches its
 /// apex keeps the bounded scan refinement when its carrier cannot fold.
 ///
 /// THE CLAIM. [`reaches_apex`] sends a cone face reaching its apex back to the
@@ -198,7 +198,7 @@ pub fn apex_exempt_mode() -> crate::env_read::Mode {
     match apex_force() {
         Some(true) => crate::env_read::Mode::On,
         Some(false) => crate::env_read::Mode::Off,
-        None => crate::mode_switch!("BREP_SCAN_MESH_APEX_EXEMPT", false),
+        None => crate::mode_switch!("BREP_SCAN_MESH_APEX_EXEMPT", true),
     }
 }
 

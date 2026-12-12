@@ -172,6 +172,12 @@ fn param_schema(name: &str, spec: &Value) -> Option<Value> {
         "boolean" => json!({ "type": "boolean" }),
         // A display colour as `#rrggbb` (the form's colour picker writes it).
         "color" => json!({ "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" }),
+        // A feature's Colour field: empty for none, `#rrggbb`, or an expression
+        // such as `rgb(r, 40, 40)` giving one whole number 0 to 0xffffff.
+        "colour_expression" => json!({
+            "type": "string",
+            "description": "empty for no colour, `#rrggbb`, or an expression such as `rgb(200, 40, 40)` (each component 0 to 255)"
+        }),
         "vec3" => {
             // A bare three-component vector param (Transform Face's `pivot`).
             // Each component is a number OR an expression string, exactly as the
@@ -331,9 +337,9 @@ pub fn defaults(feature_type: &str) -> Value {
 /// Defaults from a document-owned schema, including an installed plugin.
 pub fn defaults_from_entry(entry: &Value) -> Value {
     let params = entry["inputParamsSchema"].as_object();
-    // The common `suppress` field is written only once it is set (as in
-    // `feature_default_params`).
-    Value::Object(params.into_iter().flatten().filter(|(key, _)| key.as_str() != "suppress").map(|(key, spec)| {
+    // The common `suppress` and `colour` fields are written only once they
+    // are set (as in `feature_default_params`).
+    Value::Object(params.into_iter().flatten().filter(|(key, _)| !matches!(key.as_str(), "suppress" | "colour")).map(|(key, spec)| {
         (key.clone(), spec.get("default_value").cloned().unwrap_or(Value::Null))
     }).collect())
 }

@@ -237,6 +237,8 @@ pub struct Db {
     pub(crate) cad_sessions: Arc<crate::cad_sessions::Manager>,
     /// Hosted project workspaces ([`crate::project_workspaces`]).
     pub(crate) project_workspaces: Arc<crate::project_workspaces::Manager>,
+    /// The agents' sign-in ([`crate::agents`]).
+    pub(crate) agents: Arc<crate::agents::Manager>,
 }
 
 /// Whole seconds since the epoch.
@@ -352,6 +354,7 @@ impl Db {
             bake_worker: Arc::new(crate::bake_worker::Controller::default()),
             cad_sessions: Arc::new(crate::cad_sessions::Manager::default()),
             project_workspaces: Arc::new(crate::project_workspaces::Manager::default()),
+            agents: Arc::new(crate::agents::Manager::default()),
         };
         // What a crash between an upload's move and its commit can leave:
         // nothing else is running yet, and the directory is ours alone.
@@ -394,6 +397,11 @@ impl Db {
     /// The server's hosted project workspaces.
     pub fn project_workspaces(&self) -> &crate::project_workspaces::Manager {
         &self.project_workspaces
+    }
+
+    /// The agents' sign-in ([`crate::agents`]).
+    pub fn agents(&self) -> &crate::agents::Manager {
+        &self.agents
     }
 
     /// Revoke CAD session tokens: these ids, or with `None` every one (the

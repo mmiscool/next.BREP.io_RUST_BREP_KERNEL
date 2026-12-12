@@ -18,6 +18,19 @@
 //! finding: that point is skipped and the others are still checked. A point
 //! reference wins over a contact body: it is the more specific answer, and a
 //! contact body of a merged connector is no pin's own.
+//!
+//! A contact body is found as the kernel's seat finds it: by the solid name
+//! its ports report row resolved (`contact_solid`, a legacy alias read as its
+//! solid), never by matching the spelling.
+//!
+//! A body the kernel seated by its exit face (a flat face of the body named
+//! as the point's Direction, the report row's `exitFace`) is read by that
+//! face when it meets the board (its section in the copper slab or through
+//! the board is not empty): the surface named as the pin's contact is what
+//! must land on the pad, so a connector whose pins are merged into its
+//! housing is read pin by pin. A face that does not meet the board (a
+//! through-hole tip below it, a face above it), and every other rule, read
+//! the whole body, as before.
 
 use brep_ecad_core::seat_check::{pad_seat_check, SeatContact, SeatVerdict, SUBSTRATE_THICKNESS, TOP_SLAB};
 use brep_ecad_core::board::Footprint;
@@ -194,11 +207,7 @@ pub(crate) fn align_to_footprint(engine: &EngineState) -> Result<brep_render::br
             }
             let Some(row) = report.points.iter().find(|row| row.address == address && !row.unplaced) else { continue };
             let support = match (reference, set(&point.contact_body)) {
-                (None, Some(body)) => engine
-                    .scene
-                    .solids()
-                    .iter()
-                    .find(|solid| solid.name == body)
+                (None, Some(body)) => body_solid(engine.scene.solids(), Some(report), &address, body)
                     .map(|solid| solid.mesh.positions.iter().map(|p| p.map(f64::from)).collect())
                     .unwrap_or_default(),
                 _ => Vec::new(),
@@ -279,6 +288,23 @@ fn resolves(report: Option<&brep_render::brep_kernel::PortsReport>, address: &st
     !report.is_some_and(|report| report.problems.iter().any(|problem| problem == &unresolved))
 }
 
+/// The solid a point's contact body names, found as the kernel's seat found it:
+/// by the name its report row resolved (`contact_solid`, which reads a legacy
+/// alias such as an offset shell's `Lead1_OS1` as `Lead1`), else, with no row
+/// yet, by the spelling itself.
+fn body_solid<'s>(
+    solids: &'s [brep_render::scene::SolidDisplay],
+    report: Option<&brep_render::brep_kernel::PortsReport>,
+    address: &str,
+    body: &str,
+) -> Option<&'s brep_render::scene::SolidDisplay> {
+    let resolved = report
+        .and_then(|report| report.points.iter().find(|row| row.address == address))
+        .and_then(|row| row.contact_solid.as_deref())
+        .unwrap_or(body);
+    solids.iter().find(|solid| solid.name == resolved)
+}
+
 fn set(text: &Option<String>) -> Option<&str> {
     text.as_deref().map(str::trim).filter(|t| !t.is_empty())
 }
@@ -291,20 +317,45 @@ fn contact_of(part: &PartView, point: &PortPoint, address: &str) -> Option<(&'st
         return Some(("seat", SeatContact::Seat(footprint_point(x, y))));
     }
     let body = set(&point.contact_body)?;
-    let solid = part.solids.iter().find(|solid| solid.name == body)?;
-    let Some(mount) = part.mount.as_ref() else {
-        return Some(("body", body_contact(&solid.mesh.positions, &solid.mesh.indices)));
+    let solid = body_solid(part.solids, part.report, address, body)?;
+    let mounted_positions;
+    let positions = match part.mount.as_ref() {
+        None => &solid.mesh.positions,
+        Some(mount) => {
+            mounted_positions = solid
+                .mesh
+                .positions
+                .iter()
+                .map(|p| {
+                    let [x, y, z] = mounted(Some(mount), [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]);
+                    [x as f32, y as f32, z as f32]
+                })
+                .collect::<Vec<[f32; 3]>>();
+            &mounted_positions
+        }
     };
-    let positions: Vec<[f32; 3]> = solid
-        .mesh
-        .positions
-        .iter()
-        .map(|p| {
-            let [x, y, z] = mounted(Some(mount), [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]);
-            [x as f32, y as f32, z as f32]
-        })
-        .collect();
-    Some(("body", body_contact(&positions, &solid.mesh.indices)))
+    let exit = exit_face_indices(solid, part.report, address)
+        .map(|indices| body_contact(positions, &indices))
+        .filter(|contact| matches!(contact, SeatContact::Body { top, through, .. } if !(top.is_empty() && through.is_empty())));
+    Some(("body", exit.unwrap_or_else(|| body_contact(positions, &solid.mesh.indices))))
+}
+
+/// The triangles of the face a point's wire leaves its contact body through,
+/// when the kernel seated it by the exit-face rule (its report row's
+/// `exitFace`): the surface the pin puts on its pad. `None` under any other
+/// rule, or when the body's display has no such face.
+fn exit_face_indices(
+    solid: &brep_render::scene::SolidDisplay,
+    report: Option<&brep_render::brep_kernel::PortsReport>,
+    address: &str,
+) -> Option<Vec<u32>> {
+    let row = report?.points.iter().find(|row| row.address == address)?;
+    let contact = row.contact.as_ref().filter(|contact| contact.seats_origin && contact.rule == "face")?;
+    let id = contact.exit_face?;
+    let face = solid.faces.iter().find(|face| face.topo_id == id && face.tri_count > 0)?;
+    let start = face.tri_start as usize * 3;
+    let end = start + face.tri_count as usize * 3;
+    solid.mesh.indices.get(start..end).map(<[u32]>::to_vec)
 }
 
 /// A model-frame point in the footprint frame: moved by the part's mount.

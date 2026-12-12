@@ -179,7 +179,7 @@ use crate::{make_line, SelectionGeometry, Vec3};
 
 #[path = "ports_contact.rs"]
 mod contact;
-pub use contact::{contact_body_axis, contact_body_end, contact_body_solid, ContactAxis, ContactRule, PortContactRow};
+pub use contact::{contact_body_axis, contact_body_end, contact_body_face_exit, contact_body_solid, ContactAxis, ContactRule, PortContactRow};
 
 /// The id of the tail's appended result (never a history feature). The scene
 /// entities a declared point publishes ride it, so the display pipeline draws
@@ -560,6 +560,13 @@ pub struct PortPointRow {
     /// names one and whose body derives an axis. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contact: Option<PortContactRow>,
+    /// The scene solid the point's `contactBody` names, found as the seat
+    /// found it ([`contact_body_solid`]: a legacy alias read as its solid),
+    /// whether or not the body derived an end. Absent when the point names no
+    /// body or the name finds no solid. The pin seat check reads the body's
+    /// mesh by this name rather than matching the spelling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_solid: Option<String>,
     /// The point has NO wire end: its contact body derived none and it has no
     /// other seat or offset of its own, so nothing is published for it (a
     /// harness end there is unresolved) rather than a wire end at the part
@@ -908,13 +915,22 @@ fn seat_with_contact(
     let mut body_problem = None;
     if let Some(body) = trimmed(point.contact_body.as_deref()) {
         let seats_origin = trimmed(point.point_ref.as_deref()).is_none();
-        match contact_body_end(scene, body, seats_origin && point.reverse_direction, given_direction) {
+        // A Direction that is a flat face of the body itself is its exit.
+        let exit = seats_origin
+            .then(|| trimmed(point.direction_ref.as_deref()))
+            .flatten()
+            .and_then(|face| contact_body_face_exit(scene, body, face, point.reverse_direction));
+        let derived = match exit {
+            Some(exit) => exit,
+            None => contact_body_end(scene, body, seats_origin && point.reverse_direction, given_direction),
+        };
+        match derived {
             Ok(derived) => {
                 if seats_origin {
                     origin = derived.wire_end();
                     located = true;
                 }
-                if direction.is_none() || (seats_origin && derived.rule == ContactRule::Direction) {
+                if direction.is_none() || (seats_origin && matches!(derived.rule, ContactRule::Direction | ContactRule::Face)) {
                     direction = Some(derived.outward());
                 }
                 contact = Some((body.to_string(), derived, seats_origin));
@@ -1271,6 +1287,18 @@ pub fn finish_history_run(
                             continue;
                         }
                     }
+                    // The spelling itself when it is a solid's name; else (an
+                    // alias) the name its solid is registered under.
+                    let contact_solid = trimmed(point.contact_body.as_deref()).and_then(|body| {
+                        let handle = contact_body_solid(scene, body)?;
+                        if scene.solids.get(body) == Some(&handle) {
+                            return Some(body.to_string());
+                        }
+                        let mut names: Vec<&String> =
+                            scene.solids.iter().filter(|(_, h)| **h == handle).map(|(name, _)| name).collect();
+                        names.sort();
+                        names.first().map(|name| (*name).clone())
+                    });
                     report.points.push(PortPointRow {
                         address,
                         port: port.to_string(),
@@ -1281,6 +1309,7 @@ pub fn finish_history_run(
                         position: [position.x, position.y, position.z],
                         direction: [direction.x, direction.y, direction.z],
                         contact,
+                        contact_solid,
                         unplaced,
                     });
                 }
@@ -1407,6 +1436,7 @@ fn resolve_point(
             other_end: a(derived.other_end()),
             seats_origin,
             rule: derived.rule.as_str().to_string(),
+            exit_face: derived.exit_face,
         }
     });
     Ok((

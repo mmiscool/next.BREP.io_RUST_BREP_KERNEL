@@ -104,7 +104,7 @@ pub fn may_read(state: &State, viewer: &User, owner: &User) -> Result<(), Error>
     }
 }
 
-fn entry<'a>(state: &'a State, id: &str) -> Result<&'a WorkspaceEntry, Error> {
+pub(crate) fn entry<'a>(state: &'a State, id: &str) -> Result<&'a WorkspaceEntry, Error> {
     state.workspace.get(id).ok_or_else(|| Error::not_found("workspace entry"))
 }
 
@@ -113,12 +113,12 @@ fn entry_mut<'a>(state: &'a mut State, id: &str) -> Result<&'a mut WorkspaceEntr
 }
 
 /// The folder a link points at; `None` for any other entry.
-fn linked_folder(e: &WorkspaceEntry) -> Option<&str> {
+pub(crate) fn linked_folder(e: &WorkspaceEntry) -> Option<&str> {
     e.link.as_ref().map(|l| l.folder_id.as_str()).filter(|f| !f.is_empty())
 }
 
 /// The stored folder or file a link points at; `None` for any other entry.
-fn linked_object(e: &WorkspaceEntry) -> Option<&str> {
+pub(crate) fn linked_object(e: &WorkspaceEntry) -> Option<&str> {
     e.link.as_ref().map(|l| if l.folder_id.is_empty() { l.file_id.as_str() } else { l.folder_id.as_str() }).filter(|f| !f.is_empty())
 }
 
@@ -128,7 +128,7 @@ fn stored(e: &WorkspaceEntry) -> bool {
 }
 
 /// A link to a part (not to a part's attachment).
-fn part_link(l: &WorkspaceLink) -> bool {
+pub(crate) fn part_link(l: &WorkspaceLink) -> bool {
     !l.part_id.is_empty() && l.attachment_id.is_empty()
 }
 
@@ -292,7 +292,7 @@ fn within(state: &State, from: &str, to: &str) -> bool {
 /// the same Home) already has. Checked when something is placed or moved;
 /// an owner renaming a folder or file is not refused by a name in a place
 /// they may not even see.
-fn check_unique(state: &State, owner: &str, parent: &str, name: &str, except: &str) -> Result<(), Error> {
+pub(crate) fn check_unique(state: &State, owner: &str, parent: &str, name: &str, except: &str) -> Result<(), Error> {
     let clash = state.workspace.iter().any(|e| {
         e.parent == parent
             && (!parent.is_empty() || e.owner == owner)
@@ -628,7 +628,7 @@ pub struct Promote {
     pub note: String,
 }
 
-fn blank(owner: &str, parent: &str, name: String, kind: WorkspaceKind) -> WorkspaceEntry {
+pub(crate) fn blank(owner: &str, parent: &str, name: String, kind: WorkspaceKind) -> WorkspaceEntry {
     let at = now();
     WorkspaceEntry {
         id: crate::auth::new_id(),
@@ -645,7 +645,7 @@ fn blank(owner: &str, parent: &str, name: String, kind: WorkspaceKind) -> Worksp
 
 /// A link placing the stored folder or file `object` in `parent` (empty:
 /// the Home of `owner`).
-fn folder_link(owner: &str, parent: &str, object: &WorkspaceEntry) -> WorkspaceEntry {
+pub(crate) fn folder_link(owner: &str, parent: &str, object: &WorkspaceEntry) -> WorkspaceEntry {
     let mut made = blank(owner, parent, object.name.clone(), WorkspaceKind::Link);
     let (folder_id, file_id) = if object.kind == WorkspaceKind::Folder { (object.id.clone(), String::new()) } else { (String::new(), object.id.clone()) };
     made.link = Some(WorkspaceLink { folder_id, file_id, ..WorkspaceLink::default() });

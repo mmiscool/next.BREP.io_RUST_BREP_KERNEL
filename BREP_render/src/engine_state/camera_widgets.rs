@@ -81,7 +81,26 @@ impl EngineState {
         {
             return false;
         }
-        self.controls.pointer_down(x, y, button)
+        let captured = self.controls.pointer_down(x, y, button);
+        if captured {
+            self.anchor_orbit_target();
+        }
+        captured
+    }
+
+    /// Before a navigation step: bring the orbit target back into the scene's
+    /// depth when an edit has moved the scene away from it
+    /// ([`crate::view::ViewCamera::anchor_target_depth`]; the picture does not
+    /// move). Skipped in sketch mode, whose camera is held to the sketch plane,
+    /// and while the controls are disabled.
+    fn anchor_orbit_target(&mut self) {
+        if !self.controls.enabled || self.sketch_mode() {
+            return;
+        }
+        let bbox = self.depth_range_bbox();
+        if self.camera.anchor_target_depth(&bbox) {
+            self.dirty = true;
+        }
     }
 
     pub fn pointer_move(&mut self, x: f64, y: f64) -> bool {
@@ -103,6 +122,7 @@ impl EngineState {
     }
 
     pub fn wheel(&mut self, delta_y: f64, cursor: Option<[f64; 2]>) -> bool {
+        self.anchor_orbit_target();
         let changed = self.controls.wheel(&mut self.camera, delta_y, cursor);
         if changed {
             self.dirty = true;
@@ -117,6 +137,7 @@ impl EngineState {
     /// Two-finger pan/pinch, also available with the sketch camera locked:
     /// neither operation changes its orientation relative to the sketch plane.
     pub fn touch_navigation(&mut self, from: [f64; 2], to: [f64; 2], scale: f64) -> bool {
+        self.anchor_orbit_target();
         let changed = self
             .controls
             .touch_navigation(&mut self.camera, from, to, scale);
@@ -132,6 +153,7 @@ impl EngineState {
         if self.camera_rotation_locked() {
             return false;
         }
+        self.anchor_orbit_target();
         let changed = self.controls.touch_roll(&mut self.camera, at, angle);
         self.dirty |= changed;
         changed
@@ -148,6 +170,10 @@ impl EngineState {
     /// [`Self::camera_rotation_locked`].
     pub fn six_dof(&mut self, motion: &crate::controls::SixDofMotion) -> bool {
         let allow_rotate = !self.camera_rotation_locked();
+        let moving = motion.pan.iter().chain(&motion.rotate).any(|v| *v != 0.0) || motion.zoom != 1.0;
+        if moving {
+            self.anchor_orbit_target();
+        }
         let changed = self.controls.six_dof(&mut self.camera, motion, allow_rotate);
         self.dirty |= changed;
         changed

@@ -6,6 +6,7 @@ pub use crate::{
     NurbsSurface, Vec3, Vec4,
 };
 use crate::{KernelRefusal, KernelStage, OrRefuse, RefusalClass};
+use std::collections::BTreeSet;
 pub use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 fn controls_match(first: Vec4, second: Vec4, tolerance: f64) -> bool {
@@ -3421,6 +3422,11 @@ struct PairMerger<'a> {
     contents: Vec<Option<[u64; 2]>>,
     slots: Vec<Option<FaceRecord>>,
     pinned: Vec<bool>,
+    /// Each slot's operand faces (`(operand, face id)`), under
+    /// [`keep_operand_splits_on`] or its trace: a merge of two slots holding
+    /// different faces of one operand is a split the operand had and the
+    /// boolean did not make. Empty when the caller cannot say.
+    sources: Vec<Vec<(u8, u64)>>,
     edges: &'a HashMap<u64, &'a EdgeRecord>,
     /// Non-degenerate edge id → slots of the faces using it.
     uses: HashMap<u64, Vec<usize>>,
@@ -3435,12 +3441,18 @@ impl<'a> PairMerger<'a> {
         faces: Vec<FaceRecord>,
         edges: &'a HashMap<u64, &'a EdgeRecord>,
         keep_unmerged: &[String],
+        sources: Option<&HashMap<u64, (u8, u64)>>,
     ) -> Self {
         let pinned = faces
             .iter()
             .map(|face| face_is_pinned(face, keep_unmerged))
             .collect::<Vec<_>>();
+        let sources = faces
+            .iter()
+            .map(|face| sources.and_then(|sources| sources.get(&face.id)).map(|source| vec![*source]).unwrap_or_default())
+            .collect();
         let mut merger = Self {
+            sources,
             contents: vec![None; faces.len()],
             slots: faces.into_iter().map(Some).collect(),
             pinned,
@@ -3547,11 +3559,31 @@ impl<'a> PairMerger<'a> {
                 }
                 continue;
             };
+            if self.operand_split(lower, higher) && split_piece_names(older.name.as_deref(), newer.name.as_deref()) {
+                KEPT_OPERAND_SPLITS.with(|kept| kept.set(kept.get() + 1));
+                if keep_operand_splits_trace() {
+                    eprintln!(
+                        "BREP_BOOLEAN_KEEP_OPERAND_SPLITS {} {:?} / {:?}",
+                        if keep_operand_splits_on() { "kept apart" } else { "would keep apart" },
+                        older.name,
+                        newer.name
+                    );
+                }
+                if keep_operand_splits_on() {
+                    continue;
+                }
+            }
             self.contents[lower] = None;
             self.contents[higher] = None;
             self.unindex_slot(higher);
             self.unindex_slot(lower);
             self.slots[higher] = None;
+            let absorbed = std::mem::take(&mut self.sources[higher]);
+            for source in absorbed {
+                if !self.sources[lower].contains(&source) {
+                    self.sources[lower].push(source);
+                }
+            }
             self.merged_ids.push(merged.id);
             self.slots[lower] = Some(merged);
             self.index_slot(lower);
@@ -3563,6 +3595,128 @@ impl<'a> PairMerger<'a> {
     fn into_faces(self) -> Vec<FaceRecord> {
         self.slots.into_iter().flatten().collect()
     }
+
+    /// Whether `lower` and `higher` hold different faces of one operand.
+    fn operand_split(&self, lower: usize, higher: usize) -> bool {
+        self.sources[lower].iter().any(|&(operand, face)| {
+            self.sources[higher].iter().any(|&(other_operand, other_face)| operand == other_operand && face != other_face)
+        })
+    }
+}
+
+/// Whether two faces' names say they are pieces a split made, which
+/// [`keep_operand_splits_on`] keeps apart: one is `P:F:x` for a producer `F`
+/// of this run's [`KeptProducersScope`] (a Split Face or Emboss feature saved
+/// with its `keepPieces` marker) and the other is `P` (the rest of the face) or
+/// `P:F:y` (another piece of it), fragment suffixes (`_1`) aside. Pieces of an
+/// unmarked producer, pieces any other feature names that way, unnamed faces
+/// and every other pair merge as before: the reach census of 2026-12-11 found a
+/// same-operand rule alone firing on unnamed faces, gear teeth and hole
+/// fragments, where the merge is the healing a later boolean is meant to do.
+fn split_piece_names(older: Option<&str>, newer: Option<&str>) -> bool {
+    KEPT_PRODUCERS.with(|producers| pieces_of_a_kept_producer(&producers.borrow(), older, newer))
+}
+
+fn pieces_of_a_kept_producer(producers: &BTreeSet<String>, older: Option<&str>, newer: Option<&str>) -> bool {
+    let (Some(older), Some(newer)) = (older, newer) else {
+        return false;
+    };
+    if producers.is_empty() {
+        return false;
+    }
+    let (older, newer) = (without_fragment_suffix(older), without_fragment_suffix(newer));
+    older != newer && (piece_beside(producers, older, newer) || piece_beside(producers, newer, older))
+}
+
+/// Whether `piece` is `P:F:x` for a producer `F` in `producers` and `other` is
+/// `P` or `P:F:y`.
+fn piece_beside(producers: &BTreeSet<String>, piece: &str, other: &str) -> bool {
+    piece.match_indices(':').any(|(at, _)| {
+        let (parent, rest) = (&piece[..at], &piece[at + 1..]);
+        let Some((producer, tokens)) = rest.split_once(':') else {
+            return false;
+        };
+        !tokens.is_empty()
+            && producers.contains(producer)
+            && (other == parent
+                || other
+                    .strip_prefix(parent)
+                    .and_then(|tail| tail.strip_prefix(':'))
+                    .and_then(|tail| tail.strip_prefix(producer))
+                    .is_some_and(|tail| tail.len() > 1 && tail.starts_with(':')))
+    })
+}
+
+/// `name` without its trailing fragment suffixes (`X_1_1` → `X`).
+fn without_fragment_suffix(name: &str) -> &str {
+    let mut name = name;
+    while let Some((head, tail)) = name.rsplit_once('_') {
+        if tail.is_empty() || !tail.bytes().all(|byte| byte.is_ascii_digit()) {
+            break;
+        }
+        name = head;
+    }
+    name
+}
+
+thread_local! {
+    static KEPT_PRODUCERS: std::cell::RefCell<BTreeSet<String>> = const { std::cell::RefCell::new(BTreeSet::new()) };
+}
+
+/// The ids of the features whose pieces [`keep_operand_splits_on`] keeps
+/// apart, for the booleans run on this thread while the scope lives (a
+/// history run sets it from its marked Split Face and Emboss features); the
+/// previous set comes back when it drops, so a nested run restores its caller's.
+pub struct KeptProducersScope {
+    previous: BTreeSet<String>,
+}
+
+impl KeptProducersScope {
+    pub fn enter(producers: BTreeSet<String>) -> Self {
+        Self { previous: KEPT_PRODUCERS.with(|kept| kept.replace(producers)) }
+    }
+}
+
+impl Drop for KeptProducersScope {
+    fn drop(&mut self) {
+        let previous = std::mem::take(&mut self.previous);
+        KEPT_PRODUCERS.with(|kept| *kept.borrow_mut() = previous);
+    }
+}
+
+/// `BREP_BOOLEAN_KEEP_OPERAND_SPLITS` (2026-12-10; default on
+/// since 2026-12-11, kept as the kill switch): a boolean's face merge leaves
+/// apart two faces that were different faces of ONE operand and pieces of one
+/// face a marked Split Face or Emboss feature split ([`split_piece_names`]),
+/// so those pieces keep their names and their split through a later boolean
+/// that does not cut them. Fragments of one operand face (`X`, `X_1`),
+/// same-surface faces of different operands, and the pieces of a Split Face or
+/// Emboss saved before the marker existed merge as before. Read only where the
+/// caller passes the fragments' sources (the boolean's merge).
+pub fn keep_operand_splits_on() -> bool {
+    crate::switch!(live "BREP_BOOLEAN_KEEP_OPERAND_SPLITS", true)
+}
+
+/// `BREP_BOOLEAN_KEEP_OPERAND_SPLITS_TRACE`: one stderr line per pair the
+/// rule keeps apart, or would with the switch off (its reach census).
+pub fn keep_operand_splits_trace() -> bool {
+    crate::debug_flag!(live "BREP_BOOLEAN_KEEP_OPERAND_SPLITS_TRACE")
+}
+
+/// Whether the face merge should read the fragments' sources at all: only
+/// while a [`KeptProducersScope`] names a producer, so a run without a marked
+/// Split Face or Emboss feature pays nothing.
+pub fn keep_operand_splits_read() -> bool {
+    (keep_operand_splits_on() || keep_operand_splits_trace()) && KEPT_PRODUCERS.with(|producers| !producers.borrow().is_empty())
+}
+
+thread_local! {
+    static KEPT_OPERAND_SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Pairs [`keep_operand_splits_on`] kept apart (or would have) on this thread.
+pub fn kept_operand_splits() -> usize {
+    KEPT_OPERAND_SPLITS.with(std::cell::Cell::get)
 }
 
 /// Merge adjacent fragments that retain the exact same carrier surface.
@@ -3576,6 +3730,7 @@ fn merge_same_surface_faces_impl(
     same_carrier_area_tolerance_ratio: f64,
     keep_unmerged: &[String],
     validation_scope: Option<&HashSet<u64>>,
+    sources: Option<&HashMap<u64, (u8, u64)>>,
 ) -> Result<BrepSolid, KernelRefusal> {
     let mut result = solid.clone();
     let mut merged_ids: Vec<u64> = Vec::new();
@@ -3612,6 +3767,7 @@ fn merge_same_surface_faces_impl(
                 std::mem::take(&mut shell.faces),
                 &edges,
                 keep_unmerged,
+                sources,
             );
             let merged = merger.run(budget, tolerance, same_carrier_area_tolerance_ratio);
             merged_ids.extend(merger.merged_ids.iter().copied());
@@ -4104,7 +4260,7 @@ pub fn merge_same_surface_faces(
     solid: &BrepSolid,
     tolerance: f64,
 ) -> Result<BrepSolid, KernelRefusal> {
-    merge_same_surface_faces_impl(solid, tolerance, true, 1e-7, &[], None)
+    merge_same_surface_faces_impl(solid, tolerance, true, 1e-7, &[], None, None)
 }
 
 /// [`merge_same_surface_faces_excluding`] whose closing validation reads
@@ -4121,7 +4277,7 @@ pub fn merge_same_surface_faces_scoped(
     keep_unmerged: &[String],
     scope: &HashSet<u64>,
 ) -> Result<BrepSolid, KernelRefusal> {
-    merge_same_surface_faces_impl(solid, tolerance, true, 1e-7, keep_unmerged, Some(scope))
+    merge_same_surface_faces_impl(solid, tolerance, true, 1e-7, keep_unmerged, Some(scope), None)
 }
 
 /// Like [`merge_same_surface_faces`], but any face whose `name` CONTAINS one of
@@ -4134,15 +4290,30 @@ pub fn merge_same_surface_faces_excluding(
     tolerance: f64,
     keep_unmerged: &[String],
 ) -> Result<BrepSolid, KernelRefusal> {
-    merge_same_surface_faces_impl(solid, tolerance, true, 1e-7, keep_unmerged, None)
+    merge_same_surface_faces_impl(solid, tolerance, true, 1e-7, keep_unmerged, None, None)
+}
+
+/// The boolean's face merge ([`merge_same_surface_faces_scoped`] with
+/// `scope`, else [`merge_same_surface_faces_excluding`]) told which operand
+/// face each face's fragment came from (`sources`, face id → `(operand,
+/// face id)`), for [`keep_operand_splits_on`].
+pub fn merge_same_surface_faces_with_sources(
+    solid: &BrepSolid,
+    tolerance: f64,
+    keep_unmerged: &[String],
+    scope: Option<&HashSet<u64>>,
+    sources: &HashMap<u64, (u8, u64)>,
+) -> Result<BrepSolid, KernelRefusal> {
+    merge_same_surface_faces_impl(solid, tolerance, true, 1e-7, keep_unmerged, scope, Some(sources))
 }
 
 pub fn merge_same_surface_faces_open(
     solid: &BrepSolid,
     tolerance: f64,
 ) -> Result<BrepSolid, KernelRefusal> {
-    merge_same_surface_faces_impl(solid, tolerance, false, 5e-3, &[], None)
+    merge_same_surface_faces_impl(solid, tolerance, false, 5e-3, &[], None, None)
 }
+
 
 
 

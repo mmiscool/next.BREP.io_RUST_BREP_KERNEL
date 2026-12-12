@@ -1560,6 +1560,14 @@ pub struct Project {
     pub created_at: Timestamp,
     #[serde(default)]
     pub modified_at: Timestamp,
+    /// The PLM workspace folder its hosted room stores its work in
+    /// ([`crate::project_store`]), made on the first start with the PLM store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// The part type the room's models are made as; empty: the server's
+    /// first counter-numbered type. The project's people choose it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub part_type: String,
 }
 
 impl Project {

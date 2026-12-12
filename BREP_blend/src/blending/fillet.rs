@@ -65,6 +65,9 @@ mod plate_arc_limit;
 mod parallel_walls;
 #[path = "fillet/chamfer_extent.rs"]
 mod chamfer_extent;
+#[path = "fillet/self_touch.rs"]
+mod self_touch;
+pub use self_touch::SELF_TOUCHING_EDGE_WHAT;
 pub use parallel_walls::{pinch_refusal, PARALLEL_WALL_LIMIT_WHAT};
 pub use full_round::full_round;
 #[path = "fillet/linear_asym.rs"]

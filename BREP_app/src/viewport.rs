@@ -160,6 +160,10 @@ pub struct Viewport {
     /// changes, accumulates no dwell. See
     /// `interaction::Viewport::hover_dwell_armed`.
     hover_lit_since: Option<f64>,
+    /// The `hover_lit_since` of the highlight a pass has already SHOWN armed
+    /// (the context-menu cursor): a click opens the pick list only then. See
+    /// `interaction::Viewport::hover_dwell_seen`.
+    hover_dwell_shown: Option<f64>,
     /// Where the pointer was on the frame before, so the clock above can be
     /// restarted on real MOVEMENT. Deliberately not egui's own
     /// `time_since_last_movement`: that restamps on ANY `PointerMoved` event,

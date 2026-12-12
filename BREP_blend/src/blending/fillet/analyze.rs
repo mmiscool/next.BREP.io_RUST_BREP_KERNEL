@@ -1121,14 +1121,18 @@ pub fn is_rollover_only(refusal: &KernelRefusal) -> bool {
 
 // The edges whose reach was met only through a tangent neighbour the SIDED
 // rule admits (`neighbour_carries_ball_sided`): a rollover lane can follow
-// that neighbour, no lane on the mates' own carriers can. Cleared at each
-// outermost blend operation's selection checks; read by the cutter fallback
-// (`rollover_only_refusal`).
+// that neighbour, no lane on the mates' own carriers can. Cleared as each
+// outermost blend operation starts (`BlendOperation::enter`); read by the
+// cutter fallback (`rollover_only_refusal`). Before 2026-12-11 it was cleared
+// only at a fillet's selection checks when that fillet was the outermost
+// operation, which no public route is (each enters two), so records outlived
+// their operation and a later fillet on another solid, whose selection held an
+// edge with a recorded id, lost its cutter fallback.
 thread_local! {
     static ROLLOVER_ONLY: std::cell::RefCell<Vec<(u64, KernelRefusal)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-pub(super) fn clear_rollover_only() {
+pub(crate) fn clear_rollover_only() {
     ROLLOVER_ONLY.with(|cell| cell.borrow_mut().clear());
 }
 
@@ -1142,6 +1146,7 @@ pub(super) fn with_own_rollover_only<T>(action: impl FnOnce() -> T) -> T {
     ROLLOVER_ONLY.with(|cell| *cell.borrow_mut() = previous);
     result
 }
+
 
 /// The reach refusal of a selected edge that only a rollover can build, if
 /// any of `edge_ids` is one: the lanes that ride the mates' own carriers
@@ -1400,12 +1405,32 @@ fn support_extent_pass(
         }
         let region = if contact_containment_on() { PlanarRegion::of(solid, face) } else { None };
         let classifier = std::cell::OnceCell::new();
-        let strictly_inside = |point: Vec3| {
+        let class_of = |point: Vec3| {
             classifier
                 .get_or_init(|| SolidClassifier::new(solid, crate::KernelTolerances::for_solid(solid, 1e-7).model).ok())
                 .as_ref()
                 .and_then(|classifier| classifier.classify(point).ok())
-                .is_some_and(|reading| reading.class == PointClass::In)
+                .map(|reading| reading.class)
+        };
+        let strictly_inside = |point: Vec3| class_of(point) == Some(PointClass::In);
+        // `BREP_FILLET_CONCAVE_FILL_OVER_AIR`: a CONCAVE edge's lanes ADD the
+        // region between the ball and the edge, so its ball carried on this
+        // face's extension over air builds a fill standing over air, where the
+        // rolling ball rolls over onto a neighbour that falls away (an L
+        // prism's inner corner rounded after the convex corner beside it on
+        // the short step, a conformance case rounding onto an earlier round, 0.156 too
+        // much volume). Only a convex edge's removal is harmless over air.
+        // `BREP_DEBUG_CONCAVE_FILL_OVER_AIR=1` reports each such contact on
+        // stderr, so a census can count where the overrun is read.
+        let over_air_admitted = |point: Vec3| {
+            let over_air = !cross.convex && concave_fill_over_air_on() && class_of(point) == Some(PointClass::Out);
+            if over_air && brep_geometry::env_read::var_os("BREP_DEBUG_CONCAVE_FILL_OVER_AIR").is_some() {
+                eprintln!(
+                    "concave fill over air: {entry}: edge {edge_id} size {size} face {} contact ({:.6}, {:.6}, {:.6})",
+                    face.id, point.x, point.y, point.z
+                );
+            }
+            over_air
         };
         let tangent: Vec<&FaceRecord> = if region.is_some() { tangent_neighbours(solid, face) } else { Vec::new() };
         let admitted: Vec<u64> = tangent
@@ -1474,7 +1499,7 @@ fn support_extent_pass(
                 // rollover builds. The unsigned pass counts that an overrun,
                 // the sided pass admits it (recorded rollover-only).
                 tangent.contains(&across)
-                    && !(admitted.contains(&across) && (side.is_some() || !strictly_inside(contact)))
+                    && !(admitted.contains(&across) && (side.is_some() || !(strictly_inside(contact) || over_air_admitted(contact))))
             });
             // Equality is the LIMIT case and it is exact: at r = the support's
             // own width the contact lands on the far boundary, the support is
@@ -3868,6 +3893,13 @@ pub fn check_blend_wall_loops(result: &BrepSolid, entry: &str) -> Result<(), Ker
 /// `BREP_FILLET_CONTACT_CONTAINMENT` (default on; `=0` restores the bound
 /// alone): `support_extent` places
 /// each station's contact on a planar support exactly (see the station loop).
+/// `BREP_FILLET_CONCAVE_FILL_OVER_AIR` (default on): a concave edge's
+/// contact carried past a tangent edge over air is an overrun of its support
+/// (`support_extent_pass`); `0` admits it as before.
+fn concave_fill_over_air_on() -> bool {
+    switch!("BREP_FILLET_CONCAVE_FILL_OVER_AIR", true)
+}
+
 fn contact_containment_on() -> bool {
     switch!("BREP_FILLET_CONTACT_CONTAINMENT", true)
 }

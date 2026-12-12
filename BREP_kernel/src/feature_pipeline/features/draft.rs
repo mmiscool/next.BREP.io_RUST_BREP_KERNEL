@@ -502,7 +502,7 @@ pub fn schema() -> serde_json::Value {
             "step": 0.5,
             "default_value": 3,
             "label": "Angle",
-            "hint": "Draft angle in degrees (an expression is accepted). Positive leans each face into the material as it goes along the pull (a boss narrows, a hole widens); negative leans it out. Less than 89° either way."
+            "hint": "Draft angle in degrees (an expression is accepted). Positive leans each face into the material as it goes along the pull (a boss narrows, a hole widens); negative leans it out. Less than 90° either way."
         },
         "sameBothSides": {
             "type": "boolean",

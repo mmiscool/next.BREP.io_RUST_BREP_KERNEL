@@ -1342,7 +1342,8 @@ pub(super) fn affine_moment(face: &FaceRecord, kind: Integrand) -> Result<f64, S
     Ok(total)
 }
 
-/// `BREP_MASS_MOMENTS_ONE_PASS` (default off; `=1` on; `=check` reads both
+/// `BREP_MASS_MOMENTS_ONE_PASS` (default on since the 2026-12-10 promotion;
+/// `=0` off; `=check` reads both
 /// ways, prints one `mass.moments_one_pass same|DIFFER` line per face and
 /// keeps the per-kind reading): on a face the moments loop hands to
 /// [`face_moment`] (an affine face, or an untrimmed one), the nine moment
@@ -1350,7 +1351,7 @@ pub(super) fn affine_moment(face: &FaceRecord, kind: Integrand) -> Result<f64, S
 /// nine `face_moment` calls that each walked the trim (affine) or swept the
 /// station grid (untrimmed) again.
 pub fn moments_one_pass_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_MASS_MOMENTS_ONE_PASS", false)
+    crate::mode_switch!("BREP_MASS_MOMENTS_ONE_PASS", true)
 }
 
 /// Every `kind` of [`face_moment`] for a face the moments loop sends there
@@ -1854,7 +1855,8 @@ fn full_from_moment_sums(
     })
 }
 
-/// `BREP_MASS_FULL_ONE_READ` (default off; `=1` on; `=check` reads both
+/// `BREP_MASS_FULL_ONE_READ` (default on since the 2026-12-10 promotion;
+/// `=0` off; `=check` reads both
 /// ways and prints one `mass.full_one_read same|DIFFER` line per cold full
 /// reading, keeping the separate readings): a full reading
 /// ([`solid_mass_properties_full`]) of a solid whose area and volume are not
@@ -1872,7 +1874,7 @@ fn full_from_moment_sums(
 /// ([`solid_mass_properties_inner_with_moments`] says per route why); any
 /// failure in the one-pass read keeps nothing and reads the two passes.
 pub fn full_one_read_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_MASS_FULL_ONE_READ", false)
+    crate::mode_switch!("BREP_MASS_FULL_ONE_READ", true)
 }
 
 /// The full reading by [`full_one_read_mode`], or `None` for the two-pass

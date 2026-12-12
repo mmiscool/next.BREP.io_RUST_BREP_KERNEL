@@ -11,10 +11,15 @@
 //!
 //! Dispatch:
 //! - `operation == NONE` or no tools → no-op.
-//! - **UNION / INTERSECT**: base = target, fold each tool in against the target.
-//!   The result takes the FIRST TOOL's name (the boolean names its result after
-//!   the first target, and here the targets are the tools); `removed = [target,
-//!   ...tools]`.
+//! - **UNION / INTERSECT**: base = target, fold each tool in against the target;
+//!   `removed = [target, ...tools]`. The result's name depends on
+//!   `inputParams.resultName`, read RAW (absent is not its default):
+//!   - `"targetSolid"`: the TARGET's name. The schema default, so every Boolean
+//!     made since the field existed (form, MCP `feature_add`, scripts) has it.
+//!   - absent, or `"firstTool"`: the FIRST TOOL's name, exactly as before the
+//!     field existed. A document saved earlier replays bit for bit: no alias,
+//!     no migration, and the field is never drawn, so editing an old Boolean
+//!     does not add it (`hidden_params`).
 //! - **SUBTRACT**: pre-union the tools (a single tool is used directly), then
 //!   subtract that union from the target. The result takes the TARGET's name (the
 //!   target is the sole boolean target); `removed = [...tools,
@@ -67,6 +72,22 @@ fn read_target_name(ctx: &FeatureContext) -> Option<String> {
         serde_json::Value::Array(items) => items.iter().find_map(common::reference_name),
         other => common::reference_name(other),
     }
+}
+
+/// `resultName == "targetSolid"`, read from the stored params themselves: a
+/// Boolean saved before the field existed has no key and keeps the first
+/// tool's name (its schema default must not stand in for it).
+fn names_result_after_target(ctx: &FeatureContext) -> bool {
+    ctx.param("resultName").and_then(serde_json::Value::as_str) == Some(RESULT_NAME_TARGET)
+}
+
+const RESULT_NAME_TARGET: &str = "targetSolid";
+
+/// The form-visibility hook ([`crate::feature_pipeline::feature_hidden_params`]):
+/// `resultName` is a marker, never drawn, so a form editing a Boolean saved
+/// without it does not write it.
+pub fn hidden_params(_values: &serde_json::Value) -> Vec<&'static str> {
+    vec!["resultName"]
 }
 
 fn read_boolean_param(ctx: &FeatureContext) -> BooleanParam {
@@ -269,10 +290,9 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
             };
             let mut solid = fold_boolean(base, &tools, operation, &options)?;
             common::name_imprints(&mut solid, &imprints);
-            // The targets are the tools → result takes the FIRST TOOL's name;
-            // removed = [target, ...tools]
-            // (the duplicate target is a removal no-op).
-            let result_name = tools[0].0.clone();
+            // removed = [target, ...tools] (the duplicate target is a removal
+            // no-op); the result is named per `resultName` (module note).
+            let result_name = if names_result_after_target(ctx) { target_name.clone() } else { tools[0].0.clone() };
             let mut removed = vec![target_name];
             removed.extend(tools.iter().map(|(name, _)| name.clone()));
             (solid, result_name, removed)
@@ -327,6 +347,16 @@ pub fn schema() -> serde_json::Value {
                 "mergeCoplanarFaces": true
             },
             "hint": "Operation + other solids (as tools)"
+        },
+        "resultName": {
+            "type": "options",
+            "label": "Result name",
+            "options": [
+                "targetSolid",
+                "firstTool"
+            ],
+            "default_value": "targetSolid",
+            "hint": "Which solid names a UNION or INTERSECT result: the target (every new Boolean), or the first tool (a Boolean saved before this field existed has no value and reads as firstTool). Never drawn; SUBTRACT always keeps the target's name."
         }
     }
 })

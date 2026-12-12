@@ -156,6 +156,13 @@ pub struct Pointer {
     /// since left [`CLICK_DIST`] of it: egui's own test for a click.
     press: Option<(egui::Pos2, f64)>,
     moved_far: bool,
+    /// Where the last injected click was released, while no other pointer
+    /// command has come since: a press there continues a multi-click (a
+    /// double or triple click sent as down, up, down, up).
+    last_release: Option<egui::Pos2>,
+    /// The press this pass continues a multi-click (see `last_release`): the
+    /// queue lets egui's multi-click window span the passes between them.
+    pub continues_click: bool,
     /// The 3D viewport rect of the last frame, set by `drain_input` before
     /// the frame's commands run: `touch` maps viewport-relative points
     /// through it.
@@ -236,6 +243,7 @@ impl Pointer {
 
     pub fn moved(&mut self, x: f32, y: f32, out: &mut Vec<egui::Event>) {
         let pos = egui::pos2(x, y);
+        self.last_release = None;
         self.pos = Some(pos);
         if let Some((origin, _)) = self.press {
             self.moved_far |= origin.distance(pos) > CLICK_DIST;
@@ -248,11 +256,17 @@ impl Pointer {
         self.buttons[button.index()] = pressed;
         let now = self.now;
         if pressed {
+            self.continues_click = self.last_release.is_some_and(|at| at.distance(pos) <= CLICK_DIST);
+            self.last_release = None;
             self.press = Some((pos, now));
             self.moved_far = false;
-        } else if let Some((_, down)) = self.press.take() {
-            if !self.moved_far && now - down <= CLICK_DURATION {
+        } else if self.press.take().is_some() {
+            // No duration test: while the agent holds a button the queue lets
+            // egui count its click however long the host's passes take
+            // (`AutomationQueue::drain_input`, the agent hold).
+            if !self.moved_far {
                 self.released = Some(now);
+                self.last_release = Some(pos);
             }
         }
         out.push(egui::Event::PointerButton { pos, button: button.egui(), pressed, modifiers: self.egui_modifiers() });
@@ -289,12 +303,14 @@ impl Pointer {
     }
 
     pub fn gone(&mut self, out: &mut Vec<egui::Event>) {
+        self.last_release = None;
         self.pos = None;
         self.buttons = [false; 5];
         out.push(egui::Event::PointerGone);
     }
 
     pub fn wheel(&mut self, dx: f32, dy: f32, unit: WheelUnit, out: &mut Vec<egui::Event>) {
+        self.last_release = None;
         let unit = match unit {
             WheelUnit::Point => egui::MouseWheelUnit::Point,
             WheelUnit::Line => egui::MouseWheelUnit::Line,
@@ -333,6 +349,7 @@ impl Pointer {
     /// after the batch's own changes. Returns the device's held contacts in
     /// the batch's space.
     pub fn touch(&mut self, device: u64, space: TouchSpace, points: &[TouchPoint], cancel_all: bool, out: &mut Vec<egui::Event>) -> Result<Vec<HeldTouch>, String> {
+        self.last_release = None;
         let origin = match space {
             TouchSpace::Surface => egui::Vec2::ZERO,
             TouchSpace::Viewport => self.view.ok_or("no viewport rect: the 3D view was not drawn last frame (open a document, or send `space: \"surface\"`)")?.min.to_vec2(),

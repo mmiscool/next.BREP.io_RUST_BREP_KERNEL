@@ -502,6 +502,21 @@ fn radius_is_constant(radius_at: &dyn Fn(f64) -> f64, stations: &[(f64, [f64; 4]
     radii.all(|radius| (radius - first).abs() <= bar)
 }
 
+/// How far past one a measured fold factor may read and still be one. The
+/// factor is read from a re-solved centre curve's curvature, not in closed
+/// form, and where the ball is exactly the size of the arc it rolls round
+/// (a chamfer of a rounded top loop at its corners' radius, where each
+/// corner's cone runs to its apex) it read 1 + 1.5e-9 to 1 + 8.3e-8 on the
+/// conformance suite's seven such cases (2026-12-10): a wall that sweeps
+/// back by less than a millionth of its radius does not fold.
+pub const FOLD_UNIT_BAND: f64 = 1e-6;
+
+/// `BREP_FOLD_UNIT_BAND` (on by default; `=0` refuses a fold factor of one
+/// read a hair high, as before).
+pub fn fold_unit_band_on() -> bool {
+    crate::switch!("BREP_FOLD_UNIT_BAND", true)
+}
+
 /// Refuse a march whose wall would fold through itself.
 ///
 /// # A fold that reaches a rail is proved at the first station it touches
@@ -605,6 +620,9 @@ pub fn check_wall_fold(
         return Ok(());
     };
     if worst.factor <= 1.0 {
+        return Ok(());
+    }
+    if fold_unit_band_on() && worst.factor <= 1.0 + FOLD_UNIT_BAND {
         return Ok(());
     }
     let radius = radius_at(worst.t);

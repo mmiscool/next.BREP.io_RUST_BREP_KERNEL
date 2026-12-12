@@ -10,6 +10,10 @@ struct Outline {
     contours: Vec<Vec<[f64; 2]>>,
     current: Vec<[f64; 2]>,
     offset: f64,
+    /// The index (in `char`s) of the character being outlined.
+    character: usize,
+    /// For each closed contour, the character it belongs to.
+    characters: Vec<usize>,
 }
 impl Outline {
     fn p(&self, x: f32, y: f32) -> [f64; 2] {
@@ -60,11 +64,19 @@ impl OutlineBuilder for Outline {
         self.line_to((a[0] - self.offset) as f32, a[1] as f32);
         if self.current.len() >= 4 {
             self.contours.push(std::mem::take(&mut self.current));
+            self.characters.push(self.character);
         }
     }
 }
 
 pub fn outlines(text: &str, font: &str) -> Result<Value, String> {
+    glyph_outlines(text, font).map(|(contours, _)| contours)
+}
+
+/// The normalized closed cubic contours of `text` in `font`, and for each
+/// contour the index of the character it outlines (`textContourChars`, so a
+/// feature can name the letter a contour belongs to).
+pub fn glyph_outlines(text: &str, font: &str) -> Result<(Value, Value), String> {
     if text.trim().is_empty() {
         return Err("Enter text containing visible characters".into());
     }
@@ -81,7 +93,8 @@ pub fn outlines(text: &str, font: &str) -> Result<Value, String> {
     };
     let face = ttf_parser::Face::parse(bytes, 0).map_err(|e| format!("Font: {e:?}"))?;
     let mut builder = Outline::default();
-    for ch in text.chars() {
+    for (index, ch) in text.chars().enumerate() {
+        builder.character = index;
         let glyph = face
             .glyph_index(ch)
             .ok_or_else(|| format!("{font} has no glyph for {ch}"))?;
@@ -104,7 +117,7 @@ pub fn outlines(text: &str, font: &str) -> Result<Value, String> {
             p[i] = (p[i] - lo[i]) / (hi[i] - lo[i]);
         }
     }
-    Ok(json!(builder.contours))
+    Ok((json!(builder.contours), json!(builder.characters)))
 }
 
 pub fn expanded(doc: &SketchDoc) -> Result<SketchDoc, String> {
@@ -119,6 +132,7 @@ pub fn object(
     text: &str,
     font: &str,
 ) -> Result<SketchGeometry, String> {
-    Ok(SketchGeometry { id, geom_type: "text".into(), points:corners, extra: serde_json::from_value(json!({"construction":true,"text":text,"font":font,"textContours":outlines(text,font)?})).unwrap() })
+    let (contours, characters) = glyph_outlines(text, font)?;
+    Ok(SketchGeometry { id, geom_type: "text".into(), points:corners, extra: serde_json::from_value(json!({"construction":true,"text":text,"font":font,"textContours":contours,"textContourChars":characters})).unwrap() })
 }
 

@@ -175,6 +175,8 @@ pub use sweep_topology::{
 pub mod gears;
 #[path = "construction/profile_holes.rs"]
 pub mod profile_holes;
+#[path = "construction/profile_crossing.rs"]
+pub mod profile_crossing;
 pub use profile_holes::{extrude_profile_with_holes, revolve_profile_with_holes};
 pub use gears::{spur_sector_solid, lobed_section, lobed_sizes, lobed_solid, beveloid_solid, BeveloidGear, star_wheel_section, star_wheel_solid, StarWheel, lantern_solid, LanternPinion, flanged_prism, hollow_prism, crown_limits, crown_sizes, crown_solid, CrownGear, worm_wheel_sizes, worm_wheel_solid, WormWheel, elliptical_section, elliptical_sizes, elliptical_solid, EllipticalGear, bevel_cones, bevel_section, bevel_solid, prism_by_rows, BevelGear, cycloidal_gear_section, cycloidal_gear_solid, CycloidalGear, cycloidal_disc_section, cycloidal_disc_solid, cycloidal_pin_ring, CycloidalDisc, worm_section, worm_solid, Worm, geneva_section, geneva_sizes, geneva_solid, GenevaWheel, ratchet_section, ratchet_solid, Ratchet, timing_pulley_section, timing_pulley_solid, TimingPulley, hub_from_section, straight_spline_hub, straight_spline_section, straight_spline_shaft, StraightSpline, helical_solid, helical_transverse, twisted_prism, Hand, HelicalGear, Twist, rack_section, rack_solid, ring_section, ring_solid, ring_solid_helical, sprocket_section, sprocket_solid, spur_section, spur_solid, GearData, GearSection, Rack, RingGear, SectionCurve, Sprocket, SprocketForm, SpurGear, GEAR_FIT_TOLERANCE};
 #[path = "construction/revolve_topology.rs"]

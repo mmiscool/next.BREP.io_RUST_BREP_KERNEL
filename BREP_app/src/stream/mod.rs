@@ -240,6 +240,9 @@ pub fn run(serve: Serve, create: crate::desktop_loop::Create<'_>) -> Result<(), 
             .name("brep-stream-stdin".into())
             .spawn(move || {
                 let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+                // A hosted project room sends its last board change first.
+                #[cfg(feature = "workspace")]
+                brep_workspace::host::flush_store();
                 hub.stop();
             })
             .map_err(|e| format!("stdin watch: {e}"))?;

@@ -112,8 +112,9 @@ impl OpenDenseCentres {
     }
 }
 
-/// `BREP_BLEND_POLE_INTERVAL_CENTRES` (default off; `=check` solves the rows
-/// and reports, but ships what off ships): the exact centres of an interval
+/// `BREP_BLEND_POLE_INTERVAL_CENTRES` (default on since
+/// 0.38.0; `=0` restores the unsolved rows; `=check` solves the rows and
+/// reports, but ships what off ships): the exact centres of an interval
 /// beside a POLE end are solved too. Off, such an interval's dense row is all
 /// `None`, so the wall reader can never read it, `worst_wall` is `None` at
 /// every rung, and the stripe climbs the whole station ladder to ship its top
@@ -125,7 +126,7 @@ impl OpenDenseCentres {
 /// does not solve stays `None`, so the interval stays unread: nothing is
 /// counted read that was not.
 pub(in crate::blend) fn pole_interval_centres() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_BLEND_POLE_INTERVAL_CENTRES", false)
+    crate::mode_switch!("BREP_BLEND_POLE_INTERVAL_CENTRES", true)
 }
 
 /// The chord road's seed at `t`: the quadratic through the row's last three
@@ -4758,6 +4759,113 @@ pub fn trim_edge_at(
     Ok(())
 }
 
+/// `BREP_BLEND_EXTEND_REFIT_EXACT` (default on since 0.38.0;
+/// `=0` restores the old refit): the refit of an EXTENDED
+/// curved boundary ([`extend_edge_on_carriers`]) is held to the model
+/// tolerance against the carriers' exact intersection BETWEEN its samples,
+/// not only at them. Today's refit takes a fixed 8 solved points over the
+/// extension and 96 over the old span, whatever their lengths: a 1.15-long
+/// extension of the sphere/cylinder wall edge (inbox 2026-12-05, r 1.5)
+/// spaces its samples three times wider than the span beside it, and the
+/// cubic interpolant stands 1.0e-5 off the exact curve at the join, 100 times
+/// the 1e-7 tolerance; a later boolean then cannot weld that copy of the edge
+/// to an exact one.
+///
+/// With the switch on, every midpoint of the fit is measured against the
+/// intersection (Newton on both carriers in the plane across the local
+/// chord). Today's curve is kept when it already meets the model tolerance.
+/// Otherwise a sample is added at each midpoint that misses (solved exactly on
+/// the extension, read off the old curve on the old span) and the one cubic
+/// interpolant is fitted again, round by round, until every midpoint meets it.
+/// The samples gather at the join, where the old span's parameter speed and
+/// the extension's differ: a uniform doubling there converged only fourfold
+/// per round and needed about 12,000 samples, which made every later step
+/// slower. The curve stays one C2 interpolant with no interior knot of full
+/// multiplicity. A refit that cannot (a solve that fails, the cap reached)
+/// keeps today's curve: the switch never adds a refusal.
+pub(crate) fn extend_refit_exact_enabled() -> bool {
+    switch!(live "BREP_BLEND_EXTEND_REFIT_EXACT", true)
+}
+
+/// Rounds of midpoint insertion, and the most samples in all, the exact
+/// refit tries before it keeps today's curve.
+const EXACT_REFIT_ROUNDS: usize = 40;
+const EXACT_REFIT_MAX_SAMPLES: usize = 4096;
+
+/// The largest distance from the fitted `curve`, read at the midpoint of
+/// every pair of neighbouring samples, to the carriers' exact intersection:
+/// the intersection point in the plane through the midpoint across the
+/// samples' chord, solved by Newton on both carriers seeded from the
+/// samples' mean parameters. A midpoint whose solve fails reads infinite.
+fn refit_midpoint_miss(
+    curve: &NurbsCurve,
+    samples: &[(f64, Vec3, [f64; 2], [f64; 2])],
+    surface_a: &NurbsSurface,
+    surface_b: &NurbsSurface,
+    tolerance: f64,
+) -> f64 {
+    refit_midpoint_misses(curve, samples, surface_a, surface_b, tolerance).into_iter().fold(0.0f64, f64::max)
+}
+
+/// [`refit_midpoint_miss`] per interval: one reading for each pair of
+/// neighbouring samples, in order.
+fn refit_midpoint_misses(
+    curve: &NurbsCurve,
+    samples: &[(f64, Vec3, [f64; 2], [f64; 2])],
+    surface_a: &NurbsSurface,
+    surface_b: &NurbsSurface,
+    tolerance: f64,
+) -> Vec<f64> {
+    let mut readings = Vec::with_capacity(samples.len().saturating_sub(1));
+    for pair in samples.windows(2) {
+        let (first, second) = (&pair[0], &pair[1]);
+        let Ok(point) = curve.evaluate(0.5 * (first.0 + second.0)) else {
+            readings.push(f64::INFINITY);
+            continue;
+        };
+        // Two samples at one point leave no interval to read.
+        let Ok(direction) = second.1.sub(first.1).normalized() else {
+            readings.push(0.0);
+            continue;
+        };
+        let mut x = [
+            0.5 * (first.2[0] + second.2[0]),
+            0.5 * (first.2[1] + second.2[1]),
+            0.5 * (first.3[0] + second.3[0]),
+            0.5 * (first.3[1] + second.3[1]),
+        ];
+        let mut solved = None;
+        for _ in 0..NEWTON_ITERATIONS {
+            let (Ok(da), Ok(db)) = (
+                surface_a.derivatives_extended(x[0], x[1], 1),
+                surface_b.derivatives_extended(x[2], x[3], 1),
+            ) else {
+                break;
+            };
+            let mismatch = da[0][0].sub(db[0][0]);
+            let plane = da[0][0].sub(point).dot(direction);
+            if mismatch.length() <= tolerance && plane.abs() <= tolerance {
+                solved = Some(da[0][0]);
+                break;
+            }
+            let matrix = [
+                [da[1][0].x, da[0][1].x, -db[1][0].x, -db[0][1].x],
+                [da[1][0].y, da[0][1].y, -db[1][0].y, -db[0][1].y],
+                [da[1][0].z, da[0][1].z, -db[1][0].z, -db[0][1].z],
+                [da[1][0].dot(direction), da[0][1].dot(direction), 0.0, 0.0],
+            ];
+            let Ok(delta) = fit::solve_small::<4>(matrix, [mismatch.x, mismatch.y, mismatch.z, plane], 4) else {
+                break;
+            };
+            for (value, correction) in x.iter_mut().zip(delta) {
+                *value -= correction;
+            }
+        }
+        readings.push(solved.map_or(f64::INFINITY, |exact| exact.sub(point).length()));
+    }
+    readings
+}
+
 /// Stations per original edge span, and per extension, of the refit in
 /// [`extend_edge_on_carriers`].
 const EXTENSION_REFIT_SAMPLES: usize = 96;
@@ -4872,14 +4980,16 @@ fn extend_edge_on_carriers(
     let scale = target.length().max(end_point.length()).max(1.0);
     let tolerance = 1e-11 * (1.0 + scale);
     // March the carriers' intersection from the old end to the new vertex.
-    let mut seed = {
+    let start_seed = {
         let a = uv_at(&coedge_a, end_t)?;
         let b = uv_at(&coedge_b, end_t)?;
         [a[0], a[1], b[0], b[1]]
     };
-    let mut extension: Vec<(f64, Vec3, [f64; 4])> = Vec::with_capacity(EXTENSION_SAMPLES);
-    for step in 1..=EXTENSION_SAMPLES {
-        let fraction = step as f64 / EXTENSION_SAMPLES as f64;
+    let march = |count: usize| -> Result<Vec<(f64, Vec3, [f64; 4])>, KernelRefusal> {
+    let mut seed = start_seed;
+    let mut extension: Vec<(f64, Vec3, [f64; 4])> = Vec::with_capacity(count);
+    for step in 1..=count {
+        let fraction = step as f64 / count as f64;
         let level = reach * fraction;
         let mut x = seed;
         let mut solved = None;
@@ -4931,6 +5041,9 @@ fn extend_edge_on_carriers(
         extension.push((t, point, x));
         seed = x;
     }
+    Ok(extension)
+    };
+    let extension = march(EXTENSION_SAMPLES)?;
     // The last solved point is the carriers' own crossing of the plane through
     // the new vertex, which sits on that crossing to the rail's fit.
     let arrival = extension
@@ -4949,10 +5062,11 @@ fn extend_edge_on_carriers(
         ));
     }
     // Every sample over the new range, in increasing edge parameter.
+    let build = |refit_count: usize, extension: Vec<(f64, Vec3, [f64; 4])>| -> Result<(NurbsCurve, Vec<(f64, Vec3, [f64; 2], [f64; 2])>), KernelRefusal> {
     let mut samples: Vec<(f64, Vec3, [f64; 2], [f64; 2])> =
-        Vec::with_capacity(EXTENSION_REFIT_SAMPLES + EXTENSION_SAMPLES + 1);
-    for index in 0..=EXTENSION_REFIT_SAMPLES {
-        let t = t0 + (t1 - t0) * index as f64 / EXTENSION_REFIT_SAMPLES as f64;
+        Vec::with_capacity(refit_count + extension.len() + 1);
+    for index in 0..=refit_count {
+        let t = t0 + (t1 - t0) * index as f64 / refit_count as f64;
         samples.push((
             t,
             edge.curve.evaluate(t).or_refuse(KernelStage::Refine, "evaluate")?,
@@ -4964,11 +5078,6 @@ fn extend_edge_on_carriers(
         samples.push((t, point, [x[0], x[1]], [x[2], x[3]]));
     }
     samples.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (new_t0, new_t1) = if trims_start {
-        (parameter, t1)
-    } else {
-        (t0, parameter)
-    };
     let parameters: Vec<f64> = samples.iter().map(|sample| sample.0).collect();
     if parameters.windows(2).any(|pair| pair[1] <= pair[0]) {
         return Err(KernelRefusal::internal(
@@ -4984,6 +5093,126 @@ fn extend_edge_on_carriers(
         3,
         &parameters,
     ).or_refuse(KernelStage::Refine, "interpolate_curve")?;
+    Ok((curve, samples))
+    };
+    let (mut curve, mut samples) = build(EXTENSION_REFIT_SAMPLES, extension)?;
+    if extend_refit_exact_enabled() {
+        let model = crate::KernelTolerances::for_solid(solid, 1e-7).model;
+        let debug = brep_geometry::env_read::var("BREP_DEBUG_EXTEND_REFIT").is_ok();
+        let thread = || std::thread::current().name().unwrap_or("main").to_string();
+        // One exact point of the carriers' intersection on the plane `level`
+        // along the chord, Newton from `seed`; `None` when it does not converge.
+        let solve_level = |level: f64, seed: [f64; 4]| -> Option<(Vec3, [f64; 4])> {
+            let mut x = seed;
+            for _ in 0..NEWTON_ITERATIONS {
+                let da = surface_a.derivatives_extended(x[0], x[1], 1).ok()?;
+                let db = surface_b.derivatives_extended(x[2], x[3], 1).ok()?;
+                let mismatch = da[0][0].sub(db[0][0]);
+                let plane = da[0][0].sub(end_point).dot(direction) - level;
+                if mismatch.length() <= tolerance && plane.abs() <= tolerance {
+                    return Some((da[0][0], x));
+                }
+                let matrix = [
+                    [da[1][0].x, da[0][1].x, -db[1][0].x, -db[0][1].x],
+                    [da[1][0].y, da[0][1].y, -db[1][0].y, -db[0][1].y],
+                    [da[1][0].z, da[0][1].z, -db[1][0].z, -db[0][1].z],
+                    [da[1][0].dot(direction), da[0][1].dot(direction), 0.0, 0.0],
+                ];
+                let delta = fit::solve_small::<4>(matrix, [mismatch.x, mismatch.y, mismatch.z, plane], 4).ok()?;
+                for (value, correction) in x.iter_mut().zip(delta) {
+                    *value -= correction;
+                }
+            }
+            None
+        };
+        let mut misses = refit_midpoint_misses(&curve, &samples, &surface_a, &surface_b, tolerance);
+        let today = misses.iter().copied().fold(0.0f64, f64::max);
+        if debug {
+            eprintln!(
+                "extend refit: [{}] edge {edge_id} today {} samples miss {today:.3e} (bar {model:.1e})",
+                thread(),
+                samples.len(),
+            );
+        }
+        // Today's curve already within the bar is kept as it is. Otherwise a
+        // sample is added at the midpoint of every interval that misses, solved
+        // exactly on the extension and read off the old curve on the old span,
+        // and the one interpolant is fitted again, until every midpoint meets
+        // the bar. Samples gather where the fit is poor (the join of the old
+        // span and the extension, whose parameter speeds differ), so the curve
+        // stays one C2 interpolant with no interior knot of full multiplicity.
+        let mut work = samples.clone();
+        let mut fitted = None;
+        let mut worst = today;
+        for round in 0..EXACT_REFIT_ROUNDS {
+            if worst <= model {
+                break;
+            }
+            let mut added: Vec<(f64, Vec3, [f64; 2], [f64; 2])> = Vec::new();
+            let mut failed = false;
+            for (index, miss) in misses.iter().enumerate() {
+                if *miss <= model {
+                    continue;
+                }
+                let (first, second) = (&work[index], &work[index + 1]);
+                let t = 0.5 * (first.0 + second.0);
+                let on_extension = (t - end_t) * (parameter - end_t) > 0.0;
+                if on_extension {
+                    let fraction = (t - end_t) / (parameter - end_t);
+                    let seed = [
+                        0.5 * (first.2[0] + second.2[0]),
+                        0.5 * (first.2[1] + second.2[1]),
+                        0.5 * (first.3[0] + second.3[0]),
+                        0.5 * (first.3[1] + second.3[1]),
+                    ];
+                    let Some((point, x)) = solve_level(reach * fraction, seed) else {
+                        failed = true;
+                        break;
+                    };
+                    added.push((t, point, [x[0], x[1]], [x[2], x[3]]));
+                } else {
+                    let (Ok(point), Ok(a), Ok(b)) = (edge.curve.evaluate(t), uv_at(&coedge_a, t), uv_at(&coedge_b, t)) else {
+                        failed = true;
+                        break;
+                    };
+                    added.push((t, point, a, b));
+                }
+            }
+            if failed || added.is_empty() || work.len() + added.len() > EXACT_REFIT_MAX_SAMPLES {
+                break;
+            }
+            work.extend(added);
+            work.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let parameters: Vec<f64> = work.iter().map(|sample| sample.0).collect();
+            if parameters.windows(2).any(|pair| pair[1] <= pair[0]) {
+                break;
+            }
+            let Ok(refitted) = fit::interpolate_curve(
+                &work.iter().map(|sample| sample.1).collect::<Vec<_>>(),
+                3,
+                &parameters,
+            ) else {
+                break;
+            };
+            misses = refit_midpoint_misses(&refitted, &work, &surface_a, &surface_b, tolerance);
+            worst = misses.iter().copied().fold(0.0f64, f64::max);
+            if debug {
+                eprintln!("extend refit: [{}] edge {edge_id} round {round} {} samples miss {worst:.3e}", thread(), work.len());
+            }
+            fitted = Some(refitted);
+        }
+        if worst <= model {
+            if let Some(refitted) = fitted {
+                curve = refitted;
+                samples = work;
+            }
+        }
+    }
+    let (new_t0, new_t1) = if trims_start {
+        (parameter, t1)
+    } else {
+        (t0, parameter)
+    };
     // Each pcurve keeps its own domain and the affine contract over the NEW
     // edge range.
     let refit = |coedge: &CoedgeRecord, side: usize| -> Result<NurbsCurve, KernelRefusal> {
@@ -5045,5 +5274,6 @@ fn extend_edge_on_carriers(
     }
     Ok(())
 }
+
 
 

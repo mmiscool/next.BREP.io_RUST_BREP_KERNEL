@@ -1265,3 +1265,7 @@ body.resizing-panes, body.resizing-panes * { cursor: col-resize !important; user
 .context-menu button:hover:not(:disabled), .context-menu button:focus-visible { background: color-mix(in srgb, var(--accent) 12%, var(--panel)); outline: none; }
 .context-menu button:disabled { color: var(--muted); }
 .context-menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+
+/* Settings, AI agents: the one-time code a Codex sign-in shows. */
+.signin-device { border: 1px solid var(--line); border-radius: var(--radius); padding: 0.5rem 0.75rem; margin: 0.5rem 0; }
+.signin-code { font-size: 1.4rem; font-weight: 600; letter-spacing: 0.08em; padding: 0.1rem 0.4rem; user-select: all; }

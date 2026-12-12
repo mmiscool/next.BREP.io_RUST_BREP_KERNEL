@@ -60,7 +60,7 @@ pub const STATE_BLOBS: &[(&str, &str)] = &[
     ("__brepClosing", "closing the app: {closing, closed, pending}: a close waits for the store's writes to land, unsaved work written for recovery first"),
     ("__brepComponentMove", "assembly component move state"),
     ("__brepSketch", "sketch mode state (session, tool, selection, constraints)"),
-    ("__brepSketch3d", "3D sketch mode state: {sketch3dMode, featureId, dof, status, conflicting, tool, workPlane, workPlaneAnchor, pointCount, geometryCount, constraintCount, pendingLen, selection, applicableConstraints, dimensions, externalRefs, lastHit, canUndo, canRedo, entities}"),
+    ("__brepSketch3d", "3D sketch mode state: {sketch3dMode, featureId, dof, status, conflicting, tool, workPlane, workPlaneAnchor, pointCount, geometryCount, constraintCount, pendingLen, selection, applicableConstraints, dimensions, externalRefs, lostReferences, brokenReferences, relinking, lastHit, canUndo, canRedo, entities}"),
     ("__brepWireframe", "wireframe toggle"),
     ("__brepRefSelect", "reference-selection pick {active, prompt, names, subject, path, multiple, picks, inForm}"),
     ("__brepStep", "the rolled-to feature index"),

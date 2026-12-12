@@ -39,7 +39,11 @@ fn is_plane(face: &FaceRecord) -> bool {
 /// face at any of the edge's stations, past the band the surgery snaps
 /// across. Planar faces only; anything this cannot read is admitted (no
 /// refusal rests on a guess).
+///
+/// A chamfer on an edge where the solid touches itself is refused first
+/// ([`super::self_touch`]).
 pub(super) fn check_chamfer_extent(solid: &BrepSolid, edge_id: u64, distances: [f64; 2], entry: &str) -> Result<(), KernelRefusal> {
+    super::self_touch::check_not_self_touching(solid, edge_id, entry)?;
     if !chamfer_extent_on() {
         return Ok(());
     }

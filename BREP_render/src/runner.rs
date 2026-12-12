@@ -2003,6 +2003,64 @@ impl Default for ThreadRunner {
     }
 }
 
+/// An automation hold on the native thread runner: the next run that reaches
+/// feature `feature_id` stops at that feature's boundary (reported as the
+/// feature it is executing, the busy indicator up) and waits there until the
+/// run is cancelled or the hold is cleared or armed again, so a script can cancel a run mid-feature however fast
+/// the feature has become and however loaded the machine is (the cancel-run
+/// test-mcp script raced a 2 s boolean). One-shot: the run that reaches the
+/// feature takes the hold. It lapses [`RUN_HOLD_LIMIT`] after it was armed
+/// whether or not anything reached it, and a held run goes on once that much
+/// time has passed, so a script that never cancels cannot stall a later one.
+/// Nothing arms it outside automation. Native only: the browser worker has no
+/// such boundary to wait at, and there arming it does nothing.
+#[cfg(not(target_arch = "wasm32"))]
+static RUN_HOLD: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
+
+/// Moves on every [`set_run_hold`]: a held run waits while it stays where it
+/// was when the run took the hold.
+#[cfg(not(target_arch = "wasm32"))]
+static RUN_HOLD_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How long an armed hold lives, and the longest a held run waits.
+pub const RUN_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Arm (`Some(feature id)`) or clear (`None`) the hold described at `RUN_HOLD`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn set_run_hold(feature_id: Option<String>) {
+    let mut hold = RUN_HOLD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *hold = feature_id.map(|id| (id, std::time::Instant::now()));
+    RUN_HOLD_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The feature an armed, unexpired hold waits for.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_hold() -> Option<String> {
+    let hold = RUN_HOLD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    hold.as_ref().filter(|(_, armed)| armed.elapsed() < RUN_HOLD_LIMIT).map(|(id, _)| id.clone())
+}
+
+/// Take the hold when `feature_id` is the feature it is armed for.
+#[cfg(not(target_arch = "wasm32"))]
+fn take_run_hold(feature_id: &str) -> bool {
+    let mut hold = RUN_HOLD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let hit = matches!(&*hold, Some((id, armed)) if id == feature_id && armed.elapsed() < RUN_HOLD_LIMIT);
+    if hit || hold.as_ref().is_some_and(|(_, armed)| armed.elapsed() >= RUN_HOLD_LIMIT) {
+        *hold = None;
+    }
+    hit
+}
+
+/// The browser: no hold (see `RUN_HOLD`).
+#[cfg(target_arch = "wasm32")]
+pub fn set_run_hold(_feature_id: Option<String>) {}
+
+/// The browser: never a hold.
+#[cfg(target_arch = "wasm32")]
+pub fn run_hold() -> Option<String> {
+    None
+}
+
 /// The runner thread's whole life: block on the next command, batch it with every
 /// other command already queued, COALESCE consecutive `Run`s (a `Run` immediately
 /// followed by another `Run` — with no `Query`/`Reset` between — is dropped; only
@@ -2064,11 +2122,26 @@ fn thread_main(
             }
             let is_sim = matches!(command, Command::CamSimulate(_));
             let mut progress = |reply: Reply| {
+                let epoch = RUN_HOLD_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+                let held = matches!(&reply, Reply::Progress(at) if take_run_hold(&at.feature_id));
                 // A lost receiver means the main side abandoned this thread:
                 // stop at this boundary rather than finishing for nobody.
                 let sent = reply_tx.send(reply).is_ok();
                 if sent {
                     wake_main();
+                }
+                if held {
+                    // The automation hold: wait at the boundary until the run is
+                    // cancelled (the stop flag), the hold is cleared or armed
+                    // again (the epoch moves), or the hold's time is up.
+                    let since = std::time::Instant::now();
+                    while sent
+                        && !stop.load(std::sync::atomic::Ordering::Relaxed)
+                        && RUN_HOLD_EPOCH.load(std::sync::atomic::Ordering::SeqCst) == epoch
+                        && since.elapsed() < RUN_HOLD_LIMIT
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
                 }
                 sent
                     && !stop.load(std::sync::atomic::Ordering::Relaxed)

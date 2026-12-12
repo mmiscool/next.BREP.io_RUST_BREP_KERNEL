@@ -45,6 +45,9 @@ pub struct SketchSession {
     /// Points held where they are by the drag solves only (a drag's grabbed
     /// points), never saved: a lasting hold is a `⏚` ground.
     pub pins: Vec<Value>,
+    /// The geometry ids (`id_key`) of BROKEN linked references, whose source
+    /// edge is gone: drawn in the conflict colour instead of the reference violet.
+    pub broken_refs: std::collections::HashSet<String>,
 }
 
 /// A sketch session's selection set and hover — ONE implementation for the
@@ -95,6 +98,7 @@ impl SketchSession {
             corner_options: super::corner::CornerOptions::default(),
             corner_message: None,
             pins: Vec::new(),
+            broken_refs: std::collections::HashSet::new(),
         })
     }
 
@@ -158,7 +162,7 @@ impl SketchSession {
     /// The `set_overlay` JSON with the live hover + selection colored in (S2). Empty
     /// hover + selection reproduce [`overlay_json`](Self::overlay_json) exactly.
     pub fn overlay_json_with_state(&self, world_per_pixel: f64) -> String {
-        tessellate::overlay_json_with_state(
+        tessellate::overlay_json_with_marks(
             &self.doc,
             &self.diagnostics,
             &self.plane,
@@ -166,6 +170,7 @@ impl SketchSession {
             &self.colors,
             self.selection.hovered.as_ref(),
             &self.selection.items,
+            &self.broken_refs,
         )
     }
 

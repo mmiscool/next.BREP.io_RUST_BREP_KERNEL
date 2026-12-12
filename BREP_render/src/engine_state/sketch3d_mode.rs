@@ -85,6 +85,9 @@ pub struct Sketch3dEdit {
     pub(super) listed_unlinked: Vec<String>,
     /// The last cursor hit while a tool is armed, for the status readout.
     pub(super) last_hit: Option<&'static str>,
+    /// The broken reference a Relink is replacing: the next `pickRef` pick
+    /// relinks it instead of adding a link.
+    pub(super) relink: Option<String>,
 }
 
 #[derive(Clone)]
@@ -93,6 +96,7 @@ pub(super) struct Sketch3dSnapshot {
     selection: Vec<Value>,
     external_refs: Vec<Value>,
     work_plane: WorkPlane,
+    lost_references: Vec<(String, Vec<Value>)>,
 }
 
 impl Sketch3dEdit {
@@ -102,6 +106,7 @@ impl Sketch3dEdit {
             selection: self.session.selection.items.clone(),
             external_refs: self.external_refs.clone(),
             work_plane: self.session.work_plane.clone(),
+            lost_references: self.session.lost_references.clone(),
         }
     }
 
@@ -117,6 +122,8 @@ impl Sketch3dEdit {
         self.session.selection.hovered = None;
         self.external_refs = snap.external_refs;
         self.session.work_plane = snap.work_plane;
+        self.session.lost_references = snap.lost_references;
+        self.relink = None;
         self.pending.clear();
         self.drag = None;
         let _ = self.session.resolve();
@@ -226,6 +233,7 @@ impl EngineState {
             external_refs,
             listed_unlinked: Vec::new(),
             last_hit: None,
+            relink: None,
         });
         // Sync the links with the dialog's list against the backdrop: every
         // record re-materializes (so a linked entity tracks an upstream edit),
@@ -418,6 +426,8 @@ impl EngineState {
             "dimensions": session.dimension_labels(),
             "externalRefs": edit.external_refs,
             "lostReferences": session.lost_reference_messages(),
+            "brokenReferences": session.lost_references.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
+            "relinking": edit.relink,
             "lastHit": edit.last_hit,
             "canUndo": !edit.undo_stack.is_empty(),
             "canRedo": !edit.redo_stack.is_empty(),
@@ -463,6 +473,9 @@ impl EngineState {
         let Some(edit) = self.sketch3d_edit.as_mut() else {
             return Err("not in 3D sketch mode".into());
         };
+        if tool.as_deref() != Some("pickRef") {
+            edit.relink = None;
+        }
         edit.session.tool = tool;
         edit.pending.clear();
         edit.drag = None;
@@ -712,6 +725,18 @@ impl EngineState {
     /// geometry. Returns whether something was linked.
     pub fn sketch3d_pick_reference_at(&mut self, x: f64, y: f64) -> bool {
         let Some(name) = self.sketch3d_model_reference_at(x, y) else { return false };
+        if let Some(old) = self.sketch3d_edit.as_ref().and_then(|edit| edit.relink.clone()) {
+            return match self.sketch3d_relink_reference(&old, &name) {
+                Ok(()) => {
+                    let _ = self.sketch3d_set_tool(None);
+                    true
+                }
+                Err(message) => {
+                    self.push_notice(message);
+                    false
+                }
+            };
+        }
         self.sketch3d_link_reference(&name)
     }
 
@@ -1056,17 +1081,150 @@ impl EngineState {
         else {
             return false;
         };
-        edit.record_undo();
-        edit.external_refs.retain(|r| r.get("name").and_then(Value::as_str) != Some(name));
         let ids: Vec<Value> = record.get("points").and_then(Value::as_array).cloned().unwrap_or_default();
-        let gid = record.get("geometry").filter(|g| !g.is_null()).cloned();
-        let mut refs: Vec<Value> = ids.iter().map(crate::sketch3d::entity_point_ref).collect();
-        if let Some(gid) = gid {
-            refs.push(crate::sketch3d::entity_geometry_ref(&gid));
+        let geometries: Vec<Value> = record.get("geometry").filter(|g| !g.is_null()).cloned().into_iter().collect();
+        edit.session.lost_references.retain(|(n, _)| n != name);
+        if edit.relink.as_deref() == Some(name) {
+            edit.relink = None;
         }
-        edit.session.selection.items = refs;
-        self.sketch3d_delete_selection();
+        self.sketch3d_remove_entities(ids, geometries, Vec::new());
         true
+    }
+
+    /// The broken references of the edit (their source is gone), by name.
+    pub fn sketch3d_broken_references(&self) -> Vec<String> {
+        self.sketch3d_edit
+            .as_ref()
+            .map_or_else(Vec::new, |edit| edit.session.lost_references.iter().map(|(n, _)| n.clone()).collect())
+    }
+
+    /// The reference a Relink is waiting to replace, if one is armed.
+    pub fn sketch3d_relinking(&self) -> Option<String> {
+        self.sketch3d_edit.as_ref().and_then(|edit| edit.relink.clone())
+    }
+
+    fn sketch3d_require_broken(&self, name: &str) -> Result<(), String> {
+        let edit = self.sketch3d_edit.as_ref().ok_or("not in 3D sketch mode")?;
+        if !edit.session.lost_references.iter().any(|(n, _)| n == name) {
+            return Err(format!("'{name}' is not a broken reference; Relink and Release are for a reference whose source is gone"));
+        }
+        Ok(())
+    }
+
+    /// Arm a Relink of the broken reference `name`: the `pickRef` tool, whose
+    /// next pick replaces its source.
+    pub fn sketch3d_arm_relink(&mut self, name: &str) -> Result<(), String> {
+        self.sketch3d_require_broken(name)?;
+        self.sketch3d_set_tool(Some("pickRef"))?;
+        if let Some(edit) = self.sketch3d_edit.as_mut() {
+            edit.relink = Some(name.to_string());
+        }
+        self.push_notice_as(NoticeSeverity::Info, format!("Pick the model entity that replaces {name}"));
+        Ok(())
+    }
+
+    /// Relink the broken reference `old` to the model entity `to`: the record
+    /// takes the new name and its points move onto the new entity, keeping
+    /// their ids, the construction geometry and every constraint on them. The
+    /// new entity must be the same kind with the same number of points; a
+    /// line's ends are matched to the nearer end of the new one.
+    pub fn sketch3d_relink_reference(&mut self, old: &str, to: &str) -> Result<(), String> {
+        self.sketch3d_require_broken(old)?;
+        let edit = self.sketch3d_edit.as_ref().ok_or("not in 3D sketch mode")?;
+        if edit.external_refs.iter().any(|r| r.get("name").and_then(Value::as_str) == Some(to)) {
+            return Err(format!("'{to}' is already linked into this sketch"));
+        }
+        let record = edit
+            .external_refs
+            .iter()
+            .find(|r| r.get("name").and_then(Value::as_str) == Some(old))
+            .cloned()
+            .ok_or_else(|| format!("'{old}' is not linked into this sketch"))?;
+        let kind = record.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
+        let ids: Vec<Value> = record.get("points").and_then(Value::as_array).cloned().unwrap_or_default();
+        let geometry = record.get("geometry").filter(|g| !g.is_null()).cloned();
+        let resolved = self
+            .sketch3d_resolve_reference_from_display(to)
+            .ok_or_else(|| format!("'{to}' is not a model entity this sketch can link"))?
+            .as_recorded(&kind);
+        let mut positions = resolved.positions();
+        if resolved.kind() != kind || positions.len() != ids.len() {
+            return Err(format!(
+                "'{to}' is a {} and '{old}' was a {kind}; Relink needs the same kind of entity (use Release to keep the geometry instead)",
+                resolved.kind()
+            ));
+        }
+        // A line's ends go where they move least: forward or reversed.
+        if kind == "line" && positions.len() == 2 {
+            let now: Vec<[f64; 3]> = ids
+                .iter()
+                .map(|id| edit.session.doc.point(id).map_or([0.0; 3], |p| [p.x, p.y, p.z]))
+                .collect();
+            let at = |v: &brep_kernel::Vec3| [v.x, v.y, v.z];
+            let forward = dist(now[0], at(&positions[0])) + dist(now[1], at(&positions[1]));
+            let reversed = dist(now[0], at(&positions[1])) + dist(now[1], at(&positions[0]));
+            if reversed < forward && !matches!(resolved, brep_kernel::Sketch3dResolvedReference::Plane(..)) {
+                positions.swap(0, 1);
+            }
+        }
+        let anchors = match &resolved {
+            brep_kernel::Sketch3dResolvedReference::Point(p) => self.sketch3d_vertex_anchor_edges(to, [p.x, p.y, p.z]),
+            _ => None,
+        };
+        let edit = self.sketch3d_edit.as_mut().ok_or("not in 3D sketch mode")?;
+        edit.record_undo();
+        for (id, p) in ids.iter().zip(&positions) {
+            if let Some(point) = edit.session.doc.point_mut(id) {
+                point.x = p.x;
+                point.y = p.y;
+                point.z = p.z;
+            }
+        }
+        let mut fresh = reference_record(to, &resolved, &ids, geometry.as_ref());
+        if let (Some(anchor), Some(map)) = (anchors, fresh.as_object_mut()) {
+            map.insert(brep_kernel::SKETCH3D_ANCHOR_EDGES_KEY.into(), json!(anchor));
+        }
+        if let Some(slot) = edit.external_refs.iter_mut().find(|r| r.get("name").and_then(Value::as_str) == Some(old)) {
+            *slot = fresh;
+        }
+        edit.session.lost_references.retain(|(n, _)| n != old);
+        edit.relink = None;
+        let _ = edit.session.resolve();
+        self.refresh_sketch3d_overlay();
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Release the broken reference `name`: its points stay where they are as
+    /// the sketch's own grounded construction points (its geometry stays
+    /// construction), and the link goes. One undo step.
+    pub fn sketch3d_release_reference(&mut self, name: &str) -> Result<(), String> {
+        self.sketch3d_require_broken(name)?;
+        let edit = self.sketch3d_edit.as_mut().ok_or("not in 3D sketch mode")?;
+        let record = edit
+            .external_refs
+            .iter()
+            .find(|r| r.get("name").and_then(Value::as_str) == Some(name))
+            .cloned()
+            .ok_or_else(|| format!("'{name}' is not linked into this sketch"))?;
+        edit.record_undo();
+        let ids: Vec<Value> = record.get("points").and_then(Value::as_array).cloned().unwrap_or_default();
+        for id in &ids {
+            if let Some(point) = edit.session.doc.point_mut(id) {
+                point.external_reference = false;
+                point.construction = true;
+            }
+            edit.session.doc.set_grounded(id, true);
+        }
+        edit.external_refs.retain(|r| r.get("name").and_then(Value::as_str) != Some(name));
+        edit.session.lost_references.retain(|(n, _)| n != name);
+        if edit.relink.as_deref() == Some(name) {
+            edit.relink = None;
+        }
+        let _ = edit.session.resolve();
+        self.refresh_sketch3d_overlay();
+        self.dirty = true;
+        Ok(())
     }
 
     // --- selection / hover / drag --------------------------------------------
@@ -1370,6 +1528,15 @@ impl EngineState {
         if geometries.is_empty() {
             return;
         }
+        // A linked reference's geometry is the link's, not the user's.
+        let geometries: Vec<Value> = geometries
+            .into_iter()
+            .filter(|gid| !edit.session.doc.geometry(gid).is_some_and(|g| edit.session.is_reference_geometry(g)))
+            .collect();
+        if geometries.is_empty() {
+            self.push_notice("a linked reference stays construction; use Unlink in References to remove it");
+            return;
+        }
         edit.record_undo();
         for gid in &geometries {
             if let Some(g) = edit.session.doc.geometry_mut(gid) {
@@ -1410,17 +1577,52 @@ impl EngineState {
     /// constraints. Orphaned points no geometry or constraint uses are swept
     /// away, and reference records whose entities are gone are dropped.
     pub fn sketch3d_delete_selection(&mut self) {
-        let Some(edit) = self.sketch3d_edit.as_mut() else { return };
-        let (mut points, mut geometries, constraints) = edit.session.selection_by_kind();
+        let Some(edit) = self.sketch3d_edit.as_ref() else { return };
+        let (points, geometries, constraints) = edit.session.selection_by_kind();
         if points.is_empty() && geometries.is_empty() && constraints.is_empty() {
             return;
         }
+        // A linked reference is protected: its points and construction geometry
+        // are the link's, removed only by Unlink in References. A mixed
+        // selection deletes only the sketch's own entities.
+        let doc = &edit.session.doc;
+        let ref_point = |id: &Value| doc.point(id).is_some_and(|p| p.external_reference);
+        let ref_geometry = |id: &Value| doc.geometry(id).is_some_and(|g| edit.session.is_reference_geometry(g));
+        let refused = points
+            .iter()
+            .find(|id| ref_point(id))
+            .or_else(|| geometries.iter().find(|id| ref_geometry(id)))
+            .cloned();
+        let points: Vec<Value> = points.into_iter().filter(|id| !ref_point(id)).collect();
+        let geometries: Vec<Value> = geometries.into_iter().filter(|id| !ref_geometry(id)).collect();
+        if points.is_empty() && geometries.is_empty() && constraints.is_empty() {
+            if let Some(id) = refused {
+                let key = brep_kernel::sketch_id_key(&id);
+                let name = edit
+                    .external_refs
+                    .iter()
+                    .find(|r| {
+                        r.get("points").and_then(Value::as_array).is_some_and(|ps| ps.iter().any(|p| brep_kernel::sketch_id_key(p) == key))
+                            || r.get("geometry").is_some_and(|g| !g.is_null() && brep_kernel::sketch_id_key(g) == key)
+                    })
+                    .and_then(|r| r.get("name").and_then(Value::as_str))
+                    .unwrap_or("a model entity")
+                    .to_string();
+                self.push_notice(format!("this belongs to linked reference {name}; use Unlink in References to remove it"));
+            }
+            return;
+        }
+        self.sketch3d_remove_entities(points, geometries, constraints);
+    }
+
+    /// Remove entities as one undo step: constraints by id; geometries with
+    /// every constraint touching their points; points with their geometries
+    /// and constraints. A reference whose point or geometry is named goes
+    /// whole (Unlink's path; the delete commands never name one).
+    fn sketch3d_remove_entities(&mut self, mut points: Vec<Value>, mut geometries: Vec<Value>, constraints: Vec<Value>) {
+        let Some(edit) = self.sketch3d_edit.as_mut() else { return };
         edit.record_undo();
         let key = brep_kernel::sketch_id_key;
-        // A linked reference is one thing: deleting any of its points or its
-        // construction geometry unlinks the whole record, the way the
-        // References list's ✕ does, so no fixed reference point is left
-        // behind that nothing can move.
         let mut taken: Vec<Value> = Vec::new();
         for record in &edit.external_refs {
             let ids: Vec<Value> = record.get("points").and_then(Value::as_array).cloned().unwrap_or_default();

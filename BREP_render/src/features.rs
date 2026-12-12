@@ -227,6 +227,8 @@ pub fn feature_icon(kind: &str) -> Option<char> {
         "RFS" | "REFIT FACES" | "REFITFACES" => 0xE05E,
         "DFF" | "DEFORM FACE" | "DEFORMFACE" => 0xE0E1,
         "DRAFT" => 0xE0FB,
+        "SPF" | "SPLIT FACE" | "SPLITFACE" => 0xE0FD,
+        "EMB" | "EMBOSS" => 0xE0FE,
         "SEW" | "SEW TO SOLID" | "SEWTOSOLID" => 0xE0E2,
         "FILL" | "FILL SURFACE" | "FILLSURFACE" => 0xE0E0,
         _ => return None,
@@ -248,10 +250,11 @@ pub fn feature_default_params(feature_type: &str) -> Value {
         .and_then(Value::as_object)
     {
         for (name, spec) in props {
-            // A feature runs unless told otherwise: the common `suppress`
-            // field is written only once someone sets it, so a new feature
-            // saves exactly as it did before the field existed.
-            if name == "suppress" {
+            // A feature runs unless told otherwise, in no colour of its own:
+            // the common `suppress` and `colour` fields are written only once
+            // someone sets them, so a new feature saves exactly as it did
+            // before the fields existed.
+            if name == "suppress" || name == "colour" {
                 continue;
             }
             let default = spec.get("default_value").cloned().unwrap_or(Value::Null);
@@ -430,6 +433,12 @@ pub fn form_fields_from_schema(schema: &Value) -> Vec<FormField> {
                 label: field_label(spec, name),
                 group: "Parameters".into(),
                 kind: FieldKind::Color,
+            }),
+            "colour_expression" => fields.push(FormField {
+                path: vec![name.clone()],
+                label: field_label(spec, name),
+                group: "Parameters".into(),
+                kind: FieldKind::ColourExpression { shown: None },
             }),
             "boolean" => {
                 // A plain checkbox param (e.g. ACOMP `isFixed`, constraint

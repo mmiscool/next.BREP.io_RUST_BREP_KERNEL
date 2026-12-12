@@ -53,6 +53,8 @@ const Projects = (() => {
       : w.running
         ? `The workspace is running${w.status ? ` since ${when(w.status.started_at)}` : ''}. You join it as ${w.joins_as === 'manager' ? 'its manager' : w.joins_as === 'invite' ? 'an editor' : 'a viewer'}.`
         : `The workspace is not running; opening it starts it.${w.ended ? ` Last time: ${w.ended}` : ''}`;
+    // One Codex sign-in serves every project: say so before an agent fails.
+    $('project-codex-signin').hidden = !(w.enabled && w.codex_signed_in === false);
     // Members: the owner first, then the members by role.
     const rows = [`<tr><td>${who(p.owner)}</td><td>owner</td><td></td></tr>`].concat(p.members.map((m) => {
       const self = m.user_id === me.id;

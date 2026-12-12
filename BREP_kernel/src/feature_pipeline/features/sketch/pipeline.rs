@@ -53,6 +53,10 @@ pub fn execute(ctx: &FeatureContext) -> FeatureResult {
             if let Some(names) = output.path_segment_names {
                 result.path_segment_names.push((ctx.id.clone(), names));
             }
+            // Each text glyph curve's letter, for a later feature's message.
+            for (gid, label) in super::text::labels(&ctx.persistent["sketch"]) {
+                result.path_labels.push((format!("{}:G{gid}", ctx.id), label));
+            }
             // Per-geometry paths under `{id}:G{gid}` (see [`SketchOutput::per_geometry`]).
             for entry in output.per_geometry {
                 result.paths.push(entry);
@@ -509,6 +513,17 @@ fn build(ctx: &FeatureContext) -> Result<SketchOutput, String> {
     })
 }
 
+/// A refusal about a text object's glyph curve (`{sketch}:Gtext:{id}:{contour}:{span}`)
+/// also names the letter it outlines, so a word that runs off the face says
+/// which letter does.
+fn name_letter(ctx: &FeatureContext, name: Option<&str>, error: String) -> String {
+    let Some(gid) = name.and_then(|name| name.rsplit_once(":G")).map(|(_, gid)| gid) else { return error };
+    match super::text::labels(&ctx.persistent["sketch"]).into_iter().find(|(candidate, _)| candidate == gid) {
+        Some((_, label)) => format!("{error} [{label}]"),
+        None => error,
+    }
+}
+
 /// The outputs of a sketch on a face chart: one certified curve on the face
 /// per model geometry (a whole circle or ellipse publishes its two halves
 /// under its one name), the longest open chain as the path (or a lone
@@ -531,7 +546,8 @@ fn face_output(
     let mut curves: Vec<NurbsCurve> = Vec::with_capacity(segments.len());
     for segment in &segments {
         let curve = super::face::segment_curve(map, segment, false)?;
-        super::face::check_on_face(face, segment.name.as_deref(), std::slice::from_ref(&curve))?;
+        super::face::check_on_face(face, segment.name.as_deref(), std::slice::from_ref(&curve))
+            .map_err(|error| name_letter(ctx, segment.name.as_deref(), error))?;
         if let Some(name) = &segment.name {
             per_geometry.push((name.clone(), vec![curve.clone()]));
         }
@@ -545,7 +561,8 @@ fn face_output(
         }
         super::chain::weld_chain(&mut halves, true);
         let whole_name = loop_data.entries.first().and_then(|(segment, _)| segment.name.clone());
-        super::face::check_on_face(face, whole_name.as_deref(), &halves)?;
+        super::face::check_on_face(face, whole_name.as_deref(), &halves)
+            .map_err(|error| name_letter(ctx, whole_name.as_deref(), error))?;
         if let Some(name) = loop_data.entries.first().and_then(|(segment, _)| segment.name.clone()) {
             per_geometry.push((name, halves));
         }

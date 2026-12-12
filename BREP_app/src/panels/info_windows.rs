@@ -56,6 +56,10 @@ struct PinnedInfoWindow {
     /// click produces an obviously-applied colour rather than something that
     /// might be the default shade.
     new_color: [u8; 3],
+    /// Whether the user has moved the `Set color` picker. Until then it
+    /// starts at the colour the object shows (its body's, for a face or edge
+    /// with none of its own), so the placeholder is what is on screen.
+    new_color_touched: bool,
     /// The window's default open position (cascaded per open-order so a multi-select
     /// open doesn't stack every window on the exact same spot).
     default_pos: [f32; 2],
@@ -76,6 +80,7 @@ impl PinnedInfoWindow {
             new_key: String::new(),
             new_value: String::new(),
             new_color: [0xff, 0x88, 0x00],
+            new_color_touched: false,
             default_pos,
             hits: HashMap::new(),
         }
@@ -290,8 +295,34 @@ impl PinnedInfoWindow {
         // hex syntax. Once set, the picker in the grid above edits it.
         if !self.values.contains_key(COLOR_KEY) {
             ui.add_space(6.0);
+            // No colour of its own: say what it shows instead, and start the
+            // picker there (owner 2026-12-10) — an empty colour on a face is
+            // its body's colour, not "no colour".
+            let shown = state.colour_shown_without_pick(name);
+            if let Some(shown) = &shown {
+                if !self.new_color_touched {
+                    if let Some(rgb) = hex_color(&shown.hex) {
+                        self.new_color = [rgb.r(), rgb.g(), rgb.b()];
+                    }
+                }
+                let note = match &shown.body {
+                    Some(body) => format!(
+                        "No colour set here, so it shows its body's colour: {} (from {body}). Set a colour to change this one only.",
+                        shown.hex
+                    ),
+                    None => format!(
+                        "No colour picked here; it shows {} from its feature's Colour field or the body it copies.",
+                        shown.hex
+                    ),
+                };
+                let label = ui.weak(note);
+                self.hits.insert(format!("{name}:shown-color"), label.rect);
+            }
             ui.horizontal(|ui| {
                 let picker = ui.color_edit_button_srgb(&mut self.new_color);
+                if picker.changed() {
+                    self.new_color_touched = true;
+                }
                 let set = ui
                     .button("Set color")
                     .on_hover_text("Give this object a `color` attribute (saved with the model)");
@@ -303,6 +334,19 @@ impl PinnedInfoWindow {
                     self.values.insert(COLOR_KEY.to_string(), hex);
                 }
             });
+        } else {
+            // A colour picked on the name beats the feature's Colour field:
+            // Reset colour takes the pick away, so the name shows its feature's
+            // Colour field again (or the colour it inherits, or the default).
+            ui.add_space(6.0);
+            let reset = ui
+                .button("Reset colour")
+                .on_hover_text("Remove the colour picked on this object; it then shows its feature's Colour field, or the colour it inherits");
+            self.hits.insert(format!("{name}:reset-color"), reset.rect);
+            if reset.clicked() {
+                state.remove_metadata_attribute(name, COLOR_KEY);
+                self.values.remove(COLOR_KEY);
+            }
         }
 
         // The same for transparency: an object with no `transparency`
@@ -659,6 +703,8 @@ pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "infowindows", prefix: ":tab:", meaning: "a window's tab ({name}:tab:info for mass properties and topology, {name}:tab:metadata for the key/value editor)", command: None },
     HitKeyDoc { panel: "infowindows", prefix: ":new:", meaning: "add a metadata key/value ({name}:new:key, :new:value, :new:add)", command: Some("metadata_set") },
     HitKeyDoc { panel: "infowindows", prefix: ":new-color:", meaning: "pick or set a colour ({name}:new-color:pick, :set)", command: Some("metadata_set") },
+    HitKeyDoc { panel: "infowindows", prefix: ":shown-color", meaning: "the note on an object with no colour of its own: the colour it shows, and the body it comes from ({name}:shown-color)", command: None },
+    HitKeyDoc { panel: "infowindows", prefix: ":reset-color", meaning: "remove the colour picked on the object, so its feature's Colour field shows ({name}:reset-color)", command: Some("metadata_remove") },
     HitKeyDoc { panel: "infowindows", prefix: ":new-transparency", meaning: "the transparency slider of an object with no `transparency` attribute yet ({name}:new-transparency; once set it is {name}:value:transparency)", command: Some("metadata_set") },
     HitKeyDoc { panel: "infowindows", prefix: ":value:", meaning: "edit a metadata value ({name}:value:key; `transparency` is a slider)", command: Some("metadata_set") },
     HitKeyDoc { panel: "infowindows", prefix: ":remove:", meaning: "remove a metadata key ({name}:remove:key)", command: Some("metadata_remove") },

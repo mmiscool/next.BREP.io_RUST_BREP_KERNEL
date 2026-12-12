@@ -20,8 +20,10 @@
 //!                [--project-workspaces-executable <brep-app>]
 //!                [--project-workspaces-public-url <origin>]
 //!                [--project-workspaces-pass-env <NAME>]...
+//!                [--project-workspaces-plm-store]
 //!                [--project-workspaces-total <n>] [--project-workspaces-idle-minutes <n>]
 //!                [--project-workspaces-memory-mb <n>] [--project-workspaces-nice <n>]
+//!                [--codex-executable <codex>]
 //! brep-plm backup  [--data <dir>] [--scripts <dir>] --out <file.tar.gz>
 //! brep-plm restore --from <file.tar.gz> --data <new dir>
 //! brep-plm export  [--data <dir>] --out <file> [--format json|parts-csv|structure-csv]
@@ -98,13 +100,18 @@ fn usage() -> ! {
              --no-project-workspaces          never host them, whatever the Settings page says\n    \
              --project-workspaces-executable <file>  the brep-app that hosts them [default: --cad-sessions-executable]\n    \
              --project-workspaces-public-url <origin> the origin browsers reach this server at [default: each request's]\n    \
-             --project-workspaces-pass-env <NAME>    also pass this variable to the host (repeatable; e.g. an agent's API key)\n    \
+             --project-workspaces-pass-env <NAME>    also pass this variable to the host (repeatable; e.g. an agent's API key;\n    \
+                                              CODEX_HOME here keeps your own Codex home instead of <data>/agents/codex)\n    \
+             --project-workspaces-plm-store          a hosted room keeps its work in the PLM: models as parts, notes and\n    \
+                                                     images as files in the project's PLM folder (off: in its folder on disk)\n    \
              --project-workspaces-total <n>          workspaces at once, all projects [default: 8]\n    \
              --project-workspaces-idle-minutes <n>   stop a workspace nobody uses     [default: 60]\n    \
              --project-workspaces-memory-mb <n>      stop a host using more           [default: 8192]\n    \
              --project-workspaces-nice <n>           a host's nice level, 0-19        [default: 10]\n    \
                                               (any of these four: the limits are the command line's,\n    \
-                                              and the Settings page shows them read-only)\n"
+                                              and the Settings page shows them read-only)\n    \
+             --codex-executable <file>        the codex an administrator signs in from Settings, AI agents\n    \
+                                              [default: the first codex on PATH]\n"
     );
     std::process::exit(2)
 }
@@ -152,6 +159,7 @@ async fn main() {
     let mut projects_pass_env: Vec<String> = Vec::new();
     let mut projects_limits = brep_plm::project_workspaces::Limits::default();
     let mut projects_tuned = false;
+    let mut projects_store = false;
     let number = |flag: &str, text: Option<String>| -> u64 {
         let text = text.unwrap_or_else(|| usage());
         text.parse().ok().filter(|n| *n > 0).unwrap_or_else(|| {
@@ -209,8 +217,10 @@ async fn main() {
                 });
             }
             "--cad-sessions-unsandboxed" => session_sandbox = false,
+            "--codex-executable" => config.codex.executable = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--project-workspaces" => projects_on = true,
             "--no-project-workspaces" => projects_off = true,
+            "--project-workspaces-plm-store" => projects_store = true,
             "--project-workspaces-executable" => projects_executable = Some(args.next().unwrap_or_else(|| usage()).into()),
             "--project-workspaces-public-url" => {
                 let origin = args.next().unwrap_or_else(|| usage());
@@ -370,6 +380,15 @@ async fn main() {
             pass_env: projects_pass_env.clone(),
             limits: projects_tuned.then(|| projects_limits.clone()),
             hosts_rooms,
+            // The room reaches this server on loopback, as a CAD session does.
+            store_url: projects_store.then(|| {
+                let scheme = if tls_cert.is_some() { "https" } else { "http" };
+                match listener.local_addr() {
+                    Ok(addr) if addr.ip().is_ipv6() && addr.ip().is_loopback() => format!("{scheme}://[::1]:{}", addr.port()),
+                    Ok(addr) => format!("{scheme}://127.0.0.1:{}", addr.port()),
+                    Err(_) => format!("{scheme}://127.0.0.1:{}", bind.rsplit(':').next().unwrap_or("8088")),
+                }
+            }),
         };
     }
     match session_executable {
@@ -441,6 +460,17 @@ async fn main() {
         println!("brep-plm: the in-browser script editor is locked off");
     }
     let db = Arc::new(db);
+    // The agents' shared sign-in folder, 0700, unless the operator gives
+    // their own CODEX_HOME to the workspaces.
+    {
+        let host = &db.security().config.project_workspaces;
+        let home = brep_plm::agents::codex_home(&brep_plm::agents::shared_codex_home(db.root()), &host.pass_env, &|name| std::env::var_os(name));
+        if !home.from_operator {
+            if let Err(error) = brep_plm::agents::ensure_private(&home.path) {
+                eprintln!("brep-plm: could not make the Codex folder {}: {error}", home.path.display());
+            }
+        }
+    }
     // A session never outlives the server that ran it: what an earlier run
     // left (directories, tokens) goes now, before anything can start one.
     let swept = brep_plm::cad_sessions::Manager::sweep(db.root());

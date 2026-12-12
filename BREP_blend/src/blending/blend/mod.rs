@@ -290,6 +290,10 @@ impl BlendOperation {
                 BLEND_APPROXIMATIONS.with(|reports| reports.borrow_mut().clear());
                 chain::clear_open_ladder_memo();
                 chain::clear_smooth_chain_memo();
+                // The support check's rollover-only record names edges by id,
+                // and ids repeat from solid to solid: a record left by an
+                // earlier operation refused a later one's cutter fallback.
+                crate::fillet::analyze::clear_rollover_only();
                 timing::begin_operation();
             }
             depth.set(depth.get() + 1);

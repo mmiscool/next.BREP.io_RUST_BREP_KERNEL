@@ -973,9 +973,11 @@ impl<'a> Resolver<'a> {
                 format!("step_import: extrusion axis #{vector_ref} is not a VECTOR")
             })?;
             let direction = self.direction(vector_args[1].as_ref_id()?)?;
-            let profile = self.curve(profile_ref).map_err(|error| {
-                format!("step_import: extrusion profile #{profile_ref}: {error}")
-            })?;
+            let profile = match self.open_conic_generatrix(profile_ref, direction, samples) {
+                Some(conic) => conic,
+                None => self.curve(profile_ref),
+            }
+            .map_err(|error| format!("step_import: extrusion profile #{profile_ref}: {error}"))?;
             return Ok(Some(build_linear_extrusion(&profile, direction, samples)?));
         }
         if let Some(args) = entity.find("SURFACE_OF_REVOLUTION") {
@@ -1071,7 +1073,10 @@ impl<'a> Resolver<'a> {
                 return self.resolve_edge_curve(inner, p_start, p_end, same_sense, closed);
             }
         }
-        if entity.has("B_SPLINE_CURVE") || entity.has("B_SPLINE_CURVE_WITH_KNOTS") {
+        if entity.has("B_SPLINE_CURVE")
+            || entity.has("B_SPLINE_CURVE_WITH_KNOTS")
+            || IMPLIED_KNOT_CURVES.iter().any(|kind| entity.has(kind))
+        {
             let curve = self.curve(id)?;
             let authored_closed = bspline_curve_declares_closed(entity);
             // OCC reuses ONE long spline across several EDGE_CURVEs, each
@@ -1281,6 +1286,55 @@ impl<'a> Resolver<'a> {
         ))
     }
 
+    /// A PARABOLA or HYPERBOLA swept by a linear extrusion. Both are unbounded and the extrusion
+    /// names no bounds, so the curve is the stretch of the conic the face reaches: each boundary
+    /// sample is slid along the sweep onto the conic's plane, read as the conic's own parameter
+    /// (P(t) = (f·t², 2f·t) for the parabola, (a·cosh t, b·sinh t) for the hyperbola, both in the
+    /// placement's x and y), and the range is padded by 5% so every trim lands inside. `None` for
+    /// any other curve.
+    fn open_conic_generatrix(&self, id: usize, sweep: Vec3, samples: &[Vec3]) -> Option<Result<NurbsCurve, String>> {
+        let entity = self.get(id).ok()?;
+        let (args, parabola) = match (entity.find("PARABOLA"), entity.find("HYPERBOLA")) {
+            (Some(args), _) => (args, true),
+            (None, Some(args)) => (args, false),
+            (None, None) => return None,
+        };
+        Some((|| {
+            let frame = self.placement(args[1].as_ref_id()?)?;
+            let across = sweep.dot(frame.z);
+            if across.abs() < 1e-9 {
+                return Err("an open conic swept within its own plane".to_string());
+            }
+            let (first, second) = if parabola {
+                (self.length(args[2].as_real()?), 0.0)
+            } else {
+                (self.length(args[2].as_real()?), self.length(args[3].as_real()?))
+            };
+            let parameter = |point: Vec3| {
+                let offset = point.sub(frame.origin);
+                let on_plane = offset.sub(sweep.scale(offset.dot(frame.z) / across));
+                let y = on_plane.dot(frame.y);
+                if parabola { y / (2.0 * first) } else { (y / second).asinh() }
+            };
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &point in samples {
+                let t = parameter(point);
+                lo = lo.min(t);
+                hi = hi.max(t);
+            }
+            if !(lo.is_finite() && hi.is_finite()) {
+                (lo, hi) = (-1.0, 1.0);
+            }
+            let pad = 0.05 * (hi - lo) + 1e-3;
+            let (lo, hi) = (lo - pad, hi + pad);
+            if parabola {
+                crate::make_parabola(frame.origin, frame.x, frame.y, first, lo, hi)
+            } else {
+                crate::make_hyperbola(frame.origin, frame.x, frame.y, first, second, lo, hi)
+            }
+        })())
+    }
+
     fn curve(&self, id: usize) -> Result<NurbsCurve, String> {
         let entity = self.get(id)?;
         // Rational complex form: (BOUNDED_CURVE()B_SPLINE_CURVE(...)
@@ -1316,6 +1370,30 @@ impl<'a> Resolver<'a> {
             let knot_values = args[7].as_list()?;
             let weights = vec![1.0; point_refs.len()];
             return self.build_curve(degree, point_refs, multiplicities, knot_values, &weights);
+        }
+        // The kinds whose knots the kind itself implies (uniform, quasi-uniform, Bezier), simple
+        // form KIND(name, degree, points, form, closed, self_intersect) or the complex form whose
+        // B_SPLINE_CURVE record carries (degree, points, ...) beside the empty kind record.
+        for kind in IMPLIED_KNOT_CURVES {
+            let Some(own) = entity.find(kind) else { continue };
+            let (degree, point_refs) = match entity.find("B_SPLINE_CURVE") {
+                Some(spline) => (spline[0].as_int()? as usize, spline[1].as_list()?),
+                None => (own[1].as_int()? as usize, own[2].as_list()?),
+            };
+            let weights = match entity.find("RATIONAL_B_SPLINE_CURVE") {
+                Some(rational) => rational
+                    .first()
+                    .ok_or("step_import: RATIONAL_B_SPLINE_CURVE missing weights")?
+                    .as_list()?
+                    .iter()
+                    .map(Value::as_real)
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => vec![1.0; point_refs.len()],
+            };
+            let mut knots = implied_knots(kind, degree, point_refs.len())?;
+            let mut control_points = self.control_points(point_refs, &weights)?;
+            clamp_spline(degree, &mut knots, &mut control_points)?;
+            return NurbsCurve::new(degree, knots, control_points);
         }
         // Analytic conic profiles used as SWEPT curves (a SURFACE_OF_LINEAR_
         // EXTRUSION / SURFACE_OF_REVOLUTION generatrix). Unlike an EDGE_CURVE
@@ -1461,6 +1539,29 @@ impl<'a> Resolver<'a> {
                 degree_u, degree_v, grid, u_mult, v_mult, u_knots, v_knots, None,
             );
         }
+        // The kinds whose knots the kind implies, simple form KIND(name, degree_u, degree_v, grid,
+        // form, u_closed, v_closed, self_intersect) or the complex form with B_SPLINE_SURFACE.
+        for kind in IMPLIED_KNOT_SURFACES {
+            let Some(own) = entity.find(kind) else { continue };
+            let (degree_u, degree_v, grid) = match entity.find("B_SPLINE_SURFACE") {
+                Some(spline) => (spline[0].as_int()? as usize, spline[1].as_int()? as usize, spline[2].as_list()?),
+                None => (own[1].as_int()? as usize, own[2].as_int()? as usize, own[3].as_list()?),
+            };
+            let rows = grid.len();
+            let columns = grid.first().ok_or("step_import: empty control net")?.as_list()?.len();
+            let knots_u = implied_knots(kind, degree_u, rows)?;
+            let knots_v = implied_knots(kind, degree_v, columns)?;
+            let weight_grid = match entity.find("RATIONAL_B_SPLINE_SURFACE") {
+                Some(rational) => Some(
+                    rational
+                        .first()
+                        .ok_or("step_import: RATIONAL_B_SPLINE_SURFACE missing weights")?
+                        .as_list()?,
+                ),
+                None => None,
+            };
+            return self.build_surface_on_knots(degree_u, degree_v, grid, knots_u, knots_v, weight_grid);
+        }
         Err(format!(
             "step_import: unsupported surface entity #{id} ({})",
             entity_label(entity)
@@ -1479,8 +1580,21 @@ impl<'a> Resolver<'a> {
         v_knots: &[Value],
         weight_grid: Option<&[Value]>,
     ) -> Result<NurbsSurface, String> {
-        let mut knots_u = expand_knots(u_mult, u_knots)?;
-        let mut knots_v = expand_knots(v_mult, v_knots)?;
+        let knots_u = expand_knots(u_mult, u_knots)?;
+        let knots_v = expand_knots(v_mult, v_knots)?;
+        self.build_surface_on_knots(degree_u, degree_v, grid, knots_u, knots_v, weight_grid)
+    }
+
+    /// [`Self::build_surface`] on knot vectors already expanded.
+    fn build_surface_on_knots(
+        &self,
+        degree_u: usize,
+        degree_v: usize,
+        grid: &[Value],
+        mut knots_u: Vec<f64>,
+        mut knots_v: Vec<f64>,
+        weight_grid: Option<&[Value]>,
+    ) -> Result<NurbsSurface, String> {
         let mut control_points = grid
             .iter()
             .enumerate()
@@ -1521,6 +1635,45 @@ fn entity_label(entity: &Entity) -> String {
         .map(|(name, _)| name.as_str())
         .collect::<Vec<_>>()
         .join("|")
+}
+
+/// The spline curve kinds that carry no knot list (ISO 10303-42): the kind implies it.
+const IMPLIED_KNOT_CURVES: [&str; 3] = ["UNIFORM_B_SPLINE_CURVE", "QUASI_UNIFORM_B_SPLINE_CURVE", "BEZIER_CURVE"];
+/// The same for surfaces.
+const IMPLIED_KNOT_SURFACES: [&str; 3] =
+    ["UNIFORM_B_SPLINE_SURFACE", "QUASI_UNIFORM_B_SPLINE_SURFACE", "BEZIER_SURFACE"];
+
+/// The knot vector a spline of an implied-knot kind has, for `count` control points of `degree`:
+/// uniform, every knot single and one apart (the curve runs over the middle `count − degree`
+/// spans); quasi-uniform, the same with each end knot `degree + 1` deep, so the spline ends at
+/// its end points; Bezier, a piecewise Bezier of `(count − 1)/degree` pieces, each interior knot
+/// `degree` deep and each end knot `degree + 1` deep. Only the spacing matters to the shape, so the
+/// values start where convenient.
+pub(super) fn implied_knots(kind: &str, degree: usize, count: usize) -> Result<Vec<f64>, String> {
+    if degree == 0 || count < degree + 1 {
+        return Err(format!("step_import: {kind} of degree {degree} needs more than {count} control points"));
+    }
+    let deep = |value: f64, depth: usize| std::iter::repeat(value).take(depth);
+    Ok(if kind.starts_with("UNIFORM") {
+        (0..count + degree + 1).map(|index| index as f64).collect()
+    } else if kind.starts_with("QUASI_UNIFORM") {
+        let spans = count - degree;
+        deep(0.0, degree + 1)
+            .chain((1..spans).map(|index| index as f64))
+            .chain(deep(spans as f64, degree + 1))
+            .collect()
+    } else {
+        if (count - 1) % degree != 0 {
+            return Err(format!(
+                "step_import: {kind} of degree {degree} cannot hold {count} control points as whole pieces"
+            ));
+        }
+        let pieces = (count - 1) / degree;
+        deep(0.0, degree + 1)
+            .chain((1..pieces).flat_map(|piece| deep(piece as f64, degree)))
+            .chain(deep(pieces as f64, degree + 1))
+            .collect()
+    })
 }
 
 /// Expand a (multiplicities, distinct-knots) pair into a full clamped knot
@@ -1882,3 +2035,4 @@ fn cone_cap_to_apex(
     }
     (frame.origin.add(frame.z.scale(low)), high - low, low)
 }
+

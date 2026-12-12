@@ -830,6 +830,7 @@ impl RenderSettings {
             .map(|field| {
                 let kind = match &field.kind {
                     FieldKind::Color => serde_json::json!({ "type": "color" }),
+                    FieldKind::ColourExpression { .. } => serde_json::json!({ "type": "colour_expression" }),
                     FieldKind::Bool => serde_json::json!({ "type": "bool" }),
                     FieldKind::Enum { variants, .. } => {
                         serde_json::json!({ "type": "enum", "variants": variants })
@@ -898,6 +899,12 @@ fn rgba_to_u32(rgba: Rgba) -> u32 {
 pub enum FieldKind {
     /// An sRGB color (`#rrggbb`) → a color picker button.
     Color,
+    /// A feature's Colour field: a `#rrggbb` literal or an expression
+    /// (`rgb(r, g, b)`), empty for none → a swatch (a colour picker writing a
+    /// literal) beside an expression text field. `shown` is the colour the
+    /// field reads as now, which the host evaluates for an expression; `None`
+    /// shows the literal or an empty swatch.
+    ColourExpression { shown: Option<String> },
     /// A boolean toggle → a checkbox.
     Bool,
     /// A closed choice → a combo box. `variants` are the JSON string values

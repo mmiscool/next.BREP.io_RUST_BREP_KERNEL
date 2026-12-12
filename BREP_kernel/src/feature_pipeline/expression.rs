@@ -789,6 +789,21 @@ impl<'a> Parser<'a> {
                 }
                 Ok(args.iter().copied().fold(f64::NEG_INFINITY, f64::max))
             }
+            // A colour, as ONE number `0xRRGGBB` (the feature Colour field reads
+            // it): the language stays numeric. Each component is 0 to 255 and
+            // rounds to the nearest whole value; one outside is an error, never
+            // clamped into a colour nobody wrote.
+            "rgb" => {
+                expect(3)?;
+                let mut packed = 0u32;
+                for (component, value) in ["red", "green", "blue"].iter().zip(args) {
+                    if !value.is_finite() || !(0.0..=255.0).contains(value) {
+                        return Err(format!("`rgb` {component} is {value}; each component is 0 to 255"));
+                    }
+                    packed = (packed << 8) | value.round() as u32;
+                }
+                Ok(f64::from(packed))
+            }
             other => Err(format!("unsupported function `{other}`")),
         }
     }

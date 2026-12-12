@@ -647,6 +647,10 @@ impl EngineState {
     pub fn sketch_set_tool(&mut self, tool: Option<&str>) {
         let normalized = normalize_sketch_tool(tool);
         if let Some(edit) = self.sketch_edit.as_mut() {
+            // A Relink waits on the pick-edges tool; any other tool cancels it.
+            if normalized.as_deref() != Some("pickEdges") {
+                edit.relink = None;
+            }
             edit.session.tool = normalized;
             edit.pending.clear();
             edit.hover_uv = None;

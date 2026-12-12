@@ -218,6 +218,11 @@ pub struct ProjectView {
     pub created_by: Person,
     pub created_at: Timestamp,
     pub modified_at: Timestamp,
+    /// The PLM folder the hosted room stores its work in, once made.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// The part type its models are made as; empty: the server's default.
+    pub part_type: String,
     /// The caller's role (`owner` for an administrator).
     pub my_role: ProjectRole,
     pub may_manage: bool,
@@ -316,6 +321,8 @@ pub fn view(state: &State, project: &Project, user: &User) -> ProjectView {
         created_by: person(state, &project.created_by),
         created_at: project.created_at,
         modified_at: project.modified_at,
+        folder: project.folder.clone(),
+        part_type: project.part_type.clone(),
         my_role,
         may_manage: my_role == ProjectRole::Owner,
         may_link: my_role >= ProjectRole::Editor && !project.archived,
@@ -443,6 +450,8 @@ impl Db {
                 created_by: user.id.clone(),
                 created_at: at,
                 modified_at: at,
+                folder: None,
+                part_type: String::new(),
             };
             let out = view(state, &project, &user);
             state.projects.push(project);
@@ -457,7 +466,7 @@ impl Db {
     pub fn update_project(&self, user: &User, id: &str, fields: &Value) -> Result<ProjectView, Error> {
         let fields = fields.as_object().cloned().ok_or_else(|| Error::bad_request("send an object of fields"))?;
         for key in fields.keys() {
-            if !matches!(key.as_str(), "name" | "description" | "owner" | "archived") {
+            if !matches!(key.as_str(), "name" | "description" | "owner" | "archived" | "part_type") {
                 return Err(Error::bad_request(format!("'{key}' is not a field of a project that can be changed")));
             }
         }
@@ -471,6 +480,7 @@ impl Db {
         let name = text("name")?.map(|n| clean_name(&n)).transpose()?;
         let description = text("description")?.map(|d| clean_text(&d, "description")).transpose()?;
         let owner = text("owner")?;
+        let part_type = text("part_type")?.map(|t| t.trim().to_string());
         let archived = match fields.get("archived") {
             None | Some(Value::Null) => None,
             Some(Value::Bool(b)) => Some(*b),
@@ -485,6 +495,11 @@ impl Db {
             }
             if let Some(name) = &name {
                 check_unique(state, name, &project.id)?;
+            }
+            if let Some(kind) = part_type.as_deref().filter(|t| !t.is_empty()) {
+                if state.part_type(kind).is_none() {
+                    return Err(Error::bad_request(format!("no part type '{kind}'")));
+                }
             }
             let new_owner = match &owner {
                 Some(key) => {
@@ -512,6 +527,9 @@ impl Db {
             }
             if let Some(archived) = archived {
                 p.archived = archived;
+            }
+            if let Some(kind) = part_type {
+                p.part_type = kind;
             }
             p.modified_at = now();
             let p = p.clone();

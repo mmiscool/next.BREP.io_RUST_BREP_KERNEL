@@ -537,7 +537,7 @@ pub use feature_pipeline::{native_import_payload, native_import_payload_with_app
 pub use feature_pipeline::IsolatedSceneMetadata;
 // The imported-colour read of the name-keyed scene-metadata store. Thread-local
 // like the rest of it, so an off-thread runner reads it and ships the result.
-pub use feature_pipeline::{scene_copy_sources, scene_metadata_colors_json, scene_metadata_part_colors_json, scene_metadata_weld_colors_json};
+pub use feature_pipeline::{scene_copy_sources, scene_field_colours, scene_metadata_colors_json, scene_metadata_part_colors_json, scene_metadata_weld_colors_json};
 // Family tables (rows, the expression rewrite, the persisted fingerprints): one
 // copy for the CAD app and the PLM server.
 pub use feature_pipeline::family;
@@ -608,6 +608,21 @@ pub fn eval_expression(
     source: &str,
 ) -> Result<f64, String> {
     Env::build(expressions, configurator_json).and_then(|env| env.eval(source))
+}
+
+/// What a feature's Colour field (`params.colour`) reads as against a history's
+/// expressions and configurator: `None` when it is empty, else `#rrggbb` or why
+/// it is not a colour. The form's swatch shows this for an expression.
+pub fn colour_field_value(
+    params: &serde_json::Value,
+    expressions: &str,
+    configurator_json: &serde_json::Value,
+) -> Option<Result<String, String>> {
+    // A sheet that does not build still lets a literal or a constant show.
+    let env = Env::build(expressions, configurator_json)
+        .or_else(|_| Env::build("", &serde_json::Value::Null))
+        .ok()?;
+    feature_pipeline::colour::field_colour(params, &env)
 }
 
 // In the shared-memory-threaded wasm build, re-export wasm-bindgen-rayon's

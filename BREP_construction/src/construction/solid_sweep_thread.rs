@@ -125,14 +125,14 @@ pub fn margin_at(tool: &ThreadTool, motion: &TwoTurns, x: Vec3, t: f64) -> (f64,
     tool.margin(carried_back(motion, x, t))
 }
 
-/// `BREP_THREAD_MARGIN_HOISTED` (default off; `=check` reads both and prints a
+/// `BREP_THREAD_MARGIN_HOISTED` (default on after 0.37.0, `=0` off; `=check` reads both and prints a
 /// `thread.margin_hoisted DISAGREE` line where their bits differ, the old reading deciding):
 /// the sampling and refinement reads of [`swept_holds`] and [`swept_margin`] take the turns'
 /// unit axes and the tool's quarter-turn direction once per point rather than once per read,
 /// and read the least slack without the binding set. The same operations on the same values,
 /// so the same bits.
 fn margin_hoisted_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_THREAD_MARGIN_HOISTED", false)
+    crate::mode_switch!("BREP_THREAD_MARGIN_HOISTED", true)
 }
 
 /// Reads compared, and of them read differently, under `BREP_THREAD_MARGIN_HOISTED=check`.
@@ -543,7 +543,7 @@ pub fn swept_holds(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> bool {
     scanned
 }
 
-/// `BREP_THREAD_HOLDS_WARM` (default off; `=check` reads the warm sample and the whole scan and
+/// `BREP_THREAD_HOLDS_WARM` (default on after 0.37.0, `=0` off; `=check` reads the warm sample and the whole scan and
 /// prints a `thread.holds_warm DISAGREE` line where the warm sample holds and the scan does not,
 /// the scan deciding): [`swept_holds`] first reads the one sample of its grid nearest the time
 /// at which the last point it read held (kept per thread), and answers true if it holds there.
@@ -552,7 +552,7 @@ pub fn swept_holds(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> bool {
 /// the reads before it are passed. A bisection to the sweep's boundary reads points a hair
 /// apart, which hold at the same time.
 fn holds_warm_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_THREAD_HOLDS_WARM", false)
+    crate::mode_switch!("BREP_THREAD_HOLDS_WARM", true)
 }
 
 thread_local! {

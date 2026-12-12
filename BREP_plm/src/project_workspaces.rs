@@ -12,11 +12,20 @@
 //!   sweep. Before every start the PLM writes its read-only copies of the
 //!   project's linked records under `PLM/` there ([`materialise`]); nothing
 //!   else in the folder is touched.
+//!   With the PLM store (`--project-workspaces-plm-store`,
+//!   [`crate::project_store`]) the room works instead in `run/work`, a working
+//!   copy it fills from the PLM at start and that goes with `run/` at stop;
+//!   `workspace/` is not used.
 //! * **Its own home, which persists too.** `<data>/projects/<id>/home` is the
 //!   child's HOME and XDG directories, so an agent CLI the host runs keeps its
 //!   own configuration per project and no host configuration leaks in. The
 //!   environment is cleared down to a short list ([`launch_spec`]), plus the
 //!   variables the operator names with `--project-workspaces-pass-env`.
+//! * **One Codex sign-in for all of them.** Every host gets the same
+//!   `CODEX_HOME`, `<data>/agents/codex` ([`crate::agents`]), which an
+//!   administrator signs in from the Settings page; an operator's own
+//!   `CODEX_HOME`, passed on with `--project-workspaces-pass-env CODEX_HOME`,
+//!   wins.
 //! * **Run files are not kept.** `<data>/projects/<id>/run` holds the serve
 //!   info (the port and the room's secrets, mode 0600) and `TMPDIR`; it is
 //!   removed when the host ends and by [`Manager::sweep`] at start-up.
@@ -90,6 +99,10 @@ pub struct Host {
     /// Whether the executable lists the room host's command line
     /// ([`hosts_rooms`]), read once at start-up.
     pub hosts_rooms: bool,
+    /// `--project-workspaces-plm-store`: the address a room reaches this
+    /// server at to keep its work in the PLM ([`crate::project_store`]);
+    /// `None`: rooms keep their work in their folder.
+    pub store_url: Option<String>,
 }
 
 /// The workspaces' configuration now: the command line and the
@@ -106,6 +119,7 @@ pub fn effective(host: &Host, settings: &crate::model::Settings) -> Option<Confi
         public_origin: host.public_origin.clone(),
         pass_env: host.pass_env.clone(),
         limits: host.limits.clone().unwrap_or_else(|| Limits::from_settings(settings)),
+        store_url: host.store_url.clone(),
     })
 }
 
@@ -164,6 +178,9 @@ pub struct Config {
     /// key.
     pub pass_env: Vec<String>,
     pub limits: Limits,
+    /// Rooms keep their work in the PLM, reached at this address
+    /// ([`Host::store_url`]).
+    pub store_url: Option<String>,
 }
 
 /// Every limit, on by default.
@@ -219,7 +236,13 @@ pub struct Paths {
     /// Run files, removed when the host ends.
     pub run: PathBuf,
     pub serve_info: PathBuf,
+    /// The room token's file (mode 0600), with the PLM store on.
+    pub store_token: PathBuf,
     pub log: PathBuf,
+    /// The server's shared Codex home, `<data>/agents/codex`
+    /// ([`crate::agents::shared_codex_home`]): every project's host uses it
+    /// unless the operator passes their own `CODEX_HOME`.
+    pub codex_home: PathBuf,
 }
 
 /// The folders of project `id` under the data directory `data`. The id is
@@ -235,9 +258,18 @@ pub fn paths(data: &Path, id: &str) -> Result<Paths, Error> {
         home: root.join("home"),
         run: root.join("run"),
         serve_info: root.join("run").join("serve-info.json"),
+        store_token: root.join("run").join("plm-store-token"),
         log: root.join("host.log"),
+        codex_home: crate::agents::shared_codex_home(data),
         root,
     })
+}
+
+/// With the PLM store, the folder the room works in: a working copy under
+/// `run/`, filled from the PLM at start and removed with `run/` when the room
+/// ends ([`crate::project_store`]). The project's `workspace/` is not used.
+pub fn working_copy(paths: &Paths) -> PathBuf {
+    paths.run.join("work")
 }
 
 /// The address the room is reached at through the PLM: `origin` +
@@ -250,6 +282,20 @@ pub fn public_url(origin: &str, id: &str) -> String {
 pub fn path_prefix(id: &str) -> String {
     format!("/projects/{id}/workspace/")
 }
+
+/// The variables that tell a room to keep its work in the PLM
+/// (`BREP_workspace`'s store): the server's address, the project and the
+/// file holding the room token ([`Manager::store_token_matches`]).
+pub const STORE_URL_VAR: &str = "BREP_PLM_STORE_URL";
+pub const STORE_PROJECT_VAR: &str = "BREP_PLM_STORE_PROJECT";
+pub const STORE_TOKEN_FILE_VAR: &str = "BREP_PLM_STORE_TOKEN_FILE";
+
+/// The variable the room reads for the words its agent error says when Codex
+/// is not signed in (`BREP_workspace::agent::codex::SIGN_IN_HINT_VAR`).
+pub const CODEX_SIGN_IN_HINT_VAR: &str = "BREP_CODEX_SIGN_IN_HINT";
+
+/// Those words: one sign-in serves every project, from Settings, AI agents.
+pub const CODEX_SIGN_IN_HINT: &str = "Codex is not signed in on this server: an administrator signs it in under Settings, AI agents.";
 
 /// The command a start runs, built without touching the system so a test can
 /// read it.
@@ -294,6 +340,14 @@ pub fn launch_spec(config: &Config, paths: &Paths, public_url: &str, mcp_port: u
         ("BREP_APP".into(), config.executable.clone().into()),
         ("BREP_MCP_PORT".into(), mcp_port.to_string().into()),
     ];
+    // The PLM store: where the room keeps its work, which project it is, and
+    // the room token's file. Set only here, never passed through.
+    if let Some(url) = &config.store_url {
+        let project = paths.root.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+        env.push((STORE_URL_VAR.into(), url.into()));
+        env.push((STORE_PROJECT_VAR.into(), project));
+        env.push((STORE_TOKEN_FILE_VAR.into(), paths.store_token.clone().into()));
+    }
     let mut names: Vec<&str> = passed_env().collect();
     names.extend(config.pass_env.iter().map(String::as_str));
     for name in names {
@@ -305,6 +359,14 @@ pub fn launch_spec(config: &Config, paths: &Paths, public_url: &str, mcp_port: u
             env.push((name.into(), value));
         }
     }
+    // One Codex sign-in for every project: the server's shared home, unless
+    // the operator passes their own (added above, and it wins).
+    let codex = crate::agents::codex_home(&paths.codex_home, &config.pass_env, host_env);
+    if !env.iter().any(|(k, _)| k == "CODEX_HOME") {
+        env.push(("CODEX_HOME".into(), codex.path.into()));
+    }
+    // What the room's own agent error says when Codex is not signed in.
+    env.push((CODEX_SIGN_IN_HINT_VAR.into(), CODEX_SIGN_IN_HINT.into()));
     Launch { program: config.executable.clone(), args, env, current_dir: paths.workspace.clone() }
 }
 
@@ -377,6 +439,10 @@ pub const MEMBER_RECENT: Duration = Duration::from_secs(90);
 
 struct Hosted {
     upstream: Upstream,
+    /// The room token: what the room proves itself with to the PLM store
+    /// ([`crate::project_store`]). Held only here and in the room's run
+    /// folder; it ends with the host.
+    store_token: Option<String>,
     mcp_port: u16,
     run: PathBuf,
     child: Child,
@@ -395,6 +461,13 @@ struct Inner {
     hosted: HashMap<String, Hosted>,
     /// Projects whose start is in flight.
     starting: Vec<String>,
+    /// The room token of a start in flight: the room fills its working copy
+    /// from the store before the start is done.
+    starting_tokens: HashMap<String, String>,
+    /// A room being stopped keeps its store token and members until it has
+    /// exited (it sends its last board change as its standard input closes),
+    /// and a new start of its project waits for that.
+    stopping: HashMap<String, (Option<String>, Vec<String>)>,
     /// Why a project's workspace last ended, newest last, bounded.
     ended: Vec<(String, String)>,
 }
@@ -406,6 +479,30 @@ pub struct Manager(Mutex<Inner>);
 impl Manager {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether PLM user `username` has reached `project`'s running room
+    /// through the proxy: only such a member is someone the room may save
+    /// for ([`crate::api::project_store`]).
+    pub fn has_member(&self, project: &str, username: &str) -> bool {
+        let inner = self.lock();
+        inner.hosted.get(project).is_some_and(|h| h.members.contains_key(username))
+            || inner.stopping.get(project).is_some_and(|(_, members)| members.iter().any(|m| m == username))
+    }
+
+    /// Whether `secret` is the room token of `project`'s running room.
+    pub fn store_token_matches(&self, project: &str, secret: &str) -> bool {
+        let inner = self.lock();
+        let sent = crate::security::token_hash(secret);
+        let matches = [
+            inner.hosted.get(project).and_then(|h| h.store_token.as_deref()),
+            inner.starting_tokens.get(project).map(String::as_str),
+            inner.stopping.get(project).and_then(|(token, _)| token.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|token| crate::security::same_secret(&crate::security::token_hash(token), &sent));
+        matches
     }
 
     /// The running workspace of `project`, if any.
@@ -490,7 +587,11 @@ impl Manager {
         public_url: &str,
         prepare: &dyn Fn(&Paths) -> Result<(), Error>,
     ) -> Result<(Upstream, bool), Error> {
-        let paths = paths(data, project)?;
+        let mut paths = paths(data, project)?;
+        if config.store_url.is_some() {
+            // The PLM store: the room works in a copy under run/, gone at stop.
+            paths.workspace = working_copy(&paths);
+        }
         let deadline = Instant::now() + config.limits.start_timeout + Duration::from_secs(5);
         loop {
             {
@@ -498,7 +599,9 @@ impl Manager {
                 if let Some(h) = inner.hosted.get(project) {
                     return Ok((h.upstream.clone(), false));
                 }
-                if !inner.starting.iter().any(|p| p == project) {
+                // A start waits for the project's previous room to finish
+                // stopping: its run folder is removed and made again here.
+                if !inner.starting.iter().any(|p| p == project) && !inner.stopping.contains_key(project) {
                     let all = inner.hosted.len() + inner.starting.len();
                     if all >= config.limits.total {
                         return Err(Error::too_many(format!(
@@ -509,15 +612,18 @@ impl Manager {
                     break;
                 }
             }
-            // Another member is starting it: wait for that start.
+            // Another member is starting it, or its last room is stopping: wait.
             if Instant::now() >= deadline {
                 return Err(Error::too_many("The project's workspace is still starting. Try again in a moment."));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        // What an earlier run left goes before the PLM writes its copies.
+        let _ = std::fs::remove_dir_all(&paths.run);
         let launched = prepare(&paths).and_then(|()| self.launch(config, &paths, public_url));
         let mut inner = self.lock();
         inner.starting.retain(|p| p != project);
+        inner.starting_tokens.remove(project);
         let hosted = launched?;
         let upstream = hosted.upstream.clone();
         inner.hosted.insert(project.to_string(), hosted);
@@ -543,7 +649,6 @@ impl Manager {
                 config.executable.display()
             )));
         }
-        let _ = std::fs::remove_dir_all(&paths.run);
         for dir in [
             paths.workspace.clone(),
             paths.home.join(".config"),
@@ -555,7 +660,21 @@ impl Manager {
         }
         crate::cad_sessions::private_dir(&paths.root)?;
         crate::cad_sessions::private_dir(&paths.run)?;
+        let codex = crate::agents::codex_home(&paths.codex_home, &config.pass_env, &|name| std::env::var_os(name));
+        if !codex.from_operator {
+            crate::agents::ensure_private(&codex.path).map_err(Error::internal)?;
+        }
         let mcp_port = self.free_mcp_port()?;
+        let store_token = match &config.store_url {
+            Some(_) => {
+                let secret = crate::security::new_token_secret();
+                crate::cad_sessions::write_private(&paths.store_token, secret.as_bytes()).map_err(Error::internal)?;
+                let project = paths.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.lock().starting_tokens.insert(project, secret.clone());
+                Some(secret)
+            }
+            None => None,
+        };
         let spec = launch_spec(config, paths, public_url, mcp_port, &|name| std::env::var_os(name));
         let log = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&paths.log).map_err(Error::internal)?;
         let mut command = Command::new(&spec.program);
@@ -597,6 +716,7 @@ impl Manager {
         };
         Ok(Hosted {
             upstream: Upstream { port: info.port, invite: info.invite, manager: info.manager, viewer: info.viewer },
+            store_token,
             mcp_port,
             run: paths.run.clone(),
             child,
@@ -614,9 +734,10 @@ impl Manager {
             let mut inner = self.lock();
             let Some(hosted) = inner.hosted.remove(project) else { return false };
             remember(&mut inner, project, reason);
+            keep_while_stopping(&mut inner, project, &hosted);
             hosted
         };
-        end(hosted);
+        self.end(project, hosted);
         true
     }
 
@@ -647,19 +768,33 @@ impl Manager {
             for (id, reason) in why {
                 if let Some(h) = inner.hosted.remove(&id) {
                     remember(&mut inner, &id, &reason);
-                    ending.push(h);
+                    keep_while_stopping(&mut inner, &id, &h);
+                    ending.push((id.clone(), h));
                     out.push((id, reason));
                 }
             }
         }
-        ending.into_iter().for_each(end);
+        ending.into_iter().for_each(|(id, h)| self.end(&id, h));
         out
     }
 
     /// Stop every workspace (server shutdown).
     pub fn stop_all(&self) {
-        let all: Vec<Hosted> = self.lock().hosted.drain().map(|(_, h)| h).collect();
-        all.into_iter().for_each(end);
+        let all: Vec<(String, Hosted)> = {
+            let mut inner = self.lock();
+            let all: Vec<(String, Hosted)> = inner.hosted.drain().collect();
+            for (id, h) in &all {
+                keep_while_stopping(&mut inner, id, h);
+            }
+            all
+        };
+        all.into_iter().for_each(|(id, h)| self.end(&id, h));
+    }
+
+    /// End `hosted`, then forget the store token it kept while stopping.
+    fn end(&self, project: &str, hosted: Hosted) {
+        end(hosted);
+        self.lock().stopping.remove(project);
     }
 
     /// Start-up: remove what an earlier run left in each project's `run/`.
@@ -677,6 +812,10 @@ impl Manager {
         }
         removed
     }
+}
+
+fn keep_while_stopping(inner: &mut Inner, project: &str, hosted: &Hosted) {
+    inner.stopping.insert(project.to_string(), (hosted.store_token.clone(), hosted.members.keys().cloned().collect()));
 }
 
 fn remember(inner: &mut Inner, project: &str, reason: &str) {
@@ -827,7 +966,10 @@ fn read_only(path: &Path) {
 /// Materialise project `id`'s plan into its workspace folder, reading
 /// documents and blobs from the store at `data`.
 pub fn materialise_project(db: &crate::db::Db, id: &str) -> Result<Vec<String>, Error> {
-    let paths = paths(db.root(), id)?;
+    let mut paths = paths(db.root(), id)?;
+    if db.security().config.project_workspaces.store_url.is_some() {
+        paths.workspace = working_copy(&paths);
+    }
     let plan = db.project_plan(id)?;
     let data = db.root().to_path_buf();
     let fetch = |source: &Source| -> std::io::Result<Option<Vec<u8>>> {

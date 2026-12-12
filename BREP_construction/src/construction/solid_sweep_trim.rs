@@ -1181,13 +1181,13 @@ fn basin_jump_on() -> bool {
     crate::switch!("BREP_SWEEP_BASIN_JUMP", true)
 }
 
-/// `BREP_SWEEP_RING_BASIN_JUMP` (default off; `=check` walks both ways and
+/// `BREP_SWEEP_RING_BASIN_JUMP` (default on after 0.37.0, `=0` off; `=check` walks both ways and
 /// prints a `trim.ring_basin_jump DISAGREE` line where the basins differ, the
 /// walk pose by pose deciding): a ring tool's basin walk (no face table, so no
 /// `BREP_SWEEP_BASIN_JUMP`) passes runs of poses its own bound shows the
 /// depth falls through ([`PoseGrid::ring_falls_through`]); the same basin.
 fn ring_basin_jump_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_SWEEP_RING_BASIN_JUMP", false)
+    crate::mode_switch!("BREP_SWEEP_RING_BASIN_JUMP", true)
 }
 
 /// Check mode's tally for `BREP_SWEEP_RING_BASIN_JUMP`: walks compared, and

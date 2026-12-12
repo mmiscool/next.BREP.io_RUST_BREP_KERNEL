@@ -65,9 +65,13 @@ fn reseamed_round(solid: &BrepSolid, edge_points: &[Vec3], edge_names: Option<&[
         let _timing = crate::blend::BlendTimer::start("timing.periodic_reseam_scan_ms");
         reseamed_selection(solid, edge_points, edge_names, radius, debug)
     };
-    let (scratch, points, names) = found?;
+    let (scratch, points, names, extents) = found?;
     let _timing = crate::blend::BlendTimer::start("timing.periodic_reseam_round_ms");
-    let round = || super::edges::fillet_edges_on_supports(&scratch, &points, names.as_deref(), radius, false, name, true);
+    let round = || {
+        super::consumed_edge_trim::with_extents(&extents, || {
+            super::edges::fillet_edges_on_supports(&scratch, &points, names.as_deref(), radius, false, name, true)
+        })
+    };
     let outcome = match rescue_stop_mode() {
         None => round(),
         Some(mode) => {
@@ -367,12 +371,14 @@ pub(super) fn round_first(solid: &BrepSolid, edge_points: &[Vec3], edge_names: O
         let _timing = crate::blend::BlendTimer::start("timing.periodic_reseam_scan_ms");
         reseamed_selection(solid, edge_points, edge_names, radius, debug)
     };
-    let (scratch, points, names) = found?;
+    let (scratch, points, names, extents) = found?;
     crate::blend::record_count("count.periodic_reseam.first_trigger", 1);
     let reseamed = {
         let _timing = crate::blend::BlendTimer::start("timing.periodic_reseam_round_ms");
-        super::edges::fillet_edges_on_supports(&scratch, &points, names.as_deref(), radius, false, name, true)
-            .ok()
+        super::consumed_edge_trim::with_extents(&extents, || {
+            super::edges::fillet_edges_on_supports(&scratch, &points, names.as_deref(), radius, false, name, true)
+        })
+        .ok()
             .filter(|built| built.validate().is_empty())
     };
     if let Some(path) = census {
@@ -438,14 +444,20 @@ fn census_line(solid: &BrepSolid, radius: f64, plain: Option<&BrepSolid>, reseam
     }
 }
 
-/// The scratch body with every seam in reach moved, and the selection on it.
+/// One selected rim piece kept by its extent: (pick point, stop, other end).
+type Extent = (Vec3, Vec3, Vec3);
+
+/// The scratch body with every seam in reach moved, the selection on it,
+/// and the extents of the selected rim pieces the re-cut left alone in
+/// their rim (`BREP_FILLET_CONSUMED_EDGE_RESEAM`; empty without it).
+#[allow(clippy::type_complexity)]
 fn reseamed_selection(
     solid: &BrepSolid,
     edge_points: &[Vec3],
     edge_names: Option<&[String]>,
     radius: f64,
     debug: bool,
-) -> Option<(BrepSolid, Vec<Vec3>, Option<Vec<String>>)> {
+) -> Option<(BrepSolid, Vec<Vec3>, Option<Vec<String>>, Vec<Extent>)> {
     if !(radius > 0.0) || edge_points.is_empty() {
         return None;
     }
@@ -522,10 +534,25 @@ fn reseamed_selection(
     // the piece of the same id, at its middle; both pieces of a rim or
     // neither must be selected, else the selection would change.
     let mut points = Vec::with_capacity(edge_points.len());
+    let mut extents: Vec<Extent> = Vec::new();
     for (point, id) in edge_points.iter().zip(&picked) {
         match rims.iter().find(|pair| pair.contains(id)) {
             Some(pair) => {
                 if !pair.iter().all(|piece| picked.contains(piece)) {
+                    // With the switch, the piece stays selected by its own
+                    // pick point and extent: from its other end to the old
+                    // seam vertex it shares with the unselected piece. The
+                    // round stops there (`consumed_edge_trim`).
+                    if super::consumed_edge_trim::reseam_enabled() {
+                        if let Some(extent) = piece_extent(solid, *id, pair, *point) {
+                            if debug {
+                                eprintln!("periodic reseam: one piece of the re-cut rim {pair:?} is selected: it keeps its extent, stop {:?}", extent.1);
+                            }
+                            extents.push(extent);
+                            points.push(*point);
+                            continue;
+                        }
+                    }
                     if debug {
                         eprintln!("periodic reseam: only one piece of the re-cut rim {pair:?} is selected");
                     }
@@ -538,12 +565,33 @@ fn reseamed_selection(
         }
     }
     for (point, id) in points.iter().zip(&picked) {
-        if resolve_edge_by_point(&scratch, *point).ok()? != *id {
+        let found = resolve_edge_by_point(&scratch, *point).ok()?;
+        // A piece kept by its extent may resolve to either re-cut piece.
+        let bits = |p: &Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+        let kept = extents.iter().any(|extent| bits(&extent.0) == bits(point));
+        let pair = rims.iter().find(|pair| pair.contains(id));
+        if found != *id && !(kept && pair.is_some_and(|pair| pair.contains(&found))) {
             return None;
         }
     }
     crate::blend::record_count("count.periodic_reseam.moved", 1);
-    Some((scratch, points, edge_names.map(<[String]>::to_vec)))
+    Some((scratch, points, edge_names.map(<[String]>::to_vec), extents))
+}
+
+/// The extent of selected piece `id` of the re-cut rim `pair` on `solid`:
+/// (pick, the vertex it shares with the other piece, its other vertex).
+/// `None` unless the two pieces share exactly one vertex.
+fn piece_extent(solid: &BrepSolid, id: u64, pair: &[u64; 2], pick: Vec3) -> Option<Extent> {
+    let other = *pair.iter().find(|piece| **piece != id)?;
+    let edge = solid.edges.iter().find(|edge| edge.id == id)?;
+    let mate = solid.edges.iter().find(|edge| edge.id == other)?;
+    let own = [edge.start_vertex_id, edge.end_vertex_id];
+    let theirs = [mate.start_vertex_id, mate.end_vertex_id];
+    let shared: Vec<u64> = own.iter().copied().filter(|v| theirs.contains(v)).collect();
+    let [seam] = shared.as_slice() else { return None };
+    let far = *own.iter().find(|v| *v != seam)?;
+    let point_of = |id: u64| solid.vertices.iter().find(|vertex| vertex.id == id).map(|vertex| vertex.point);
+    Some((pick, point_of(*seam)?, point_of(far)?))
 }
 
 fn uv(curve: &NurbsCurve, q: f64) -> Result<(f64, f64), String> {

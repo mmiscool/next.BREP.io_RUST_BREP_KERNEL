@@ -77,8 +77,9 @@ fn project_curve(curve: &NurbsCurve, origin: Vec3, normal: Vec3) -> Result<Nurbs
 ///
 /// - Only an entry whose edge is listed in `projectedEdges` and resolved this run
 ///   (its `{id}:REF:{edge}` path is in `projected`) is moved. A listed edge that
-///   no longer resolves is already reported `unresolved` by
-///   [`projected_reference_paths`]; its points keep their last coordinates.
+///   no longer resolves (a BROKEN link) is already reported `unresolved` by
+///   [`projected_reference_paths`]; its points keep their last coordinates and
+///   are held there.
 /// - An entry already on its edge (every point within `tolerance` of where it
 ///   would go) is left byte-for-byte as saved, so an up-to-date document solves
 ///   exactly as before.
@@ -96,13 +97,23 @@ pub(super) fn follow_linked_edges(
     let Some(refs) = ctx.persistent.get("externalRefs").and_then(Value::as_array) else {
         return Ok(());
     };
+    let listed = common::reference_names(ctx.param("projectedEdges"));
     let mut held: Vec<Value> = Vec::new();
     for entry in refs {
         let Some(edge) = entry.get("edgeName").and_then(Value::as_str) else { continue };
         let Some(point_ids) = entry.get("pointIds").and_then(Value::as_array) else { continue };
         let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
         let path_name = format!("{}:REF:{edge}", ctx.id);
-        let Some((_, curves)) = projected.iter().find(|(name, _)| *name == path_name) else { continue };
+        let Some((_, curves)) = projected.iter().find(|(name, _)| *name == path_name) else {
+            // A BROKEN link (listed, its edge gone): its points stay where they
+            // were saved, held so a constraint of the user's cannot pull them away
+            // (the editor offers Relink or Release; saved grounds may be missing in
+            // an older document).
+            if listed.iter().any(|name| name == edge) {
+                held.extend(point_ids.iter().filter(|id| stored_point(sketch, id).is_some()).cloned());
+            }
+            continue;
+        };
         let Some(curve) = curves.first() else { continue };
         let stored: Vec<Option<[f64; 2]>> = point_ids.iter().map(|id| stored_point(sketch, id)).collect();
         if stored.iter().any(Option::is_none) {

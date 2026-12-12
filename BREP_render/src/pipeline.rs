@@ -639,6 +639,13 @@ pub struct RunOutput {
     pub copy_sources: Vec<(String, String)>,
     #[serde(default)]
     pub copy_tags: Vec<String>,
+    /// What each feature's Colour field colours, `(name, #rrggbb)`
+    /// (`brep_kernel::scene_field_colours`): every name the run's fields
+    /// reach, unfiltered, since a copy shows a source that is no solid of the
+    /// run (a name template renames it). Below a colour picked on the name,
+    /// above a copy's inherited one (`metadata::shown_color`).
+    #[serde(default)]
+    pub field_colours: Vec<(String, String)>,
     /// Every output name some feature of this run CONSUMED — the union of the
     /// per-feature `removed` lists, sorted. The committed-sketch refresh hides a
     /// sketch a downstream extrude/revolve/sheet-metal consumer absorbed, and it
@@ -1027,6 +1034,7 @@ impl SceneRunner {
             part_colors,
             copy_sources,
             copy_tags,
+            field_colours: brep_kernel::scene_field_colours(),
             consumed,
             assembly,
             stale_parts: result.stale_parts.clone(),

@@ -24,7 +24,7 @@ pub use brep_kernel::{
 use brep_kernel::{sketch3d_constraint_type, Vec3};
 
 use crate::sketch::session::{constraint_ref, geometry_ref, point_ref, refs_equal, RefSelection};
-use crate::sketch::tessellate::{interaction_color, SketchTessellation, POINT_SIZE_PX};
+use crate::sketch::tessellate::{interaction_color, push_pattern, SketchTessellation, POINT_SIZE_PX};
 use crate::sketch::PlaneFrame;
 use crate::style::SketchColors;
 use crate::view::ViewCamera;
@@ -442,6 +442,21 @@ impl Sketch3dSession {
                 Some(true) => colors.movable,
                 Some(false) => colors.locked,
             };
+            // A REFERENCE (a linked model entity) has its own colour and a
+            // dash-dot line, as in the planar sketch; a broken one (its source is
+            // gone) is the conflict colour, dashed short and even.
+            if self.is_reference_geometry(g) {
+                let px = world_per_pixel.max(1e-9);
+                let broken = self.is_broken_geometry(g);
+                let base = if broken { colors.conflict } else { colors.reference };
+                let rgb = rgb_of(interaction_color(colors, base, hovered, selection, "geometry", &g.id));
+                if broken {
+                    push_pattern(&mut out, &pts, rgb, &[(true, 4.0 * px), (false, 4.0 * px)]);
+                } else {
+                    push_pattern(&mut out, &pts, rgb, &[(true, 12.0 * px), (false, 4.0 * px), (true, 2.0 * px), (false, 4.0 * px)]);
+                }
+                continue;
+            }
             let color = interaction_color(colors, mobility, hovered, selection, "geometry", &g.id);
             let rgb = rgb_of(color);
             if g.construction() {
@@ -450,8 +465,16 @@ impl Sketch3dSession {
                 push_solid(&mut out, &pts, rgb);
             }
         }
+        let broken = self.broken_point_keys();
         for p in &self.doc.points {
-            let base = if p.construction {
+            let base = if p.external_reference {
+                // References never move: always their colour (broken: conflict).
+                if broken.contains(&brep_kernel::sketch_id_key(&p.id)) {
+                    colors.conflict
+                } else {
+                    colors.reference
+                }
+            } else if p.construction {
                 // Locked construction points take the locked colour, as lines do.
                 if self.diagnostics.point_movable(&p.id) == Some(false) {
                     colors.locked
@@ -740,6 +763,26 @@ impl Sketch3dSession {
         }
     }
 
+    /// Whether `g` stands for a linked model entity: every one of its points is
+    /// a reference point (a user's own curve never uses one).
+    pub fn is_reference_geometry(&self, g: &Sketch3dGeometry) -> bool {
+        !g.points.is_empty() && g.points.iter().all(|id| self.doc.point(id).is_some_and(|p| p.external_reference))
+    }
+
+    /// The id keys of the points of every BROKEN reference (its source is gone).
+    pub fn broken_point_keys(&self) -> std::collections::HashSet<String> {
+        self.lost_references
+            .iter()
+            .flat_map(|(_, ids)| ids.iter().map(brep_kernel::sketch_id_key))
+            .collect()
+    }
+
+    /// Whether `g` is the construction geometry of a broken reference.
+    pub fn is_broken_geometry(&self, g: &Sketch3dGeometry) -> bool {
+        let broken = self.broken_point_keys();
+        !g.points.is_empty() && g.points.iter().all(|id| broken.contains(&brep_kernel::sketch_id_key(id)))
+    }
+
     /// The name of the lost reference a constraint depends on, if any.
     pub fn lost_reference_of(&self, constraint: &Sketch3dConstraint) -> Option<&str> {
         let key = brep_kernel::sketch_id_key;
@@ -762,10 +805,10 @@ impl Sketch3dSession {
                     .map(|c| format!("{} {}", c.ctype().unwrap_or("?"), c.id().map(brep_kernel::sketch_id_key).unwrap_or_default()))
                     .collect();
                 if needed.is_empty() {
-                    format!("3D sketch: reference '{name}' no longer resolves; it keeps its last position")
+                    format!("3D sketch: reference '{name}' no longer resolves; it keeps its last position. Use Relink or Release in References")
                 } else {
                     format!(
-                        "3D sketch: reference '{name}' no longer resolves; it keeps its last position, needed by constraint {}",
+                        "3D sketch: reference '{name}' no longer resolves; it keeps its last position, needed by constraint {}. Use Relink or Release in References",
                         needed.join(", ")
                     )
                 }
@@ -800,6 +843,7 @@ impl Sketch3dSession {
                     "id": g.id,
                     "type": g.geom_type,
                     "construction": g.construction(),
+                    "reference": self.is_reference_geometry(g),
                     "movable": self.diagnostics.geometry_movable(&g.id),
                     "points": g.points,
                 })

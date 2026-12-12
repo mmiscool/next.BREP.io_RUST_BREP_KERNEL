@@ -498,6 +498,9 @@ pub struct EngineState {
     /// its own shows its source's.
     pub(crate) copy_sources: std::collections::HashMap<String, String>,
     pub(crate) copy_tags: std::collections::HashSet<String>,
+    /// What the last run's Colour fields colour, name -> `#rrggbb`
+    /// ([`crate::pipeline::RunOutput::field_colours`]).
+    pub(crate) field_colours: std::collections::HashMap<String, String>,
     /// EAGER ENTITY ORIGIN `face/edge NAME → ORIGINATING feature id` (FIRST writer in
     /// timeline order), shipped with each run
     /// ([`crate::pipeline::RunOutput::entity_origin`]) and replaced wholesale in
@@ -602,11 +605,13 @@ pub struct EngineState {
     /// Re-entrancy guard for the parts-library resync in [`Self::pump`] (a
     /// refused run re-runs, and `rerun_history` pumps).
     pub(crate) library_resync: bool,
-    /// A run just RELEASED a sketch's edge links whose edges it could not
-    /// resolve (see [`Self::release_unresolved_sketch_links`]): the history
-    /// changed under the applied report, so [`Self::pump`] re-runs it once and
-    /// the report stops naming edges the sketch no longer lists.
-    pub(crate) sketch_links_released: bool,
+    /// BROKEN sketch links, by sketch id: the linked edges the last full run
+    /// could not resolve where the sketch runs (the kernel's per-feature
+    /// `unresolved` word). Derived, never saved: the link, its geometry and its
+    /// `projectedEdges` entry stay in the document, so it heals by itself when
+    /// the edge comes back, and the editor offers Relink or Release (see
+    /// [`Self::track_broken_sketch_links`]).
+    pub(crate) broken_sketch_links: std::collections::BTreeMap<String, Vec<String>>,
     /// The assembly-constraint viewport overlays — the cached
     /// [`crate::constraint_overlays::ConstraintOverlay`] records the engine last
     /// built from the kernel session (`assembly_overlay_json` + state), the source
@@ -994,6 +999,7 @@ impl Default for EngineState {
             instructions_insertion: None,
             provenance: std::collections::HashMap::new(),
             copy_sources: std::collections::HashMap::new(),
+            field_colours: std::collections::HashMap::new(),
             copy_tags: std::collections::HashSet::new(),
             entity_origin: std::collections::HashMap::new(),
             info_cache: std::collections::HashMap::new(),
@@ -1026,7 +1032,7 @@ impl Default for EngineState {
             last_replace_report: None,
             consumed_names: std::collections::HashSet::new(),
             library_resync: false,
-            sketch_links_released: false,
+            broken_sketch_links: std::collections::BTreeMap::new(),
             constraint_overlays: Vec::new(),
             constraint_drag: None,
             constraint_overlay_wpp: 0.0,

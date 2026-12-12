@@ -136,6 +136,7 @@ impl Viewport {
             candidate_popup: None,
             candidate_popup_fresh: false,
             hover_lit_since: None,
+            hover_dwell_shown: None,
             hover_last_pos: None,
             candidate_popup_rect: None,
             candidate_hits: Vec::new(),

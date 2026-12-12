@@ -1902,9 +1902,6 @@ fn fillet_edges_reported_inner(
     // this runs before the subset search rather than inside it.
     let entry = if chamfer { "chamfer_edges" } else { "fillet_edges" };
     let mut selected_ids = Vec::with_capacity(edge_points.len());
-    if crate::blend::blend_operation_outermost() {
-        super::analyze::clear_rollover_only();
-    }
     let selection_checks = crate::blend::BlendTimer::start("timing.selection_checks_ms");
     let _boundaries = super::analyze::SupportBoundaryScope::open();
     for point in edge_points {
@@ -5063,6 +5060,7 @@ fn fillet_edges_group_lanes(
                         solid,
                         &sequential,
                         selected_edge_ids[index],
+                        *point,
                         radius,
                         edge_name,
                         name,
@@ -5079,6 +5077,17 @@ fn fillet_edges_group_lanes(
                 }
                 Err(miss) => return Err(miss),
             };
+            // A pick the re-seam gave an extent for stands for part of the
+            // re-cut piece only: the whole piece blended here would widen the
+            // selection, so the step refuses as the re-seam did before
+            // (`BREP_FILLET_CONSUMED_EDGE_RESEAM`).
+            if super::consumed_edge_trim::reseam_enabled() && super::consumed_edge_trim::extent_for(*point).is_some() {
+                return Err(KernelRefusal::new(
+                    RefusalClass::IllPosed { what: "recut_piece_not_consumed".into() },
+                    KernelStage::Select,
+                    "fillet_edges: a selected piece of a re-cut periodic rim is still an edge after the earlier blends; blending the whole piece would widen the selection",
+                ));
+            }
             // Earlier cutters in this loop TRIM the edges that share a corner
             // with them; extend this cutter back over what they took so the
             // two removal volumes union through the corner (§6.9.6 miter)

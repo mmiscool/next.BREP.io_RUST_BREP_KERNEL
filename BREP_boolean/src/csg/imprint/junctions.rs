@@ -974,6 +974,40 @@ pub(super) fn merge_residual_coincident_vertices(
         })
     };
 
+    // COSURFACE CARRIERS (`BREP_RESIDUAL_MERGE_COSURFACE_CARRIERS`, default
+    // off): the proof below asks for three distinct carriers, and two faces
+    // the imprint read as ONE surface (`cosurface_pairs`, each operand's copy
+    // of a shared plane) are one carrier, not two. Two half-space boxes 3000
+    // wide meeting in a slab 5 thick share their four side planes; each
+    // corner of the slab's floor rim and the corner above it on its top rim
+    // were read as one junction on four "carriers" — two planes, both of
+    // which the upright between them lies on — and welded at mid-height
+    // (sep 5.0 against the 7.8 cap, 1.5e-3 of the extent), so the slab's
+    // rims became one and assembly left open edges (conformance
+    // fillets/corner-radius-equals-round, rim-after-a-concave-round and
+    // every-edge-of-a-convex-polyhedron build their bases so).
+    let cosurface_classes: Option<HashMap<FaceKey, FaceKey>> = crate::switch!("BREP_RESIDUAL_MERGE_COSURFACE_CARRIERS", false).then(|| {
+        let mut class: HashMap<FaceKey, FaceKey> = HashMap::default();
+        fn root(class: &HashMap<FaceKey, FaceKey>, mut key: FaceKey) -> FaceKey {
+            while let Some(&up) = class.get(&key) {
+                if up == key {
+                    break;
+                }
+                key = up;
+            }
+            key
+        }
+        for &(a, b) in &result.cosurface_pairs {
+            let (ra, rb) = (root(&class, a), root(&class, b));
+            class.entry(ra).or_insert(ra);
+            class.entry(rb).or_insert(rb);
+            if ra != rb {
+                let (low, high) = if (ra.operand, ra.face_id) <= (rb.operand, rb.face_id) { (ra, rb) } else { (rb, ra) };
+                class.insert(high, low);
+            }
+        }
+        class.keys().copied().collect::<Vec<_>>().into_iter().map(|key| (key, root(&class, key))).collect()
+    });
     let verts: Vec<(u64, Vec3)> = result.vertices.iter().map(|v| (v.id, v.point)).collect();
     let mut parent: HashMap<u64, u64> = verts.iter().map(|(id, _)| (*id, *id)).collect();
     let mut merged_point: HashMap<u64, Vec3> = verts.iter().map(|(id, p)| (*id, *p)).collect();
@@ -1051,6 +1085,19 @@ pub(super) fn merge_residual_coincident_vertices(
                     );
                 }
                 continue;
+            }
+            if let Some(classes) = &cosurface_classes {
+                let carriers: HashSet<FaceKey> = union_keys.iter().map(|key| classes.get(key).copied().unwrap_or(*key)).collect();
+                if carriers.len() < 3 {
+                    if debug_junction {
+                        eprintln!(
+                            "residual-merge v{id_a}/v{id_b} sep={sep:.4e}: REFUSED {} distinct carriers (<3) among union_keys={}",
+                            carriers.len(),
+                            union_keys.len()
+                        );
+                    }
+                    continue;
+                }
             }
             let union_surfaces: Vec<&NurbsSurface> = union_keys
                 .iter()

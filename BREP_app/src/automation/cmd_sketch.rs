@@ -76,6 +76,15 @@ pub struct UnlinkReferenceArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct RelinkReferenceArgs {
+    /// The broken linked edge's name (a `sketch.references` row's `key` with `broken` true).
+    pub edge: String,
+    /// The model edge that replaces it, as the scene names it (`A|B[0]`): the same shape as the link.
+    pub to: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DeleteEntityArgs {
     /// `point`, `geometry` or `constraint`.
     pub kind: String,
@@ -91,8 +100,10 @@ fn references_result_schema() -> Value {
             "kind":{"type":"string","description":"`point` (the origin), or the link's shape: line, arc, circle or polyline."},
             "entities":{"type":"array","description":"The reference's own sketch entities, `{kind, id}`: what a row click selects."},
             "selected":{"type":"boolean"},
-            "unlinkable":{"type":"boolean","description":"Whether Unlink applies (every linked edge; never the origin)."}
-        },"required":["key","label","kind","entities","selected","unlinkable"],"additionalProperties":false}},
+            "unlinkable":{"type":"boolean","description":"Whether Unlink applies (every linked edge; never the origin)."},
+            "broken":{"type":"boolean","description":"The link's source edge is gone from the model: its geometry stays where it was, held, and Relink or Release apply."},
+            "relinking":{"type":"boolean","description":"A Relink of this link waits for the replacement edge to be picked."}
+        },"required":["key","label","kind","entities","selected","unlinkable","broken","relinking"],"additionalProperties":false}},
         "pointCount":{"type":"integer","description":"The sketch's own points (the Points list), references excluded."},
         "constraintCount":{"type":"integer","description":"The sketch's own constraints (the Constraints list), reference holds excluded."}
     },"required":["references","pointCount","constraintCount"],"additionalProperties":false})
@@ -106,7 +117,7 @@ fn reference_rows(ctx: &Ctx<'_>) -> Result<Value, String> {
     let references: Vec<Value> = engine
         .sketch_reference_rows()
         .into_iter()
-        .map(|r| json!({ "key": r.key, "label": r.label, "kind": r.kind, "entities": r.entities, "selected": r.selected, "unlinkable": r.unlinkable }))
+        .map(|r| json!({ "key": r.key, "label": r.label, "kind": r.kind, "entities": r.entities, "selected": r.selected, "unlinkable": r.unlinkable, "broken": r.broken, "relinking": r.relinking }))
         .collect();
     Ok(json!({
         "references": references,
@@ -123,6 +134,18 @@ fn references(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
 fn unlink_reference(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let a: UnlinkReferenceArgs = parse_args(args)?;
     ctx.app.docs.engine_mut().sketch_unlink_reference(&a.edge)?;
+    Ok(Outcome::Done(reference_rows(ctx)?))
+}
+
+fn release_reference(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: UnlinkReferenceArgs = parse_args(args)?;
+    ctx.app.docs.engine_mut().sketch_release_reference(&a.edge)?;
+    Ok(Outcome::Done(reference_rows(ctx)?))
+}
+
+fn relink_reference(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: RelinkReferenceArgs = parse_args(args)?;
+    ctx.app.docs.engine_mut().sketch_relink_reference(&a.edge, &a.to)?;
     Ok(Outcome::Done(reference_rows(ctx)?))
 }
 
@@ -331,8 +354,10 @@ pub static COMMANDS: &[CommandSpec] = &[
     app_command!("sketch", "issues", "The edited sketch's Issues list as the entity list shows it: each conflicting, then each redundant constraint, with its row label and whether it is selected.", crate::automation::command::NoArgs, issues, Read, READ, issues_result_schema),
     app_command!("sketch", "select_issue", "Select the constraint an Issues row names, as clicking the row does (`additive`: a Ctrl/Cmd click); refuses a constraint the list does not show. Answers the list after.", IssueArgs, select_issue, Mutate, MUTATE_NOWAIT, issues_result_schema),
     app_command!("sketch", "delete_issue", "Delete the constraint an Issues row names, as the row's ✕ does: one undoable edit, then the sketch re-solves; refuses a constraint the list does not show. Answers the list after.", DeleteIssueArgs, delete_issue, Mutate, MUTATE_NOWAIT, issues_result_schema),
-    app_command!("sketch", "references", "The edited sketch's References list as the panel shows it: the part origin first, then one row per linked model edge (its name, shape, own entities and whether Unlink applies), and the counts of the sketch's own points and constraints (references and their hidden holds excluded).", crate::automation::command::NoArgs, references, Read, READ, references_result_schema),
+    app_command!("sketch", "references", "The edited sketch's References list as the panel shows it: the part origin first, then one row per linked model edge (its name, shape, own entities, whether Unlink applies and whether it is broken: its source edge gone), and the counts of the sketch's own points and constraints (references and their hidden holds excluded).", crate::automation::command::NoArgs, references, Read, READ, references_result_schema),
     app_command!("sketch", "unlink_reference", "Unlink a linked edge from the edited sketch, as its References row's Unlink does: its points, curves and holds go with every constraint that used one of its points, and the edge leaves `projectedEdges` on Finish; one undoable edit. The origin cannot be unlinked. Answers the References list after.", UnlinkReferenceArgs, unlink_reference, Mutate, MUTATE_NOWAIT, references_result_schema),
+    app_command!("sketch", "release_reference", "Release a BROKEN linked edge of the edited sketch (its source edge is gone), as its References row's Release does: its curve and points stay where they are as ordinary construction geometry, each point held by a ⏚ the user can see and delete, and the edge leaves `projectedEdges` on Finish; one undoable edit. A live link is refused (Unlink removes it). Answers the References list after.", UnlinkReferenceArgs, release_reference, Mutate, MUTATE_NOWAIT, references_result_schema),
+    app_command!("sketch", "relink_reference", "Relink a BROKEN linked edge of the edited sketch to the model edge `to`, as its References row's Relink and then a pick do: the link keeps its points, curve and every constraint on them, the points move onto `to` (each end to the nearer end) and the link is live again under the new name, which replaces the old one in `projectedEdges` on Finish; one undoable edit. Refused, changing nothing, when the link is not broken, `to` is not a model edge where the sketch is, is already linked, or has another shape. Answers the References list after.", RelinkReferenceArgs, relink_reference, Mutate, MUTATE_NOWAIT, references_result_schema),
     app_command!("sketch", "delete_entity", "Delete one entity of the edited sketch by kind and id, as its list row's ✕ does (with the usual dependent cleanup): one undoable edit. A reference (the origin, a linked edge's point or curve, or a reference's hold) is refused with a message naming Unlink. Answers the References list after.", DeleteEntityArgs, delete_entity, Mutate, MUTATE_NOWAIT, references_result_schema),
     app_command!("sketch", "freedom", "The edited sketch's freedom readout: the status bar's state and text (conflicting / over-constrained / under-constrained with its DOF / fully constrained), the redundant and conflicting constraints, each movable point's free directions and the hovered entity's freedom line.", crate::automation::command::NoArgs, freedom, Read, READ, freedom_result_schema),
     app_command!("sketch", "chamfer_corner", "Cut the corner two lines of the edited sketch share (its point id) with a straight line: `distance` along both lines, or with `angle` the distance along the first and the cut at that angle to it; one undoable edit with the dimension(s) as constraints; refuses by name and then changes nothing.", ChamferCornerArgs, chamfer_corner, Mutate, MUTATE_NOWAIT, corner_result_schema),

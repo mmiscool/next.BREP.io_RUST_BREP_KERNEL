@@ -773,11 +773,22 @@ fn run_isolated_document(
         .iter()
         .any(|key| document.get(*key).is_some_and(serde_json::Value::is_object))
         || !request.ports.is_empty();
+    // The names the part's saved document colours itself: those beat the
+    // part's Colour fields when its field colours are baked in.
+    let saved_colours: std::collections::HashSet<String> = document
+        .get("metadata")
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(_, record)| record.get("color").and_then(serde_json::Value::as_str).is_some_and(|color| !color.trim().is_empty()))
+        .map(|(name, _)| name.clone())
+        .collect();
     let outcome = run_isolated_features(
         &request,
         pmi,
         electronics_part,
         crate::feature_pipeline::ports::document_is_boundary(document),
+        &saved_colours,
     );
     STACK.with(|stack| {
         stack.borrow_mut().pop();
@@ -805,8 +816,11 @@ fn run_isolated_features(
     pmi: Option<&mut Option<crate::feature_pipeline::pmi::PmiReport>>,
     electronics_part: bool,
     boundary: bool,
+    saved_colours: &std::collections::HashSet<String>,
 ) -> Result<IsolatedRun, String> {
     let _plugin_scope = super::extension::enter(&request.plugins);
+    // The part's own marked Split Face and Emboss features, as `execute_history` sets them.
+    let _kept_pieces = crate::face_merge::KeptProducersScope::enter(super::kept_piece_producers(&request.features));
     let env = Env::build(&request.expressions, &request.configurator).unwrap_or_else(Env::poisoned);
     let mut scene = SceneMap::default();
     // The same pre-walk seed `execute_history` does (see `ports.rs`): a part's
@@ -904,6 +918,16 @@ fn run_isolated_features(
                     members.push((added.name.clone(), solid));
                 }
             }
+        }
+    }
+    // The part's Colour fields, baked into the (isolated) store the snapshot
+    // captures, so a component of the part shows them (a recolour changes
+    // the part's document, so its entry is rebuilt).
+    if error.is_none() {
+        let fields = super::colour::field_colour_map(request, &env, &mut results);
+        if !fields.is_empty() {
+            let names: Vec<String> = members.iter().map(|(name, _)| name.clone()).collect();
+            super::colour::stamp_part_field_colours(&fields, &names, saved_colours);
         }
     }
     // The document's own PMI, resolved while its solids are still RESIDENT —

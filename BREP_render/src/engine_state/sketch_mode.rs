@@ -77,6 +77,14 @@ pub struct SketchEdit {
     /// `external_refs`, but Finish keeps them listed for the kernel to report
     /// as unresolved — the editor never silently drops a dialog entry.
     pub(super) listed_unlinked: Vec<String>,
+    /// BROKEN links (slice 2, owner 2026-12-09): the `external_refs` whose edge
+    /// the last full run could not resolve and the backdrop does not have
+    /// either. Their geometry stays, held; References offers Relink and Release.
+    /// Set on enter, then kept by the actions; part of the undo snapshot.
+    pub(super) broken: Vec<String>,
+    /// A Relink in progress: the broken link whose replacement edge the next
+    /// edge pick names (the pick-edges tool is armed for it).
+    pub(super) relink: Option<String>,
     /// The in-progress freehand stroke (S6b-3): raw plane `(u, v)` samples captured
     /// during a handdraw drag, recognized into geometry on drag-end. Empty when no
     /// stroke is live. Transient interaction state — NOT part of the undo snapshot.
@@ -107,6 +115,8 @@ pub(super) struct SketchSnapshot {
     pub(super) external_refs: Vec<crate::sketch::ExternalRef>,
     /// The expression coordinates, so undoing a Position edit takes its expression back.
     pub(super) point_exprs: crate::sketch::point_exprs::PointExprs,
+    /// The broken links, so undoing a Relink or Release shows the link broken again.
+    pub(super) broken: Vec<String>,
 }
 
 impl SketchEdit {
@@ -119,7 +129,20 @@ impl SketchEdit {
             selection: self.session.selection.items.clone(),
             external_refs: self.external_refs.clone(),
             point_exprs: self.point_exprs.clone(),
+            broken: self.broken.clone(),
         }
+    }
+
+    /// Mark the broken links' curves for the overlay (drawn in the conflict
+    /// colour): the session's `broken_refs` are the geometry ids of every
+    /// `broken` link.
+    pub(super) fn sync_broken_marks(&mut self) {
+        self.session.broken_refs = self
+            .external_refs
+            .iter()
+            .filter(|r| self.broken.contains(&r.edge_name))
+            .flat_map(|r| r.geom_ids.iter().map(crate::sketch::doc::id_key))
+            .collect();
     }
 
     /// Push the current state onto the undo stack and clear redo — the discrete-op
@@ -382,6 +405,8 @@ impl EngineState {
             dim_drag_snapshotted: false,
             external_refs,
             listed_unlinked: Vec::new(),
+            broken: Vec::new(),
+            relink: None,
             handdraw_stroke: Vec::new(),
             face_view: if face_chart { face_view } else { None },
             point_exprs,
@@ -391,10 +416,25 @@ impl EngineState {
         // loaded ref re-projects so a linked edge tracks upstream geometry edits,
         // a listed edge without a ref is linked, and (once unified) a ref the
         // list dropped is released. Best-effort on a missing edge — the
-        // persisted coords stand as the fallback; the regenerate fold, which
-        // has the kernel's word on what resolves, is what releases those. This
-        // may move the ref points + re-solve, so re-read diagnostics afterward.
+        // persisted coords stand; the last full run, which has the kernel's word
+        // on what resolves, says which links are broken (below). This may move
+        // the ref points + re-solve, so re-read diagnostics afterward.
         let mut reprojected = self.sketch_sync_external_refs(&listed, links_listed);
+        // Which links are BROKEN: the last full run could not resolve their edge
+        // where the sketch runs, and the backdrop has not got it either (a miss
+        // in the backdrop alone may be a lagging runner, never enough).
+        let kernel_broken = self.broken_sketch_links(feature_id).to_vec();
+        let broken: Vec<String> = self.sketch_edit.as_ref().map_or_else(Vec::new, |edit| {
+            edit.external_refs
+                .iter()
+                .map(|r| r.edge_name.clone())
+                .filter(|name| kernel_broken.contains(name) && self.scene.edge_polyline_world(name).is_none())
+                .collect()
+        });
+        if let Some(edit) = self.sketch_edit.as_mut() {
+            edit.broken = broken;
+            edit.sync_broken_marks();
+        }
         // References hold by their class (owner, 2026-12-09): every reference point
         // keeps exactly one hidden `⏚` (one a document lost is restored; a user's
         // extra ground on one is dropped). Changes the doc only where it needs it.

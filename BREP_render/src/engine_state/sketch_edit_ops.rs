@@ -403,6 +403,9 @@ impl EngineState {
             edit.session.selection.items = snapshot.selection;
             edit.external_refs = snapshot.external_refs;
             edit.point_exprs = snapshot.point_exprs;
+            edit.broken = snapshot.broken;
+            edit.relink = None;
+            edit.sync_broken_marks();
             // Drop transient interaction state a restore can invalidate (an in-flight
             // draw chain / drag / freehand stroke could reference points the snapshot no
             // longer holds).
@@ -817,6 +820,20 @@ impl EngineState {
     /// changed. A no-op returning `false` when not in sketch mode or the edge is
     /// absent / degenerate.
     pub fn sketch_link_edge(&mut self, edge_name: &str) -> bool {
+        // A Relink armed from References takes the picked edge as the broken
+        // link's replacement instead of linking it anew.
+        if let Some(old) = self.sketch_edit.as_ref().and_then(|edit| edit.relink.clone()) {
+            return match self.sketch_relink_reference(&old, edge_name) {
+                Ok(()) => {
+                    self.sketch_set_tool(None);
+                    true
+                }
+                Err(message) => {
+                    self.push_notice(message);
+                    false
+                }
+            };
+        }
         if self.sketch_edit.as_ref().is_some_and(|edit| edit.face_chart) {
             self.push_notice_as(
                 NoticeSeverity::Info,
@@ -874,8 +891,8 @@ impl EngineState {
     ///   is present. Before the marker the entries predate the list and are kept.
     ///
     /// A ref whose edge is absent keeps its persisted coordinates: the backdrop
-    /// can lag the run on a background runner, so a miss here is never a
-    /// release; the regenerate fold releases on the kernel's word. Re-solves +
+    /// can lag the run on a background runner, so a miss here is never enough to
+    /// call a link broken; the last full run's `unresolved` word decides that. Re-solves +
     /// refreshes when anything changed. Returns whether it did. No undo
     /// snapshot (it is part of entering, not a user edit).
     pub(super) fn sketch_sync_external_refs(&mut self, listed: &[String], links_listed: bool) -> bool {

@@ -659,13 +659,14 @@ impl ProtectedSegments {
     }
 }
 
-/// `BREP_TESS_CROSS_LINE_WALK` (default off; `check` runs both scans and reports
-/// a disagreement, keeping the box scan's answer): the flipper's protected-segment
+/// `BREP_TESS_CROSS_LINE_WALK` (default on since 0.38.0; `=0`
+/// restores the box scan; `check` runs both scans and reports a disagreement,
+/// keeping the box scan's answer): the flipper's protected-segment
 /// crossing test walks the query segment's own cells instead of its whole
 /// bounding box ([`ProtectedSegments::crosses_along`]). Same answer, fewer
 /// candidates on long diagonals.
 fn cross_line_walk() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_TESS_CROSS_LINE_WALK", false)
+    crate::mode_switch!("BREP_TESS_CROSS_LINE_WALK", true)
 }
 
 

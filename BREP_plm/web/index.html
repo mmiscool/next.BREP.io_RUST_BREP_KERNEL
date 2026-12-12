@@ -769,6 +769,7 @@
       <p id="project-description"></p>
       <p id="project-meta" class="muted"></p>
       <p id="project-workspace-status" class="muted" role="status"></p>
+      <p id="project-codex-signin" class="warn" hidden>Codex is not signed in on this server: an administrator signs it in under Settings, AI agents.</p>
       <section class="card">
         <h2>Members</h2>
         <div class="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th></th></tr></thead><tbody id="project-members"></tbody></table></div>
@@ -1017,6 +1018,35 @@
       </div>
       <h3>Running now</h3>
       <table id="pw-table" class="list"><thead><tr><th>Project</th><th>Members connected</th><th>Since</th><th>Memory</th><th></th></tr></thead><tbody></tbody></table>
+    </section>
+    <section id="agents-card" class="card settings">
+      <h2>AI agents</h2>
+      <p class="muted">The agents a project workspace runs. One sign-in here serves every project on
+        this server. It is kept in the server's data folder, so it lasts across restarts, and it is
+        never put in a backup or an export.</p>
+      <h3>Codex</h3>
+      <p id="agents-codex-state" role="status"></p>
+      <p id="agents-codex-detail" class="muted"></p>
+      <div id="agents-codex-device" class="signin-device" hidden>
+        <p><strong>1.</strong> Open this page in your own browser and sign in to the OpenAI account the
+          agents should use:<br><a id="agents-codex-url" href="#" target="_blank" rel="noopener noreferrer"></a></p>
+        <p><strong>2.</strong> Enter this one-time code there:
+          <code id="agents-codex-code" class="signin-code"></code>
+          <button type="button" id="agents-codex-copy" class="ghost">Copy code</button></p>
+        <p class="muted" id="agents-codex-ends"></p>
+        <p class="muted">Only sign in if you started this here. Never give this code to anyone.</p>
+      </div>
+      <div id="agents-codex-confirm" class="warn" hidden>
+        <p>Sign Codex out on this server? Every project's agents stop working until an administrator signs in again.</p>
+        <p><button type="button" id="agents-codex-signout-yes">Sign out</button>
+          <button type="button" id="agents-codex-signout-no" class="ghost">Keep signed in</button></p>
+      </div>
+      <div class="toolbar">
+        <button type="button" id="agents-codex-signin">Sign in</button>
+        <button type="button" id="agents-codex-cancel" hidden>Cancel sign-in</button>
+        <button type="button" id="agents-codex-signout" class="ghost" hidden>Sign out</button>
+        <span class="muted" id="agents-status"></span>
+      </div>
     </section>
   </main>
 

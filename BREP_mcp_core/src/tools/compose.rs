@@ -2168,7 +2168,7 @@ pub fn feature_tools(slot: SessionSlot, describe: &Value) -> Vec<ToolSpec> {
             "feature_add",
             "features",
             "Add a feature by catalogue type with a partial params object: every schema key is seeded from its default, `params` is overlaid (nested keys such as boolean.operation allowed), an id is assigned unless given, the result is validated against the kernel schema, then the feature is appended and run. Returns id, index, the run report and the listing. \
-             The SOLID a feature produced is `after.report.featureOutputs[<feature id>]` — read it rather than assuming a name: a boolean names its result after its target when subtracting, but after its FIRST TOOL when unioning or intersecting. \
+             The SOLID a feature produced is `after.report.featureOutputs[<feature id>]` — read it rather than assuming a name: a Boolean added now names its result after its target (`resultName: targetSolid`, the default); one saved without `resultName`, or with `firstTool`, names a union or intersect after its FIRST TOOL. \
              If the new feature fails to build (an Extrude with no `params.profile`, say) the call fails, naming the feature, which stays in the history; `allow_errors: true` returns the report instead.",
             {
                 let mut props = feature_item_schema();

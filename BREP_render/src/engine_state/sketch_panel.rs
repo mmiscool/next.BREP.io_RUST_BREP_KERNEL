@@ -23,6 +23,11 @@ pub struct SketchReferenceRow {
     pub selected: bool,
     /// Whether it can be unlinked (every linked edge; never the origin).
     pub unlinkable: bool,
+    /// A BROKEN link: its source edge is gone (the geometry stays, held), so the
+    /// row offers Relink and Release.
+    pub broken: bool,
+    /// A Relink of this link is waiting for the replacement edge to be picked.
+    pub relinking: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -160,6 +165,8 @@ impl EngineState {
                 selected: all_selected(&entities),
                 entities,
                 unlinkable: false,
+                broken: false,
+                relinking: false,
             });
         }
         for r in &edit.external_refs {
@@ -185,6 +192,8 @@ impl EngineState {
                 selected: all_selected(&entities),
                 entities,
                 unlinkable: true,
+                broken: edit.broken.contains(&r.edge_name),
+                relinking: edit.relink.as_deref() == Some(r.edge_name.as_str()),
             });
         }
         rows
@@ -251,12 +260,147 @@ impl EngineState {
         let r = edit.external_refs.remove(pos);
         crate::sketch::external_ref::remove_ref_entities(&mut edit.session.doc, &r);
         edit.listed_unlinked.retain(|name| name != edge_name);
+        edit.broken.retain(|name| name != edge_name);
+        if edit.relink.as_deref() == Some(edge_name) {
+            edit.relink = None;
+        }
+        edit.sync_broken_marks();
         edit.session.clear_selection();
         edit.session.set_hover(None);
         self.resolve_active_sketch("unlink");
         self.refresh_sketch_overlay();
         self.dirty = true;
         Ok(())
+    }
+
+    /// RELEASE a broken link (its source edge is gone): its curve and points stay
+    /// where they are as ordinary construction geometry the sketch owns, each
+    /// point held by a `⏚` the user can now see and delete, and the edge leaves
+    /// `projectedEdges` on Finish. One undo step. Only a broken link can be
+    /// released; a live one is Unlinked.
+    pub fn sketch_release_reference(&mut self, edge_name: &str) -> Result<(), String> {
+        let Some(edit) = self.sketch_edit.as_mut() else {
+            return Err("no sketch is being edited".to_string());
+        };
+        let Some(pos) = edit.external_refs.iter().position(|r| r.edge_name == edge_name) else {
+            return Err(format!("no linked edge named {edge_name} in this sketch"));
+        };
+        if !edit.broken.contains(&edge_name.to_string()) {
+            return Err(format!("{edge_name} is not broken: its edge is still in the model; Unlink removes a live link"));
+        }
+        edit.record_undo();
+        let r = edit.external_refs.remove(pos);
+        crate::sketch::external_ref::release_ref(&mut edit.session.doc, &r);
+        edit.broken.retain(|name| name != edge_name);
+        edit.listed_unlinked.retain(|name| name != edge_name);
+        if edit.relink.as_deref() == Some(edge_name) {
+            edit.relink = None;
+        }
+        edit.sync_broken_marks();
+        edit.session.clear_selection();
+        edit.session.set_hover(None);
+        self.resolve_active_sketch("release");
+        self.refresh_sketch_overlay();
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// RELINK a broken link to the model edge `to`: the link keeps its points,
+    /// curve and every constraint the user made on them; the points move onto the
+    /// new edge (each end to the nearer end, so a line picked the other way round
+    /// does not swap them) and the link is live again under the new name, which
+    /// replaces the old one in `projectedEdges` on Finish. One undo step.
+    ///
+    /// Refused, with nothing changed, when `to` is not an edge of the model as
+    /// the sketch sees it, is already linked, or has another shape than the link
+    /// (a line cannot become an arc without losing what is constrained to it:
+    /// Unlink it and link the new edge instead).
+    pub fn sketch_relink_reference(&mut self, edge_name: &str, to: &str) -> Result<(), String> {
+        use crate::sketch::external_ref::{classify_uv, project_polyline};
+        let Some(edit) = self.sketch_edit.as_ref() else {
+            return Err("no sketch is being edited".to_string());
+        };
+        let Some(pos) = edit.external_refs.iter().position(|r| r.edge_name == edge_name) else {
+            return Err(format!("no linked edge named {edge_name} in this sketch"));
+        };
+        if !edit.broken.contains(&edge_name.to_string()) {
+            return Err(format!("{edge_name} is not broken: its edge is still in the model"));
+        }
+        if edit.external_refs.iter().any(|r| r.edge_name == to) {
+            return Err(format!("{to} is already linked in this sketch"));
+        }
+        let Some(world) = self.scene.edge_polyline_world(to) else {
+            return Err(format!("{to} is not an edge of the model where this sketch is"));
+        };
+        let solid = self.scene.edge_solid_name(to).unwrap_or_default().to_string();
+        let link = classify_uv(&project_polyline(&edit.session.plane, &world));
+        let old = &edit.external_refs[pos];
+        let mut uvs = link.point_uvs();
+        if link.kind() != old.kind || uvs.len() != old.point_ids.len() {
+            let shape = |kind: &str, n: usize| if kind == "polyline" { format!("a chain of {} points", n) } else { format!("a {kind}") };
+            return Err(format!(
+                "{to} is {} and {edge_name} was {}: a relink keeps the shape; Unlink it and link {to} instead",
+                shape(link.kind(), uvs.len()),
+                shape(&old.kind, old.point_ids.len())
+            ));
+        }
+        let doc = &edit.session.doc;
+        let at = |id: &serde_json::Value| doc.point(id).map(|p| (p.x, p.y));
+        let stored: Vec<Option<(f64, f64)>> = old.point_ids.iter().map(at).collect();
+        // A line or chain may run either way: keep each end on the nearer end.
+        if matches!(link.kind(), "line" | "polyline") && stored.iter().all(Option::is_some) {
+            let gap = |order: &[(f64, f64)]| -> f64 {
+                order.iter().zip(&stored).map(|(a, b)| b.map_or(0.0, |b| (a.0 - b.0).hypot(a.1 - b.1))).sum()
+            };
+            let reversed: Vec<(f64, f64)> = uvs.iter().rev().copied().collect();
+            if gap(&reversed) < gap(&uvs) {
+                uvs = reversed;
+            }
+        }
+        let Some(edit) = self.sketch_edit.as_mut() else {
+            return Err("no sketch is being edited".to_string());
+        };
+        edit.record_undo();
+        let point_ids = edit.external_refs[pos].point_ids.clone();
+        for (id, (u, v)) in point_ids.iter().zip(&uvs) {
+            if let Some(p) = edit.session.doc.point_mut(id) {
+                p.x = *u;
+                p.y = *v;
+            }
+        }
+        edit.external_refs[pos].edge_name = to.to_string();
+        edit.external_refs[pos].solid_name = solid;
+        edit.broken.retain(|name| name != edge_name);
+        edit.listed_unlinked.retain(|name| name != edge_name);
+        edit.relink = None;
+        edit.sync_broken_marks();
+        self.resolve_active_sketch("relink");
+        self.refresh_sketch_overlay();
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Arm a Relink of the broken link `edge_name` from its References row: the
+    /// pick-edges tool takes the next model edge picked as its replacement
+    /// ([`Self::sketch_relink_reference`]). Picking any other tool cancels it.
+    pub fn sketch_arm_relink(&mut self, edge_name: &str) -> Result<(), String> {
+        let Some(edit) = self.sketch_edit.as_ref() else {
+            return Err("no sketch is being edited".to_string());
+        };
+        if !edit.broken.contains(&edge_name.to_string()) {
+            return Err(format!("{edge_name} is not a broken link in this sketch"));
+        }
+        self.sketch_set_tool(Some("pickEdges"));
+        if let Some(edit) = self.sketch_edit.as_mut() {
+            edit.relink = Some(edge_name.to_string());
+        }
+        self.push_notice_as(NoticeSeverity::Info, format!("Pick the model edge that replaces {edge_name}"));
+        Ok(())
+    }
+
+    /// The broken links of the edited sketch (empty when none, or not editing).
+    pub fn sketch_broken_references(&self) -> Vec<String> {
+        self.sketch_edit.as_ref().map_or_else(Vec::new, |edit| edit.broken.clone())
     }
 
     /// The refusal a protected reference entity gives a delete / ground /
@@ -1724,7 +1868,7 @@ impl EngineState {
     }
 
     pub fn sketch_edit_text(&mut self, id: &serde_json::Value, text: &str, font: &str) -> Result<(), String> {
-        let contours = crate::sketch::text::outlines(text,font)?;
+        let (contours, characters) = crate::sketch::text::glyph_outlines(text,font)?;
         let edit = self.sketch_edit.as_mut().ok_or("No active sketch")?;
         let g = edit.session.doc.geometry(id).filter(|g| g.geom_type == "text").ok_or("Text object no longer exists")?;
         if g.extra["text"] == text && g.extra["font"] == font { return Ok(()); }
@@ -1733,6 +1877,7 @@ impl EngineState {
         g.extra.insert("text".into(), serde_json::json!(text));
         g.extra.insert("font".into(), serde_json::json!(font));
         g.extra.insert("textContours".into(), contours);
+        g.extra.insert("textContourChars".into(), characters);
         self.refresh_sketch_overlay();
         self.dirty = true;
         Ok(())

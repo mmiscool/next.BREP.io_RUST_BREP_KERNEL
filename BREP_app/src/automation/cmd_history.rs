@@ -284,6 +284,9 @@ fn feature_stage_poll_result_schema() -> Value {
 fn run_cancel_result_schema() -> Value {
     history_object(json!({"cancelled":{"type":"boolean"}}))
 }
+fn run_hold_result_schema() -> Value {
+    history_object(json!({"held":{"type":["string","null"]}}))
+}
 fn history_group_begin_result_schema() -> Value {
     history_object(json!({"token":{"type":"integer","minimum":0}}))
 }
@@ -545,6 +548,22 @@ fn run_cancel(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     Ok(Outcome::Done(json!({ "cancelled": cancelled })))
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RunHoldArgs {
+    /// The feature id the next run waits at; `null` clears the hold.
+    feature: Option<String>,
+}
+
+fn run_hold(_ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: RunHoldArgs = parse_args(args)?;
+    if !crate::automation::registry::test_hooks() {
+        return Err("history.run_hold is a test hook: it acts only in a session started by `brep-mcp test`".to_string());
+    }
+    brep_render::runner::set_run_hold(a.feature);
+    Ok(Outcome::Done(json!({ "held": brep_render::runner::run_hold() })))
+}
+
 fn history_group_begin(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let _: NoArgs = parse_args(args)?;
     Ok(Outcome::Done(json!({ "token": ctx.app.docs.engine_mut().history_group_begin() })))
@@ -609,6 +628,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     app_command!("history", "undo", "Undo the last history edit and rerun.", NoArgs, undo, Mutate, MUTATE, schema_of::<Report>),
     app_command!("history", "redo", "Redo the last undone history edit and rerun.", NoArgs, redo, Mutate, MUTATE, schema_of::<Report>),
     app_command!("history", "history_listing", "The feature list `{step, features:[{index,type,id}]}`, the last run report, the rollback step, the feature selected in the tree (`selectedFeature`, null when none) and undo/redo availability.", NoArgs, history_listing, Read, READ, history_listing_result_schema),
+    app_command!("history", "run_hold", "TEST HOOK (desktop runner only; refused unless the session was started by `brep-mcp test`): the next history run that reaches feature `feature` stops at its start, reported as executing it with the busy indicator up, and waits there until the run is cancelled or this command is called again (`feature: null` clears the hold and lets a held run go on), so a script can watch or cancel a run mid-feature whatever the feature's speed and the machine's load. One-shot; it lapses two minutes after arming, and a held run goes on after two minutes. Returns the armed feature (`null` when none, and always in the browser).", RunHoldArgs, run_hold, Mutate, MUTATE_NOWAIT, run_hold_result_schema),
     app_command!("history", "run_cancel", "Cancel the in-flight history run, if any.", NoArgs, run_cancel, Mutate, MUTATE_NOWAIT, run_cancel_result_schema),
     app_command!("history", "history_group_begin", "Open an undo group on the document: every edit until `history_group_end` is ONE undo step (a script's run). Answers `{token}`. A group already open is replaced.", NoArgs, history_group_begin, Mutate, MUTATE_NOWAIT, history_group_begin_result_schema),
     app_command!("history", "history_group_end", "Close the undo group `token`. With `rollback: true` the group's edits are taken back (the document as it was when the group opened, no undo step left) and the history re-runs. Answers `{rolledBack}`.", GroupEndArgs, history_group_end, Mutate, MUTATE_NOWAIT, history_group_end_result_schema),

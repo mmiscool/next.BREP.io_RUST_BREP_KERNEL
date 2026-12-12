@@ -46,7 +46,10 @@ pub fn expand_text(sketch: &Value) -> Result<Value, String> {
         let contours = geometry["textContours"]
             .as_array()
             .ok_or("text: missing font outlines")?;
+        let text = geometry["text"].as_str().unwrap_or_default();
+        let characters = matching_characters(geometry);
         for (ci, contour) in contours.iter().enumerate() {
+            let label = contour_label(text, characters.and_then(|c| c.get(ci)).and_then(Value::as_u64), ci);
             let coords: Vec<[f64; 2]> = serde_json::from_value(contour.clone())
                 .map_err(|e| format!("text: invalid outline: {e}"))?;
             if coords.len() < 4
@@ -93,11 +96,62 @@ pub fn expand_text(sketch: &Value) -> Result<Value, String> {
                 } else {
                     ("bezier", ids[start..start + 4].to_vec())
                 };
-                output.push(json!({"id":edge_id,"type":kind,"points":handles,"textOwner":geometry["id"],"construction":false}));
+                output.push(json!({"id":edge_id,"type":kind,"points":handles,"textOwner":geometry["id"],"textLabel":label,"construction":false}));
             }
         }
     }
     result["points"] = json!(points);
     result["geometries"] = json!(output);
     Ok(result)
+}
+
+/// The label of every glyph curve [`expand_text`] derives from `sketch`'s text
+/// objects, by derived geometry id (`text:{id}:{contour}:{span}`): the letter
+/// the curve outlines. Read from the stored outlines alone (no solve), so a
+/// sketch can publish them beside its paths.
+pub fn labels(sketch: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for geometry in sketch["geometries"].as_array().into_iter().flatten().filter(|g| g["type"] == "text") {
+        let text = geometry["text"].as_str().unwrap_or_default();
+        let characters = matching_characters(geometry);
+        for (ci, contour) in geometry["textContours"].as_array().into_iter().flatten().enumerate() {
+            let spans = contour.as_array().map_or(0, |coords| coords.len().saturating_sub(1) / 3);
+            let label = contour_label(text, characters.and_then(|c| c.get(ci)).and_then(Value::as_u64), ci);
+            for span in 0..spans {
+                out.push((format!("text:{}:{ci}:{span}", geometry["id"]), label.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// The text's contour-to-character map, only when it has one entry per
+/// contour: a map left behind by a writer that changed the outlines alone
+/// would name the wrong letters, so the outlines are then named by number.
+fn matching_characters(geometry: &Value) -> Option<&Vec<Value>> {
+    let contours = geometry["textContours"].as_array()?.len();
+    geometry["textContourChars"].as_array().filter(|characters| characters.len() == contours)
+}
+
+/// What a glyph contour is, said for a message: the letter and its place in
+/// the text when the editor recorded it (`textContourChars`), otherwise which
+/// outline of the text (a text saved before the map was kept).
+fn contour_label(text: &str, character: Option<u64>, contour: usize) -> String {
+    let letter = character.and_then(|index| text.chars().nth(index as usize).map(|c| (index as usize + 1, c)));
+    match letter {
+        Some((place, letter)) => format!("the letter '{letter}' ({} character of \"{text}\")", ordinal(place)),
+        None => format!("outline {} of the text \"{text}\"", contour + 1),
+    }
+}
+
+/// 1st, 2nd, 3rd, 4th, ... 11th, 12th, 13th, ... 21st.
+fn ordinal(n: usize) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
 }

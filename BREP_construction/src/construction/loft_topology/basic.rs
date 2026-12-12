@@ -279,6 +279,20 @@ fn loft_profile_brep_core(
         ));
     }
     let mut sections = input_sections.to_vec();
+    // A section of ONE closed curve (a whole circle, a closed spline) is a loop like any other, but
+    // the skin's columns run between curve ends, so each such section is cut at the middle of its
+    // domain into two halves that correspond section to section. Only when every section is one
+    // curve: a mix is a curve-count mismatch, refused below as before, and an open curve is still
+    // refused as an open section.
+    if sections.iter().all(|section| section.len() == 1) {
+        for section in &mut sections {
+            let [start, end] = section[0].domain().or_refuse(KernelStage::Collect, "domain")?;
+            let (first, second) = section[0]
+                .split(0.5 * (start + end))
+                .or_refuse(KernelStage::Collect, "split_closed_section")?;
+            *section = vec![first, second];
+        }
+    }
     // A two-section loft is a ruled rational patch: unlike the interpolated
     // multi-station/tangent paths it can retain different boundary weights.
     let ruled = section_count == 2 && end_tangents.is_none();

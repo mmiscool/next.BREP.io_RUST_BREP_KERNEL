@@ -190,9 +190,20 @@ fn public_origin(db: &Shared, config: &project_workspaces::Config, headers: &Hea
 pub async fn workspace_status(State(db): State<Shared>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>, Error> {
     let user = require_user(&db, &headers)?;
     let (role, archived) = db.project_access(&user, &id)?;
+    // Whether the server's Codex is signed in (one sign-in for every
+    // project, Settings, AI agents): a member's page says so before an agent
+    // fails for want of it. Only the yes or no, never more.
+    let enabled = effective_config(&db).is_some();
+    let codex_signed_in = if enabled {
+        let worker = db.clone();
+        tokio::task::spawn_blocking(move || super::agents::codex_signed_in(&worker)).await.ok().flatten()
+    } else {
+        None
+    };
     let manager = db.project_workspaces();
     Ok(Json(json!({
-        "enabled": effective_config(&db).is_some(),
+        "enabled": enabled,
+        "codex_signed_in": codex_signed_in,
         "running": manager.upstream(&id).is_some(),
         "starting": manager.is_starting(&id),
         "status": manager.status(&id),
@@ -224,7 +235,14 @@ pub async fn workspace_start(State(db): State<Shared>, headers: HeaderMap, Path(
     let project = id.clone();
     let (upstream, started) = tokio::task::spawn_blocking(move || {
         let db = worker;
-        let prepare = |_: &project_workspaces::Paths| project_workspaces::materialise_project(&db, &project).map(|_| ());
+        let store = config.store_url.is_some();
+        let prepare = |_: &project_workspaces::Paths| {
+            // With the PLM store, the room's work lives in the project's folder.
+            if store {
+                db.project_folder(&project)?;
+            }
+            project_workspaces::materialise_project(&db, &project).map(|_| ())
+        };
         db.project_workspaces().ensure(&config, db.root(), &project, &url, &prepare)
     })
     .await
@@ -376,7 +394,12 @@ fn member_upstream(db: &Shared, headers: &HeaderMap, id: &str) -> Result<(projec
     })
 }
 
-async fn proxy_to(db: Shared, id: String, request: Request) -> Response {
+/// The header that tells a room which PLM user a request is from: set by the
+/// proxy alone (one a browser sends is replaced), so a save in the room names
+/// its member ([`crate::project_store`]).
+pub const MEMBER_HEADER: &str = "x-plm-user";
+
+async fn proxy_to(db: Shared, id: String, mut request: Request) -> Response {
     let headers = request.headers().clone();
     let changes = crate::security::is_mutating(request.method());
     let websocket = super::proxy::is_websocket(&headers);
@@ -388,6 +411,10 @@ async fn proxy_to(db: Shared, id: String, request: Request) -> Response {
         Err(refusal) => return refusal,
     };
     db.project_workspaces().touch(&id, &username);
+    request.headers_mut().remove(MEMBER_HEADER);
+    if let Ok(value) = axum::http::HeaderValue::from_str(&username) {
+        request.headers_mut().insert(MEMBER_HEADER, value);
+    }
     // The raw path, not the extractor's decoded one: what the browser asked
     // for crosses as it was written, prefix stripped.
     let raw = request.uri().path();

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:brep="https://brep.io/icons"
+     viewBox="0 0 24 24" width="24" height="24" brep:glyph-name="icon_feat_split_face" brep:unicode="E0FD">
+  <!-- Split Face: a block whose top face is divided in two along a green sketch curve; the cut-off piece a lighter gold. -->
+  <path d="M2.5 9.2 12 13.6V22.4L2.5 18Z" fill="#d4901f" stroke="#7a4d10" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M12 13.6 21.5 9.2V18L12 22.4Z" fill="#c9871a" stroke="#7a4d10" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M2.5 9.2 12 4.8 21.5 9.2 12 13.6Z" fill="#f0b840" stroke="#7a4d10" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M7.2 7 12 4.8 16.8 7C15 8.6 12.6 9.2 10.4 11.9 9.6 10 8.6 8.4 7.2 7Z" fill="#ffd977"/>
+  <path d="M7.2 7C8.6 8.4 9.6 10 10.4 11.9M16.8 7C15 8.6 12.6 9.2 10.4 11.9" style="fill:none" stroke="#2fa469" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

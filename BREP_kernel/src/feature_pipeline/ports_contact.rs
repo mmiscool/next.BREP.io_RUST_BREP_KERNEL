@@ -50,6 +50,12 @@
 //!   the extreme points) and the wire leaves along it. With no Direction such
 //!   a body is refused by name, and the message says to pick one.
 //!
+//! Ahead of all four, the EXIT-FACE rule ([`contact_body_face_exit`]): a
+//! Direction that is a flat face of the body itself is where the wire comes
+//! out, at the face's centroid along its outward normal, whatever the body's
+//! shape says (a chip termination longest across the part, seated on its
+//! underside). A Direction from anything else is only a direction, as above.
+//!
 //! The WIRE END is the end farther from the centre of the rest of the part,
 //! or the `+axis` end (the chord between the ends in its canonical sense:
 //! largest component positive) when the body is the only solid or the two
@@ -95,6 +101,9 @@ pub enum ContactRule {
     /// The end caps at the ends of a bent strip's longest path, each seated
     /// on its sole when it has one (`BREP_CONTACT_STRIP_ENDS`).
     Strip,
+    /// The point's Direction is a flat face of the body itself: that face is
+    /// the exit, ahead of every other rule.
+    Face,
 }
 
 impl ContactRule {
@@ -105,6 +114,7 @@ impl ContactRule {
             ContactRule::Caps => "caps",
             ContactRule::Direction => "direction",
             ContactRule::Strip => "strip",
+            ContactRule::Face => "face",
         }
     }
 }
@@ -129,6 +139,10 @@ pub struct ContactAxis {
     pub wire_at_plus: bool,
     /// The rule that found the ends.
     pub rule: ContactRule,
+    /// Under the face rule, the topology id of the face the wire leaves
+    /// through (the Direction's face, or the face opposite when reversed);
+    /// `None` under every other rule.
+    pub exit_face: Option<u64>,
 }
 
 impl ContactAxis {
@@ -179,10 +193,15 @@ pub struct PortContactRow {
     /// Whether the body SEATED the origin (no `pointRef`). With a `pointRef`
     /// the body is reported, but the origin is the reference's.
     pub seats_origin: bool,
-    /// `"axis"`, `"caps"`, `"strip"` or `"direction"`: the rule that found
-    /// the ends.
+    /// `"axis"`, `"caps"`, `"strip"`, `"direction"` or `"face"`: the rule
+    /// that found the ends.
     #[serde(default)]
     pub rule: String,
+    /// Under the face rule, the topology id of the body's face the wire
+    /// leaves through ([`ContactAxis::exit_face`]). The pin seat check reads
+    /// it as the surface that lands on the pad.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_face: Option<u64>,
 }
 
 /// The resident solid a contact body names, by the same lookup every seat
@@ -247,7 +266,108 @@ pub fn contact_body_end(
         minus_outward: ends.minus_outward,
         wire_at_plus,
         rule: ends.rule,
+        exit_face: None,
     })
+}
+
+/// The EXIT-FACE rule (owner 2026-12-10): when a point's Direction
+/// (`directionRef`) names a flat face of its contact body ITSELF, that face is
+/// where the wire comes out, whatever the body's shape would say: the wire
+/// attaches at the face's centroid and leaves along its outward normal. The
+/// other end is the flat face opposite (facing the other way, the farthest
+/// back), else the middle of the body's extreme points that way;
+/// `reverse` takes the face opposite, and a body with none is refused by name.
+///
+/// `None` when `face` is not a flat face of the body (another solid's face, an
+/// edge, an axis, a datum, a round face): the other rules apply, with the
+/// Direction as before.
+pub fn contact_body_face_exit(
+    scene: &SceneMap,
+    name: &str,
+    face: &str,
+    reverse: bool,
+) -> Option<Result<ContactAxis, String>> {
+    let name = name.trim();
+    let handle = contact_body_solid(scene, name)?;
+    let face = scene.resolve_face(face.trim())?;
+    if face.handle != handle {
+        return None;
+    }
+    match crate::with_registered_solid_str(handle, |solid| Ok(face_exit(solid, name, face.face_id, reverse))) {
+        Ok(exit) => exit,
+        Err(problem) => Some(Err(problem)),
+    }
+}
+
+/// [`contact_body_face_exit`] on the body's solid.
+fn face_exit(
+    solid: &crate::BrepSolid,
+    name: &str,
+    face_id: u64,
+    reverse: bool,
+) -> Option<Result<ContactAxis, String>> {
+    let flat_normal = |face: &crate::FaceRecord| match crate::resolve_face_selection(solid, face.id) {
+        Ok(SelectionGeometry::Plane { normal, .. }) => normal.normalized().ok(),
+        _ => None,
+    };
+    let faces = || solid.shells.iter().flat_map(|shell| shell.faces.iter());
+    let face = faces().find(|face| face.id == face_id)?;
+    let normal = flat_normal(face)?;
+    let Some(exit) = boundary_centroid(solid, face) else {
+        return Some(Err(format!("contact body '{name}': its exit face has no boundary to find a centre on")));
+    };
+    // The face opposite: flat, facing the other way, the farthest back.
+    let mut opposite: Option<(Vec3, Vec3, u64)> = None;
+    for other in faces().filter(|other| other.id != face_id) {
+        let Some(other_normal) = flat_normal(other) else { continue };
+        if other_normal.dot(normal) > -1.0 + PARALLEL {
+            continue;
+        }
+        let Some(centre) = boundary_centroid(solid, other) else { continue };
+        if opposite.is_none_or(|(best, _, _)| centre.dot(normal) < best.dot(normal)) {
+            opposite = Some((centre, other_normal, other.id));
+        }
+    }
+    let scale = solid_scale(solid);
+    let (other, other_outward, other_face) = match opposite {
+        Some((centre, outward, id)) => (centre, outward, Some(id)),
+        None if reverse => {
+            return Some(Err(format!(
+                "contact body '{name}' has no flat face opposite its exit face to reverse to"
+            )));
+        }
+        None => {
+            let points = body_points(solid);
+            let back = normal.scale(-1.0);
+            let top = points.iter().map(|p| p.dot(back)).fold(f64::NEG_INFINITY, f64::max);
+            let slack = TERMINAL_TOLERANCE * scale;
+            let at_top: Vec<Vec3> = points.iter().copied().filter(|p| top - p.dot(back) <= slack).collect();
+            if at_top.is_empty() {
+                return Some(Err(format!("contact body '{name}' has no geometry to measure")));
+            }
+            (bbox_centre(&at_top), back, None)
+        }
+    };
+    if exit.sub(other).dot(normal) <= RELATIVE_TOLERANCE * scale {
+        return Some(Err(format!("contact body '{name}' has no length behind its exit face")));
+    }
+    let axis = canonical(normal);
+    let exit_is_plus = normal.dot(axis) > 0.0;
+    let (plus_end, minus_end, plus_outward, minus_outward) = if exit_is_plus {
+        (exit, other, normal, other_outward)
+    } else {
+        (other, exit, other_outward, normal)
+    };
+    Some(Ok(ContactAxis {
+        axis,
+        plus_end,
+        minus_end,
+        plus_outward,
+        minus_outward,
+        wire_at_plus: exit_is_plus != reverse,
+        rule: ContactRule::Face,
+        exit_face: if reverse { other_face } else { Some(face_id) },
+    }))
 }
 
 /// A body's two ends before the wire side is chosen.

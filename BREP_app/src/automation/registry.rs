@@ -46,6 +46,20 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }
 
+static TEST_HOOKS: AtomicBool = AtomicBool::new(false);
+
+/// May a command marked TEST HOOK act? Off unless the host was started to run
+/// test scripts (`brep-mcp test` turns it on); the desktop app, `brep-mcp serve`
+/// and the browser build never do, so an agent driving a user's session cannot
+/// reach a hook that stalls or rigs that session.
+pub fn test_hooks() -> bool {
+    TEST_HOOKS.load(Ordering::Relaxed)
+}
+
+pub fn set_test_hooks(on: bool) {
+    TEST_HOOKS.store(on, Ordering::Relaxed);
+}
+
 /// The registry, locked. Keep the guard short.
 pub fn lock() -> MutexGuard<'static, Registry> {
     REGISTRY.lock().unwrap_or_else(|p| p.into_inner())

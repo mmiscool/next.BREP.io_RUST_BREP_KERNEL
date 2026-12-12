@@ -177,10 +177,13 @@ impl Sketch3dPanel {
                     s.is_selected(&r)
                 })
             };
+            // Linked references are listed under References, apart from the
+            // sketch's own entities.
             let curves: Vec<Row> = rows["geometries"]
                 .as_array()
                 .map(|a| {
                     a.iter()
+                        .filter(|g| g["reference"] != true)
                         .map(|g| Row {
                             id: g["id"].clone(),
                             label: format!(
@@ -199,6 +202,7 @@ impl Sketch3dPanel {
                 .as_array()
                 .map(|a| {
                     a.iter()
+                        .filter(|p| p["externalReference"] != true)
                         .map(|p| {
                             let pos = &p["position"];
                             Row {
@@ -291,7 +295,11 @@ fn id_text(id: &Value) -> String {
 }
 
 fn conflict_color(state: &EngineState) -> egui::Color32 {
-    let c = state.settings.sketch_colors().conflict;
+    sketch_rgb(state.settings.sketch_colors().conflict)
+}
+
+/// A sketch colour setting (0xRRGGBB) as an egui colour.
+fn sketch_rgb(c: u32) -> egui::Color32 {
     egui::Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
@@ -396,7 +404,10 @@ fn entity_section(
     }
 }
 
-/// The linked model references: one row per record, with an Unlink ✕.
+/// The linked model references: one row per record, in the reference colour
+/// with Unlink. A BROKEN one (its source is gone) reads as a warning in the
+/// conflict colour, with "source missing" and Relink, Release, Unlink under it,
+/// as in the planar sketch.
 fn references_section(
     ui: &mut egui::Ui,
     collapsed: &mut bool,
@@ -405,6 +416,8 @@ fn references_section(
 ) {
     let st: Value = serde_json::from_str(&state.sketch3d_state_json()).unwrap_or_default();
     let refs: Vec<Value> = st["externalRefs"].as_array().cloned().unwrap_or_default();
+    let broken: Vec<String> = state.sketch3d_broken_references();
+    let relinking = state.sketch3d_relinking();
     let open = !*collapsed;
     let resp = tree::node(ui, TreeRow::branch(&[], true, open, "References"), |ui| {
         ui.add_space(6.0);
@@ -422,30 +435,66 @@ fn references_section(
         tree::node(ui, TreeRow::leaf(&base, true, "\u{2014}"), |_| {});
         return;
     }
+    let colors = state.settings.sketch_colors();
+    let (tint, broken_tint) = (sketch_rgb(colors.reference), sketch_rgb(colors.conflict));
     let n = refs.len();
-    let mut unlink: Option<String> = None;
+    let mut action: Option<(&'static str, String)> = None;
     for (i, record) in refs.iter().enumerate() {
+        let last = i + 1 == n;
         let name = record["name"].as_str().unwrap_or("?").to_string();
-        let kind = record["kind"].as_str().unwrap_or("?");
-        let label = format!("{name} ({kind})");
-        let mut del_rect = egui::Rect::NOTHING;
-        let mut clicked = false;
-        let resp = tree::node(ui, TreeRow::leaf(&base, i + 1 == n, label.as_str()), |ui| {
-            let del = crate::icon_text::icon_button(ui, "\u{2715}").small();
-            let resp = ui.add(del).on_hover_text("Unlink this reference (its construction geometry goes with it)");
-            del_rect = resp.rect;
+        let kind = record["kind"].as_str().unwrap_or("?").to_string();
+        let is_broken = broken.contains(&name);
+        let label = if is_broken { format!("\u{26A0} {name} ({kind})") } else { format!("\u{26D3} {name} ({kind})") };
+        let mut rects: Vec<(&'static str, egui::Rect)> = Vec::new();
+        let mut button = |ui: &mut egui::Ui, verb: &'static str, text: &str, hover: &str| {
+            let resp = ui.add(crate::ui_kit::Button::new(text).size(crate::ui_kit::Size::Sm)).on_hover_text(hover);
+            rects.push((verb, resp.rect));
             if resp.clicked() {
-                clicked = true;
+                action = Some((verb, name.clone()));
             }
-        });
+        };
+        let resp = tree::node(
+            ui,
+            TreeRow::leaf(&base, last, label.as_str()).tint(Some(if is_broken { broken_tint } else { tint })),
+            |ui| {
+                if !is_broken {
+                    button(ui, "unlink", "Unlink", "Remove this link, its construction geometry and the constraints on it");
+                }
+            },
+        );
+        if is_broken {
+            // Laid out right to left: the last added is leftmost.
+            let status = if relinking.as_deref() == Some(name.as_str()) { "pick the new entity" } else { "source missing" };
+            let guides = tree::child_guides(&base, last);
+            tree::node(ui, TreeRow::leaf(&guides, true, status).tint(Some(broken_tint)), |ui| {
+                button(ui, "unlink", "Unlink", "Remove this link, its construction geometry and the constraints on it");
+                button(ui, "release", "Release", "Keep the geometry as construction geometry the sketch owns, grounded where it is");
+                button(ui, "relink", "Relink", "Pick the model entity that replaces the missing one; the link keeps its geometry and constraints");
+            });
+        }
+        let hover = if is_broken {
+            format!("{name} no longer exists in the model. Its {kind} stays where it was, held; Relink it, Release it into the sketch, or Unlink it")
+        } else {
+            format!("Linked {kind} from {name} \u{2014} held where the model puts it; Unlink removes it")
+        };
+        resp.label.clone().on_hover_text(hover);
         hits.insert(format!("reference:{name}"), resp.label.rect);
-        hits.insert(format!("unlink:{name}"), del_rect);
-        if clicked {
-            unlink = Some(name);
+        for (verb, rect) in rects {
+            hits.insert(format!("{verb}:{name}"), rect);
         }
     }
-    if let Some(name) = unlink {
-        state.sketch3d_unlink_reference(&name);
+    if let Some((verb, name)) = action {
+        let result = match verb {
+            "relink" => state.sketch3d_arm_relink(&name),
+            "release" => state.sketch3d_release_reference(&name),
+            _ => {
+                state.sketch3d_unlink_reference(&name);
+                Ok(())
+            }
+        };
+        if let Err(message) = result {
+            state.push_notice(message);
+        }
     }
 }
 
@@ -461,6 +510,8 @@ pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "sketch3dlist", prefix: "constraint:", meaning: "a 3D sketch constraint row, by id", command: None },
     HitKeyDoc { panel: "sketch3dlist", prefix: "del:", meaning: "the \u{2715} on a 3D sketch entity row (del:<kind>:<id>)", command: None },
     HitKeyDoc { panel: "sketch3dlist", prefix: "reference:", meaning: "a linked model reference row, by name", command: None },
-    HitKeyDoc { panel: "sketch3dlist", prefix: "unlink:", meaning: "the \u{2715} on a linked reference row: unlink it", command: None },
+    HitKeyDoc { panel: "sketch3dlist", prefix: "unlink:", meaning: "Unlink on a linked reference row: remove it, its construction geometry and the constraints on it", command: None },
+    HitKeyDoc { panel: "sketch3dlist", prefix: "relink:", meaning: "Relink on a broken reference row: the next pick-reference pick replaces its source", command: None },
+    HitKeyDoc { panel: "sketch3dlist", prefix: "release:", meaning: "Release on a broken reference row: keep its geometry as grounded construction the sketch owns", command: None },
     HitKeyDoc { panel: "sketch3dlist", prefix: "panel:clip", meaning: "the entity list's visible region", command: None },
 ];

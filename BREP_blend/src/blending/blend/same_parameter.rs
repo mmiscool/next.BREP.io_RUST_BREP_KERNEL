@@ -62,7 +62,8 @@ pub(crate) fn same_parameter_on() -> bool {
     crate::switch!(live "BREP_BLEND_SAME_PARAMETER", true)
 }
 
-/// `BREP_BLEND_SAME_PARAMETER_ROW_GUARD` (default off; `check` keeps the old
+/// `BREP_BLEND_SAME_PARAMETER_ROW_GUARD` (default on since
+/// 0.38.0; `0` restores the old verdict; `check` keeps the old
 /// verdict and prints): a rebuilt trim that lies on the old trim's own row
 /// (same iso direction, same coordinate) is kept when its geometric gap reads
 /// at most [`ROW_GUARD_NOISE`] times the old one, not only at most the old one
@@ -74,7 +75,7 @@ pub(crate) fn same_parameter_on() -> bool {
 /// (2026-12-09). `validate` has no geometric trim bar to borrow:
 /// it reads only the matched gap, against max(4e-3, 2.5% of the diagonal).
 pub(crate) fn row_guard_mode() -> crate::env_read::Mode {
-    crate::mode_switch!(live "BREP_BLEND_SAME_PARAMETER_ROW_GUARD", false)
+    crate::mode_switch!(live "BREP_BLEND_SAME_PARAMETER_ROW_GUARD", true)
 }
 
 /// How far a same-row rebuild's geometric gap may read over the old trim's

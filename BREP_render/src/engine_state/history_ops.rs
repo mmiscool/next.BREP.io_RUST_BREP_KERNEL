@@ -297,14 +297,6 @@ impl EngineState {
         // A session copy asked for earlier lands here; once the document has
         // needed its session, the copy of a run that just landed is asked for.
         self.take_session_copies();
-        // The run just applied released sketch links the kernel could not
-        // resolve, editing the history after the fact: run it again so the
-        // report matches the document. Once, since the second run finds no
-        // listed edge left to release (the inline runner applies it before
-        // this returns; a background runner lands it on a later frame).
-        if std::mem::take(&mut self.sketch_links_released) {
-            self.rerun_history();
-        }
         // A component replace classifies its mates once its run has landed.
         if self.replace_pending.is_some() {
             self.finish_component_replace();
@@ -531,7 +523,6 @@ impl EngineState {
         self.instructions_wizard_pending = false;
         self.instructions_views_pending = false;
         self.library_resync = false;
-        self.sketch_links_released = false;
         (stalled_on, dropped_imports, dropped_probes)
     }
 
@@ -668,11 +659,13 @@ impl EngineState {
             part_colors,
             copy_sources,
             copy_tags,
+            field_colours,
             consumed,
             assembly,
             stale_parts,
         } = output;
         self.copy_sources = copy_sources.into_iter().collect();
+        self.field_colours = field_colours.into_iter().collect();
         self.copy_tags = copy_tags.into_iter().collect();
         // Parts shown from a stale snapshot: the pump rebuilds them next. A
         // run that showed none ends any rebuild in progress.
@@ -921,31 +914,33 @@ impl EngineState {
             &report,
         ), &report), &report)
         .to_string();
-        self.release_unresolved_sketch_links(&report.unresolved);
+        self.track_broken_sketch_links(&report.unresolved);
         self.finish_apply(report_json);
     }
 
-    /// Release every sketch edge link whose edge this run could not resolve —
+    /// Track the BROKEN sketch links: every linked edge (a sketch's
+    /// `externalRefs` entry) this run could not resolve where the sketch runs —
     /// the kernel's own `unresolved` word, per feature, so an edge a LATER
     /// feature consumed (gone from the final scene, present where the sketch
-    /// runs) is never mistaken for a lost one. For each such link the sketch
-    /// keeps its geometry as ordinary fixed construction geometry
-    /// ([`crate::sketch::external_ref::release_ref_json`]), drops the
-    /// `externalRefs` entry and takes the name out of `projectedEdges`. A
-    /// listed name that never materialized has nothing to keep and stays
-    /// listed (the report keeps naming it).
+    /// runs) is never mistaken for a lost one.
     ///
-    /// Folded like the assembly pose write-back: no undo checkpoint, so undoing
-    /// the deletion that lost the edge restores the snapshot with the link
-    /// intact, and no run from here (re-entrancy); the flag makes `pump` run
-    /// once more. Nothing happens while a sketch is being edited (the editor
-    /// owns its doc and the rolled-back run never runs it) or while the
-    /// document is locked (a refused fold would be retried every run).
-    fn release_unresolved_sketch_links(&mut self, unresolved: &[String]) {
-        if unresolved.is_empty() || self.sketch_edit.is_some() || self.history.locked().is_some() {
+    /// Nothing in the document changes (owner 2026-12-09, slice 2): the link
+    /// keeps its geometry where it was, held, still a protected reference, and
+    /// its `projectedEdges` entry, so undoing the deletion that lost the edge,
+    /// or bringing the edge back any other way, heals it with no write. The
+    /// editor shows it as broken in References with Relink and Release. A link
+    /// that BECOMES broken gets one warning naming the edge and the sketch; one
+    /// that stays broken run after run is not repeated.
+    ///
+    /// A run that did not reach a sketch (rolled back to before it, as entering
+    /// and editing a sketch do) says nothing about its links: they keep what the
+    /// last run that ran it said. Skipped entirely while a sketch is being edited.
+    pub(super) fn track_broken_sketch_links(&mut self, unresolved: &[String]) {
+        if self.sketch_edit.is_some() {
             return;
         }
-        let mut released_any = false;
+        let mut broken: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+        let ran_to = self.history.rollback();
         for index in 0..self.history.len() {
             if !self.history.feature_type(index).is_some_and(|t| matches!(t.as_str(), "S" | "SKETCH")) {
                 continue;
@@ -953,16 +948,22 @@ impl EngineState {
             let Some(id) = self.history.feature_id(index).filter(|id| !id.is_empty()) else {
                 continue;
             };
-            let Some(mut persistent) = self.history.feature_persistent_data(index) else {
+            // A sketch past the rolled-to step did not run: it keeps what the
+            // last run that ran it said (entering a sketch runs to the step
+            // before it).
+            if index > ran_to {
+                if let Some(names) = self.broken_sketch_links.get(&id) {
+                    broken.insert(id, names.clone());
+                }
+                continue;
+            }
+            let Some(persistent) = self.history.feature_persistent_data(index) else {
                 continue;
             };
-            let mut refs: Vec<crate::sketch::ExternalRef> = persistent
+            let refs: Vec<crate::sketch::ExternalRef> = persistent
                 .get("externalRefs")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
-            if refs.is_empty() {
-                continue;
-            }
             // `"{id}: {name}"`, possibly with the kernel's rename hint appended.
             let lost: Vec<String> = refs
                 .iter()
@@ -974,38 +975,30 @@ impl EngineState {
                         .any(|u| *u == line || u.starts_with(&format!("{line} (renamed:")))
                 })
                 .collect();
-            if lost.is_empty() {
-                continue;
+            if !lost.is_empty() {
+                broken.insert(id, lost);
             }
-            let mut sketch = persistent.get("sketch").cloned().unwrap_or(serde_json::Value::Null);
-            for r in refs.iter().filter(|r| lost.contains(&r.edge_name)) {
-                crate::sketch::external_ref::release_ref_json(&mut sketch, r);
-            }
-            refs.retain(|r| !lost.contains(&r.edge_name));
-            if let Some(object) = persistent.as_object_mut() {
-                if !sketch.is_null() {
-                    object.insert("sketch".into(), sketch);
-                }
-                object.insert(
-                    "externalRefs".into(),
-                    serde_json::to_value(&refs).unwrap_or_else(|_| serde_json::Value::Array(Vec::new())),
-                );
-            }
-            let listed = brep_kernel::reference_names(
-                self.history.feature_params(index).as_ref().and_then(|p| p.get("projectedEdges")),
+        }
+        let fresh: Vec<(String, String)> = broken
+            .iter()
+            .flat_map(|(id, names)| names.iter().map(move |name| (id.clone(), name.clone())))
+            .filter(|(id, name)| !self.broken_sketch_links.get(id).is_some_and(|b| b.contains(name)))
+            .collect();
+        for (id, name) in fresh {
+            self.push_notice_as(
+                super::NoticeSeverity::Warning,
+                format!(
+                    "Sketch {id}: the linked edge {name} no longer exists. Its geometry stays where it was; edit the sketch and use Relink or Release in References."
+                ),
             );
-            let kept: Vec<serde_json::Value> = listed
-                .into_iter()
-                .filter(|name| !lost.contains(name))
-                .map(serde_json::Value::String)
-                .collect();
-            self.history.fold_plugin_persistent_data(&id, persistent);
-            self.history.fold_param_no_undo(&id, "projectedEdges", serde_json::Value::Array(kept));
-            released_any = true;
         }
-        if released_any {
-            self.sketch_links_released = true;
-        }
+        self.broken_sketch_links = broken;
+    }
+
+    /// The linked edges of sketch `id` that the last full run found BROKEN (see
+    /// `Self::track_broken_sketch_links`).
+    pub fn broken_sketch_links(&self, id: &str) -> &[String] {
+        self.broken_sketch_links.get(id).map_or(&[], Vec::as_slice)
     }
 
     /// The shared post-apply TAIL: mark dirty, store the report JSON, re-sync an

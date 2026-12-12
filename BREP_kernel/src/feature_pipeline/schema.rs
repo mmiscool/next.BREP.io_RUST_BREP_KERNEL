@@ -19,8 +19,14 @@ pub fn feature_schema_catalogue() -> serde_json::Value {
     let mut catalogue = feature_schemas_as_declared();
     if let Some(features) = catalogue.get_mut("features").and_then(serde_json::Value::as_array_mut) {
         for feature in features {
+            // The Colour field goes on the features that make or reshape bodies
+            // (`colour::takes_colour`), drawn beside Suppress.
+            let takes_colour = feature.get("type").and_then(serde_json::Value::as_str).is_some_and(super::colour::takes_colour);
             if let Some(params) = feature.get_mut("inputParamsSchema").and_then(serde_json::Value::as_object_mut) {
                 params.entry("suppress").or_insert_with(suppress_schema);
+                if takes_colour {
+                    params.entry(super::colour::PARAM).or_insert_with(super::colour::colour_schema);
+                }
             }
         }
     }
@@ -124,6 +130,8 @@ fn feature_schemas_as_declared() -> serde_json::Value {
             super::features::fill::schema(),
             super::features::mirror::schema(),
             super::features::split::schema(),
+            super::features::split_face::schema(),
+            super::features::emboss::schema(),
             super::features::revolve::schema(),
             super::features::rib::schema(),
             super::features::sweep::schema(),
@@ -160,6 +168,9 @@ pub fn feature_schemas_json() -> String {
 pub fn feature_hidden_params(feature_type: &str, values: &serde_json::Value) -> Vec<String> {
     let keys: Vec<&'static str> = match feature_type {
         "H" => super::features::hole::hidden_params(values),
+        "B" => super::features::boolean::hidden_params(values),
+        "SPF" => super::features::split_face::hidden_params(values),
+        "EMB" => super::features::emboss::hidden_params(values),
         "TU" | "TUBE" => super::features::tube::hidden_params(values),
         "DRAFT" => super::features::draft::hidden_params(values),
         "PATTERN" => super::features::pattern::hidden_params(values),

@@ -44,6 +44,9 @@ pub fn extrude_profile_brep(
     direction: Vec3,
     distance: f64,
 ) -> Result<BrepSolid, KernelRefusal> {
+    if let Some(message) = crate::profile_crossing::crossing_refusal("extrudeSolid", input_curves) {
+        return Err(KernelRefusal::input(KernelStage::Collect, "profile_crossing", message));
+    }
     // one closed curve (an ellipse, a periodic spline) is a profile by itself: its prism's side
     // is one face closed on a seam
     if let [closed] = input_curves {
@@ -107,7 +110,13 @@ pub fn extrude_profile_brep(
     }
     let mut normal = crate::polygon::newell_normal(&samples);
     // A zero Newell normal is a profile with no enclosed area: the caller's.
-    normal = normal.normalized().or_input(KernelStage::Collect, "profile_area")?;
+    normal = normal.normalized().map_err(|_| {
+        KernelRefusal::input(
+            KernelStage::Collect,
+            "profile_area",
+            "extrudeSolid: the profile encloses no area (its loop is degenerate, or its lobes turn opposite ways and cancel), so it bounds no region",
+        )
+    })?;
     if normal.dot(displacement) < 0.0 {
         normal = normal.scale(-1.0);
     }

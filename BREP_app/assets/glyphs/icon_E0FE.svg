@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:brep="https://brep.io/icons"
+     viewBox="0 0 24 24" width="24" height="24" brep:glyph-name="icon_feat_emboss" brep:unicode="E0FE">
+  <!-- Emboss: a block whose top face carries a raised plate, its walls standing on a green sketch loop. -->
+  <path d="M2.5 11.2 12 15.6V22.4L2.5 18Z" fill="#d4901f" stroke="#7a4d10" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M12 15.6 21.5 11.2V18L12 22.4Z" fill="#c9871a" stroke="#7a4d10" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M2.5 11.2 12 6.8 21.5 11.2 12 15.6Z" fill="#f0b840" stroke="#7a4d10" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M7.4 11.2 12 9.1 16.6 11.2 12 13.3Z" style="fill:none" stroke="#2fa469" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M7.4 11.2V7.9L12 5.8 16.6 7.9V11.2L12 13.3 7.4 11.2Z" fill="#c9871a" stroke="#7a4d10" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M7.4 7.9 12 5.8 16.6 7.9 12 10Z" fill="#ffd977" stroke="#7a4d10" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

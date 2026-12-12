@@ -137,6 +137,8 @@ pub static FEATURE_APPLICABILITY: &[(&str, fn(&SelectionProbe) -> bool)] = &[
     ("FILL", super::features::fill::context_applicable),
     ("M", super::features::mirror::context_applicable),
     ("SPL", super::features::split::context_applicable),
+    ("SPF", super::features::split_face::context_applicable),
+    ("EMB", super::features::emboss::context_applicable),
     ("R", super::features::revolve::context_applicable),
     ("RIB", super::features::rib::context_applicable),
     ("SW", super::features::sweep::context_applicable),

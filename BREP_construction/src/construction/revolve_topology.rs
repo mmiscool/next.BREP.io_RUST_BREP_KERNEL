@@ -306,6 +306,57 @@ fn prepare_profile(
         }
         Ok(true)
     };
+    // A curve that touches the axis inside its span (a parabola or ellipse arc whose vertex
+    // rests on it) is cut there, so the touch is a joint like any other vertex on the axis and the
+    // solid touches itself at that point as a disc does. Only a curve the check below would refuse
+    // for this touch is cut: the touch, refined to where the curve comes nearest the axis, must
+    // lie within the tolerance and strictly inside the span.
+    let mut cut = Vec::with_capacity(curves.len());
+    // The input curve each profile curve comes from: both halves of a cut curve carry its name.
+    let mut source = Vec::with_capacity(curves.len());
+    for (input_index, curve) in curves.drain(..).enumerate() {
+        let mut touch = None;
+        if !curve_on_axis(&curve)? {
+            let [start, end] = curve.domain()?;
+            let step = (end - start) / 24.0;
+            for index in 1..24 {
+                let t = start + step * index as f64;
+                if radial_distance(curve.evaluate(t)?) < TOLERANCE * 100.0 {
+                    // Golden-section search for the nearest approach within a step either side.
+                    let (mut lo, mut hi) = ((t - step).max(start), (t + step).min(end));
+                    let ratio = 0.5 * (5f64.sqrt() - 1.0);
+                    for _ in 0..80 {
+                        let (x1, x2) = (hi - ratio * (hi - lo), lo + ratio * (hi - lo));
+                        if radial_distance(curve.evaluate(x1)?) <= radial_distance(curve.evaluate(x2)?) {
+                            hi = x2;
+                        } else {
+                            lo = x1;
+                        }
+                    }
+                    let at = 0.5 * (lo + hi);
+                    let margin = 1e-9 * (end - start);
+                    if at > start + margin && at < end - margin && radial_distance(curve.evaluate(at)?) <= TOLERANCE * 100.0 {
+                        touch = Some(at);
+                    }
+                    break;
+                }
+            }
+        }
+        match touch {
+            Some(at) => {
+                let (first, second) = curve.split(at)?;
+                cut.push(first);
+                cut.push(second);
+                source.extend([input_index, input_index]);
+            }
+            None => {
+                cut.push(curve);
+                source.push(input_index);
+            }
+        }
+    }
+    curves = cut;
+    points = closure_points(&curves)?;
     for curve in &curves {
         let [start, end] = curve.domain()?;
         let on_axis = curve_on_axis(curve)?;
@@ -331,7 +382,7 @@ fn prepare_profile(
             }
         }
     }
-    let mut input_indices: Vec<usize> = (0..curves.len()).collect();
+    let mut input_indices: Vec<usize> = source;
     if signed_profile_area(&curves, axis_point, radial, axis)? < 0.0 {
         curves = curves
             .iter()
@@ -589,6 +640,9 @@ pub fn revolve_profile_brep(
     axis_direction: Vec3,
     angle: f64,
 ) -> Result<BrepSolid, String> {
+    if let Some(message) = crate::profile_crossing::crossing_refusal("revolveSolid", input) {
+        return Err(message);
+    }
     revolve_profile_brep_named(input, axis_point, axis_direction, angle, &[], &[])
 }
 

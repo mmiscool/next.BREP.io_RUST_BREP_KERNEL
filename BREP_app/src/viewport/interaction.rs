@@ -1126,7 +1126,7 @@ impl Viewport {
                     // admitted hit by kind, so with a field that admits a face
                     // and a solid the face always wins it: the list is the only
                     // way to the solid (the SM Cutout tool body, 2026-10-29).
-                    if mods.alt || self.hover_dwell_armed(ui.ctx()) {
+                    if mods.alt || self.hover_dwell_seen(ui.ctx()) {
                         let cands = state.ref_select_candidates_at(lx, ly);
                         self.candidate_popup = (!cands.is_empty())
                             .then(|| CandidatePopup { anchor: pos, candidates: cands, reference: true });
@@ -1198,7 +1198,7 @@ impl Viewport {
                     // An anchor dot of the spline whose editor is open: that
                     // anchor is selected (the gizmo arms on a free one) and the
                     // click stops here — the sheet under it is not selected.
-                } else if self.hover_dwell_armed(ui.ctx()) {
+                } else if self.hover_dwell_seen(ui.ctx()) {
                     // HOVERED, then clicked: the user held still over a highlight
                     // for the dwell and then pressed, which is how the pick list
                     // is asked for. The list itself is untouched —
@@ -1505,6 +1505,18 @@ impl Viewport {
     /// Read BEFORE this frame's hover resolve (the click branch runs first), so
     /// the answer describes the state the user could see when they pressed —
     /// never one this frame's own movement has already invalidated.
+    /// [`hover_dwell_armed`](Self::hover_dwell_armed), and a pass has already
+    /// SHOWN it: the cursor took the context-menu shape for this very
+    /// highlight before the click began (in a pass with every button up). The dwell is a promise the user can see
+    /// coming; a click that arrives in the first pass after the threshold
+    /// passed (a host whose passes are slow, or an agent's click after one
+    /// long pass) was never shown the armed cursor, so it SELECTS the
+    /// highlight as a plain click does.
+    fn hover_dwell_seen(&self, ctx: &egui::Context) -> bool {
+        let (now, dwell) = (ctx.input(|i| i.time), dwell_secs(ctx));
+        dwell_opens_list(self.hover_lit_since, self.hover_dwell_shown, now, dwell)
+    }
+
     fn hover_dwell_armed(&self, ctx: &egui::Context) -> bool {
         let Some(since) = self.hover_lit_since else {
             return false; // nothing lit → nothing to open a list about.
@@ -1550,6 +1562,12 @@ impl Viewport {
             // "a click here opens a menu" in the desktop means. The rule is then
             // something the user can SEE coming instead of a hidden timer.
             ctx.set_cursor_icon(egui::CursorIcon::ContextMenu);
+            // Shown counts only from a pass with every button up: a cue that
+            // first appears while the button is already down (a slow pass
+            // between press and release) came after the click was begun.
+            if !ctx.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+                self.hover_dwell_shown = self.hover_lit_since;
+            }
             return;
         }
         let dwell = dwell_secs(ctx);
@@ -2215,6 +2233,15 @@ fn candidate_label(candidate: &PickCandidate) -> String {
         candidate.name.clone()
     }
 }
+
+/// Whether a plain click now opens the pick list: the highlight lit at
+/// `lit_since` has stood for the `dwell`, AND a pass already showed it armed
+/// (`shown` is the `lit_since` it was shown for). See
+/// [`Viewport::hover_dwell_seen`].
+fn dwell_opens_list(lit_since: Option<f64>, shown: Option<f64>, now: f64, dwell: f64) -> bool {
+    lit_since.is_some_and(|since| shown == Some(since) && now - since >= dwell)
+}
+
 
 
 /// The open Deform Face's PICK HANDLES as zero-size rects in SCREEN points —

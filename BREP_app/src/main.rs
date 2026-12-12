@@ -679,6 +679,8 @@ fn has_display() -> bool {
 fn close_when_stdin_closes(ctx: egui::Context) {
     std::thread::spawn(move || {
         let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        #[cfg(feature = "workspace")]
+        brep_workspace::host::flush_store();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         ctx.request_repaint();
     });

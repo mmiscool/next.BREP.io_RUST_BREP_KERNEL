@@ -5607,7 +5607,7 @@ fn signature(split: &Split) -> Result<Signature, KernelRefusal> {
     ))
 }
 
-/// `BREP_SWEEP_LOFT_SPLIT_MEMO` (default off; `=check` reads each held split
+/// `BREP_SWEEP_LOFT_SPLIT_MEMO` (default on after 0.37.0, `=0` off; `=check` reads each held split
 /// afresh and compares): a loft keeps each split it reads, keyed on its time's
 /// bits and whether its cap pcurves are skipped, and reads it once. Each
 /// refinement round reads every time again, the times before kept to the bit
@@ -5615,7 +5615,7 @@ fn signature(split: &Split) -> Result<Signature, KernelRefusal> {
 /// for the check; about half the reads repeat. A split is a function of the
 /// time, the lean flag and the loft's own screw, tool and seam alone.
 fn loft_split_memo_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_SWEEP_LOFT_SPLIT_MEMO", false)
+    crate::mode_switch!("BREP_SWEEP_LOFT_SPLIT_MEMO", true)
 }
 
 /// (held splits read afresh, of them differing) under
@@ -5655,7 +5655,9 @@ fn lofted(screw: &Screw, origin: Vec3, axis: Vec3, radial: Vec3, meridian: &[Out
         held.borrow_mut().insert(key, split.clone());
         Ok(split)
     };
-    // The running tally, printed as each loft returns under check.
+    // The running tally, printed as each loft returns under check. Built
+    // only under check: `then_some(Report)` would build one in every mode
+    // and print as it drops.
     struct Report;
     impl Drop for Report {
         fn drop(&mut self) {
@@ -5663,7 +5665,7 @@ fn lofted(screw: &Screw, origin: Vec3, axis: Vec3, radial: Vec3, meridian: &[Out
             eprintln!("caps.loft_split_memo compared={} disagree={}", tally(0), tally(1));
         }
     }
-    let _report = (memo_mode == crate::env_read::Mode::Check).then_some(Report);
+    let _report = if memo_mode == crate::env_read::Mode::Check { Some(Report) } else { None };
     let mut lambdas: Vec<f64> = (0..=LOFT_SAMPLES).map(|i| i as f64 / LOFT_SAMPLES as f64).collect();
     // World samples of grazing curve c at time t, in the wall's direction.
     let samples_of = |split: &Split, c: usize, back_forward: bool, t: f64| -> Result<Vec<Vec3>, KernelRefusal> {

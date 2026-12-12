@@ -480,6 +480,65 @@ impl ViewCamera {
         }
     }
 
+    /// Bring the orbit target back into the scene's depth, without moving the
+    /// picture: when the target lies outside `bbox`'s depth span along the view
+    /// axis, slide it along that axis to the depth of the box centre. Orthographic
+    /// moves eye and target together (the frustum is `half_height`, not the
+    /// distance); perspective keeps the eye and shortens or lengthens the
+    /// distance. Either way every pixel stays where it was; what changes is the
+    /// point an orbit turns about and the depth pan and zoom are scaled at.
+    ///
+    /// The target is otherwise only re-centred by a fit, so an edit that moves
+    /// the scene bounds (a Transform that scales a body down about the origin,
+    /// as a user reported) left it many body sizes behind the
+    /// body: an orbit swung the body off the screen, perspective pan moved it
+    /// slower than the cursor and wheel zoom stalled before reaching it.
+    /// A target already inside the span is left alone, so a close-up the user
+    /// zoomed into keeps its pivot. Returns whether the target moved.
+    pub fn anchor_target_depth(&mut self, bbox: &Aabb) -> bool {
+        if bbox.is_empty() {
+            return false;
+        }
+        let (_, _, forward) = self.basis();
+        let mut min_d = f64::INFINITY;
+        let mut max_d = f64::NEG_INFINITY;
+        for i in 0..8 {
+            let corner = [
+                if i & 1 == 0 { bbox.min[0] } else { bbox.max[0] },
+                if i & 2 == 0 { bbox.min[1] } else { bbox.max[1] },
+                if i & 4 == 0 { bbox.min[2] } else { bbox.max[2] },
+            ];
+            let d = dot3(sub3(corner, self.target), forward);
+            min_d = min_d.min(d);
+            max_d = max_d.max(d);
+        }
+        if !(min_d.is_finite() && max_d.is_finite()) {
+            return false;
+        }
+        let tol = 1e-9 * len3(sub3(bbox.max, bbox.min)).max(1.0);
+        if min_d <= tol && max_d >= -tol {
+            return false;
+        }
+        let shift = 0.5 * (min_d + max_d);
+        match self.projection {
+            Projection::Orthographic { .. } => {
+                let step = scale3(forward, shift);
+                self.eye = add3(self.eye, step);
+                self.target = add3(self.target, step);
+            }
+            Projection::Perspective { .. } => {
+                let distance = self.distance() + shift;
+                // The box centre behind (or at) the eye: no depth in front of
+                // the camera to turn about; keep the target.
+                if !(distance > 1e-6) {
+                    return false;
+                }
+                self.target = add3(self.eye, scale3(forward, distance));
+            }
+        }
+        true
+    }
+
     /// Zoom-to-fit (R21): recenters the target on the bbox and scales the
     /// frustum/distance so the whole bbox fits with `margin`, preserving the
     /// view direction (the ArcballControls `focus` behavior).

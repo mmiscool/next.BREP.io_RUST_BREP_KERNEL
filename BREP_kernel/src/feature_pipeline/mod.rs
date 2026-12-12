@@ -110,6 +110,10 @@ pub fn pattern_parse_suppressed(value: Option<&serde_json::Value>) -> Vec<i64> {
 // lanes that build part documents.
 pub use features::import3d::{native_import_payload, native_import_payload_with_appearance};
 pub(crate) mod scene_metadata;
+// The Colour field every body-making feature carries; resolved at the run's
+// tail into a side map of its own, never into the metadata store.
+pub mod colour;
+pub use colour::scene_field_colours;
 // The scene-metadata isolation bracket, for out-of-crate producers that encode a
 // payload against a LIVE document (the STEP-assembly import lane).
 pub use scene_metadata::IsolatedSceneMetadata;
@@ -469,6 +473,13 @@ pub struct FeatureResult {
     /// that segment, instead of after its position in the chain.
     #[serde(skip)]
     pub path_segment_names: Vec<(String, Vec<Option<String>>)>,
+    /// A label for a published path, said in a later feature's message: a
+    /// SKETCH labels each glyph curve of its text with the letter it outlines
+    /// (`{id}:G{gid}` → "the letter 'R' (2nd character of \"…\")"). Same
+    /// INTERNAL `#[serde(skip)]` side-channel, ingested into
+    /// `scene.path_labels`; it changes no geometry and no name.
+    #[serde(skip)]
+    pub path_labels: Vec<(String, String)>,
     /// Resolved source seam for a weld, independent of input selection order.
     /// Internal placement metadata; never changes published path segment names.
     #[serde(skip)]
@@ -547,6 +558,7 @@ impl FeatureResult {
             axes: Vec::new(),
             paths: Vec::new(),
             path_segment_names: Vec::new(),
+            path_labels: Vec::new(),
             weld_source_seam: None,
             weld_joint_solids: Vec::new(),
             path_segment_axes: Vec::new(),
@@ -610,13 +622,31 @@ impl FeatureResult {
     ) -> Self {
         let mut result = Self::empty(id, feature_type);
         match refusal.into() {
-            FeatureRefusal::Text(message) => result.error = Some(message),
-            FeatureRefusal::Typed(refusal) => {
+            FeatureRefusal::Text(message) => result.error = Some(result.zero_length_named(message)),
+            FeatureRefusal::Typed(mut refusal) => {
+                refusal.message = result.zero_length_named(std::mem::take(&mut refusal.message));
                 result.error = Some(refusal.message.clone());
                 result.refusal = Some(refusal);
             }
         }
         result
+    }
+
+    /// A refusal whose text is a bare zero-length normalization, raised deep in a producer from
+    /// a degenerate input, said in words a user can act on, naming the feature. The original text
+    /// stays at the end as the detail, so a reader that looks for it still finds it. Any other
+    /// text is returned as it was.
+    fn zero_length_named(&self, message: String) -> String {
+        const BARE: &str = "Vec3.normalized: zero-length vector";
+        // Text named here once already (a weld's placement re-wraps its feature's error) stays so.
+        if !message.contains(BARE) || message.contains("a direction it needs came out zero-length") {
+            return message;
+        }
+        format!(
+            "feature {} ({}): a direction it needs came out zero-length: two of its points coincide, \
+             a vector it was given is zero, or a profile encloses no area (detail: {message})",
+            self.id, self.feature_type
+        )
     }
 
     /// A non-solid construction feature (datum/plane/sketch/spline/port/helix):
@@ -991,6 +1021,11 @@ pub struct SceneMap {
     /// by the SWEEP via [`SceneMap::resolve_path_segment_names`] so the faces one
     /// path SEGMENT builds carry that segment's name rather than its position.
     pub path_segment_names: HashMap<String, Vec<Option<String>>>,
+    /// Path name -> a label for messages (a text glyph curve's letter; see
+    /// [`FeatureResult::path_labels`]). Read by EMBOSS to name the letter a
+    /// refusal is about.
+    #[serde(default)]
+    pub path_labels: HashMap<String, String>,
     /// Path name -> the SCREW AXIS of each curve in its chain (`Some` for a
     /// helix), parallel to the [`Self::paths`] entry of the same name. Populated
     /// by HELIX features; read by the SWEEP via
@@ -1475,6 +1510,9 @@ impl SceneMap {
         for (name, names) in &result.path_segment_names {
             self.path_segment_names.insert(name.clone(), names.clone());
         }
+        for (name, label) in &result.path_labels {
+            self.path_labels.insert(name.clone(), label.clone());
+        }
         for (name, axes) in &result.path_segment_axes {
             self.path_segment_axes.insert(name.clone(), axes.clone());
         }
@@ -1900,6 +1938,8 @@ pub(crate) fn execute_feature_with_later(
         "B" | "BOOLEAN" => features::boolean::execute(&ctx),
         "M" | "MIRROR" => features::mirror::execute(&ctx),
         "SPL" | "SPLIT" => features::split::execute(&ctx),
+        "SPF" | "SPLIT FACE" | "SPLITFACE" => features::split_face::execute(&ctx),
+        "EMB" | "EMBOSS" => features::emboss::execute(&ctx),
         "XFORM" | "TRANSFORM" => features::transform::execute(&ctx),
         "PATTERN" => features::pattern::execute(&ctx),
         // --- Dressups ---
@@ -2130,7 +2170,16 @@ fn descriptor_fingerprint(descriptor: &FeatureDescriptor, env: &Env) -> u64 {
     // Both param sources: `persistent_data` (e.g. sketch coordinates) can hold
     // expression strings too, so it must be evaluated or an expression-driven
     // sketch coord would go stale on a sheet edit.
-    hash_evaluated(&descriptor.input_params, env, &mut hasher);
+    // The Colour field is left out: a recolour must not rerun the feature or
+    // anything below it (`colour` resolves at the run's tail).
+    match descriptor.input_params.as_object() {
+        Some(params) if params.contains_key(colour::PARAM) => {
+            let mut params = params.clone();
+            params.remove(colour::PARAM);
+            hash_evaluated(&serde_json::Value::Object(params), env, &mut hasher);
+        }
+        _ => hash_evaluated(&descriptor.input_params, env, &mut hasher),
+    }
     hash_evaluated(&descriptor.persistent_data, env, &mut hasher);
     hasher.finish()
 }
@@ -2625,6 +2674,22 @@ pub fn execute_history(request: &HistoryRequest) -> HistoryResult {
     execute_history_observed(request, &mut |_| true)
 }
 
+/// The ids of the marked Split Face and Emboss features of `features`
+/// ([`features::split_face::keeps_pieces`]): their pieces stay apart through
+/// later booleans that do not cut them. Pieces any other feature names the
+/// same way are out of scope and merge as before.
+pub(crate) fn kept_piece_producers(features: &[FeatureDescriptor]) -> std::collections::BTreeSet<String> {
+    features
+        .iter()
+        .filter(|feature| match feature.feature_type.trim() {
+            "SPF" | "SPLIT FACE" | "SPLITFACE" => features::split_face::keeps_pieces(&feature.input_params),
+            "EMB" | "EMBOSS" => features::emboss::keeps_pieces(&feature.input_params),
+            _ => false,
+        })
+        .map(|feature| extract_id(&feature.input_params))
+        .collect()
+}
+
 /// A feature about to EXECUTE inside [`execute_history_observed`] — a dirty
 /// one, not a cached replay (replays are instant and are not reported).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2654,6 +2719,9 @@ pub fn execute_history_observed(
     observe: &mut dyn FnMut(HistoryProgress<'_>) -> bool,
 ) -> HistoryResult {
     let _plugin_scope = extension::enter(&request.plugins);
+    // The Split Face and Emboss features whose pieces a later boolean keeps
+    // apart: those saved with the `keepPieces` marker (face_merge.rs).
+    let _kept_pieces = crate::face_merge::KeptProducersScope::enter(kept_piece_producers(&request.features));
     let deferred = parts_library::DeferStaleScope::enter(request.defer_stale_parts);
     // Part snapshots decoded once per run, however many instances place them.
     let _decodes = features::assembly_component::DecodeMemoScope::open();
@@ -3209,6 +3277,9 @@ pub fn execute_history_observed(
     // (bundles and posed components included). Pure reads — never touches
     // the cache.
     let pmi = pmi::finish_history_run(request, &scene, &env);
+    // Colour tail: every feature's Colour field, cached or not, into the side
+    // map the view and the exports resolve (a recolour reruns nothing).
+    colour::finish_history_run(request, &env, &mut results);
     HistoryResult {
         results,
         timings,
@@ -3337,7 +3408,8 @@ fn rebuild_weld(request: &HistoryRequest, env: &Env, results: &mut [FeatureResul
     let result = &mut results[index];
     let mut fresh = execute_feature(&request.features[index], env, scene);
     if let Some(error) = &fresh.error {
-        fresh.error = Some(format!("weld placement after the assembly solve: {error}"));
+        let named = fresh.zero_length_named(format!("weld placement after the assembly solve: {error}"));
+        fresh.error = Some(named);
         for added in fresh.added.drain(..) { crate::free_registered_solid(added.handle); }
     }
     scene.apply(&fresh);
@@ -3408,7 +3480,8 @@ fn pose_weld_outputs(request: &HistoryRequest, env: &Env, results: &mut [Feature
             .filter(|(_, chain)| chain.iter().any(|link| link.weld == result.id)).map(|(name, _)| name.clone()).collect();
         let posed = delta.and_then(|delta| features::weld::pose(result, delta, &members));
         if let Err(error) = posed {
-            result.error = Some(format!("weld placement: {error}"));
+            let named = result.zero_length_named(format!("weld placement: {error}"));
+            result.error = Some(named);
             for (name, _) in &result.points { scene.points.remove(name); }
             for (name, _) in &result.paths { scene.paths.remove(name); }
             for (name, _) in &result.frames { scene.frames.remove(name); }
@@ -3468,6 +3541,8 @@ pub fn execute_history_json(request_json: &str) -> Result<String, JsValue> {
     let result = execute_history(&request);
     serde_json::to_string(&result).map_err(|error| JsValue::from_str(&error.to_string()))
 }
+
+
 
 
 

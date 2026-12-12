@@ -312,7 +312,7 @@ impl EngineState {
         // `self.scene` is borrowed mutably.
         let ignore = self.settings.override_model_colors;
         let metadata = &self.metadata;
-        let copies = Copies { sources: &self.copy_sources, tags: &self.copy_tags };
+        let copies = Copies { sources: &self.copy_sources, tags: &self.copy_tags, fields: &self.field_colours };
         let changed = self.scene.apply_metadata_colors(|name| {
             if ignore {
                 return None;
@@ -363,9 +363,36 @@ impl EngineState {
     /// The exporters write this, so a file carries the colour the user sees.
     /// `override_model_colors` is not applied here: it is a display switch.
     pub(crate) fn shown_color_of(&self, name: &str) -> Option<&str> {
-        let copies = Copies { sources: &self.copy_sources, tags: &self.copy_tags };
+        let copies = Copies { sources: &self.copy_sources, tags: &self.copy_tags, fields: &self.field_colours };
         shown_color(&self.metadata, &copies, name)
     }
+
+    /// What an entity with no colour picked on it shows, for the Info
+    /// window's placeholder: the colour it resolves to itself (a Colour field,
+    /// a copy's source), else, for a face or an edge, its body's colour (the
+    /// viewport draws an uncoloured face in its body's colour). `None` when
+    /// nothing colours it and its body is uncoloured too.
+    pub fn colour_shown_without_pick(&self, name: &str) -> Option<ShownColour> {
+        if let Some(hex) = self.shown_color_of(name) {
+            return Some(ShownColour { hex: hex.to_string(), body: None });
+        }
+        let solid = self.scene.solids().iter().find(|solid| {
+            solid.faces.iter().any(|face| face.name == name) || solid.edges.iter().any(|edge| edge.name == name)
+        })?;
+        let hex = self.shown_color_of(&solid.name)?;
+        Some(ShownColour { hex: hex.to_string(), body: Some(solid.name.clone()) })
+    }
+}
+
+/// [`EngineState::colour_shown_without_pick`]: the colour, and the body it
+/// comes from when the entity takes its body's colour.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShownColour {
+    /// `#rrggbb` as stored.
+    pub hex: String,
+    /// The body whose colour a face or edge shows; `None` when the colour is
+    /// the entity's own (field or copy).
+    pub body: Option<String>,
 }
 
 /// The copies of the last run, as the colour pass reads them.
@@ -374,13 +401,16 @@ struct Copies<'a> {
     sources: &'a std::collections::HashMap<String, String>,
     /// what a copied face's or edge's name carries after `::`
     tags: &'a std::collections::HashSet<String>,
+    /// what the run's Colour fields colour (`brep_kernel::scene_field_colours`)
+    fields: &'a std::collections::HashMap<String, String>,
 }
 
 /// How many copies of copies the colour pass follows: a cycle cannot happen
 /// within one run, but a stale record must not hang the display.
 pub(crate) const COPY_DEPTH: usize = 16;
 
-/// The colour an entity shows: its own `color`, except that
+/// The colour an entity shows: its own `color` (picked on the name), else the
+/// colour a feature's Colour field gives it, except that
 ///
 /// - a Pattern Component instance's entity whose colour was not set on the
 ///   instance itself (none, or still the `partColor` it took from its part)
@@ -391,12 +421,14 @@ pub(crate) const COPY_DEPTH: usize = 16;
 ///   UNION, a source a name template renamed) shows its source's: a copied
 ///   solid its source solid's, a copied face `F::tag` the face `F`'s. A colour
 ///   set on the copy wins, and a copy of a copy reaches the first source.
-fn shown_color<'a>(metadata: &'a MetadataStore, copies: &Copies, name: &str) -> Option<&'a str> {
+fn shown_color<'a>(metadata: &'a MetadataStore, copies: &Copies<'a>, name: &str) -> Option<&'a str> {
     shown_color_at(metadata, copies, name, 0)
 }
 
-fn shown_color_at<'a>(metadata: &'a MetadataStore, copies: &Copies, name: &str, depth: usize) -> Option<&'a str> {
-    let own = metadata.attribute(name, COLOR_METADATA_KEY);
+fn shown_color_at<'a>(metadata: &'a MetadataStore, copies: &Copies<'a>, name: &str, depth: usize) -> Option<&'a str> {
+    // A feature's Colour field ranks below a colour set on the name itself
+    // and above everything the name would inherit.
+    let own = metadata.attribute(name, COLOR_METADATA_KEY).or_else(|| copies.fields.get(name).map(String::as_str));
     let set_on_instance = own.is_some() && own != metadata.attribute(name, PART_COLOR_METADATA_KEY);
     if !set_on_instance {
         if let Some(color) = pattern_seed_entity(name).and_then(|seed| shown_color_at(metadata, copies, &seed, depth)) {

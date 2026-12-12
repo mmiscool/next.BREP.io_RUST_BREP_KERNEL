@@ -278,6 +278,7 @@ async function renderRoute(hash) {
       await renderSettings();
       await renderCadSessions();
       await renderProjectWorkspaces();
+      await renderAgents();
       show('settings');
     } else if (section === 'audit') {
       if (!me.is_admin) { location.hash = '#/parts'; return; }
@@ -706,6 +707,86 @@ document.addEventListener('click', async (event) => {
 setInterval(() => {
   if (me && me.is_admin && !document.hidden && location.hash.startsWith('#/settings')) renderProjectWorkspacesTable();
 }, 10000);
+
+// ------------------------------------------------------------------ AI agents
+
+// The Settings page's AI agents card: Codex installed or not, signed in or
+// not, and a sign-in started from here. The server runs `codex login
+// --device-auth` and hands back the address and the one-time code; the person
+// opens the address in their own browser (a plain link, nothing embedded).
+const agents = { codex: null, timer: null };
+
+const AGENT_ENDINGS = {
+  signed_in: 'Signed in.',
+  cancelled: 'The sign-in was cancelled.',
+  timed_out: 'The sign-in timed out before it was finished. Start it again.',
+};
+
+function paintAgents() {
+  const c = agents.codex;
+  const s = c.sign_in;
+  const running = !!s && (s.phase === 'starting' || s.phase === 'waiting');
+  const signedIn = c.login.state === 'signed_in';
+  let state;
+  if (!c.installed) state = 'Codex is not installed on this server.';
+  else if (running) state = s.phase === 'starting' ? 'Starting the sign-in…' : 'Waiting for you to sign in…';
+  else if (signedIn) state = `Signed in (${c.login.method})${c.signed_in_since ? ` since ${new Date(c.signed_in_since * 1000).toLocaleString()}` : ''}.`;
+  else if (c.login.state === 'signed_out') state = 'Not signed in. Project workspaces cannot use Codex until an administrator signs it in.';
+  else state = 'Could not tell whether Codex is signed in.';
+  $('agents-codex-state').textContent = state;
+  $('agents-codex-state').className = c.installed && !signedIn && !running ? 'warn' : '';
+  const detail = [];
+  if (c.installed) detail.push(`${c.version || 'codex'} at ${c.path}`);
+  if (c.home_from_operator) detail.push('It uses the CODEX_HOME the server was started with.');
+  if (s && !running) {
+    const who = s.started_by ? ` (started by ${s.started_by})` : '';
+    detail.push(s.phase === 'failed' ? `Last sign-in failed${who}: ${s.message}` : `Last sign-in${who}: ${AGENT_ENDINGS[s.phase] || s.phase}`);
+  }
+  $('agents-codex-detail').textContent = detail.join(' · ');
+  const device = running && s.phase === 'waiting' && s.device && /^https:\/\//.test(s.device.url) ? s.device : null;
+  $('agents-codex-device').hidden = !device;
+  if (device) {
+    $('agents-codex-url').href = device.url;
+    $('agents-codex-url').textContent = device.url;
+    $('agents-codex-code').textContent = device.code;
+    $('agents-codex-ends').textContent = `The code works until ${new Date(s.ends_at * 1000).toLocaleTimeString()}.`;
+  }
+  $('agents-codex-signin').hidden = !c.installed || running;
+  $('agents-codex-signin').textContent = signedIn ? 'Sign in again' : 'Sign in';
+  $('agents-codex-cancel').hidden = !running;
+  $('agents-codex-signout').hidden = !c.installed || running || !signedIn;
+  if (running && !agents.timer) agents.timer = setInterval(() => { if (!document.hidden && location.hash.startsWith('#/settings')) act(renderAgents); }, 2000);
+  if (!running && agents.timer) { clearInterval(agents.timer); agents.timer = null; }
+}
+
+async function renderAgents() {
+  if (!me || !me.is_admin) return;
+  agents.codex = (await api('GET', '/api/admin/agents')).codex;
+  paintAgents();
+}
+
+$('agents-codex-signin').addEventListener('click', () => act(async () => {
+  $('agents-status').textContent = '';
+  $('agents-codex-confirm').hidden = true;
+  await api('POST', '/api/admin/agents/codex/sign-in');
+  await renderAgents();
+}));
+$('agents-codex-cancel').addEventListener('click', () => act(async () => {
+  await api('DELETE', '/api/admin/agents/codex/sign-in');
+  await renderAgents();
+}));
+$('agents-codex-copy').addEventListener('click', () => act(async () => {
+  await navigator.clipboard.writeText($('agents-codex-code').textContent);
+  $('agents-status').textContent = 'Code copied.';
+}));
+$('agents-codex-signout').addEventListener('click', () => { $('agents-codex-confirm').hidden = false; });
+$('agents-codex-signout-no').addEventListener('click', () => { $('agents-codex-confirm').hidden = true; });
+$('agents-codex-signout-yes').addEventListener('click', () => act(async () => {
+  $('agents-codex-confirm').hidden = true;
+  await api('POST', '/api/admin/agents/codex/sign-out');
+  await renderAgents();
+  $('agents-status').textContent = 'Signed out.';
+}));
 
 document.addEventListener('click', (event) => {
   const button = event.target.closest && event.target.closest('[data-open-cad]');

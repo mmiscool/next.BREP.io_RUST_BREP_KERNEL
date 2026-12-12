@@ -2940,7 +2940,10 @@ fn sweep_sections_through_samples(
         // a large one.
         let noise = 1e-9 * longest_step.max(tolerance);
         if most_positive > noise && most_negative < -noise {
-            return Err(KernelRefusal::unsupported(
+            // The sections' advance changes sign, so the swept body folds through itself: no solid
+            // answers this input, whatever the construction. That is the request's fault
+            // (ill-posed), not a construction this kernel lacks.
+            return Err(KernelRefusal::ill_posed(
                 KernelStage::Classify,
                 "straddles_axis",
                 "sweepSolid: the profile sweeps back through itself — part of it advances along \
@@ -2963,10 +2966,25 @@ fn sweep_sections_through_samples(
         // profile and vector is. A station whose origin barely moves is skipped —
         // an origin sitting on the turn axis means the profile straddles it, and
         // the fold-back guard above has already spoken.
+        //
+        // Under a twist the anchor origin, when it sits off the path, winds a helix about it: a
+        // tight one leans as far from the section's normal as it likes (16 turns at 1.5 off a
+        // length of 10 lean it ~86° off) while the path still runs square through every
+        // section. The twist turns the section about the path and never toward it, so the PATH's
+        // own track is the measure the twist cannot spoil; a step is a sliver only when both
+        // tracks read it so, and an untwisted sweep reads the anchor track alone, as before.
+        let leans_flat = |track: &[Vec3], station: usize| {
+            let step = track[next_station(station)].sub(track[station]);
+            let length = step.length();
+            length > noise && step.dot(section_normals[station]).abs() / length < 0.1
+        };
         for station in 0..step_count {
             let step = anchor_track[next_station(station)].sub(anchor_track[station]);
             let length = step.length();
             if length <= noise {
+                continue;
+            }
+            if twist_fractions.is_some() && !leans_flat(points, station) {
                 continue;
             }
             if step.dot(section_normals[station]).abs() / length < 0.1 {

@@ -80,6 +80,7 @@
 //! [`db::Db::open`]); the `brep-plm` binary serves it. See the README for the
 //! command line and an embedding example.
 
+pub mod agents;
 pub mod api;
 pub mod attach;
 pub mod audit;
@@ -103,6 +104,7 @@ pub mod replace;
 pub mod review;
 pub mod model;
 pub mod player;
+pub mod project_store;
 pub mod project_workspaces;
 pub mod projects;
 pub mod scripting;

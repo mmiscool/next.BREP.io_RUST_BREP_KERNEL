@@ -46,6 +46,8 @@ pub mod mirror;
 pub mod pattern;
 pub mod assembly_pattern;
 pub mod split;
+pub mod split_face;
+pub mod emboss;
 pub mod transform;
 
 // Dressups.

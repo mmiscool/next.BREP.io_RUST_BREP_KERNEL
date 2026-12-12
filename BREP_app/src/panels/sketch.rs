@@ -851,7 +851,8 @@ fn entity_section(
 /// edge and its kind; the origin first). A row click selects the reference's
 /// entities (to constrain or dimension against), hovering lights it, and a linked
 /// edge's `Unlink` removes the whole link — the only way a reference leaves.
-/// Hit keys: `reference:<key>`, `unlink:<key>`, `section:References`.
+/// Hit keys: `reference:<key>`, `unlink:<key>`, `section:References`; a BROKEN
+/// link's row (its source edge is gone) also `relink:<key>` and `release:<key>`.
 fn reference_section(
     ui: &mut egui::Ui,
     collapsed: &mut bool,
@@ -876,39 +877,58 @@ fn reference_section(
         tree::node(ui, TreeRow::leaf(&base, true, "\u{2014}"), |_| {});
         return;
     }
-    let tint = sketch_hex_color(state.settings.sketch_colors().reference);
+    let colors = state.settings.sketch_colors();
+    let (tint, broken_tint) = (sketch_hex_color(colors.reference), sketch_hex_color(colors.conflict));
     let n = rows.len();
-    let mut unlink: Option<String> = None;
+    let mut action: Option<(&'static str, String)> = None;
     for (i, row) in rows.iter().enumerate() {
         let last = i + 1 == n;
-        let mut unlink_rect = egui::Rect::NOTHING;
-        let mut unlink_clicked = false;
-        let label = format!("\u{26D3} {}", row.label);
+        let mut rects: Vec<(&'static str, egui::Rect)> = Vec::new();
+        // A broken link (its source edge is gone) reads as a warning: the mark and
+        // the name in the conflict colour, whole on its own line, and under it
+        // "source missing" with its actions, left to right Relink, Release, Unlink.
+        let label = if row.broken { format!("\u{26A0} {}", row.label) } else { format!("\u{26D3} {}", row.label) };
+        let mut button = |ui: &mut egui::Ui, verb: &'static str, text: &str, hover: &str| {
+            let resp = ui.add(crate::ui_kit::Button::new(text).size(crate::ui_kit::Size::Sm)).on_hover_text(hover);
+            rects.push((verb, resp.rect));
+            if resp.clicked() {
+                action = Some((verb, row.key.clone()));
+            }
+        };
         let resp = tree::node(
             ui,
-            TreeRow::leaf(&base, last, label.as_str()).selected(row.selected).tint(Some(tint)),
+            TreeRow::leaf(&base, last, label.as_str())
+                .selected(row.selected)
+                .tint(Some(if row.broken { broken_tint } else { tint })),
             |ui| {
-                if row.unlinkable {
-                    let button = crate::ui_kit::Button::new("Unlink").size(crate::ui_kit::Size::Sm);
-                    let resp = ui.add(button).on_hover_text("Remove this link and its geometry from the sketch");
-                    unlink_rect = resp.rect;
-                    unlink_clicked = resp.clicked();
+                if row.unlinkable && !row.broken {
+                    button(ui, "unlink", "Unlink", "Remove this link and its geometry from the sketch");
                 }
             },
         );
-        let hover = if row.unlinkable {
+        if row.broken {
+            // The row's widgets are laid out right to left: the last added is leftmost.
+            let status = if row.relinking { "pick the new edge" } else { "source missing" };
+            let guides = tree::child_guides(&base, last);
+            tree::node(ui, TreeRow::leaf(&guides, true, status).tint(Some(broken_tint)), |ui| {
+                button(ui, "unlink", "Unlink", "Remove this link and its geometry from the sketch");
+                button(ui, "release", "Release", "Keep the geometry as ordinary construction geometry the sketch owns, grounded where it is");
+                button(ui, "relink", "Relink", "Pick the model edge that replaces the missing one; the link keeps its geometry and constraints");
+            });
+        }
+        let hover = if row.broken {
+            format!("{} no longer exists in the model. Its {} stays where it was, held; Relink it to another edge, Release it into the sketch, or Unlink it", row.key, row.kind)
+        } else if row.unlinkable {
             format!("Linked {} from {} \u{2014} held where the model puts it; Unlink removes it", row.kind, row.key)
         } else {
             "The part origin \u{2014} in every sketch, held in place".to_string()
         };
         resp.label.clone().on_hover_text(hover);
         hits.insert(format!("reference:{}", row.key), resp.label.rect);
-        if row.unlinkable {
-            hits.insert(format!("unlink:{}", row.key), unlink_rect);
+        for (verb, rect) in rects {
+            hits.insert(format!("{verb}:{}", row.key), rect);
         }
-        if unlink_clicked {
-            unlink = Some(row.key.clone());
-        } else if resp.clicked() {
+        if action.is_none() && resp.clicked() {
             let additive = crate::select_mods::primary_in(ui.ctx());
             state.sketch_select_reference(&row.key, additive);
         }
@@ -916,8 +936,13 @@ fn reference_section(
             state.sketch_hover_reference(&row.key);
         }
     }
-    if let Some(key) = unlink {
-        if let Err(message) = state.sketch_unlink_reference(&key) {
+    if let Some((verb, key)) = action {
+        let result = match verb {
+            "relink" => state.sketch_arm_relink(&key),
+            "release" => state.sketch_release_reference(&key),
+            _ => state.sketch_unlink_reference(&key),
+        };
+        if let Err(message) = result {
             state.push_notice(message);
         }
     }
@@ -1003,6 +1028,8 @@ pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "sketchlist", prefix: "section:", meaning: "collapse or expand an entity-list section (section:Issues while a constraint is redundant or conflicting / section:References / section:Curves / section:Points / section:Constraints)", command: None },
     HitKeyDoc { panel: "sketchlist", prefix: "reference:", meaning: "select a References row's entities (reference:origin, or reference:<linked edge name>) to constrain or dimension against; hold ctrl to add to the selection", command: None },
     HitKeyDoc { panel: "sketchlist", prefix: "unlink:", meaning: "unlink a linked edge from the sketch (unlink:<linked edge name>): its points, curves and holds go in one undo step; the origin has none", command: Some("unlink_reference") },
+    HitKeyDoc { panel: "sketchlist", prefix: "relink:", meaning: "relink a BROKEN linked edge (relink:<linked edge name>, shown only while its source edge is gone): arms pick-edges, and the next model edge picked replaces it, keeping its geometry and constraints", command: Some("relink_reference") },
+    HitKeyDoc { panel: "sketchlist", prefix: "release:", meaning: "release a BROKEN linked edge (release:<linked edge name>): its geometry stays as ordinary grounded construction geometry and the link goes, in one undo step", command: Some("release_reference") },
     HitKeyDoc { panel: "sketchlist", prefix: "issue:", meaning: "select the redundant or conflicting constraint an Issues row names (issue:<constraint id>; its delete is del:issue:<id>)", command: None },
     HitKeyDoc { panel: "sketchlist", prefix: "geometry:", meaning: "select a curve row by entity id; hold ctrl (modifiers_set) to add to the selection", command: None },
     HitKeyDoc { panel: "sketchlist", prefix: "point:", meaning: "select a point row by entity id; hold ctrl to add to the selection", command: None },

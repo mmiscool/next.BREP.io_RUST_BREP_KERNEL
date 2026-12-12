@@ -69,25 +69,6 @@ have no glyph for. On native, the operating system's default monospace font,
 located and read at runtime via fontconfig, is the last fallback for a
 character none of the five has; it is not bundled or redistributed.
 
-### Liberation Sans and Liberation Mono (the project workspace's Markdown)
-
-The project workspace (`BREP_workspace`, compiled into native brep-app with the
-default `workspace` feature and into its browser client) compiles in six
-Liberation faces with `include_bytes!` for Markdown notes and canvas text:
-Sans Regular, Bold, Italic and Bold Italic, and Mono Regular and Bold, from the
-Liberation Fonts project (https://github.com/liberationfonts), unmodified, under
-the SIL Open Font License 1.1. Their licence text is
-`BREP_workspace/assets/fonts/Liberation-LICENSE`, which must ship with a binary
-that contains them.
-
-### egui_software_backend (vendored)
-
-`BREP_workspace/vendor/egui_software_backend` is egui_software_backend 0.0.3
-(https://github.com/emilk/egui_software_backend), MIT OR Apache-2.0, cut to its
-CPU rasteriser and moved to egui 0.35, because upstream has no egui 0.35
-release. The project workspace renders board exports with it. Its licence texts
-are in that directory (`LICENSE-MIT`, `LICENSE-APACHE`).
-
 ### Inter licence text
 
 ```text
@@ -286,26 +267,6 @@ two packages to the shipped `x86_64-pc-windows-gnu` graph of `brep-app` (read wi
 features off, and the `windows-sys` 0.59 line it uses (MIT OR Apache-2.0); its
 `log`, `raw-window-handle` and `windows-targets` 0.52 were already shipped. Not
 linked on Linux, macOS or wasm. No `AND` expression.
-
-The project workspace (2026-12-05, crate `BREP_workspace`, compiled into native
-`brep-app` by the default `workspace` feature) added to the shipped native graph
-(read with `cargo metadata --filter-platform` for `x86_64-unknown-linux-gnu` and
-`x86_64-pc-windows-gnu`, the same 32 on both): `ab_glyph`, `ab_glyph_rasterizer` and
-`owned_ttf_parser` (Apache-2.0), `blake3` (CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH
-LLVM-exception), `constant_time_eq` (CC0-1.0 OR MIT-0 OR Apache-2.0), `inflections`,
-`mime_guess2`, `nu-ansi-term`, `pulldown-cmark` and `pulldown-cmark-escape` (MIT),
-`ascii` (Apache-2.0 OR MIT), and `chunked_transfer`, `constify`, `diffy`, `ehttp`,
-`glam`, `gltf`, `gltf-derive`, `gltf-json`, `home`, `image-webp`, `lazy_static`,
-`markdown-editor-core`, `pdf-writer`, `ron`, `strength_reduce`, `tempfile`,
-`tiny_http`, `typeid`, `unicase`, `ureq-proto` and `utf8-zero` (MIT OR Apache-2.0).
-No `AND` expression and no copyleft term. The workspace picks files with the app's
-own explorer, so neither `rfd` nor `tinyfiledialogs` (zlib-acknowledgement, C code)
-is in its native build (the CAD app's Windows build has `rfd`, below). Its browser client (the crate built for wasm32, served by
-`brep-app --workspace-serve`; not the CAD app's wasm) adds `rfd` (MIT, the browser's
-file input), `wasm-streams` (MIT OR Apache-2.0) and `zlib-rs` (Zlib); its `AND`
-expressions are the ones the CAD app already has (`epaint_default_fonts`,
-`unicode-ident`, `dpi`). The vendored `egui_software_backend` and the Liberation
-fonts are described above.
 
 To regenerate the inventory after a dependency change:
 

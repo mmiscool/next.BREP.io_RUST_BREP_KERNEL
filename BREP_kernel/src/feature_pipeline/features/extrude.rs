@@ -199,7 +199,18 @@ fn build_straight(
             outer.curves.clone()
         };
 
-        let mut solid = extrude_profile_brep(&outer_curves, direction, total)?;
+        let mut solid = extrude_profile_brep(&outer_curves, direction, total).map_err(|refusal| {
+            // A loop that crosses itself is the sketch's to fix: name it, so the owner of the
+            // document knows where to look (the point is already in the message).
+            let crossed = matches!(&refusal.class, crate::RefusalClass::InvalidInput { what } if what == "profile_crossing");
+            if !crossed {
+                return refusal;
+            }
+            let source = if from_face { format!("face {name}") } else { format!("sketch {name}") };
+            refusal.with_message(|message| {
+                format!("{message}. A loop of {source} crosses itself there: edit it so the loop closes without crossing itself")
+            })
+        })?;
 
         // Face order (sweep_topology.rs): [sidewalls in INPUT order..., bottom, top].
         {

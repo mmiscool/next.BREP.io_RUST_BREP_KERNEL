@@ -346,9 +346,12 @@ fn check_inputs(
     if !finite(neutral_point) {
         return Err(KernelRefusal::input(KernelStage::Collect, "neutral_point", format!("{OP}: the neutral point must be finite")));
     }
-    if !angle_radians.is_finite() || angle_radians.abs() >= 89.0f64.to_radians() {
+    // Any angle short of upright is a draft: near 90° the face lies almost square to the pull
+    // and meets the opposite side close to the hinge, which the closed-form section answers like
+    // any other. At or past 90° the face would lean back over its own hinge.
+    if !angle_radians.is_finite() || angle_radians.abs() >= std::f64::consts::FRAC_PI_2 {
         return Err(KernelRefusal::input(KernelStage::Collect, "angle", format!(
-            "{OP}: the draft angle must be finite and less than 89° either way (got {angle_radians})"
+            "{OP}: the draft angle must be finite and less than 90° either way (got {angle_radians})"
         )));
     }
     if face_ids.is_empty() {

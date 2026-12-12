@@ -275,7 +275,7 @@ fn thicken_face(handle: u32, face_id: u64, distance: f64) -> Result<Vec<BrepSoli
 /// `coedge.pcurve` is already oriented along the loop traversal (verified by
 /// `parameter_space_area`, which walks pcurves natively), so a loop is just its
 /// pcurves in order; winding is normalized against the OUTER loop's signed area.
-fn build_trim_loops(face: &FaceRecord) -> Result<Vec<Vec<NurbsCurve>>, String> {
+pub(crate) fn build_trim_loops(face: &FaceRecord) -> Result<Vec<Vec<NurbsCurve>>, String> {
     if face.loops.is_empty() {
         return Err("thicken: face has no trim loops".into());
     }

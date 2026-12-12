@@ -35,6 +35,24 @@ pub(super) fn outward_side_widen_on() -> bool {
     crate::switch!("BREP_OFFSET_OUTWARD_SIDE_WIDEN", true)
 }
 
+/// `BREP_OFFSET_SLID_TRIM_REFLEX_SIDES` (default on; `=0` restores): a face with a
+/// REFLEX junction is measured by [`slid_trim_falls_short`] too, on its convex
+/// sides only, instead of being kept on its slid trim unmeasured.
+///
+/// Cause: a box's end face, bounded by
+/// lines and the convex r = 9 arc of a fillet on the box's top edge, meets a
+/// cylinder standing out of it along a reflex line. Grown outward by 1, its
+/// slid trim scaled the arc about the patch centre (by 1.2 and 1.156) into a
+/// curve inside the fillet's r = 10 offset, so the end plane and the fillet's
+/// offset met in no section and the cylinder's section along the plane
+/// stopped 0.63 short of the fillet's ("cut junction bridge refused"). At a
+/// reflex junction the neighbour's offset crosses the plane inside any trim
+/// (the slid one already relies on that cut), so the full rectangle is as
+/// safe there as the slid trim.
+pub(super) fn slid_trim_reflex_sides_on() -> bool {
+    crate::switch!("BREP_OFFSET_SLID_TRIM_REFLEX_SIDES", true)
+}
+
 thread_local! {
     /// How many faces this thread has widened, read around one body's build.
     static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -489,6 +507,12 @@ fn reseamed(surface: &NurbsSurface, along_u: bool, cut: f64, forward: bool) -> R
 /// synchronisation with the trim it has). Read on the trim's edges: each
 /// sample moved back onto the source plane must lie at least the pad (less
 /// 2%) from the source outline.
+///
+/// Under `BREP_OFFSET_SLID_TRIM_REFLEX_SIDES` a REFLEX junction (every station
+/// reflex) no longer keeps the slid trim unmeasured: its edges are left out of
+/// the outline, and a trim sample within one pad of them is not read (the
+/// slide need not move a reflex side, whose neighbour's offset cuts the plane
+/// inside the trim). At least one convex side must remain to be measured.
 pub(super) fn slid_trim_falls_short(
     source: &BrepSolid,
     face: &FaceRecord,
@@ -501,7 +525,10 @@ pub(super) fn slid_trim_falls_short(
         return Ok(false);
     }
     let edge_by_id = source.edges.iter().map(|edge| (edge.id, edge)).collect::<HashMap<_, _>>();
+    let reflex_sides = slid_trim_reflex_sides_on();
     let mut outline = Vec::new();
+    // The reflex sides' samples (`BREP_OFFSET_SLID_TRIM_REFLEX_SIDES` only).
+    let mut reflex_outline = Vec::new();
     for coedge in face.loops.iter().flat_map(|record| &record.coedges) {
         let Some(edge) = edge_by_id.get(&coedge.edge_id) else { return Ok(false) };
         if edge.degenerate {
@@ -512,11 +539,18 @@ pub(super) fn slid_trim_falls_short(
             return Ok(false);
         }
         let stations = junction_stations(face, coedge, edge, mate)?;
-        if stations.is_empty() || stations.iter().any(|station| !station.is_convex()) {
+        if stations.is_empty() {
             return Ok(false);
         }
+        let side = if stations.iter().all(|station| station.is_convex()) {
+            &mut outline
+        } else if reflex_sides && stations.iter().all(|station| !station.is_convex()) {
+            &mut reflex_outline
+        } else {
+            return Ok(false);
+        };
         for k in 0..=128 {
-            outline.push(edge.curve.evaluate(edge.t0 + (edge.t1 - edge.t0) * k as f64 / 128.0).or_refuse(KernelStage::Refine, "evaluate")?);
+            side.push(edge.curve.evaluate(edge.t0 + (edge.t1 - edge.t0) * k as f64 / 128.0).or_refuse(KernelStage::Refine, "evaluate")?);
         }
     }
     if outline.is_empty() {
@@ -532,6 +566,9 @@ pub(super) fn slid_trim_falls_short(
         }
         for k in 0..=32 {
             let point = edge.curve.evaluate(edge.t0 + (edge.t1 - edge.t0) * k as f64 / 32.0).or_refuse(KernelStage::Refine, "evaluate")?.add(back);
+            if reflex_outline.iter().any(|q| q.sub(point).length() < pad) {
+                continue;
+            }
             let near = outline.iter().map(|q| q.sub(point).length()).fold(f64::INFINITY, f64::min);
             shortest = shortest.min(near);
         }
