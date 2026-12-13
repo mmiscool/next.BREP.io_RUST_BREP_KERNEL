@@ -223,14 +223,29 @@ impl Dropper<'_> {
     /// `limit` apart (at least 0.01, at most a quarter cutter radius) and held
     /// to half the limit, so a dip between two samples stays within it.
     fn chord_dips(&mut self, a: Sample, b: Sample, limit: f64, runner: &mut Runner<'_>) -> Result<bool, CamError> {
-        let (pa, _) = place(self.d, a.u, a.theta, a.rho);
-        let (pb, _) = place(self.d, b.u, b.theta, b.rho);
-        let step = limit.max(0.01).min((0.25 * self.cutter.radius()).max(0.01));
-        let n = ((pa.distance(pb) / step).ceil() as usize).clamp(1, 100_000);
+        let (mesh, index, cutter) = (self.mesh, self.index, self.cutter);
+        // THE MACHINE MOVES IN A STRAIGHT LINE between two CL points, so the
+        // chord is certified in Cartesian space: position and tool axis are
+        // interpolated between p0 and p1. The parameter-space `(u, theta, rho)`
+        // linearisation this used to check lies on the cylinder of changing
+        // radius and can pass beside a wall the real segment cuts through
+        // (measured up to +2.368 mm in the band x = 44..115 of the test part,
+        // where a spiral chord combines dtheta ~ 4.4 deg with a large drho).
+        let (p0, axis0) = place(self.d, a.u, a.theta, a.rho);
+        let (p1, axis1) = place(self.d, b.u, b.theta, b.rho);
+        let step = (0.5 * limit).max(0.01).min((0.25 * cutter.radius()).max(0.01));
+        let n = ((p0.distance(p1) / step).ceil() as usize).clamp(1, 100_000);
         for k in 1..n {
             let f = k as f64 / n as f64;
-            let (u, theta, rho) = (a.u + (b.u - a.u) * f, a.theta + (b.theta - a.theta) * f, a.rho + (b.rho - a.rho) * f);
-            if self.drop(u, theta, runner)? - rho > 0.5 * limit {
+            let p = p0.lerp(p1, f);
+            let axis = axis0
+                .lerp(axis1, f)
+                .normalized()
+                .ok_or_else(|| CamError::InvalidInput("rotary chord: degenerate tool axis".into()))?;
+            let drop = drop_along(mesh, index, cutter, p, axis, cutter.radius(), self.tolerance, runner)?;
+            self.samples += 1;
+            self.candidates += drop.candidates;
+            if drop.offset > 0.5 * limit {
                 return Ok(true);
             }
         }
