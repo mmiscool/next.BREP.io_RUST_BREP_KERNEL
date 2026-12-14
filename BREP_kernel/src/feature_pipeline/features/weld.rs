@@ -6,12 +6,67 @@ use crate::Vec3;
 
 #[path = "weld_fit.rs"]
 mod fit;
+pub(super) fn member_clear(scene: &crate::feature_pipeline::SceneMap, body: &crate::BrepSolid, id: &str) -> Result<(), String> {
+    fit::clear(scene, body, id, crate::tolerance::WELD_FLOOR)?
+        .map_err(|reason| reason.replace("the bead", "the member"))
+}
 #[path = "weld_spline.rs"]
 mod spline;
 #[path = "weld_groove.rs"]
 pub(crate) mod groove;
 #[path = "weld_lap.rs"]
 pub(crate) mod lap;
+
+/// Rigid transport of the actual, verified root section. All vectors in model space.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub enum JointRun {
+    Line { displacement: Vec3 },
+    Arc { centre: Vec3, axis: Vec3, radians: f64 },
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct FilletJoint {
+    pub id: String,
+    pub faces: [String; 2],
+    pub solids: [String; 2],
+    pub root: Vec3,
+    pub toes: [Vec3; 2],
+    pub normals: [Vec3; 2],
+    pub run: JointRun,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FilletSide { Near, Far }
+
+/// One actual fitted stretch. The stable key is (joint.id, side, pass, interval).
+/// Pass and interval are one-based, independent of the bead naming convention.
+/// Stations are arc lengths on this side's directed seam, in model units.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct FilletRun {
+    pub joint: FilletJoint,
+    pub bead: String,
+    pub side: FilletSide,
+    pub pass: u32,
+    pub interval: u32,
+    pub stations: [f64;2],
+}
+
+impl FilletJoint {
+    fn verified(id: &str, joint: &fit::Fit, piece: &fit::Piece) -> Self {
+        let [offset,a,b] = piece.section;
+        let root = piece.run.start.add(offset);
+        let run = match piece.run.run {
+            fit::Run::Line => JointRun::Line { displacement: piece.run.tangent.scale(piece.run.length) },
+            fit::Run::Arc { centre, axis, angle } => JointRun::Arc { centre, axis, radians: angle },
+        };
+        Self {
+            id: id.into(), root, toes: [root.add(a),root.add(b)], run,
+            faces: joint.faces.each_ref().map(|f| f.name.clone()),
+            solids: joint.faces.each_ref().map(|f| f.solid.clone()),
+            normals: joint.faces.each_ref().map(|f| f.normal),
+        }
+    }
+}
 
 /// How the bead section is placed around a straight seam.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -537,6 +592,42 @@ fn build(ctx: &FeatureContext, tacks: Option<Tacks>) -> Result<FeatureResult, St
                 }
                 match checked {
                     Ok(()) => {
+                        // Export only complete fits. Reuse the exact sliced seam and section
+                        // that made the solid, including the rotation at its first station.
+                        let records = |chain:&fit::Chain, fits:&[fit::Fit], bodies:&Bodies, side| {
+                            if tacks.is_some() || contour.is_some() || fits.iter().any(|j|j.skip != [0.,0.])
+                                || bodies.is_empty() || fits.len()!=chain.runs.len() { return None; }
+                            let mut offsets = Vec::new();
+                            let mut station = 0.;
+                            for seam in &chain.runs {
+                                offsets.push(station);
+                                station += seam.length;
+                            }
+                            let mut records = Vec::new();
+                            for (bead,pieces,_) in bodies {
+                                if pieces.is_empty() { return None; }
+                                for piece in pieces {
+                                    let seam = chain.runs.get(piece.index)?;
+                                    let from = offsets[piece.index]+piece.from*seam.length;
+                                    let start = fits[piece.index].carried(seam,piece.from);
+                                    let joint = FilletJoint::verified(&ctx.id,&start,piece);
+                                    // Never reuse an untrimmed run if the verified end plane
+                                    // actually shortened or extended the root at a mitre.
+                                    for (end,trim) in piece.trim.ends.iter().enumerate() {
+                                        if let Some((point,normal,_)) = trim {
+                                            let root = piece.run.at(end as f64).add(piece.run.carry(end as f64,piece.section[0]));
+                                            if root.sub(*point).dot(*normal).abs()>1e-7 { return None; }
+                                        }
+                                    }
+                                    records.push(FilletRun {
+                                        joint,bead:bead.clone(),side,pass:1,interval:records.len() as u32+1,
+                                        stations:[from,from+piece.run.length],
+                                    });
+                                }
+                            }
+                            Some(records)
+                        };
+                        let mut runs = records(&chain,fits,&built,FilletSide::Near);
                         let far_fits;
                         let mut joints: Vec<&fit::Fit> = fits.iter().collect();
                         // The far side: the mirror joint across the standing
@@ -558,6 +649,10 @@ fn build(ctx: &FeatureContext, tacks: Option<Tacks>) -> Result<FeatureResult, St
                                 }
                                 match outcome {
                                     Ok(()) => {
+                                        runs = runs.and_then(|mut near| {
+                                            near.extend(records(&far_chain,&found,&far,FilletSide::Far)?);
+                                            Some(near)
+                                        });
                                         far_fits = found;
                                         joints.extend(far_fits.iter());
                                         built.extend(far);
@@ -568,6 +663,21 @@ fn build(ctx: &FeatureContext, tacks: Option<Tacks>) -> Result<FeatureResult, St
                             }
                             Some(Err(reason)) if placement == Placement::Fitted => return Err(format!("fitted placement: both sides: {reason}")),
                             Some(Err(reason)) => not_built(&mut result, &seam, format!("has a bead on one side only: {reason}")),
+                        }
+                        if result.fulfilment.is_none() {
+                            result.fillet_runs = runs.unwrap_or_default();
+                            if result.fillet_runs.is_empty() {
+                                result.weld_path_limit = Some(if tacks.is_some() { "Tack runs need a separate procedure" }
+                                    else if contour.is_some() { "A contoured face has no verified triangular work section" }
+                                    else { "A bridged or displaced root has no verified joint target" }.into());
+                            }
+                        }
+                        // A verified single depositing run only. A bridged root
+                        // need not lie on either body and needs a separate target rule.
+                        if tacks.is_none() && sides == Sides::One && intermittent == Intermittent::Continuous
+                            && contour.is_none() && fits.len() == 1 && fits[0].skip == [0.,0.]
+                            && built.len() == 1 && built[0].1.len() == 1 {
+                            result.fillet_joint = Some(FilletJoint::verified(&ctx.id, &fits[0], &built[0].1[0]));
                         }
                         // Leg order, each body once.
                         for solid in joints.iter().flat_map(|joint| joint.faces.iter().map(|face| face.solid.clone())) {
@@ -594,6 +704,10 @@ fn build(ctx: &FeatureContext, tacks: Option<Tacks>) -> Result<FeatureResult, St
         };
         if sides == Sides::Both && fitted.is_none() && !bodies.is_empty() && result.fulfilment.is_none() {
             not_built(&mut result, &seam, "has a bead on one side only: both sides mirrors a fitted joint, and Placement is MANUAL".into());
+        }
+        if !bodies.is_empty() {
+            result.deposited_length = Some(bodies.iter().flat_map(|(_,pieces,_)| pieces)
+                .map(|piece| piece.run.length).sum());
         }
         for (name, _, solid) in bodies {
             result.added.push(common::register_added(solid, &name));
@@ -835,6 +949,12 @@ pub(crate) fn pose(result: &mut FeatureResult, delta: crate::AffineTransform, sk
             .collect::<Result<Vec<_>, _>>().map(|curves| (name.clone(), curves))
     }).collect::<Result<Vec<_>, _>>()?;
     for (handle, body) in bodies { crate::replace_registered_solid(handle, body)?; }
+    // A rigid fallback after consumption cannot revalidate the supports.
+    // Only a successful rebuild against solved faces can restore the record.
+    result.fillet_joint = None;
+    result.fillet_runs.clear();
+    result.groove_fill = None;
+    result.weld_path_limit = Some("Rebuild the joint at its solved position".into());
     result.paths = paths;
     for (_, frame) in &mut result.frames { *frame = posed_frame(*frame, delta); }
     for (_, point) in &mut result.points { point.position = delta.point(point.position); }

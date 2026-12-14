@@ -25,6 +25,7 @@ pub mod corner;
 pub mod creased_rim;
 pub mod edge;
 pub mod fold;
+pub mod homothetic_crease;
 pub mod miter;
 pub mod network;
 pub mod consumed_face;
@@ -250,6 +251,15 @@ pub fn blend_notes_truncate(mark: usize) {
     BLEND_NOTES.with(|notes| notes.borrow_mut().truncate(mark));
 }
 
+/// The notes recorded since `mark`, taken off the ledger.
+pub fn take_blend_notes_since(mark: usize) -> Vec<String> {
+    BLEND_NOTES.with(|notes| {
+        let mut notes = notes.borrow_mut();
+        let at = mark.min(notes.len());
+        notes.split_off(at)
+    })
+}
+
 /// A fillet chain wall that SHIPPED short of the construction request its
 /// accepted rung made (`KernelTolerances::model` on the wall between its
 /// rails): which wall — the blend face's name and its exact surface — what
@@ -264,6 +274,9 @@ pub struct WallModelReport {
     /// rung's deficit, a ladder rung's local refinement), verbatim.
     pub detail: Option<String>,
     pub budget: crate::ApproximationBudget,
+    /// The wall acceptance bar the lane accepted this wall at; carried on a
+    /// `blend.wall_model` report as `fit_tolerance`.
+    pub fit_tolerance: f64,
 }
 
 thread_local! {
@@ -449,6 +462,16 @@ pub fn take_blend_approximations(bodies: &[(&str, &crate::BrepSolid)]) -> Vec<cr
                         "{what} {reading}, against a construction request of {:.3e} mm (accepted at the intersection-fit bar); {budget}",
                         report.request,
                     )
+                } else if report.budget.reason == crate::BudgetReason::Unread {
+                    // Unread: some reading acceptance needs could not be
+                    // taken, so the worst is UNKNOWN; the readable component's
+                    // worst is never offered as the wall's reading.
+                    format!(
+                        "the blend wall {wall} ships from a rung whose acceptance could not be fully read: part of it is \
+                         UNMEASURED, so its distance from its exact construction is UNKNOWN (the largest READABLE reading is \
+                         {:.3e} mm against its acceptance bar {:.3e} mm, not the worst); {budget}",
+                        report.residual, report.request,
+                    )
                 } else if unaccepted {
                     format!(
                         "the blend wall {wall} ships from a rung that never met acceptance: its worst reading \
@@ -473,6 +496,7 @@ pub fn take_blend_approximations(bodies: &[(&str, &crate::BrepSolid)]) -> Vec<cr
                     volume_bound: None,
                     edges: Vec::new(),
                     budget: Some(report.budget.clone()),
+                    fit_tolerance: (!unaccepted).then_some(report.fit_tolerance),
                     message,
                 });
             }
@@ -492,7 +516,7 @@ pub(crate) use edge::{blend_closed_edge_reusing, remember_closed_refusal, Closed
 pub(crate) use edge::blend_consumed_open_strip;
 // BREP_FILLET_ROLLOVER_BUILD: a lip ring whose planar strip is consumed whole.
 mod consumed_ring;
-pub(crate) use consumed_ring::blend_consumed_ring;
+pub(crate) use consumed_ring::{blend_consumed_ring, blend_touching_ring};
 pub(crate) use consumed_ring::with_signed_radii;
 pub use collapse::is_full_width_collapse;
 pub use planar_chart::{

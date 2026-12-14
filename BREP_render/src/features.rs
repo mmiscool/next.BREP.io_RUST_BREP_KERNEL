@@ -159,6 +159,7 @@ pub fn feature_icon(kind: &str) -> Option<char> {
         "S3D" | "SKETCH3D" | "3D SKETCH" => 0xE0C6,
         "SP" | "SPLINE" => 0xE03A,
         "WP" | "WAYPOINT" => 0xE03B,
+        "FRAME" | "FRAME.PLATE" => 0xE0D6,
         "WELD" => 0xE0D6,
         "WELD.GROOVE" => 0xE0D8,
         "WELD.SPOT" => 0xE0D9,

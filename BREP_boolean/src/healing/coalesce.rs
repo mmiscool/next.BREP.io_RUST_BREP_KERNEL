@@ -448,6 +448,15 @@ fn merge_curve_continuation_edges_impl(
     let mut result = solid.clone();
     let mut rejected = rustc_hash::FxHashSet::<(u64, u64)>::default();
     let mut area_terms = crate::mass_properties::AreaTerms::default();
+    // Face slots are stable for this call: a join replaces coedges in the
+    // two faces and removes the old edges and vertices. Keep the exact area
+    // of a successfully checked, committed face for the next prior-area read.
+    let mut committed_areas = (crate::switch!("BREP_CONTINUATION_FACE_AREA_MEMO", false)
+        && crate::env_read::read_once_enabled()
+        && continuation_area_terms_on()
+        && !continuation_area_terms_check())
+        .then(HashMap::default);
+    let mut area_memo_hits = 0usize;
     loop {
         let edges = result
             .edges
@@ -872,8 +881,16 @@ fn merge_curve_continuation_edges_impl(
         else {
             break;
         };
-        let before_face = guard_area(faces[face_index], &mut area_terms)?;
-        let before_mate = guard_area(faces[first_mate.face], &mut area_terms)?;
+        let mut before_area = |index| {
+            if let Some(area) = committed_areas.as_ref().and_then(|areas| areas.get(&index)) {
+                area_memo_hits += 1;
+                Ok(*area)
+            } else {
+                guard_area(faces[index], &mut area_terms)
+            }
+        };
+        let before_face = before_area(face_index)?;
+        let before_mate = before_area(first_mate.face)?;
         drop(faces);
         drop(edges);
         // IN PLACE (`BREP_CONTINUATION_IN_PLACE`, default on; `=0` restores the clone): the join edits the solid itself and
@@ -982,13 +999,18 @@ fn merge_curve_continuation_edges_impl(
         };
         #[cfg(not(test))]
         let forced = false;
-        if forced || !preserves_area(
-            before_face,
-            guard_area(candidate_faces[face_index], &mut area_terms)?,
-        ) || !preserves_area(
-            before_mate,
-            guard_area(candidate_faces[first_mate.face], &mut area_terms)?,
-        ) {
+        let after_areas = if forced {
+            None
+        } else {
+            let face_area = guard_area(candidate_faces[face_index], &mut area_terms)?;
+            if preserves_area(before_face, face_area) {
+                let mate_area = guard_area(candidate_faces[first_mate.face], &mut area_terms)?;
+                preserves_area(before_mate, mate_area).then_some((face_area, mate_area))
+            } else {
+                None
+            }
+        };
+        let Some((after_face, after_mate)) = after_areas else {
             // This exact pair crosses a periodic p-curve branch. Leave it
             // split and continue searching for other safe candidates.
             rejected.insert(if first_edge_id < second_edge_id {
@@ -1005,7 +1027,7 @@ fn merge_curve_continuation_edges_impl(
                 candidate.edges.pop();
             }
             continue;
-        }
+        };
         drop(candidate_faces);
         candidate
             .edges
@@ -1025,6 +1047,13 @@ fn merge_curve_continuation_edges_impl(
         if let Some(cloned) = cloned {
             result = cloned;
         }
+        if let Some(areas) = &mut committed_areas {
+            areas.insert(face_index, after_face);
+            areas.insert(first_mate.face, after_mate);
+        }
+    }
+    if area_memo_hits != 0 && crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+        eprintln!("continuation face area memo: reused {area_memo_hits} prior readings");
     }
     Ok(result)
 }

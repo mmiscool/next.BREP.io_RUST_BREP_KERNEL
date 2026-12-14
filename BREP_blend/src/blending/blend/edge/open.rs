@@ -1,6 +1,9 @@
 use crate::{KernelRefusal, KernelStage, OrRefuse};
 use super::*;
 
+#[path = "chamfer_tangent.rs"]
+mod chamfer_tangent;
+
 // BREP_FILLET_ROLLOVER_BUILD: an open convex edge whose planar strip is consumed whole.
 #[path = "open_consumed.rs"]
 mod consumed;
@@ -47,6 +50,15 @@ pub(super) fn blend_open_edge_impl(
     let (second_face, second_loop, second_coedge) =
         locate_mate(solid, edge_id, Some((first_face.id, first_loop)))?;
     let mid_radius = radius_at(edge.t0 + (edge.t1 - edge.t0) * 0.5);
+    if chamfer && crate::switch!("BREP_CHAMFER_TANGENT_CHORD", true)
+        && matches!(crate::blend::setback::active(), Some(crate::blend::setback::SetbackLaw::Distances { .. }))
+        && constant == Some(mid_radius)
+    {
+        let mates = [(first_face, first_loop, first_coedge), (second_face, second_loop, second_coedge)];
+        if let Some(body) = chamfer_tangent::build(solid, edge, mates, mid_radius, name) {
+            return Ok(body);
+        }
+    }
     let (rho1, rho2) = signed_radii(
         edge,
         first_face,
@@ -491,6 +503,7 @@ pub(super) fn blend_open_edge_mated(
             request: bar,
             residual: measured,
             detail: Some(detail),
+            fit_tolerance: wall_bar,
             budget: crate::ApproximationBudget {
                 reason,
                 rounds_used: rungs_used,

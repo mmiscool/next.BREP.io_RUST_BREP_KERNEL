@@ -154,7 +154,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         .find(|(_, candidate)| **candidate == handle)
         .map(|(name, _)| name.clone())
         .ok_or("emboss: the face's solid has no name in the scene")?;
-    let out = emboss(&split, &regions, height, mode, feature_id)?;
+    let out = emboss(&split, &regions, height, mode, feature_id, keeps_pieces(ctx.params))?;
     if let Some(sketch) = sketch {
         common::consume_sketch(ctx, &sketch, &mut result);
     }
@@ -326,7 +326,7 @@ fn odd_regions(split: &BrepSolid, face_name: &str, feature_id: &str) -> Result<V
 }
 
 /// Raise or sink each region of `split` by `height` and fold the slabs into it.
-fn emboss(split: &BrepSolid, regions: &[Region], height: f64, mode: Mode, feature_id: &str) -> Result<BrepSolid, String> {
+fn emboss(split: &BrepSolid, regions: &[Region], height: f64, mode: Mode, feature_id: &str, marked: bool) -> Result<BrepSolid, String> {
     let mut slabs = Vec::with_capacity(regions.len());
     for (index, region) in regions.iter().enumerate() {
         let face = split
@@ -343,9 +343,17 @@ fn emboss(split: &BrepSolid, regions: &[Region], height: f64, mode: Mode, featur
             Mode::Deboss => -height,
         };
         let thickness = if face.same_sense { outward } else { -outward };
-        check_no_fold(face, thickness, height, mode).map_err(|error| format!("{error} (region {})", region.token))?;
+        let factor = check_no_fold(face, thickness, height, mode).map_err(|error| format!("{error} (region {})", region.token))?;
         let loops = thicken::build_trim_loops(face)?;
-        let mut bodies = crate::thicken_trimmed_sheet(&face.surface, &loops, thickness, false)
+        // The thickener's closing soundness scan looks for faces that cross
+        // and holes that leave their face. On a plane, cylinder or cone, an
+        // offset kept to half the tightest radius of curvature in the region
+        // (`1 − t·κ ≥ ½`) of loops that neither cross nor touch (the parity
+        // refusal in `odd_regions`) can make neither: see
+        // `thicken_trimmed_sheet_proved_regular`.
+        let analytic = matches!(face.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. }) | Some(crate::AnalyticSurface::RuledRevolution { .. }));
+        let thicken = if analytic && factor.is_finite() && factor >= 0.5 { crate::thicken_trimmed_sheet_proved_regular } else { crate::thicken_trimmed_sheet };
+        let mut bodies = thicken(&face.surface, &loops, thickness, false)
             .map_err(|error| format!("emboss: region {} could not be thickened: {error}", region.token))?;
         if bodies.len() != 1 {
             return Err(format!("emboss: region {} folds over itself at height {height}: it would come apart in {} pieces", region.token, bodies.len()));
@@ -361,8 +369,12 @@ fn emboss(split: &BrepSolid, regions: &[Region], height: f64, mode: Mode, featur
     let options = BooleanOptions::default();
     let before = crate::solid_mass_properties(split)?.volume;
     // The splice, when it can prove each slab touches the body on its base
-    // alone (and has validated what it built); otherwise the booleans.
-    let spliced = if splice::enabled() {
+    // alone (and has validated what it built); otherwise the booleans. Only an
+    // Emboss carrying the `keepPieces` marker: on it the boolean path names
+    // every edge as the splice does, where on one saved before the marker its
+    // second and later booleans rename base edges that later picks may hold,
+    // so a saved document replays as saved.
+    let spliced = if marked && splice::enabled() {
         let pieces: Vec<splice::Slab> = regions
             .iter()
             .zip(&slabs)
@@ -508,13 +520,14 @@ fn restore_kept_names(result: &mut BrepSolid, split: &BrepSolid, regions: &[Regi
 
 /// Refuse a height that reaches a centre of curvature of the face over the
 /// region: the offset folds there (`1 − t·κ ≤ 0`, κ against Su × Sv).
+/// Returns the smallest `1 − t·κ` read.
 ///
 /// The curvature is read IN the region: along its boundary pcurves (where a
 /// developable face's tightest curvature over a region lies: a cone's
 /// curvature grows toward its apex, and the region's nearest point to the
 /// apex is on its boundary) and at the interior points of a grid over the
 /// region's parameter box that the boundary encloses.
-fn check_no_fold(face: &FaceRecord, thickness: f64, height: f64, mode: Mode) -> Result<(), String> {
+fn check_no_fold(face: &FaceRecord, thickness: f64, height: f64, mode: Mode) -> Result<f64, String> {
     let (boundary, interior) = parameter_samples(face, 48, 24)?;
     let samples: Vec<[f64; 2]> = boundary.into_iter().chain(interior).collect();
     let mut worst = f64::INFINITY;
@@ -536,7 +549,7 @@ fn check_no_fold(face: &FaceRecord, thickness: f64, height: f64, mode: Mode) -> 
         };
         return Err(format!("emboss: the {what} {height} reaches the face's centre of curvature (radius {radius:.6}); make it smaller"));
     }
-    Ok(())
+    Ok(worst)
 }
 
 /// Name the slab's top (or floor) and walls from the region and the sketch.
@@ -601,12 +614,17 @@ fn name_slab(slab: &mut BrepSolid, region: &FaceRecord, split: &BrepSolid, token
         wall_count += 1;
         let edge = slab.edges.iter().find(|edge| edge.id == shared[0]).ok_or("emboss: a slab edge is missing")?;
         let middle = edge.curve.evaluate(0.5 * (edge.t0 + edge.t1))?;
-        let source = region_edges.iter().find(|candidate| {
-            crate::project_point_to_curve(&candidate.curve, middle).is_ok_and(|projection| {
+        // The nearest region edge, not the first within reach: on a large
+        // body the reach spans neighbouring letters' edges.
+        let source = region_edges
+            .iter()
+            .filter_map(|candidate| {
+                let projection = crate::project_point_to_curve(&candidate.curve, middle).ok()?;
                 let (low, high) = (candidate.t0.min(candidate.t1), candidate.t0.max(candidate.t1));
-                projection.distance <= 1e3 * snap && projection.u >= low - 1e-9 && projection.u <= high + 1e-9
+                (projection.distance <= 1e3 * snap && projection.u >= low - 1e-9 && projection.u <= high + 1e-9).then_some((projection.distance, *candidate))
             })
-        });
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, edge)| edge);
         let name = match source.and_then(|edge| edge.name.as_deref()).filter(|name| !name.contains('|')) {
             Some(edge_name) => format!("{edge_name}:WALL"),
             None => format!("{feature_id}:W{wall_count}"),

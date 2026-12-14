@@ -8,6 +8,16 @@ use crate::scene::{solid_display_from_payload, RenderScene, SolidDisplay};
 use brep_kernel::{display_payloads_handles_native, execute_history, HistoryRequest};
 use std::collections::HashMap;
 
+/// Facts from the accepted weld result, before later features consume bodies.
+#[derive(Debug,Clone,serde::Serialize,serde::Deserialize)]
+pub struct WeldRecord {
+    pub status: String,
+    pub joints: Vec<String>,
+    pub prepared: Vec<String>,
+    pub deposited: Option<f64>,
+    pub beads: usize,
+}
+
 /// Non-fatal diagnostics from a scene build (mirrors the previous app's run-history
 /// reporting: a failed feature halts the remaining features but the solids
 /// built so far still display — seeing what a failing history DID build is the
@@ -132,6 +142,18 @@ pub struct SceneBuildReport {
     /// worker boundary.
     #[serde(default)]
     pub paths: Vec<(String, Vec<brep_kernel::NurbsCurve>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_cuts: Vec<brep_kernel::feature_pipeline::MemberCut>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub weld_records: std::collections::BTreeMap<String,WeldRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fillet_joints: Vec<brep_kernel::feature_pipeline::FilletJoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fillet_runs: Vec<brep_kernel::feature_pipeline::FilletRun>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub groove_fills: Vec<brep_kernel::feature_pipeline::GrooveFill>,
+    #[serde(default,skip_serializing_if="std::collections::BTreeMap::is_empty")]
+    pub weld_path_limits: std::collections::BTreeMap<String,String>,
     /// Named world POINTS this run produced `(point name, point)`, in run order —
     /// a SKETCH publishes every solved point under `{id}:P{pid}` with its
     /// construction flag. Surfaced here (exactly like [`Self::paths`]) so the
@@ -276,6 +298,14 @@ fn fold_history(result: &brep_kernel::HistoryResult, report: &mut SceneBuildRepo
             }
             reused.remove(removed);
             creators.remove(removed);
+            // A consumed stretch invalidates the whole set. Replanning just
+            // the surviving bodies would silently change manual run numbers.
+            let invalid:std::collections::BTreeSet<_> = report.fillet_runs.iter()
+                .filter(|r| &r.bead==removed || r.joint.solids.contains(removed))
+                .map(|r|r.joint.id.clone()).collect();
+            report.groove_fills.retain(|g| &g.id!=removed && !g.solids.contains(removed));
+            report.fillet_runs.retain(|r| !invalid.contains(&r.joint.id));
+            report.fillet_joints.retain(|j| &j.id != removed && !j.solids.contains(removed));
             // NOTE: `entity_origin` is deliberately NOT pruned here — see its doc on
             // `SceneLayout`. First-writer-with-no-pruning is the whole point.
         }
@@ -370,6 +400,39 @@ fn fold_history(result: &brep_kernel::HistoryResult, report: &mut SceneBuildRepo
         // The named path chains this feature published (a SKETCH emits its whole
         // chain under `{id}` and every model segment under `{id}:G{gid}`) — carried
         // through so the engine can draw the segments no closed profile covers.
+        if feature.error.is_none() {
+            if feature.fulfilment.is_none() && feature.suppressed_by.is_none() {
+                report.groove_fills.extend(feature.groove_fill.iter().cloned());
+                report.fillet_runs.extend(feature.fillet_runs.iter().cloned());
+            }
+            report.fillet_joints.extend(feature.fillet_joint.iter().cloned());
+        }
+        report.member_cuts.extend(feature.member_cut.iter().cloned());
+        if brep_kernel::is_weld_type(&feature.feature_type) {
+            let reason = feature.weld_path_limit.as_deref().or_else(|| {
+                if feature.fulfilment.is_some() { Some("Incomplete joint fit. Rebuild every bead against its supports.") }
+                else if feature.feature_type=="WELD.GROOVE" && feature.groove_fill.is_none() {
+                    Some("Select a verified flush groove with one opening and straight flanks")
+                } else { None }
+            });
+            if let Some(reason) = reason {
+                report.weld_path_limits.insert(feature.id.clone(),reason.to_string());
+            }
+            let beads = feature.added.iter().filter(|a|a.name==feature.id ||
+                a.name.strip_prefix(&feature.id).is_some_and(|suffix| suffix.starts_with(":Bead"))).count();
+            let status = if feature.suppressed_by.is_some() { "SUPPRESSED" }
+                else if feature.error.is_some() || !feature.unresolved.is_empty() { "UNRESOLVED" }
+                else if feature.fulfilment.is_some() { "PARTIAL" }
+                else if beads>0 { "MODELED" }
+                else if feature.points.iter().any(|(key,_)|key==&format!("{}:Callout",feature.id)) { "ANNOTATION" }
+                else { "UNRESOLVED" };
+            // Groove preparation republishes a cut part under the occurrence's own name.
+            let prepared = feature.removed.iter().filter(|name|feature.added.iter().any(|a| &a.name==*name)).cloned().collect();
+            report.weld_records.insert(feature.id.clone(),WeldRecord {
+                status:status.to_string(),joints:feature.weld_joint_solids.clone(),prepared,
+                deposited:feature.deposited_length,beads,
+            });
+        }
         for (name, curves) in &feature.paths {
             report.paths.push((name.clone(), curves.clone()));
         }

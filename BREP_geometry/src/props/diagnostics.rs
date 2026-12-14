@@ -245,6 +245,14 @@ pub struct Approximation {
     /// other code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<ApproximationBudget>,
+    /// The fit tolerance a blend wall was ACCEPTED at (its lane's wall
+    /// acceptance bar, `KernelTolerances::intersection_fit` or the chain's
+    /// bar), for `blend.wall_model` only: the wall met that tolerance and
+    /// `measured` is what it reads against the exact rolling ball, over
+    /// `bar` (the construction request). `None` for every other code, and in
+    /// documents written before 0.39.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_tolerance: Option<f64>,
     /// The human text, verbatim.
     pub message: String,
 }

@@ -71,7 +71,7 @@ pub mod topology;
 pub use topology::{
     make_box_brep, make_cylinder_brep, make_pyramid_brep, topology_kind, BodyKind, BrepSolid, CellRecord, CoedgeRecord,
     FaceRecord, IssueKind, KindReport, LoopRecord, TopologyKind, ValidationReport,
-    edge_runs_along, zero_area_faces, ZeroAreaFace,
+    edge_runs_along, zero_area_faces, zero_area_faces_through_poles, ZeroAreaFace,
 };
 #[path = "brep/soundness.rs"]
 #[doc(hidden)]

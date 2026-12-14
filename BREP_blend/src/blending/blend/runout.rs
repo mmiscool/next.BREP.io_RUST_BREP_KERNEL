@@ -192,6 +192,108 @@ fn solve_ball(
     })
 }
 
+/// A ball seated on both carriers with ONE of its four contact parameters
+/// held (`uv[fixed] = value`) in place of a section plane: Newton on the
+/// other three for coincident offset points (the ball centre). Past a pad's
+/// graze the contact on the pad runs to its rail at full speed in the pad's
+/// own iso parameter while the spine's section parameter may turn back (the
+/// centre's motion along the spine stalls and reverses as the ball climbs a
+/// pad that curves away from the spine), so that stretch is placed by the
+/// pad's parameter instead.
+#[allow(clippy::too_many_arguments)]
+fn solve_ball_at_parameter(
+    surface1: &NurbsSurface,
+    surface2: &NurbsSurface,
+    rho: [f64; 2],
+    seed: [f64; 4],
+    fixed: usize,
+    value: f64,
+    scale: f64,
+) -> Result<Ball, KernelRefusal> {
+    let free: Vec<usize> = (0..4).filter(|index| *index != fixed).collect();
+    let mut uv = seed;
+    uv[fixed] = value;
+    let bar = 1e-11 * (1.0 + scale);
+    let origin = Vec3::new(0.0, 0.0, 0.0);
+    let axis = Vec3::new(1.0, 0.0, 0.0);
+    let mismatch = |uv: [f64; 4]| -> Result<[f64; 3], KernelRefusal> {
+        let (residual, _, _, _) = tangency_residual(surface1, surface2, rho, uv, origin, axis)?;
+        Ok([residual[0], residual[1], residual[2]])
+    };
+    let norm = |m: [f64; 3]| (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt();
+    let mut current = mismatch(uv)?;
+    for _ in 0..60 {
+        if norm(current) <= bar {
+            break;
+        }
+        let mut jacobian = [[0.0f64; 3]; 3];
+        for (column, index) in free.iter().enumerate() {
+            let step = 1e-7 * (1.0 + uv[*index].abs());
+            let mut probe = uv;
+            probe[*index] += step;
+            let moved = mismatch(probe)?;
+            for row in 0..3 {
+                jacobian[row][column] = (moved[row] - current[row]) / step;
+            }
+        }
+        let determinant = |m: [[f64; 3]; 3]| {
+            m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+        };
+        let whole = determinant(jacobian);
+        if !whole.is_finite() || whole.abs() <= 1e-300 {
+            return Err(KernelRefusal::unsupported(KernelStage::Refine, "runout_pad_parameter_station", "blend runout: the ball held at a pad parameter has a singular Newton"));
+        }
+        let mut delta = [0.0f64; 3];
+        for (column, slot) in delta.iter_mut().enumerate() {
+            let mut replaced = jacobian;
+            for row in 0..3 {
+                replaced[row][column] = -current[row];
+            }
+            *slot = determinant(replaced) / whole;
+        }
+        let mut damping = 1.0;
+        loop {
+            let mut trial = uv;
+            for (column, index) in free.iter().enumerate() {
+                trial[*index] += damping * delta[column];
+            }
+            if let Ok(next) = mismatch(trial) {
+                if norm(next) < norm(current) || damping < 1e-4 {
+                    uv = trial;
+                    current = next;
+                    break;
+                }
+            }
+            damping *= 0.5;
+            if damping < 1e-6 {
+                return Err(KernelRefusal::unsupported(KernelStage::Refine, "runout_pad_parameter_station", "blend runout: the ball held at a pad parameter does not converge"));
+            }
+        }
+    }
+    if norm(current) > bar {
+        return Err(KernelRefusal::non_convergence(KernelStage::Refine, "runout_pad_parameter_station", format!(
+            "blend runout: the ball held at a pad parameter stands {:.3e} off (bar {bar:.1e})", norm(current)
+        )));
+    }
+    let (_, p1, p2, center) = tangency_residual(surface1, surface2, rho, uv, origin, axis)?;
+    Ok(Ball { uv, p1, p2, center })
+}
+
+/// How far, as a fraction of its span, a graze's pad contact may lie off the
+/// pad's patch for the pad-parameter stretch.
+const PAD_GRAZE_EXCURSION: f64 = 1e-7;
+
+/// `BREP_RUNOUT_PAD_PARAMETER_STRETCH` (default on; `=0` for the old behaviour): a
+/// concave-third one-ended end whose march past the pad's graze, placed by
+/// the spine's sections, cannot reach the pad's rail on the floor (its
+/// section parameter folds first) is placed by the pad's own parameter
+/// instead, from the graze to the rail, where the graze lies on the pad's
+/// own patch (off it the spine's refusal stands).
+fn pad_parameter_stretch_on() -> bool {
+    crate::switch!(live "BREP_RUNOUT_PAD_PARAMETER_STRETCH", true)
+}
+
 /// How far `uv` lies OUTSIDE `surface`'s own domain, as a fraction of the
 /// domain span, worst of the two directions.  Closed directions are exempt:
 /// every periodic image is the same real surface.
@@ -835,6 +937,78 @@ struct EndChain {
 /// CONCAVE and whose pad overshoots it (lane L, 2026-10-15).
 pub const ONE_ENDED_CONCAVE_THIRD_WHAT: &str = "one_ended_concave_third";
 
+/// `BREP_RUNOUT_CYLINDER_FLOOR` (default on; `=0` turns it off): a
+/// concave-third one-ended end may run out onto a CYLINDER floor as well as a
+/// plane. A shelled box with a cylinder standing out of one side gives such
+/// a corner: the round on the box edge beside the cylinder ends where the
+/// cylinder meets both skins, one of those concave edges selected and the
+/// other not, and the floor across the unselected one is the cylinder.
+/// Without a cylinder floor the end is refused, the selection falls to a
+/// sequential build and the two walls' rails cross on the shared face. An
+/// end on a cylinder floor is refined to [`CYLINDER_FLOOR_EDGE_BAR`]; a cone,
+/// sphere or other floor still refuses as before.
+fn cylinder_floor_on() -> bool {
+    crate::switch!(live "BREP_RUNOUT_CYLINDER_FLOOR", true)
+}
+
+/// A one-ended end's floor, read exactly as a signed level: zero on the
+/// floor's surface, its sign telling the two sides apart. A plane reads its
+/// height along the normal; a cylinder (behind [`cylinder_floor_on`]) reads
+/// the distance from its axis less its radius, its whole surface and not
+/// only the face's patch, as the plane is read on its whole extension.
+/// How far a runout's edges may stand off their faces when an end runs out
+/// onto a cylinder floor: its rails are refined to half this, its wall trim
+/// to half this on the wall, the cylinder and its own floor pcurve.
+const CYLINDER_FLOOR_EDGE_BAR: f64 = 1e-7;
+
+#[derive(Clone, Copy, Debug)]
+enum FloorLevel {
+    Plane { origin: Vec3, normal: Vec3 },
+    Cylinder { origin: Vec3, axis: Vec3, radius: f64 },
+}
+
+impl FloorLevel {
+    /// The floor `face` as a level, or `None` when it is neither a plane nor
+    /// (with the switch on) a cylinder.
+    fn of(face: &FaceRecord) -> Option<FloorLevel> {
+        match face.surface.analytic()? {
+            crate::AnalyticSurface::Plane { origin, u_dir, v_dir, .. } => {
+                Some(FloorLevel::Plane { origin: *origin, normal: u_dir.cross(*v_dir).normalized().ok()? })
+            }
+            crate::AnalyticSurface::RuledRevolution { frame, rho0, rho1, .. }
+                if cylinder_floor_on() && *rho0 > 0.0 && (rho0 - rho1).abs() <= 1e-12 * rho0.max(1.0) =>
+            {
+                Some(FloorLevel::Cylinder { origin: frame.origin, axis: frame.axis, radius: *rho0 })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a concave-third end of `ring_ends` runs out onto a cylinder
+    /// floor. Such an end is read to [`CYLINDER_FLOOR_EDGE_BAR`] and not to
+    /// the runout's own bars: its floor pcurve is fitted, not affine.
+    fn any_cylinder_end(ring: &BrepSolid, ring_ends: &[RingEnd]) -> bool {
+        ring_ends.iter().any(|end| match end {
+            RingEnd::One(chain) if chain.floor_rail.is_some() => {
+                matches!(face_by_id(ring, chain.floor).ok().and_then(FloorLevel::of), Some(FloorLevel::Cylinder { .. }))
+            }
+            _ => false,
+        })
+    }
+
+    /// The signed level of `point`: its distance from the floor's surface,
+    /// signed by the side it lies on.
+    fn level(&self, point: Vec3) -> f64 {
+        match *self {
+            FloorLevel::Plane { origin, normal } => point.sub(origin).dot(normal),
+            FloorLevel::Cylinder { origin, axis, radius } => {
+                let offset = point.sub(origin);
+                offset.sub(axis.scale(offset.dot(axis))).length() - radius
+            }
+        }
+    }
+}
+
 // ======================================================================
 // Lane L row 2 (2026-10-15): the one-ended end with a CONCAVE third edge
 // (the wedge nine-pick's spine A at the wall).
@@ -1013,8 +1187,9 @@ fn concave_third_chain(
             faces.contains(&replaced) && faces.contains(&pad)
         })
         .ok_or_else(|| refuse(format!("no rail of pad {pad} on face {replaced} ends at vertex {spine_vertex}")))?;
-    // The floor must be a plane: the trim is by its plane.
-    if !matches!(face_by_id(ring, floor)?.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. })) {
+    // The floor must be a plane, or with `BREP_RUNOUT_CYLINDER_FLOOR` a
+    // cylinder: the trim is by its surface, read as an exact level.
+    if FloorLevel::of(face_by_id(ring, floor)?).is_none() {
         return Err(refuse(format!("the floor {floor} across the unselected edge is not planar; the wall is trimmed by its plane")));
     }
     Ok((
@@ -1708,6 +1883,9 @@ fn build_runout_wall(
         WallTrim {
             t_end: f64,
             end: Station,
+            /// Placed by the pad's parameter (`uv[fixed]` from, to) instead
+            /// of the spine's sections.
+            along: Option<(usize, f64, f64)>,
         },
     }
     struct EndSolve {
@@ -1766,21 +1944,24 @@ fn build_runout_wall(
         // floor's own patch there (under the slot floor on the channel), where
         // the projector clamps and the gap never closes.  A chain end reads
         // the projected distance exactly as before.
-        let floor_plane: Option<(Vec3, Vec3)> = match ring_end {
+        let floor_plane: Option<FloorLevel> = match ring_end {
             RingEnd::Chain(_) | RingEnd::Open(_) => None,
             RingEnd::One(chain) => {
-                let Some(crate::AnalyticSurface::Plane { origin, u_dir, v_dir, .. }) = floor.surface.analytic() else {
+                // A cylinder floor is admitted only at a concave-third end,
+                // whose stop is read on the pad, not on C5's extension.
+                let level = FloorLevel::of(floor).filter(|level| matches!(level, FloorLevel::Plane { .. }) || chain.floor_rail.is_some());
+                let Some(level) = level else {
                     return Err(KernelRefusal::unsupported(KernelStage::Classify, "one_ended_floor", format!(
                         "blend one-ended runout: the floor face {floor_id} at vertex {} is not planar; C5's side-face extension is only exact on a plane",
                         chain.spine_vertex
                     )));
                 };
-                Some((*origin, u_dir.cross(*v_dir).normalized().or_refuse(KernelStage::Refine, "normalized")?))
+                Some(level)
             }
         };
         let floor_distance = |point: Vec3| -> Result<f64, KernelRefusal> {
             match floor_plane {
-                Some((origin, normal)) => Ok(point.sub(origin).dot(normal).abs()),
+                Some(level) => Ok(level.level(point).abs()),
                 None => Ok(surface_gap(&floor.surface, point)?.0),
             }
         };
@@ -1984,7 +2165,7 @@ fn build_runout_wall(
                 // (identically true on the pad's linear extension past the
                 // rail) is transversal there; the contact's own PARAMETER on
                 // the pad is: it crosses the rail's iso-line at full speed.
-                let (floor_origin, floor_normal) = floor_plane.expect("a one-ended end has a planar floor");
+                let floor_level = floor_plane.expect("a one-ended end has a floor level");
                 let pad_contact = |ball: &Ball| if kept_is_first { ball.p2 } else { ball.p1 };
                 let floor_rail = chain.floor_rail.expect("checked");
                 let rail_iso = {
@@ -2006,49 +2187,95 @@ fn build_runout_wall(
                 let speed = (chord / (spine.t1 - spine.t0).abs()).max(1e-300);
                 let direction = (vertex_t - t_mid).signum();
                 let t_far = t_a + direction * 4.0 * radius / speed;
-                let mut seed = middle_seed;
-                let (mut low, mut low_value) = (t_a, height(t_a, seed)?.0);
-                let mut bracket: Option<(f64, f64)> = None;
-                let mut hit: Option<(f64, Ball)> = None;
-                for sample in 1..=STOP_SAMPLES {
-                    let t = t_a + (t_far - t_a) * sample as f64 / STOP_SAMPLES as f64;
-                    let (value, ball) = height(t, seed)?;
-                    seed = ball.uv;
-                    if value.abs() <= exact {
-                        hit = Some((t, ball));
-                        break;
-                    }
-                    if value.signum() != low_value.signum() {
-                        bracket = Some((low, t));
-                        break;
-                    }
-                    low = t;
-                    low_value = value;
-                }
-                let (t_end, ball_end) = if let Some(hit) = hit {
-                    hit
-                } else {
-                    let (mut low, mut high) = bracket.ok_or_else(|| KernelRefusal::unsupported(KernelStage::Refine, ONE_ENDED_CONCAVE_THIRD_WHAT, format!(
-                        "blend one-ended runout (concave third): the pad contact on spine {spine_id} never reaches the floor {floor_id}'s plane within 4 r past the graze"
-                    )))?;
-                    let (mut low_value, mut ball_end) = height(low, seed)?;
-                    for _ in 0..BISECTIONS {
-                        let middle = 0.5 * (low + high);
-                        let (value, ball) = height(middle, seed)?;
+                let along_spine = || -> Result<(f64, Ball), KernelRefusal> {
+                    let mut seed = middle_seed;
+                    let (mut low, mut low_value) = (t_a, height(t_a, seed)?.0);
+                    let mut bracket: Option<(f64, f64)> = None;
+                    let mut hit: Option<(f64, Ball)> = None;
+                    for sample in 1..=STOP_SAMPLES {
+                        let t = t_a + (t_far - t_a) * sample as f64 / STOP_SAMPLES as f64;
+                        let (value, ball) = height(t, seed)?;
                         seed = ball.uv;
-                        if value.signum() == low_value.signum() {
-                            low = middle;
-                            low_value = value;
-                        } else {
-                            high = middle;
+                        if value.abs() <= exact {
+                            hit = Some((t, ball));
+                            break;
                         }
-                        ball_end = ball;
+                        if value.signum() != low_value.signum() {
+                            bracket = Some((low, t));
+                            break;
+                        }
+                        low = t;
+                        low_value = value;
                     }
-                    (0.5 * (low + high), ball_end)
+                    Ok(if let Some(hit) = hit {
+                        hit
+                    } else {
+                        let (mut low, mut high) = bracket.ok_or_else(|| KernelRefusal::unsupported(KernelStage::Refine, ONE_ENDED_CONCAVE_THIRD_WHAT, format!(
+                            "blend one-ended runout (concave third): the pad contact on spine {spine_id} never reaches the floor {floor_id}'s plane within 4 r past the graze"
+                        )))?;
+                        let (mut low_value, mut ball_end) = height(low, seed)?;
+                        for _ in 0..BISECTIONS {
+                            let middle = 0.5 * (low + high);
+                            let (value, ball) = height(middle, seed)?;
+                            seed = ball.uv;
+                            if value.signum() == low_value.signum() {
+                                low = middle;
+                                low_value = value;
+                            } else {
+                                high = middle;
+                            }
+                            ball_end = ball;
+                        }
+                        (0.5 * (low + high), ball_end)
+                    })
+                };
+                // Past the graze the march is placed by the spine's sections;
+                // on a pad that curves away from the spine (a round about a
+                // cylinder's axis) the section parameter folds before the pad
+                // contact reaches the rail, and the pad's own parameter, which
+                // runs to the rail at full speed, places the stretch instead.
+                let (t_end, ball_end, along) = match along_spine() {
+                    Ok((t_end, ball)) => (t_end, ball, None),
+                    Err(error) if pad_parameter_stretch_on() => {
+                        let fixed = if kept_is_first { 2 + rail_iso.0 } else { rail_iso.0 };
+                        let at_a = solve_ball(middle_s1, middle_s2, middle_rho, middle_seed, spine, t_a, scale)?;
+                        // The stretch starts at the graze ON the pad: a
+                        // graze whose pad contact lies off the pad's own
+                        // patch (the rib's sloped roof, its ball 7.6e-6 off
+                        // the floor there) is not a runout onto that pad, and
+                        // the spine's refusal stands.
+                        let pad_surface = if kept_is_first { middle_s2 } else { middle_s1 };
+                        let off_pad = domain_excursion(pad_surface, pad_uv(&at_a))?;
+                        let on_pad = off_pad <= PAD_GRAZE_EXCURSION;
+                        if !on_pad {
+                            if debug {
+                                eprintln!("runout spine {spine_id} end {slot} (concave third): the spine's sections fold past the graze ({}); the graze stands {off_pad:.3e} of a span off the pad, so it is not placed by the pad's parameter", error.message);
+                            }
+                            return Err(error);
+                        }
+                        let (from, to) = (at_a.uv[fixed], rail_iso.1);
+                        let a_center = at_a.center;
+                        let mut seed = at_a.uv;
+                        let mut ball = at_a;
+                        for step in 1..=STOP_SAMPLES {
+                            let value = from + (to - from) * step as f64 / STOP_SAMPLES as f64;
+                            ball = solve_ball_at_parameter(middle_s1, middle_s2, middle_rho, seed, fixed, value, scale)
+                                .map_err(|stall| stall.with_message(|stall| format!("{stall} (placed by the pad's parameter after the spine's sections failed: {})", error.message)))?;
+                            seed = ball.uv;
+                        }
+                        // The stretch's station count reads its length as a
+                        // span of the spine's parameter.
+                        let t_end = t_a + direction * ball.center.sub(a_center).length() / speed;
+                        if debug {
+                            eprintln!("runout spine {spine_id} end {slot} (concave third): the spine's sections fold past the graze ({}); placed by the pad's parameter {fixed} from {from:.9} to {to:.9} (the graze {off_pad:.3e} of a span off the pad)", error.message);
+                        }
+                        (t_end, ball, Some((fixed, from, to)))
+                    }
+                    Err(error) => return Err(error),
                 };
                 // Reported: the pad contact's distance off the floor's plane
                 // (zero at the rail).
-                report.station_b_residual[slot] = pad_contact(&ball_end).sub(floor_origin).dot(floor_normal).abs();
+                report.station_b_residual[slot] = floor_level.level(pad_contact(&ball_end)).abs();
                 let end = make_station(middle_s1, middle_s2, middle_rho, ball_end.uv, spine, t_end)?;
                 if debug {
                     eprintln!(
@@ -2056,7 +2283,7 @@ fn build_runout_wall(
                         report.station_a_residual[slot], report.station_b_residual[slot], end.center.x, end.center.y, end.center.z
                     );
                 }
-                Terminus::WallTrim { t_end, end }
+                Terminus::WallTrim { t_end, end, along }
             } else {
             if !chain.third_convex {
                 return Err(KernelRefusal::unsupported(KernelStage::Classify, "one_ended_concave_third", format!(
@@ -2067,11 +2294,11 @@ fn build_runout_wall(
             // C5's stop: the KEPT contact reaches the floor's plane extended,
             // which is the unselected edge's line extended (that edge is
             // kept ∩ floor).
-            let (floor_origin, floor_normal) = floor_plane.expect("a one-ended end has a planar floor");
+            let floor_level = floor_plane.expect("a one-ended end has a floor level");
             let kept_contact = |ball: &Ball| if kept_is_first { ball.p1 } else { ball.p2 };
             let height = |t: f64, seed: [f64; 4]| -> Result<(f64, Ball), KernelRefusal> {
                 let ball = solve_ball(middle_s1, middle_s2, middle_rho, seed, spine, t, scale)?;
-                Ok((kept_contact(&ball).sub(floor_origin).dot(floor_normal), ball))
+                Ok((floor_level.level(kept_contact(&ball)), ball))
             };
             // The stop lies within a few radii of A along the spine's
             // direction; the window is read in the spine's own parameter.
@@ -2121,7 +2348,7 @@ fn build_runout_wall(
             }
             (0.5 * (low + high), ball_stop)
             };
-            report.station_b_residual[slot] = kept_contact(&ball_stop).sub(floor_origin).dot(floor_normal).abs();
+            report.station_b_residual[slot] = floor_level.level(kept_contact(&ball_stop)).abs();
             let stop = make_station(middle_s1, middle_s2, middle_rho, ball_stop.uv, spine, t_stop)?;
             if debug {
                 eprintln!(
@@ -2159,7 +2386,11 @@ fn build_runout_wall(
     //      doubles its stations until the rails fitted through them stand on
     //      their carriers to the network's own rail bar (`rails_off_carriers`
     //      sampling, half `intersection_fit`), read between the stations. ----
-    let rail_bar = 0.5 * crate::KernelTolerances::for_solid(ring, 1e-7).intersection_fit;
+    let cylinder_floor = FloorLevel::any_cylinder_end(ring, &ring_ends);
+    let mut rail_bar = 0.5 * crate::KernelTolerances::for_solid(ring, 1e-7).intersection_fit;
+    if cylinder_floor {
+        rail_bar = rail_bar.min(0.5 * CYLINDER_FLOOR_EDGE_BAR);
+    }
     let span = (spine.t1 - spine.t0).abs();
     let count_for = |t_from: f64, t_to: f64| -> usize {
         ((((t_to - t_from).abs() / span) * RUNOUT_DENSITY_STATIONS as f64).ceil() as usize)
@@ -2178,6 +2409,9 @@ fn build_runout_wall(
         pole: Option<Station>,
         /// Seed at the MIDDLE and march outward (the centre stretch).
         seed_middle: bool,
+        /// Placed by a pad parameter (`uv[fixed]` from, to) instead of the
+        /// spine's sections.
+        along: Option<(usize, f64, f64)>,
     }
     // An end's stretches, outermost first: a chain's last stretch (to the
     // pole) and its middle stretch (A to B); a one-ended end's middle
@@ -2185,11 +2419,14 @@ fn build_runout_wall(
     let end_specs = |end: &EndSolve| -> Vec<StretchSpec> {
         match &end.terminus {
             Terminus::Pole { t_b, t_pole, last, pole_station } => vec![
-                StretchSpec { first: last.0, second: last.1, rho: last.2, seed: last.3, t_from: *t_b, t_to: *t_pole, pole: Some(*pole_station), seed_middle: false },
-                StretchSpec { first: end.middle.0, second: end.middle.1, rho: end.middle.2, seed: end.middle.3, t_from: end.t_a, t_to: *t_b, pole: None, seed_middle: false },
+                StretchSpec { first: last.0, second: last.1, rho: last.2, seed: last.3, t_from: *t_b, t_to: *t_pole, pole: Some(*pole_station), seed_middle: false, along: None },
+                StretchSpec { first: end.middle.0, second: end.middle.1, rho: end.middle.2, seed: end.middle.3, t_from: end.t_a, t_to: *t_b, pole: None, seed_middle: false, along: None },
             ],
-            Terminus::Cliff { t_stop: t_to, .. } | Terminus::WallTrim { t_end: t_to, .. } => vec![
-                StretchSpec { first: end.middle.0, second: end.middle.1, rho: end.middle.2, seed: end.middle.3, t_from: end.t_a, t_to: *t_to, pole: None, seed_middle: false },
+            Terminus::Cliff { t_stop: t_to, .. } => vec![
+                StretchSpec { first: end.middle.0, second: end.middle.1, rho: end.middle.2, seed: end.middle.3, t_from: end.t_a, t_to: *t_to, pole: None, seed_middle: false, along: None },
+            ],
+            Terminus::WallTrim { t_end: t_to, along, .. } => vec![
+                StretchSpec { first: end.middle.0, second: end.middle.1, rho: end.middle.2, seed: end.middle.3, t_from: end.t_a, t_to: *t_to, pole: None, seed_middle: false, along: *along },
             ],
             // An open end adds no stretch: the centre stretch reaches it.
             Terminus::Open { .. } => Vec::new(),
@@ -2197,7 +2434,7 @@ fn build_runout_wall(
     };
     let mut specs: Vec<StretchSpec> = end_specs(&end0);
     let n0 = specs.len();
-    specs.push(StretchSpec { first: first.face.id, second: second.face.id, rho, seed: seed_at(t_mid)?, t_from: end0.t_a, t_to: end1.t_a, pole: None, seed_middle: true });
+    specs.push(StretchSpec { first: first.face.id, second: second.face.id, rho, seed: seed_at(t_mid)?, t_from: end0.t_a, t_to: end1.t_a, pole: None, seed_middle: true, along: None });
     let mut end1_specs = end_specs(&end1);
     end1_specs.reverse();
     specs.extend(end1_specs);
@@ -2220,6 +2457,16 @@ fn build_runout_wall(
             spec.t_from + (spec.t_to - spec.t_from) * fraction
         };
         let mut out: Vec<Station> = Vec::with_capacity(count + 1);
+        if let Some((fixed, from, to)) = spec.along {
+            let mut seed = spec.seed;
+            for k in 0..=count {
+                let value = from + (to - from) * k as f64 / count as f64;
+                let ball = solve_ball_at_parameter(s1, s2, spec.rho, seed, fixed, value, scale)?;
+                seed = ball.uv;
+                out.push(make_station(s1, s2, spec.rho, ball.uv, spine, spec.t_from)?);
+            }
+            return Ok(out);
+        }
         if spec.seed_middle {
             let mut solved: Vec<Option<[f64; 4]>> = vec![None; count + 1];
             let mid = count / 2;
@@ -2267,7 +2514,7 @@ fn build_runout_wall(
         Ok(out)
     };
     let mut counts: Vec<usize> = specs.iter().map(|spec| count_for(spec.t_from, spec.t_to)).collect();
-    const MAX_STRETCH_STATIONS: usize = 64;
+    let max_stretch_stations: usize = if cylinder_floor { 256 } else { 64 };
     let (stations, ranges, parameters, rows, stretches) = loop {
         let mut stretches: Vec<Stretch> = Vec::with_capacity(5);
         for (index, spec) in specs.iter().enumerate() {
@@ -2296,12 +2543,31 @@ fn build_runout_wall(
             let s1 = &face_by_id(ring, stretch.first)?.surface;
             let s2 = &face_by_id(ring, stretch.second)?.surface;
             let mut worst: f64 = 0.0;
-            for pair in parameters[range[0]..=range[1]].windows(2) {
+            // A stretch placed by a pad parameter rolls on a pad that may be
+            // a fitted wall, whose global projection settles short of the
+            // foot (6e-8 off for points evaluated on it); its rails are read
+            // from the neighbouring stations' parameters as well, and the
+            // nearer foot counts.
+            let seeded = specs[index].along.is_some();
+            for (k, pair) in parameters[range[0]..=range[1]].windows(2).enumerate() {
                 for fraction in [0.25, 0.5, 0.75] {
                     let u = pair[0] + (pair[1] - pair[0]) * fraction;
                     let p1 = rows.cr.evaluate(u).or_refuse(KernelStage::Refine, "evaluate")?;
                     let p2 = rows.cs.evaluate(u).or_refuse(KernelStage::Refine, "evaluate")?;
-                    worst = worst.max(surface_gap(s1, p1)?.0).max(surface_gap(s2, p2)?.0);
+                    let (mut gap1, mut gap2) = (surface_gap(s1, p1)?.0, surface_gap(s2, p2)?.0);
+                    if seeded {
+                        let (a, b) = (&stations[range[0] + k], &stations[range[0] + k + 1]);
+                        let lerp = |x: [f64; 2], y: [f64; 2]| [x[0] + (y[0] - x[0]) * fraction, x[1] + (y[1] - x[1]) * fraction];
+                        let seed1 = lerp(a.uv1, b.uv1);
+                        let seed2 = lerp(a.uv2, b.uv2);
+                        if let Ok(foot) = crate::project_point_to_surface_seeded(s1, p1, seed1[0], seed1[1]) {
+                            gap1 = gap1.min(foot.distance);
+                        }
+                        if let Ok(foot) = crate::project_point_to_surface_seeded(s2, p2, seed2[0], seed2[1]) {
+                            gap2 = gap2.min(foot.distance);
+                        }
+                    }
+                    worst = worst.max(gap1).max(gap2);
                 }
             }
             if debug {
@@ -2352,9 +2618,9 @@ fn build_runout_wall(
         if over.is_empty() {
             break (stations, ranges, parameters, rows, stretches);
         }
-        if over.iter().any(|index| counts[*index] >= MAX_STRETCH_STATIONS) {
+        if over.iter().any(|index| counts[*index] >= max_stretch_stations) {
             return Err(KernelRefusal::non_convergence(KernelStage::Refine, super::miter::MARCHED_FIT_OFF_CARRIERS_WHAT, format!(
-                "blend runout: spine {spine_id}'s rails still stand {worst_all:.3e} off their carriers (bar {rail_bar:.3e}) with {MAX_STRETCH_STATIONS} stations on a stretch"
+                "blend runout: spine {spine_id}'s rails still stand {worst_all:.3e} off their carriers (bar {rail_bar:.3e}) with {max_stretch_stations} stations on a stretch"
             )));
         }
         for index in over {
@@ -2506,12 +2772,11 @@ fn build_runout_wall(
         let (RingEnd::One(chain), Terminus::WallTrim { .. }) = (ring_end, &end.terminus) else { continue };
         let kept_row = if end_kept_first[slot] { &rows.cr } else { &rows.cs };
         let floor = face_by_id(ring, chain.floor)?;
-        let Some(crate::AnalyticSurface::Plane { origin, u_dir, v_dir, .. }) = floor.surface.analytic() else {
-            return Err(KernelRefusal::internal(KernelStage::Refine, "runout_wall_trim", "blend runout: a wall-trim floor is not planar"));
+        let Some(floor_level) = FloorLevel::of(floor) else {
+            return Err(KernelRefusal::internal(KernelStage::Refine, "runout_wall_trim", "blend runout: a wall-trim floor is neither a plane nor a cylinder"));
         };
-        let normal = u_dir.cross(*v_dir).normalized().or_refuse(KernelStage::Refine, "normalized")?;
         let height = |u: f64| -> Result<f64, KernelRefusal> {
-            Ok(kept_row.evaluate(u).or_refuse(KernelStage::Refine, "evaluate")?.sub(*origin).dot(normal))
+            Ok(floor_level.level(kept_row.evaluate(u).or_refuse(KernelStage::Refine, "evaluate")?))
         };
         // The end's own stretch, outermost first in parameter order.
         let range = if slot == 0 { ranges[0] } else { ranges[ranges.len() - 1] };
@@ -2923,13 +3188,12 @@ fn build_runout_wall(
         let Some(floor_rail) = chain.floor_rail else { continue };
         let kept_is_first = end_kept_first[slot];
         let floor = face_by_id(ring, chain.floor)?;
-        let Some(crate::AnalyticSurface::Plane { origin, u_dir, v_dir, .. }) = floor.surface.analytic() else {
-            return Err(KernelRefusal::internal(KernelStage::Refine, "runout_wall_trim", "blend runout: a wall-trim floor is not planar"));
+        let Some(floor_level) = FloorLevel::of(floor) else {
+            return Err(KernelRefusal::internal(KernelStage::Refine, "runout_wall_trim", "blend runout: a wall-trim floor is neither a plane nor a cylinder"));
         };
-        let normal = u_dir.cross(*v_dir).normalized().or_refuse(KernelStage::Refine, "normalized")?;
         let (v_kept, v_pad) = if kept_is_first { (0.0, 1.0) } else { (1.0, 0.0) };
         let wall_height = |u: f64, v: f64| -> Result<f64, KernelRefusal> {
-            Ok(rows.surface.evaluate(u, v).or_refuse(KernelStage::Refine, "evaluate")?.sub(*origin).dot(normal))
+            Ok(floor_level.level(rows.surface.evaluate(u, v).or_refuse(KernelStage::Refine, "evaluate")?))
         };
         let crossing_v = |u: f64| -> Result<f64, KernelRefusal> {
             let (mut low, mut high) = (v_kept, v_pad);
@@ -2953,7 +3217,12 @@ fn build_runout_wall(
             let projection = project_point_to_surface(&floor.surface, point).or_refuse(KernelStage::Refine, "project_point_to_surface")?;
             Ok(Vec3::new(projection.u, projection.v, 0.0))
         };
-        let pcurve_band = crate::KernelTolerances::for_solid(ring, 1e-7).intersection_fit;
+        let cylinder = matches!(floor_level, FloorLevel::Cylinder { .. });
+        let mut pcurve_band = crate::KernelTolerances::for_solid(ring, 1e-7).intersection_fit;
+        if cylinder {
+            pcurve_band = pcurve_band.min(0.5 * CYLINDER_FLOOR_EDGE_BAR);
+        }
+        let max_samples = if cylinder { 1024usize } else { 256 };
         let mut samples = 16usize;
         let (curve, blend_pcurve, floor_pcurve) = loop {
             // From K (u_k, v_kept) to the pad contact (u_end, v_pad), then
@@ -2972,6 +3241,17 @@ fn build_runout_wall(
             let parameters: Vec<f64> = (0..=samples).map(|k| k as f64 / samples as f64).collect();
             let to4 = |values: &[Vec3]| -> Vec<Vec4> { values.iter().map(|p| Vec4::from_point(*p, 1.0)).collect() };
             let floor_samples: Vec<Vec3> = points.iter().map(|p| floor_uv(*p)).collect::<Result<_, _>>()?;
+            // A cylinder's floor pcurve is fitted through projected (θ, v):
+            // a trim crossing the seam would wrap, so it falls through.
+            if cylinder {
+                let [u0, u1] = floor.surface.domain_u().or_refuse(KernelStage::Refine, "domain_u")?;
+                let period = (u1 - u0).abs();
+                if floor_samples.windows(2).any(|pair| (pair[1].x - pair[0].x).abs() > 0.25 * period) {
+                    return Err(KernelRefusal::unsupported(KernelStage::Refine, ONE_ENDED_CONCAVE_THIRD_WHAT, format!(
+                        "blend one-ended runout (concave third): the wall trim on the cylinder floor {} crosses its seam", chain.floor
+                    )));
+                }
+            }
             let curve = crate::fit::interpolate_homogeneous(&to4(&points), 3, &parameters).or_refuse(KernelStage::Refine, "interpolate_homogeneous")?;
             let blend_pcurve = crate::fit::interpolate_homogeneous(&to4(&uv), 3, &parameters).or_refuse(KernelStage::Refine, "interpolate_homogeneous")?;
             let floor_pcurve = crate::fit::interpolate_homogeneous(&to4(&floor_samples), 3, &parameters).or_refuse(KernelStage::Refine, "interpolate_homogeneous")?;
@@ -2983,7 +3263,13 @@ fn build_runout_wall(
                 let point = curve.evaluate(z).or_refuse(KernelStage::Refine, "evaluate")?;
                 let on_wall = blend_pcurve.evaluate(z).or_refuse(KernelStage::Refine, "evaluate")?;
                 let wall_point = rows.surface.evaluate(on_wall.x, on_wall.y).or_refuse(KernelStage::Refine, "evaluate")?;
-                worst = worst.max(point.sub(*origin).dot(normal).abs()).max(point.sub(wall_point).length());
+                worst = worst.max(floor_level.level(point).abs()).max(point.sub(wall_point).length());
+                if cylinder {
+                    // The floor pcurve's image, read on the floor itself.
+                    let on_floor = floor_pcurve.evaluate(z).or_refuse(KernelStage::Refine, "evaluate")?;
+                    let floor_point = floor.surface.evaluate(on_floor.x, on_floor.y).or_refuse(KernelStage::Refine, "evaluate")?;
+                    worst = worst.max(point.sub(floor_point).length());
+                }
             }
             if debug {
                 eprintln!("runout spine {spine_id} end {slot}: wall trim on floor {} at {samples} samples, u [{u_k:.6}, {u_end:.6}]: {worst:.3e} off the plane / its wall pcurve (bar {pcurve_band:.1e})", chain.floor);
@@ -2991,7 +3277,7 @@ fn build_runout_wall(
             if worst <= pcurve_band {
                 break (curve, blend_pcurve, floor_pcurve);
             }
-            if samples >= 256 {
+            if samples >= max_samples {
                 return Err(KernelRefusal::non_convergence(KernelStage::Refine, ONE_ENDED_CONCAVE_THIRD_WHAT, format!(
                     "blend one-ended runout (concave third): the wall trim on floor {} stands {worst:.3e} off its surfaces at {samples} samples (bar {pcurve_band:.1e})", chain.floor
                 )));

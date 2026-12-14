@@ -132,13 +132,11 @@ fn build(ctx: &FeatureContext) -> Result<SketchOutput, String> {
 
     // Projected reference geometry, resolved BEFORE the fresh-sketch early
     // return so a brand-new sketch already shows its references on first edit
-    // (the same reason the frame publishes there). A face sketch does not
-    // project edges yet: each listed edge is reported unresolved.
-    let projected = if face_map.is_some() {
-        unresolved.extend(common::reference_names(ctx.param("projectedEdges")));
-        Vec::new()
-    } else {
-        projected_reference_paths(ctx, &frame, &mut unresolved)?
+    // (the same reason the frame publishes there). A face sketch takes the
+    // edges that lie on its carrier as they are: they are on the face already.
+    let projected = match &face_map {
+        Some(map) => super::project::face_reference_paths(ctx, map, &mut unresolved)?,
+        None => projected_reference_paths(ctx, &frame, &mut unresolved)?,
     };
 
     // A brand-new sketch has NO `persistentData.sketch` yet: the app's `add_feature`
@@ -181,9 +179,10 @@ fn build(ctx: &FeatureContext) -> Result<SketchOutput, String> {
     // only a planar sketch re-projects it.
     if face_map.is_none() {
         pin_origin_point(&mut sketch, &frame);
-        // Linked edges' points go where the edges are now (F1).
-        super::project::follow_linked_edges(ctx, &mut sketch, &frame, &projected)?;
     }
+    // Linked edges' points go where the edges are now (F1), in the face's
+    // chart for a face sketch.
+    super::project::follow_linked_edges(ctx, &mut sketch, &frame, &projected, face_map.as_deref())?;
 
     // Solve to final coordinates (committed solve: exact, polished).
     let request = SolveSketchRequest { pins: Vec::new(),
@@ -243,7 +242,14 @@ fn build(ctx: &FeatureContext) -> Result<SketchOutput, String> {
             }
             let construction = point.get("construction").and_then(|v| v.as_bool()) == Some(true);
             let position = match &face_map {
-                Some(map) => super::face::point(map, x, y)?,
+                Some(map) => match super::face::point(map, x, y) {
+                    Ok(position) => position,
+                    // A construction point the chart cannot put on the face
+                    // (a cone rim link's centre is the apex image, where the
+                    // chart is singular) stays in the chart: it is not published.
+                    Err(_) if construction => continue,
+                    Err(error) => return Err(error),
+                },
                 None => frame.to_3d(x, y),
             };
             published_points.push((

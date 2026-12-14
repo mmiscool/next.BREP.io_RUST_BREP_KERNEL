@@ -152,6 +152,7 @@ impl SweepStationReport {
             volume_bound: Some(self.volume_residual),
             edges: Vec::new(),
             budget: None,
+            fit_tolerance: None,
             message: format!(
                 "the swept wall is lofted through {} stations ({} from the floors, {} refinement \
                  round(s)); the loft's centre track stands within {:.3e} mm of the path against \

@@ -63,12 +63,14 @@ pub enum Integrand {
 /// detected by the face-set content identity; callers never invalidate it.
 /// The contents are private so external code cannot supply a fabricated result.
 /// `full` holds the moments too (`BREP_MASS_MOMENTS_MEMO`), under the same
-/// identity and the sphere caps route it was read under: one entry each, so
-/// a solid holds at most two readings.
+/// identity and the sphere caps route it was read under. The optional
+/// Boolean operand reading is kept separately and also checks the read
+/// policy before use.
 #[derive(Clone, Debug, Default)]
 pub struct MassPropertiesCache {
     pub entry: std::cell::Cell<Option<(FaceSetIdentity, MassProperties)>>,
     pub full: std::cell::Cell<Option<(FaceSetIdentity, crate::env_read::Mode, FullMassProperties)>>,
+    operand: std::cell::Cell<Option<operand_memo::Reading>>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -175,6 +177,8 @@ pub use profile::{mass_caller, MassCaller};
 /// checked against.
 #[path = "mass_properties/identity.rs"]
 mod identity;
+#[path = "mass_properties/operand_memo.rs"]
+mod operand_memo;
 
 #[path = "mass_properties/cell_memo.rs"]
 pub mod cell_memo;
@@ -225,6 +229,8 @@ pub use solid_props::{
     solid_sign_coarse_certificate, solid_sign_coarse_certificate_exact_declined, sign_coarse_thin_enabled, CoarseSign, COARSE_SIGN_DEPTH,
 };
 pub use solid_props::shell_signed_volume;
+#[doc(hidden)]
+pub use operand_memo::reuse_operand_measurement;
 pub use polygons::trim_polygons;
 pub use identity::{face_set_identity, FaceSetIdentity};
 pub use identity::{carrier_residual_identity, coedge_use_identity, edge_claim_identity, hash_curve, hash_face, hash_surface, identity_with_model, TwoLane};

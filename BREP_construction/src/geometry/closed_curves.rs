@@ -74,21 +74,72 @@ pub fn make_periodic_bspline(degree: usize, control_points: &[Vec3]) -> Result<N
     if n < p + 1 {
         return Err(format!("makePeriodicBspline: degree {p} needs at least {} control points, got {n}", p + 1));
     }
-    // wrapped: n + p poles on the knots 0, 1, …, n + 2p; one period is [p, n + p]
+    // the wrapped polygon's knots shifted to put the period at [0, n]; whole numbers, so exact
+    let knots: Vec<f64> = (0..=n + 2 * p).map(|index| index as f64 - p as f64).collect();
+    clamped_period(p, control_points, knots)
+}
+
+/// The closed, periodic B-spline of `degree` on the control polygon
+/// `control_points` (each given once, as in [`make_periodic_bspline`]) on
+/// the knots `knots`, which are the knots of the polygon wrapped round by
+/// `degree` points: `n + 2·degree + 1` of them for `n` control points, not
+/// decreasing, their gaps repeating with period `n` (gap `i + n` equals gap
+/// `i`), and no knot inside the period standing more than `degree` times.
+/// One period is `[knots[degree], knots[n + degree]]`; the result is clamped
+/// there by knot insertion, which moves no point of the curve, and runs over
+/// that period shifted to start at 0. On the knots `0, 1, …, n + 2·degree` it
+/// is [`make_periodic_bspline`] (whose period runs over `[0, n]`).
+pub fn make_periodic_bspline_on_knots(degree: usize, control_points: &[Vec3], knots: &[f64]) -> Result<NurbsCurve, String> {
+    let (p, n) = (degree, control_points.len());
+    if p == 0 {
+        return Err("makePeriodicBspline: the degree must be at least 1".into());
+    }
+    if n < p + 1 {
+        return Err(format!("makePeriodicBspline: degree {p} needs at least {} control points, got {n}", p + 1));
+    }
+    if knots.len() != n + 2 * p + 1 {
+        return Err(format!("makePeriodicBspline: {n} control points of degree {p} wrap onto {} knots, got {}", n + 2 * p + 1, knots.len()));
+    }
+    if knots.iter().any(|knot| !knot.is_finite()) || knots.windows(2).any(|pair| pair[1] < pair[0]) {
+        return Err("makePeriodicBspline: the knots must be finite and must not decrease".into());
+    }
+    let period = knots[n + p] - knots[p];
+    if !(period > 0.0) {
+        return Err("makePeriodicBspline: the period is empty".into());
+    }
+    let gap = |index: usize| knots[index + 1] - knots[index];
+    if (0..knots.len() - 1 - n).any(|index| (gap(index + n) - gap(index)).abs() > 1e-12 * period) {
+        return Err("makePeriodicBspline: the knots' gaps must repeat with the period of the control points".into());
+    }
+    // a knot standing more than `degree` times breaks the curve there
+    if knots.windows(p + 1).any(|run| run[p] == run[0]) {
+        return Err(format!("makePeriodicBspline: a knot stands more than {p} times"));
+    }
+    let start = knots[p];
+    clamped_period(p, control_points, knots.iter().map(|knot| knot - start).collect())
+}
+
+/// The period `[knots[p], knots[n + p]]` of the B-spline of degree `p` on the
+/// polygon wrapped round by `p` points and the `n + 2p + 1` knots `knots`, as
+/// a clamped curve.
+fn clamped_period(p: usize, control_points: &[Vec3], mut knots: Vec<f64>) -> Result<NurbsCurve, String> {
+    let n = control_points.len();
+    let (start, end) = (knots[p], knots[n + p]);
     let mut poles: Vec<[f64; 3]> = (0..n + p).map(|index| control_points[index % n]).map(|point| [point.x, point.y, point.z]).collect();
-    let mut knots: Vec<f64> = (0..=n + 2 * p).map(|index| index as f64).collect();
-    for at in [p as f64, (n + p) as f64] {
-        for _ in 1..p {
+    // bring each end of the period to `p` copies
+    for at in [start, end] {
+        let have = knots.iter().filter(|&&knot| knot == at).count();
+        for _ in have..p {
             insert_knot(p, &mut knots, &mut poles, at);
         }
     }
     // `at` now stands `p` times at each end: the period's poles run from the one
     // before its first copy to the one before the end's first copy
-    let first = knots.iter().position(|&knot| knot == p as f64).expect("the start knot");
-    let last = knots.iter().position(|&knot| knot == (n + p) as f64).expect("the end knot");
-    let mut clamped = vec![0.0];
-    clamped.extend(knots[first..last + p].iter().map(|knot| knot - p as f64));
-    clamped.push(n as f64);
+    let first = knots.iter().position(|&knot| knot == start).expect("the start knot");
+    let last = knots.iter().position(|&knot| knot == end).expect("the end knot");
+    let mut clamped = vec![start];
+    clamped.extend_from_slice(&knots[first..last + p]);
+    clamped.push(end);
     let poles = poles[first - 1..last].iter().map(|pole| Vec4::from_point(Vec3::new(pole[0], pole[1], pole[2]), 1.0)).collect();
     NurbsCurve::new(p, clamped, poles)
 }

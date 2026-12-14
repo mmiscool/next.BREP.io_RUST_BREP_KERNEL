@@ -43,6 +43,12 @@ fn tensor_fused_on() -> bool {
     switch!("BREP_SURFACE_TENSOR_FUSED", true)
 }
 
+/// The first partials of a degree-nine screw wall with a linear or
+/// quadratic section, read by the const-degree recurrence.
+fn degree_nine_deriv1_on() -> bool {
+    switch!("BREP_SURFACE_DERIV1_DEGREE_NINE", false)
+}
+
 /// A rational B-spline surface.
 ///
 /// **Invariant: do not mutate the public fields after the surface has been
@@ -1187,6 +1193,8 @@ impl NurbsSurface {
             (2, 1) => self.deriv1_small_fixed::<2, 1>(u, v),
             (1, 2) => self.deriv1_small_fixed::<1, 2>(u, v),
             (2, 2) => self.deriv1_small_fixed::<2, 2>(u, v),
+            (1, 9) if degree_nine_deriv1_on() => self.deriv1_small_fixed::<1, 9>(u, v),
+            (2, 9) if degree_nine_deriv1_on() => self.deriv1_small_fixed::<2, 9>(u, v),
             (3, 9) => self.deriv1_small_fixed::<3, 9>(u, v),
             (5, 9) => self.deriv1_small_fixed::<5, 9>(u, v),
             _ => {

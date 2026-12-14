@@ -7,7 +7,7 @@
 //! stays fully editable as everywhere. What a setup machines is the model the
 //! history already built. What the workbench adds is its CAM pane — the
 //! browser tree of Setups › Operations, NC Programs and the Tool Library —
-//! and the four toolbar buttons below, each of which surfaces the pane and
+//! and the five toolbar buttons below, each of which surfaces the pane and
 //! hands the pane its action.
 //!
 //! Everything CAM makes lives in the document's own `cam` block, never in the
@@ -27,16 +27,19 @@ pub const NEW_TOOL_BUTTON_ID: &str = "cam.new_tool";
 pub const NEW_OPERATION_BUTTON_ID: &str = "cam.new_operation";
 pub const GENERATE_BUTTON_ID: &str = "cam.generate";
 
+pub const WELD_PATH_ID: &str = "cam.weld_path";
+pub static WELD_PATH: &WorkbenchButton = &BUTTONS[4];
+
 /// No creatable features: CAM data is not a history feature.
 fn includes(_feature: &FeatureInfo<'_>) -> bool {
     false
 }
 
-/// The four CAM actions, in the order a program is written: a setup, its
+/// The machining actions, in the order a program is written: a setup, its
 /// tools, its operations, then Generate. Each is always offered; the pane
 /// says what is missing (an operation wants a setup and a tool) rather than
 /// the row hiding the button, so the way in is always on screen.
-static BUTTONS: &[WorkbenchButton] = &[
+static BUTTONS: [WorkbenchButton; 5] = [
     WorkbenchButton {
         id: NEW_SETUP_BUTTON_ID,
         // Stock block with the work-coordinate triad at its corner.
@@ -81,6 +84,13 @@ static BUTTONS: &[WorkbenchButton] = &[
         caption: None,
         menu: &[],
     },
+    WorkbenchButton {
+        id: WELD_PATH_ID, glyph: "\u{E0D6}", ribbon_path: "Home/CAM/Weld Path",
+        size: crate::workbench::CommandSize::Compact,
+        tooltip: "Review torch motion on a fitted fillet in a CAM setup",
+        when: Some(|state| state.engine.settings.workbench != "all"),
+        pressed: None, disabled: None, caption: None, menu: &[],
+    },
 ];
 
 static PANELS: &[&str] = &[PANEL_ID];
@@ -91,6 +101,6 @@ pub static CAM: Workbench = Workbench {
     // A milling cutter over a block of stock.
     glyph: "\u{E0C7}",
     includes,
-    buttons: BUTTONS,
+    buttons: &BUTTONS,
     panels: PANELS,
 };

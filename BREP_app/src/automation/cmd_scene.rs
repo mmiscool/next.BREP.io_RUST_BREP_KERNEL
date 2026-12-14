@@ -65,6 +65,9 @@ pub struct VisibleArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MassArgs {
+    /// Include internal resistance nuggets in the whole-model sum.
+    #[serde(default)]
+    pub gross: bool,
     /// A solid name; omitted = every resident solid.
     #[serde(default)]
     pub name: Option<String>,
@@ -78,6 +81,9 @@ fn one() -> f64 {
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct VolumeArgs {
+    /// Include internal resistance nuggets in the whole-model sum.
+    #[serde(default)]
+    pub gross: bool,
     /// A solid name; omitted = every resident solid (summed).
     #[serde(default)]
     pub name: Option<String>,
@@ -606,6 +612,24 @@ fn model_inspect(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     })))
 }
 
+fn cut_list(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let _: NoArgs = parse_args(args)?;
+    Ok(Outcome::Done(ctx.app.docs.engine().cut_list()))
+}
+
+fn cut_list_result_schema() -> Value {
+    let row = json!({"type":"object","properties":{
+        "item":{"type":"integer"},"profile":{"type":"string"},"material":{"type":"string"},
+        "lengthMm":{"type":"number"},"angle1":{"type":"number"},"angle2":{"type":"number"},
+        "clock1":{"type":"number"},"clock2":{"type":"number"},
+        "quantity":{"type":"integer"},"massKg":{"type":["number","null"]},
+        "members":{"type":"array","items":{"type":"string"}}},
+        "required":["item","profile","material","lengthMm","angle1","angle2","clock1","clock2","quantity","massKg","members"],
+        "additionalProperties":false});
+    json!({"type":"object","properties":{"cuts":{"type":"array","items":row},"csv":{"type":"string"}},
+        "required":["cuts","csv"],"additionalProperties":false})
+}
+
 fn weld_list(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let _: NoArgs = parse_args(args)?;
     Ok(Outcome::Done(parse(&ctx.app.docs.engine().weld_list_json())))
@@ -614,11 +638,14 @@ fn weld_list(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
 fn weld_list_result_schema() -> Value {
     let row = json!({"type":"object","properties":{
         "id":{"type":"string"},"type":{"type":"string"},"name":{"type":"string"},"size":{"type":"string"},
+        "status":{"type":"string","enum":["MODELED","ANNOTATION","PARTIAL","CONSUMED","UNRESOLVED","SUPPRESSED","PENDING"]},
+        "jointSolids":{"type":"array","items":{"type":"string"}},"preparedSolids":{"type":"array","items":{"type":"string"}},
+        "depositedLength":{"type":["number","null"]},
         "run":{"type":"string"},"seamLength":{"type":"number"},"bodies":{"type":"integer","minimum":0},
         "volume":{"type":"number"},"mass":{"type":"number"}},
-        "required":["id","type","name","size","run","seamLength","bodies","volume","mass"],"additionalProperties":false});
-    json!({"type":"object","properties":{"welds":{"type":"array","items":row},"volume":{"type":"number"},"mass":{"type":"number"}},
-        "required":["welds","volume","mass"],"additionalProperties":false})
+        "required":["id","type","name","size","run","status","jointSolids","preparedSolids","depositedLength","seamLength","bodies","volume","mass"],"additionalProperties":false});
+    json!({"type":"object","properties":{"csv":{"type":"string"},"welds":{"type":"array","items":row},"volume":{"type":"number"},"mass":{"type":"number"}},
+        "required":["welds","volume","mass","csv"],"additionalProperties":false})
 }
 
 fn volume_result_schema() -> Value {
@@ -630,7 +657,7 @@ fn volume_result_schema() -> Value {
 
 fn volume(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let a: VolumeArgs = parse_args(args)?;
-    let v = parse(&ctx.app.docs.engine().volume_json(a.name.as_deref()));
+    let v = parse(&ctx.app.docs.engine().volume_mode_json(a.name.as_deref(),a.gross));
     if v.get("ok") == Some(&Value::Bool(false)) {
         return Err(v.get("message").and_then(Value::as_str).unwrap_or("volume unavailable").to_string());
     }
@@ -639,7 +666,7 @@ fn volume(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
 
 fn mass_properties(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let a: MassArgs = parse_args(args)?;
-    let v = parse(&ctx.app.docs.engine().mass_properties_json(a.name.as_deref(), a.density));
+    let v = parse(&ctx.app.docs.engine().mass_properties_mode_json(a.name.as_deref(), a.density,a.gross));
     if v.get("ok") == Some(&Value::Bool(false)) {
         return Err(v.get("message").and_then(Value::as_str).unwrap_or("mass properties unavailable").to_string());
     }
@@ -659,8 +686,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     app_command!("scene", "set_visible", "Show or hide a scene entity by name.", VisibleArgs, set_visible, Mutate, MUTATE_NOWAIT),
     app_command!("scene", "locate", "Where an entity is on the surface, in egui points: a face's triangle centroid, an edge's ARC-LENGTH midpoint, a vertex (by topoId), a solid's bbox centre — projected through the camera. A committed SKETCH is reached as `kind: \"solid\"` under its feature id; one with no mesh (an open chain, a points-only hole placement, a Helix) anchors on the midpoint of its longest edge, or on its first point. `under` is the ranked candidate list a DWELL there would open, filtered the way the viewport filters it; `rank` is this entity's place in that list. What a REGULAR click takes is `takes` — the nearest admitted candidate by depth, which is also what the hover highlight lights — and `reaches` says whether that is this entity; `occluded_by` is what the click would take instead. (A reference field's picker is unchanged and still takes the list's top candidate, so `takes` is that while one is open.) The list resolves a part to its OWNING SOLID where the filter admits only solids, so a face of a cylinder ranks 0 when the cylinder does. The bridge from a reference name to a pointer click, which `click_entity` and `drag_entity` spend.", LocateArgs, locate, Read, READ, locate_result_schema),
     app_command!("scene", "model_inspect", "The model summary: `solidCount`, `valid` (every solid passed the kernel's topology validation and measured), total `volumeMm3`, overall `boundsMm` {min, max} as {x, y, z}, `warnings`, and per solid {name, valid, issues, volumeMm3, boundsMm}. Null where the kernel could not give a number, with a warning; never an estimate.", NoArgs, model_inspect, Read, READ, model_inspect_result_schema),
-    app_command!("scene", "volume", "Volume and surface area of one solid or of all (summed) and nothing else: bit-identical to `mass_properties`' `volume` and `surfaceArea`, at about half its cost (no centroid, inertia or principal moments). For a check that reads only the volume.", VolumeArgs, volume, Read, READ, volume_result_schema),
-    app_command!("scene", "mass_properties", "Volume, surface area, mass, centroid, inertia and principal moments of one solid or of all — the closed-form check for an example model.", MassArgs, mass_properties, Read, READ, mass_properties_result_schema),
-    app_command!("scene", "weld_list", "Every weld in the history: its kind, size and run (as its weld symbol states them), seam length, and weld metal bodies, volume and mass (each bead's density) - the weld list for BOM and instructions.", NoArgs, weld_list, Read, READ, weld_list_result_schema),
+    app_command!("scene", "volume", "Volume and surface area of one solid or of the model (gross includes internal resistance nuggets). Results are bit-identical to `mass_properties`' `volume` and `surfaceArea`, at about half its cost (no centroid, inertia or principal moments). For a check that reads only the volume.", VolumeArgs, volume, Read, READ, volume_result_schema),
+    app_command!("scene", "mass_properties", "Volume, surface area, mass, centroid, inertia and principal moments of one solid or the whole model. Set gross to include internal resistance nuggets.", MassArgs, mass_properties, Read, READ, mass_properties_result_schema),
+    app_command!("scene", "cut_list", "Structural member blanks grouped by section, material, density and length, with angles from square, total row mass in kg when density resolves, and CSV.", NoArgs, cut_list, Read, READ, cut_list_result_schema),
+    app_command!("scene", "weld_list", "Weld schedule and CSV. Includes status, joint and prepared solids, complete seam length, deposited root stretches in mm where applicable, symbol size and run, bead bodies, volume and mass.", NoArgs, weld_list, Read, READ, weld_list_result_schema),
 ];
 

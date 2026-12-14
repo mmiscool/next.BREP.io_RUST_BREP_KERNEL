@@ -331,6 +331,11 @@ pub fn remove_if_unreferenced(state: &State, root: &Path, sha256: &str) -> Resul
 /// Move a staged upload to its content address, unless that blob is already
 /// there. Inside the write lock, in the change that adds its reference.
 pub fn place(root: &Path, staged: &Staged) -> Result<(), Error> {
+    // The first pass of a change that writes files with no writer held
+    // ([`crate::db::Db::mutate_with_files`]): the blob is moved in the second.
+    if crate::db::staging_files() {
+        return Ok(());
+    }
     let target = blob_path(root, &staged.sha256);
     if !target.exists() {
         std::fs::create_dir_all(target.parent().expect("a blob has a directory")).map_err(Error::internal)?;

@@ -64,6 +64,23 @@ fn select_by_id<'a>(cur: &'a mut Value, id: &str) -> Result<&'a mut Value, Strin
 }
 
 impl EngineState {
+    pub fn groove_fill(&self,name:&str) -> Option<&brep_kernel::feature_pipeline::GrooveFill> {
+        if self.run_pending() { return None; }
+        self.groove_fills.iter().find(|g|g.id==name)
+    }
+
+    pub fn weld_path_limit(&self,name:&str) -> Option<&str> {
+        self.weld_path_limits.get(name).or_else(||self.weld_path_limits.get(name.rsplit_once(":Bead")?.0)).map(String::as_str)
+    }
+
+    pub fn fitted_fillet_runs(&self) -> &[brep_kernel::feature_pipeline::FilletRun] {
+        if self.run_pending() { &[] } else { &self.fillet_runs }
+    }
+
+    pub fn fitted_fillets(&self) -> &[brep_kernel::feature_pipeline::FilletJoint] {
+        if self.run_pending() { &[] } else { &self.fillet_joints }
+    }
+
     /// Enter reference-selection mode for CAM record `id`'s field at `path`
     /// (from the block's root, see the module doc). Nothing rolls.
     #[allow(clippy::too_many_arguments)]

@@ -2147,6 +2147,8 @@ impl<'a> ImprintBuilder<'a> {
             if start_vertex_id == end_vertex_id
                 && curve_length_rough(&piece)?
                     < (4.0 * piece.evaluate(t0).or_refuse(KernelStage::Intersect, "evaluate")?.sub(piece.evaluate(t1).or_refuse(KernelStage::Intersect, "evaluate")?).length()).max(1e-3)
+                && !(self.exact_section && attach.len() == 2
+                    && super::tiny_analytic_ring::keep(first, second, &piece, self.tolerance))
             {
                 if debug_process {
                     eprintln!(

@@ -96,6 +96,8 @@ pub use annotations::{pmi_schema_catalogue, pmi_type, PmiTypeDef, PMI_TYPES};
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(from = "PmiStateWire")]
 pub struct PmiState {
+    #[serde(rename="weldStandard",skip_serializing_if="Option::is_none")]
+    pub weld_standard: Option<String>,
     #[serde(default)]
     pub views: Vec<PmiView>,
     /// Mints every view AND annotation id (`VIEW{n}`, `DIM{n}`, …); monotonic,
@@ -107,6 +109,8 @@ pub struct PmiState {
 /// [`PmiState`] as stored, before the legacy hidden lists are folded in.
 #[derive(Deserialize)]
 struct PmiStateWire {
+    #[serde(default,rename="weldStandard")]
+    weld_standard: Option<String>,
     #[serde(default)]
     views: Vec<PmiView>,
     #[serde(default, rename = "idCounter")]
@@ -115,7 +119,7 @@ struct PmiStateWire {
 
 impl From<PmiStateWire> for PmiState {
     fn from(wire: PmiStateWire) -> Self {
-        let mut state = PmiState { views: wire.views, id_counter: wire.id_counter };
+        let mut state = PmiState { weld_standard: wire.weld_standard, views: wire.views, id_counter: wire.id_counter };
         for index in 0..state.views.len() {
             let legacy = std::mem::take(&mut state.views[index].display.legacy_hidden);
             if legacy.is_empty() {
@@ -809,7 +813,7 @@ impl PmiState {
 
     /// Whether the block carries anything worth persisting.
     pub fn is_empty(&self) -> bool {
-        self.views.is_empty() && self.id_counter == 0
+        self.views.is_empty() && self.id_counter == 0 && self.weld_standard.is_none()
     }
 }
 

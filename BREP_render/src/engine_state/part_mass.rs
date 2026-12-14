@@ -279,9 +279,19 @@ impl EngineState {
     pub(crate) fn owning_part_attributes(&self, solid: &str) -> Option<Value> {
         let namespace = self.component_namespace();
         let (chain, _local) = namespace.split(solid);
-        let Some((&head, rest)) = chain.split_first() else {
-            return Some(self.document_part_attributes());
-        };
+        if chain.is_empty() { return Some(self.document_part_attributes()); }
+        let document = self.occurrence_document(&chain)?;
+        Some(
+            document
+                .get(PART_ATTRIBUTES)
+                .filter(|value| value.is_object())
+                .cloned()
+                .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
+        )
+    }
+
+    fn occurrence_document(&self,chain:&[&str]) -> Option<&Value> {
+        let (&head,rest) = chain.split_first()?;
         let part_name = self
             .assembly_components
             .iter()
@@ -312,13 +322,28 @@ impl EngineState {
                 .get(inner_part)?
                 .get("document")?;
         }
-        Some(
-            document
-                .get(PART_ATTRIBUTES)
-                .filter(|value| value.is_object())
-                .cloned()
-                .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
-        )
+        Some(document)
+    }
+
+    /// A resistance weld identifies material inside its two sheets. Its solids
+    /// remain individually measurable but contribute no additional stock.
+    /// Resolve the producer in the owning document, including nested parts.
+    pub(super) fn resistance_nugget(&self,name:&str) -> bool {
+        let (chain,local) = self.component_namespace().split(name);
+        let id = local.rsplit_once(":Bead").and_then(|(id,n)| {
+            n.parse::<usize>().ok().filter(|i| *i>=2 && i.to_string()==n).map(|_|id)
+        }).unwrap_or(local);
+        if chain.is_empty() {
+            return self.history.index_of(id).and_then(|i|self.feature_type_at(i))
+                .is_some_and(|kind|matches!(kind.as_str(),"WELD.SPOT"|"WELD.RSEAM"));
+        }
+        self.occurrence_document(&chain).and_then(|doc|doc["features"].as_array())
+            .is_some_and(|rows| rows.iter().any(|f|f["inputParams"]["id"]==id
+                && matches!(f["type"].as_str(),Some("WELD.SPOT"|"WELD.RSEAM"))))
+    }
+
+    pub fn has_resistance_nuggets(&self) -> bool {
+        self.scene.solids().iter().any(|s| !s.is_sketch && self.resistance_nugget(&s.name))
     }
 
     /// The density (g/cm³) a solid's mass is computed with, and where it came
@@ -335,12 +360,27 @@ impl EngineState {
         part_density(&self.owning_part_attributes(solid)?)
     }
 
-    /// Measurable scene solids (sketch sheets have no volume).
-    fn measurable_solids<'a>(&'a self, filter: impl Fn(&str) -> bool + 'a) -> Vec<String> {
+    /// Auxiliary bodies in the open part and any shown on its occurrences.
+    pub fn tool_bodies(&self) -> std::collections::BTreeSet<String> {
+        use brep_kernel::feature_pipeline::links;
+        let mut tools = links::tool_names(self.history.features());
+        for f in self.history.features() {
+            let p = &f["inputParams"];
+            if p["visibleReferenceSets"].as_array().is_none_or(Vec::is_empty) { continue; }
+            let (Some(id), Some(part)) = (p["id"].as_str(), p["partName"].as_str()) else { continue };
+            let doc = &self.history.parts_library()[part]["document"];
+            tools.extend(links::tools(doc).into_iter().map(|body| format!("{id}:{body}")));
+        }
+        tools
+    }
+
+    fn measurable_solids<'a>(&'a self, gross:bool, filter: impl Fn(&str) -> bool + 'a) -> Vec<String> {
+        let tools = self.tool_bodies();
         self.scene
             .solids()
             .iter()
-            .filter(|solid| !solid.is_sketch && filter(&solid.name))
+            .filter(|solid| !solid.is_sketch && !tools.contains(&solid.name) && filter(&solid.name)
+                && (gross || !self.resistance_nugget(&solid.name)))
             .map(|solid| solid.name.clone())
             .collect()
     }
@@ -362,7 +402,7 @@ impl EngineState {
     /// The solids under one occurrence CHAIN (`ACOMP9` or `ACOMP9:ACOMP1`).
     fn chain_solids(&self, chain: &str) -> Vec<String> {
         let prefix = format!("{chain}:");
-        self.measurable_solids(|name| name.starts_with(&prefix))
+        self.measurable_solids(false,|name| name.starts_with(&prefix))
     }
 
     /// The mass properties of what one occurrence chain places — a NESTED
@@ -404,7 +444,7 @@ impl EngineState {
 
     /// Whether the open document has geometry to measure.
     pub fn document_has_geometry(&self) -> bool {
-        !self.measurable_solids(|_| true).is_empty()
+        !self.measurable_solids(true,|_| true).is_empty()
     }
 
     /// A solid's volume (mm³) off the measurement cache, WITHOUT asking:
@@ -541,14 +581,21 @@ impl EngineState {
     /// shows (a part's bodies; an assembly's placed components, each with its
     /// own part's density).
     pub fn document_mass(&mut self) -> MassReport {
-        let solids = self.measurable_solids(|_| true);
+        self.document_mass_mode(false)
+    }
+
+    pub fn document_mass_mode(&mut self,gross:bool) -> MassReport {
+        let solids = self.measurable_solids(gross,|_|true);
         self.measure_solids(&solids);
-        self.document_mass_cached()
+        self.document_mass_for(&solids)
     }
 
     /// [`Self::document_mass`] from what is already measured.
     pub fn document_mass_cached(&self) -> MassReport {
-        let solids = self.measurable_solids(|_| true);
+        self.document_mass_for(&self.measurable_solids(false,|_|true))
+    }
+
+    fn document_mass_for(&self,solids:&[String]) -> MassReport {
         let attributes = self.document_part_attributes();
         let mut report = self.mass_over(&solids, &attributes);
         if solids.is_empty() {
@@ -583,6 +630,10 @@ impl EngineState {
         let attributes = self.document_part_attributes();
         let report = self.document_mass();
         fold_mass(attributes, &report)
+    }
+
+    pub fn document_record_for_mass(&self,report:&MassReport) -> Value {
+        fold_mass(self.document_part_attributes(),report)
     }
 
     /// Refuse a write a part attribute may not take: `Volume` is derived, and

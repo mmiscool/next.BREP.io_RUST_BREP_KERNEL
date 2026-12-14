@@ -300,6 +300,7 @@ impl ClosureContext {
             volume_bound: Some(volume_bound),
             edges,
             budget: None,
+            fit_tolerance: None,
             message,
         }
     }

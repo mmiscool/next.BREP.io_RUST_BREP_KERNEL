@@ -10,6 +10,14 @@
 //! bounded by those flats and P's own surface, so the healed body is P itself:
 //! it is built directly, without the gap fill's booleans.
 //!
+//! A round the carriers do not name (an extruded arc's face, read as a general
+//! revolution; an elliptic arc's, read as nothing) is read from its points
+//! instead: when every kept curved face lies on one elliptic or circular
+//! cylinder square to the caps (`BREP_DELETE_FLAT_ON_CONIC_PRISM`, default on;
+//! `=0` declines as before), P is that prism between the caps; with no cap
+//! kept, when it lies on one spheroid about its own axis (a half spheroid cut
+//! at its equator), P is that spheroid.
+//!
 //! Anything else is not this lane's: a hole, a groove or a pocket on the
 //! round, a third cap plane, a concave round (a bore), a cap with an inner
 //! loop, a second shell. The lane then declines and the gap fill answers as
@@ -31,6 +39,13 @@ pub(crate) fn flat_on_round_mode() -> crate::env_read::Mode {
     crate::mode_switch!("BREP_DELETE_FLAT_ON_ROUND", true)
 }
 
+/// `BREP_DELETE_FLAT_ON_CONIC_PRISM`: a round no carrier names is read as an
+/// elliptic or circular cylinder fitted to its faces' points (default on;
+/// `=0` declines it, as before).
+fn conic_prism_on() -> bool {
+    crate::switch!("BREP_DELETE_FLAT_ON_CONIC_PRISM", true)
+}
+
 /// The round carrier: its axis line and its radius along it.
 #[derive(Clone, Copy, Debug)]
 enum Round {
@@ -38,6 +53,11 @@ enum Round {
     /// `origin` along `axis`.
     Ruled { origin: Vec3, axis: Vec3, rho0: f64, slope: f64 },
     Ball { centre: Vec3, axis: Vec3, radius: f64 },
+    /// An elliptic cylinder: the ellipse `origin + a cos t · major + b sin t · minor`,
+    /// square to `axis`, carried along it.
+    Elliptic { origin: Vec3, axis: Vec3, major: Vec3, minor: Vec3, a: f64, b: f64 },
+    /// A spheroid: radius `a` round `axis` at `centre`, half-length `c` along it.
+    Spheroid { centre: Vec3, axis: Vec3, a: f64, c: f64 },
 }
 
 impl Round {
@@ -86,13 +106,129 @@ impl Round {
         match self {
             Round::Ruled { rho0, slope, .. } => rho0 + slope * along,
             Round::Ball { radius, .. } => *radius,
+            Round::Elliptic { a, .. } | Round::Spheroid { a, .. } => *a,
         }
     }
 
     fn axis(&self) -> Vec3 {
         match self {
-            Round::Ruled { axis, .. } | Round::Ball { axis, .. } => *axis,
+            Round::Ruled { axis, .. } | Round::Ball { axis, .. } | Round::Elliptic { axis, .. } | Round::Spheroid { axis, .. } => *axis,
         }
+    }
+
+    /// The elliptic cylinder along `axis` that every one of `points` lies on, to `tolerance`;
+    /// `None` when there is none (too few points, a conic that is no ellipse, a point off it).
+    ///
+    /// The conic `A x² + B xy + C y² + D x + E y + F = 0` of the points' shadows on a plane
+    /// square to the axis, normalised by `A + C = 1` (never zero for an ellipse) and fitted by
+    /// least squares; then every point is measured against the ellipse it names.
+    fn conic_prism(axis: Vec3, points: &[Vec3], tolerance: f64) -> Option<Round> {
+        if points.len() < 6 {
+            return None;
+        }
+        let axis = axis.normalized().ok()?;
+        let seed = if axis.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+        let e1 = seed.sub(axis.scale(seed.dot(axis))).normalized().ok()?;
+        let e2 = axis.cross(e1);
+        let count = points.len() as f64;
+        let mean = points.iter().fold(Vec3::new(0.0, 0.0, 0.0), |sum, p| sum.add(*p)).scale(1.0 / count);
+        let flat: Vec<(f64, f64)> = points.iter().map(|p| (p.sub(mean).dot(e1), p.sub(mean).dot(e2))).collect();
+        let scale = flat.iter().fold(0.0f64, |m, (u, v)| m.max(u.abs()).max(v.abs()));
+        if !(scale > 0.0) {
+            return None;
+        }
+        let mut normal = vec![vec![0.0; 5]; 5];
+        let mut rhs = vec![0.0; 5];
+        for (u, v) in &flat {
+            let (x, y) = (u / scale, v / scale);
+            let row = [x * x - y * y, x * y, x, y, 1.0];
+            for i in 0..5 {
+                for j in 0..5 {
+                    normal[i][j] += row[i] * row[j];
+                }
+                rhs[i] -= row[i] * y * y;
+            }
+        }
+        let c = crate::solve_dense(normal, rhs).ok()?;
+        let (a2, b2, c2, d2, e2c, f2) = (c[0], c[1], 1.0 - c[0], c[2], c[3], c[4]);
+        if !(b2 * b2 - 4.0 * a2 * c2 < 0.0) {
+            return None;
+        }
+        let det = 4.0 * a2 * c2 - b2 * b2;
+        let cx = (-d2 * 2.0 * c2 + e2c * b2) / det;
+        let cy = (-e2c * 2.0 * a2 + d2 * b2) / det;
+        let at_centre = f2 + 0.5 * (d2 * cx + e2c * cy);
+        let theta = 0.5 * b2.atan2(a2 - c2);
+        let (sin, cos) = theta.sin_cos();
+        let l1 = a2 * cos * cos + b2 * sin * cos + c2 * sin * sin;
+        let l2 = a2 * sin * sin - b2 * sin * cos + c2 * cos * cos;
+        let (r1, r2) = (-at_centre / l1, -at_centre / l2);
+        if !(r1 > 0.0 && r2 > 0.0) {
+            return None;
+        }
+        let origin = mean.add(e1.scale(cx * scale)).add(e2.scale(cy * scale));
+        let major = e1.scale(cos).add(e2.scale(sin));
+        let minor = axis.cross(major);
+        let (a, b) = (r1.sqrt() * scale, r2.sqrt() * scale);
+        let reach = a.max(b);
+        let on = points.iter().all(|p| {
+            let q = p.sub(origin);
+            let (x, y) = (q.dot(major) / a, q.dot(minor) / b);
+            ((x * x + y * y).sqrt() - 1.0).abs() * reach <= tolerance
+        });
+        on.then_some(Round::Elliptic { origin, axis, major, minor, a, b })
+    }
+
+    /// The spheroid about the axis through `origin` along `axis` that every one of `points`
+    /// lies on, to `tolerance`: `ρ² + β (h − h0)² = a²` in the distance ρ from the axis and
+    /// the height h along it, fitted by least squares as `ρ² + β h² + γ h + δ = 0`.
+    fn spheroid(origin: Vec3, axis: Vec3, points: &[Vec3], tolerance: f64) -> Option<Round> {
+        if points.len() < 4 {
+            return None;
+        }
+        let axis = axis.normalized().ok()?;
+        let read = |p: &Vec3| {
+            let d = p.sub(origin);
+            let h = d.dot(axis);
+            (d.sub(axis.scale(h)).length(), h)
+        };
+        let flat: Vec<(f64, f64)> = points.iter().map(read).collect();
+        let scale = flat.iter().fold(0.0f64, |m, (r, h)| m.max(r.abs()).max(h.abs()));
+        if !(scale > 0.0) {
+            return None;
+        }
+        let mut normal = vec![vec![0.0; 3]; 3];
+        let mut rhs = vec![0.0; 3];
+        for (r, h) in &flat {
+            let (r, h) = (r / scale, h / scale);
+            let row = [h * h, h, 1.0];
+            for i in 0..3 {
+                for j in 0..3 {
+                    normal[i][j] += row[i] * row[j];
+                }
+                rhs[i] -= row[i] * r * r;
+            }
+        }
+        let fit = crate::solve_dense(normal, rhs).ok()?;
+        let (beta, gamma, delta) = (fit[0], fit[1], fit[2]);
+        if !(beta > 0.0) {
+            return None;
+        }
+        let h0 = -gamma / (2.0 * beta);
+        let squared = beta * h0 * h0 - delta;
+        if !(squared > 0.0) {
+            return None;
+        }
+        let (a, c) = (squared.sqrt() * scale, (squared / beta).sqrt() * scale);
+        let centre = origin.add(axis.scale(h0 * scale));
+        let reach = a.max(c);
+        let on = points.iter().all(|p| {
+            let d = p.sub(centre);
+            let h = d.dot(axis);
+            let r = d.sub(axis.scale(h)).length();
+            (((r / a).powi(2) + (h / c).powi(2)).sqrt() - 1.0).abs() * reach <= tolerance
+        });
+        on.then_some(Round::Spheroid { centre, axis, a, c })
     }
 }
 
@@ -145,10 +281,16 @@ pub(crate) fn heal_flats_on_a_round(solid: &BrepSolid, face_ids: &[u64]) -> Opti
     // The kept faces: one round carrier, and planes square to its axis.
     let mut round: Option<Round> = None;
     let mut round_faces: Vec<&FaceRecord> = Vec::new();
+    // A curved kept face no carrier names (read from its points below).
+    let mut unread = false;
     let mut planes: Vec<(&FaceRecord, Vec3, Vec3)> = Vec::new();
     for face in faces.iter().filter(|face| !selected.contains(&face.id)) {
-        match face.surface.analytic()? {
-            AnalyticSurface::Plane { origin, u_dir, v_dir, .. } => {
+        // A face no carrier names (an elliptic arc's) is a round read from its points.
+        if face.surface.analytic().is_none() && !conic_prism_on() {
+            return None;
+        }
+        match face.surface.analytic() {
+            Some(AnalyticSurface::Plane { origin, u_dir, v_dir, .. }) => {
                 let mut normal = u_dir.cross(*v_dir).normalized().ok()?;
                 if !face.same_sense {
                     normal = normal.scale(-1.0);
@@ -156,17 +298,42 @@ pub(crate) fn heal_flats_on_a_round(solid: &BrepSolid, face_ids: &[u64]) -> Opti
                 planes.push((face, *origin, normal));
             }
             _ => {
-                let carrier = Round::of(face)?;
-                match &round {
-                    Some(first) if !first.same(&carrier, tolerance) => return None,
-                    Some(_) => {}
-                    None => round = Some(carrier),
+                match Round::of(face) {
+                    Some(carrier) => match &round {
+                        Some(first) if !first.same(&carrier, tolerance) => return None,
+                        Some(_) => {}
+                        None => round = Some(carrier),
+                    },
+                    None => unread = true,
                 }
                 round_faces.push(face);
             }
         }
     }
-    let round = round?;
+    let round = if unread {
+        // The axis is the caps' normal; every kept curved face, named or not,
+        // must lie on the one cylinder its points give.
+        if !conic_prism_on() {
+            return None;
+        }
+        let mut points = Vec::new();
+        for face in &round_faces {
+            points.extend(face_points(solid, face)?);
+        }
+        match planes.first() {
+            Some((_, _, axis)) => Round::conic_prism(*axis, &points, tolerance)?,
+            // No cap kept: a spheroid about the axis its faces turn round.
+            None => {
+                let frame = round_faces.iter().find_map(|face| match face.surface.analytic() {
+                    Some(AnalyticSurface::Revolution { frame, .. }) => Some((frame.origin, frame.axis)),
+                    _ => None,
+                })?;
+                Round::spheroid(frame.0, frame.1, &points, tolerance)?
+            }
+        }
+    } else {
+        round?
+    };
     let axis = round.axis();
     // Every kept round face bounds material on the axis side: its outward
     // normal points away from the axis (a bore's would point in).
@@ -179,11 +346,11 @@ pub(crate) fn heal_flats_on_a_round(solid: &BrepSolid, face_ids: &[u64]) -> Opti
             normal = normal.scale(-1.0);
         }
         let away = match round {
-            Round::Ruled { origin, .. } => {
+            Round::Ruled { origin, .. } | Round::Elliptic { origin, .. } => {
                 let d = foot.point.sub(origin);
                 d.sub(axis.scale(d.dot(axis)))
             }
-            Round::Ball { centre, .. } => foot.point.sub(centre),
+            Round::Ball { centre, .. } | Round::Spheroid { centre, .. } => foot.point.sub(centre),
         };
         if !(normal.dot(away) > 0.0) {
             return None;
@@ -192,7 +359,7 @@ pub(crate) fn heal_flats_on_a_round(solid: &BrepSolid, face_ids: &[u64]) -> Opti
     // The cap planes: square to the axis, two of them (none for a ball), the
     // first one's outward normal against the axis, the second's along it.
     let (low, high) = match round {
-        Round::Ruled { origin, .. } => {
+        Round::Ruled { origin, .. } | Round::Elliptic { origin, .. } => {
             let mut heights: Vec<(f64, bool)> = Vec::new();
             for (_, point, normal) in &planes {
                 if normal.cross(axis).length() > 1e-12 {
@@ -211,7 +378,7 @@ pub(crate) fn heal_flats_on_a_round(solid: &BrepSolid, face_ids: &[u64]) -> Opti
             }
             (low, high)
         }
-        Round::Ball { .. } => {
+        Round::Ball { .. } | Round::Spheroid { .. } => {
             if !planes.is_empty() {
                 return None;
             }
@@ -228,6 +395,18 @@ pub(crate) fn heal_flats_on_a_round(solid: &BrepSolid, face_ids: &[u64]) -> Opti
                 t >= low - tolerance && t <= high + tolerance && r <= rho0 + slope * t + tolerance
             }
             Round::Ball { centre, radius, .. } => p.sub(centre).length() <= radius + tolerance,
+            Round::Elliptic { origin, major, minor, a, b, .. } => {
+                let d = p.sub(origin);
+                let t = d.dot(axis);
+                let (x, y) = (d.dot(major) / a, d.dot(minor) / b);
+                t >= low - tolerance && t <= high + tolerance && ((x * x + y * y).sqrt() - 1.0) * a.max(b) <= tolerance
+            }
+            Round::Spheroid { centre, a, c, .. } => {
+                let d = p.sub(centre);
+                let h = d.dot(axis);
+                let r = d.sub(axis.scale(h)).length();
+                (((r / a).powi(2) + (h / c).powi(2)).sqrt() - 1.0) * a.max(c) <= tolerance
+            }
         }
     };
     // Every kept face lies on P's boundary within its caps; every deleted
@@ -260,6 +439,20 @@ pub(crate) fn heal_flats_on_a_round(solid: &BrepSolid, face_ids: &[u64]) -> Opti
             }
         }
         Round::Ball { centre, axis, radius } => make_sphere_brep(centre, radius, axis).ok()?,
+        Round::Elliptic { origin, major, minor, a, b, .. } => {
+            let base = origin.add(axis.scale(low));
+            if (a - b).abs() <= tolerance {
+                make_cylinder_brep(base, axis, a, high - low).ok()?
+            } else {
+                let ellipse = crate::make_ellipse(base, major, minor, a, b).ok()?;
+                crate::extrude_profile_brep(&[ellipse], axis, high - low).ok()?
+            }
+        }
+        Round::Spheroid { centre, axis, a, c } => {
+            let seed = if axis.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+            let x = seed.sub(axis.scale(seed.dot(axis))).normalized().ok()?;
+            crate::make_ellipsoid_brep(centre, x, axis.cross(x), [a, a, c]).ok()?
+        }
     };
     // Ids and names: each of P's faces takes a kept face's.
     let mut used: HashSet<u64> = HashSet::default();

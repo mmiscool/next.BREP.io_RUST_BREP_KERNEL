@@ -2785,6 +2785,200 @@ pub fn fit_pcurve_on_surface(
     surface: &NurbsSurface,
     curve: &NurbsCurve,
 ) -> Result<PcurveFit, String> {
+    let fit = fit_pcurve_on_surface_whole(surface, curve)?;
+    Ok(sphere_off_bar_challenge(surface, curve, fit, |surface, curve| {
+        let [t0, t1] = curve.domain()?;
+        fit_pcurve_on_surface_range_dense(surface, curve, t0, t1, true, PCURVE_REFINEMENT_TOLERANCE, 64, 3, 513)
+    }))
+}
+
+/// `BREP_PCURVE_SPHERE_OFF_BAR_CHALLENGER` (default off, `=1` on): on the
+/// analytic sphere, a fit that stops off its bar is challenged, and the fit
+/// whose own residual is lower is returned. A whole-curve fit
+/// ([`fit_pcurve_on_surface`]) is challenged by the station fit over the
+/// curve's whole domain, forward, so the pcurve keeps the same fraction of
+/// the edge at each parameter; a marched fit
+/// ([`fit_pcurve_on_surface_marched`]) by the whole-curve fit. The sphere has
+/// one sheet, so the global inversion the challengers read cannot alias onto
+/// another preimage, which is what the march guards against on a folded
+/// carrier. Off, the off-bar fit is returned as it stands: a plane through a
+/// ball's pole (radius 10) left the section circle's sphere pcurve 1.1e-2 to
+/// 1.9e-2 off its edge in the one span beside the pole where the longitude
+/// turns over (the fits' own reports read 1.2e-2 and 2.4e-2 against a floor
+/// of 1e-7), where the challengers read 1e-7.
+fn sphere_off_bar_challenger() -> bool {
+    switch!(live "BREP_PCURVE_SPHERE_OFF_BAR_CHALLENGER", false)
+}
+
+/// [`sphere_off_bar_challenger`]: `fit`, or `challenger`'s fit of the same
+/// curve where `fit` is off its bar on the analytic sphere and the challenger
+/// reads a lower residual. A challenger that fails leaves `fit`.
+fn sphere_off_bar_challenge(
+    surface: &NurbsSurface,
+    curve: &NurbsCurve,
+    fit: PcurveFit,
+    challenger: impl FnOnce(&NurbsSurface, &NurbsCurve) -> Result<PcurveFit, String>,
+) -> PcurveFit {
+    if fit.report.on_bar() || !matches!(surface.analytic(), Some(AnalyticSurface::Sphere { .. })) || !sphere_off_bar_challenger() {
+        return fit;
+    }
+    match challenger(surface, curve) {
+        Ok(challenger) if challenger.report.residual < fit.report.residual => {
+            match sphere_ends_as_incumbent(surface, curve, &fit.curve, &challenger.curve) {
+                Ok(Some(curve)) => PcurveFit { curve, report: challenger.report },
+                _ => fit,
+            }
+        }
+        _ => fit,
+    }
+}
+
+/// [`sphere_off_bar_challenge`]: `challenger` with the (u, v) ends of
+/// `incumbent`, so the loop the incumbent was built into closes in parameter
+/// space exactly as before. The challenger is moved by the whole period that
+/// puts its ends on the incumbent's sheet of u; an end that then still differs
+/// only along a collapsed (pole) row is linked along that row, where the link
+/// is one 3D point, as [`sphere_pole_end_links`] does, over a width the edge
+/// crosses in 1e-5 of its chord (a half end span read the box corner's
+/// meridian 1.9e-2 off its edge at the same fraction). Without the link a
+/// meridian held to its longitude up to the pole closed its loop through a
+/// new degenerate edge.
+/// `None` when the domains differ or an end differs anywhere else.
+fn sphere_ends_as_incumbent(surface: &NurbsSurface, edge: &NurbsCurve, incumbent: &NurbsCurve, challenger: &NurbsCurve) -> Result<Option<NurbsCurve>, String> {
+    let [a, b] = incumbent.domain()?;
+    let [ca, cb] = challenger.domain()?;
+    let scale = (b - a).abs().max(1.0);
+    if (a - ca).abs() > 1e-12 * scale || (b - cb).abs() > 1e-12 * scale || challenger.degree < 1 {
+        return Ok(None);
+    }
+    if challenger.control_points.iter().any(|point| (point.w - 1.0).abs() > 1e-15) {
+        return Ok(None);
+    }
+    let ([u0, u1], _) = surface_domains(surface)?;
+    let period = (u1 - u0).abs();
+    let tolerance = 1e-9 * period.max(1.0);
+    let ends = [incumbent.evaluate(a)?, incumbent.evaluate(b)?];
+    let mut moved = challenger.clone();
+    let reached = [moved.evaluate(a)?, moved.evaluate(b)?];
+    // The sheet of u: from the end farther from a pole, where u is defined.
+    let pole_distance = |point: Vec3| -> Result<f64, String> {
+        let here = surface.evaluate_extended(point.x, point.y)?;
+        let across = surface.evaluate_extended(point.x + 0.5 * period, point.y)?;
+        Ok(here.sub(across).length())
+    };
+    let sheet = if pole_distance(ends[1])? > pole_distance(ends[0])? { 1 } else { 0 };
+    if period > 0.0 {
+        let shift = ((ends[sheet].x - reached[sheet].x) / period).round() * period;
+        for point in &mut moved.control_points {
+            point.x += shift;
+        }
+    }
+    let reached = [moved.evaluate(a)?, moved.evaluate(b)?];
+    let mut link = [false; 2];
+    for end in 0..2 {
+        let (du, dv) = ((ends[end].x - reached[end].x).abs(), (ends[end].y - reached[end].y).abs());
+        if du <= tolerance && dv <= tolerance {
+            continue;
+        }
+        // Along the row at the pole, or a hair short of it, where the whole
+        // row is one point to the refinement floor (two ends a period apart
+        // on any other row are one point too, but the row between is not).
+        if dv > tolerance || pole_distance(ends[end])? > PCURVE_REFINEMENT_TOLERANCE {
+            return Ok(None);
+        }
+        // Under half a turn about the pole only: a whole turn more winds the
+        // loop once more about the pole in (u, v) (two balls united read two
+        // coedges of one sense), and half a turn is the other branch's
+        // longitude, either way round.
+        if (ends[end].x - reached[end].x).abs() >= (0.5 - 1e-9) * period {
+            return Ok(None);
+        }
+        link[end] = true;
+    }
+    let degree = moved.degree;
+    let along_row = |from: Vec3, to: Vec3| -> Vec<Vec4> {
+        (0..=degree).map(|k| {
+            let along = k as f64 / degree as f64;
+            Vec4::from_point(Vec3::new(from.x + (to.x - from.x) * along, from.y + (to.y - from.y) * along, 0.0), 1.0)
+        }).collect()
+    };
+    // Join two clamped pieces end to start, C0.
+    let join = |left: &NurbsCurve, right_knots: &[f64], right_points: &[Vec4]| -> Result<NurbsCurve, String> {
+        let mut knots = left.knots[..left.knots.len() - 1].to_vec();
+        knots.extend_from_slice(&right_knots[degree + 1..]);
+        let mut points = left.control_points.clone();
+        points.extend_from_slice(&right_points[1..]);
+        NurbsCurve::new(degree, knots, points)
+    };
+    let distinct: Vec<f64> = {
+        let mut knots: Vec<f64> = Vec::new();
+        for &knot in &moved.knots {
+            if knots.last().is_none_or(|last| knot - last > 1e-12 * scale) {
+                knots.push(knot);
+            }
+        }
+        knots
+    };
+    if distinct.len() < 2 {
+        return Ok(None);
+    }
+    // The link's width: the edge moves at most 1e-5 of its chord across it,
+    // so the pcurve keeps the edge's pace (read at the same fraction) to that,
+    // and at most half the end span.
+    let [e0, e1] = edge.domain()?;
+    let chord = edge.evaluate(e0)?.sub(edge.evaluate(e1)?).length().max(edge.evaluate(0.5 * (e0 + e1))?.sub(edge.evaluate(e0)?).length());
+    let width = |half_span: f64, at_end: bool| -> Result<f64, String> {
+        let (fixed, sign) = if at_end { (e1, -1.0) } else { (e0, 1.0) };
+        let scale_t = (e1 - e0) / (b - a);
+        let mut width = half_span;
+        for _ in 0..60 {
+            let moved = edge.evaluate(fixed + sign * width * scale_t)?.sub(edge.evaluate(fixed)?).length();
+            if moved <= 1e-5 * chord {
+                break;
+            }
+            width *= 0.5;
+        }
+        Ok(width)
+    };
+    if link[1] {
+        let span = 2.0 * width(0.5 * (b - distinct[distinct.len() - 2]), true)?;
+        let cut = b - 0.5 * span;
+        let (left, right) = moved.split(cut)?;
+        // The end piece's own shape over half its width, then the link.
+        let squeeze = cut + 0.5 * (b - cut);
+        let knots: Vec<f64> = right.knots.iter().map(|knot| cut + (knot - cut) * 0.5).collect();
+        let body = join(&left, &knots, &right.control_points)?;
+        let from = body.evaluate(squeeze)?;
+        let mut link_knots = vec![squeeze; degree + 1];
+        link_knots.extend(std::iter::repeat(b).take(degree + 1));
+        moved = join(&body, &link_knots, &along_row(from, ends[1]))?;
+    }
+    if link[0] {
+        let span = 2.0 * width(0.5 * (distinct[1] - a), false)?;
+        let cut = a + 0.5 * span;
+        let (left, right) = moved.split(cut)?;
+        let squeeze = cut - 0.5 * (cut - a);
+        let left_knots: Vec<f64> = left.knots.iter().map(|knot| cut - (cut - knot) * 0.5).collect();
+        let to = left.evaluate(a)?;
+        let mut link_knots = vec![a; degree + 1];
+        link_knots.extend(std::iter::repeat(squeeze).take(degree + 1));
+        let link = NurbsCurve::new(degree, link_knots, along_row(ends[0], to))?;
+        let left = join(&link, &left_knots, &left.control_points)?;
+        moved = join(&left, &right.knots, &right.control_points)?;
+    }
+    let reached = [moved.evaluate(a)?, moved.evaluate(b)?];
+    for end in 0..2 {
+        if (ends[end].x - reached[end].x).abs() > tolerance || (ends[end].y - reached[end].y).abs() > tolerance {
+            return Ok(None);
+        }
+    }
+    Ok(Some(moved))
+}
+
+fn fit_pcurve_on_surface_whole(
+    surface: &NurbsSurface,
+    curve: &NurbsCurve,
+) -> Result<PcurveFit, String> {
     let _wall = crate::wall_profile::Scope::enter(crate::wall_profile::FIT);
     crate::work_counts::add(|c| c.fit_calls += 1);
     if sphere_iso_enabled() {
@@ -3168,7 +3362,8 @@ pub fn fit_pcurve_on_surface_marched(
         Err(std::env::VarError::NotUnicode(_)) => String::new(),
     };
     if mode != "check" {
-        return run(surface, curve, !matches!(mode.as_str(), "1" | "on"));
+        let fit = run(surface, curve, !matches!(mode.as_str(), "1" | "on"))?;
+        return Ok(sphere_off_bar_challenge(surface, curve, fit, fit_pcurve_on_surface));
     }
     // Clone BEFORE eager evaluation: lazy must start with the same carrier
     // cache state, rather than benefiting from eager's recognition/projection.

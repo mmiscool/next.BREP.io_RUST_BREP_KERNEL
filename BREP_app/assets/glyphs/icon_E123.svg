@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:brep="https://brep.io/icons"
+     viewBox="0 0 24 24" width="24" height="24" brep:glyph-name="icon_assembly_links" brep:unicode="E123">
+  <path d="M5 4v14h5M5 8h5" fill="none" stroke="#435d78" stroke-width="2"/>
+  <circle cx="5" cy="4" r="3" fill="#3185bd"/>
+  <rect x="10" y="5" width="12" height="6" rx="2" fill="#279879"/>
+  <rect x="10" y="15" width="12" height="6" rx="2" fill="#3185bd"/>
+</svg>

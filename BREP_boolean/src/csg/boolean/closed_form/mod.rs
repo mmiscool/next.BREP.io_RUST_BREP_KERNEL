@@ -23,6 +23,7 @@ use crate::{KernelDiagnostics, KernelOutcome, KernelTolerances, Vec3};
 mod ball_cut;
 mod ball_pair;
 mod compare;
+pub(super) mod eccentric_bore;
 mod stack;
 mod through_hole;
 
@@ -255,7 +256,7 @@ fn attempt(
 /// Whether `options` are the default ones: the only options the rules have
 /// been compared against the pipeline under. (`BooleanOptions` has no
 /// equality; its `Debug` text names every field.)
-fn plain(options: &BooleanOptions) -> bool {
+pub(super) fn plain(options: &BooleanOptions) -> bool {
     thread_local! {
         static DEFAULT: String = format!("{:?}", BooleanOptions::default());
     }

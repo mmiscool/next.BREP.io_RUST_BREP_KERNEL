@@ -204,6 +204,21 @@ pub enum FoldPolicy {
 
 const CHAIN_OVERSHOOT: usize = 3;
 
+/// Stations per grid step past an open chain's FREE end under a side law
+/// (`BREP_CHAIN_DENSE_FREE_END`): the reach stays `CHAIN_OVERSHOOT` grid
+/// steps.  A chamfer's rail past its free end is cut where it meets the end
+/// face's boundary, often on the vertex an earlier chamfer left there, and
+/// the grid's overshoot stations sat 0.04 of the chain apart against 0.005
+/// inside it: exact stations at that spacing interpolated a rail 5.6e-6 off
+/// the vertex it ends on.
+const CHAIN_FREE_END_SUBSTEPS: usize = 8;
+
+/// `BREP_CHAIN_DENSE_FREE_END` (default on; `=0` restores one station per grid
+/// step): see [`CHAIN_FREE_END_SUBSTEPS`].
+fn chain_dense_free_end_on() -> bool {
+    crate::switch!("BREP_CHAIN_DENSE_FREE_END", true)
+}
+
 /// One marched chain station, tagged with its segment and its position
 /// (which may overshoot the segment for pcurve fitting).
 #[derive(Clone)]
@@ -323,8 +338,24 @@ pub fn march_chain_typed(
                 .length()
                 .max(1.0)
         });
+        // Overshoot substeps at each end: denser only past a free end under a side law.
+        let substeps = |free: bool| {
+            if free && open && crate::blend::setback::sides().is_some() && chain_dense_free_end_on() {
+                CHAIN_FREE_END_SUBSTEPS
+            } else {
+                1
+            }
+        };
+        let (low_substeps, high_substeps) = (substeps(index == 0), substeps(index + 1 == segments.len()));
         let chain_t = |position: isize| -> f64 {
-            let fraction = position as f64 / per_segment as f64;
+            let grid = if position < 0 {
+                position as f64 / low_substeps as f64
+            } else if position > per_segment as isize {
+                per_segment as f64 + (position - per_segment as isize) as f64 / high_substeps as f64
+            } else {
+                position as f64
+            };
+            let fraction = grid / per_segment as f64;
             if segment.forward {
                 edge.t0 + span * fraction
             } else {
@@ -345,7 +376,17 @@ pub fn march_chain_typed(
             if let Some(section) = crate::blend::setback::continued_section(&path, index, open, t)? {
                 return Ok(section);
             }
-            march_section(edge, t, station_step, "blend chain march")
+            let section = march_section(edge, t, station_step, "blend chain march")?;
+            // Past an open chain's FREE end only: an interior junction's
+            // overshoot is dropped from the rows.
+            let (low, high) = (edge.t0.min(edge.t1), edge.t0.max(edge.t1));
+            let before = t < low && segment.forward || t > high && !segment.forward;
+            let after = t > high && segment.forward || t < low && !segment.forward;
+            let free = open && (before && index == 0 || after && index + 1 == segments.len());
+            if !free {
+                return Ok(section);
+            }
+            crate::blend::setback::chain_section_on_carriers(edge, [&segment.first, &segment.second], t, section, scale)
         };
         let solve_centered = |t: f64, seed: [f64; 4]| -> Result<([f64; 4], Vec3), KernelRefusal> {
             let (section_point, tangent) = section_at(t)?;
@@ -367,8 +408,8 @@ pub fn march_chain_typed(
         let solve_at = |t: f64, seed: [f64; 4]| -> Result<[f64; 4], KernelRefusal> {
             solve_centered(t, seed).map(|(uv, _)| uv)
         };
-        let low = -(CHAIN_OVERSHOOT as isize);
-        let high = (per_segment + CHAIN_OVERSHOOT) as isize;
+        let low = -((CHAIN_OVERSHOOT * low_substeps) as isize);
+        let high = (per_segment + CHAIN_OVERSHOOT * high_substeps) as isize;
         let count = (high - low + 1) as usize;
         let mut solutions = vec![[0.0f64; 4]; count];
         let mut centers = vec![Vec3::default(); count];
@@ -1052,7 +1093,18 @@ pub fn assign_chain_parameters(
         let anchor = sample_at(samples, 0);
         let mut accumulated = samples[anchor].parameter;
         let mut previous_point = midpoint(samples, anchor);
-        for position in (-(CHAIN_OVERSHOOT as isize)..0).rev() {
+        // The overshoot positions marched (a free end's may be denser).
+        let overshoot = |samples: &[ChainSample], below: bool| -> Vec<isize> {
+            let mut positions: Vec<isize> = samples
+                .iter()
+                .filter(|sample| sample.segment == segment && sample.offset == 0.0)
+                .map(|sample| sample.position)
+                .filter(|&position| if below { position < 0 } else { position > per_segment as isize })
+                .collect();
+            positions.sort_unstable();
+            positions
+        };
+        for position in overshoot(samples, true).into_iter().rev() {
             let index = sample_at(samples, position);
             let point = midpoint(samples, index);
             accumulated -= point.sub(previous_point).length() / total;
@@ -1068,8 +1120,7 @@ pub fn assign_chain_parameters(
             .expect("chain sample present");
         let mut accumulated = samples[anchor].parameter;
         let mut previous_point = midpoint(samples, anchor);
-        for position in per_segment as isize..=(per_segment + CHAIN_OVERSHOOT) as isize
-        {
+        for position in std::iter::once(per_segment as isize).chain(overshoot(samples, false)) {
             let index = sample_at(samples, position);
             let point = midpoint(samples, index);
             accumulated += point.sub(previous_point).length() / total;

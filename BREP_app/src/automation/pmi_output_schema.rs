@@ -75,12 +75,12 @@ pub(super) fn pmi_state_schema() -> Value {
         "sectionPlane":pair,"sectionError":text,"hidden":strings}), &["id","annotations"]);
     defs["Report"] = closed_object_required(json!({"views":array(reference("ViewReport"))}), &["views"]);
     let nullable_text = json!({"type":["string","null"]});
-    let mut result = closed_object_required(json!({"views":array(reference("View")),"idCounter":{"type":"integer","minimum":0},
+    let mut result = closed_object_required(json!({"weldStandard":{"type":"string","enum":["AWS","ISO"]},"views":array(reference("View")),"idCounter":{"type":"integer","minimum":0},
         "activeView":nullable_text,"openAnnotation":nullable_text,"openView":nullable_text,"selectedAnnotation":nullable_text,
         "selectedView":nullable_text,"entered":boolean,
         "datums":{"type":"array","items":{"type":"array","items":text,"minItems":2,"maxItems":2}},
         "report":{"anyOf":[reference("Report"),{"type":"null"}]}}),
-        &["views","idCounter","activeView","openAnnotation","openView","selectedAnnotation","selectedView","entered","datums","report"]);
+        &["weldStandard","views","idCounter","activeView","openAnnotation","openView","selectedAnnotation","selectedView","entered","datums","report"]);
     result["$defs"] = defs;
     result
 }

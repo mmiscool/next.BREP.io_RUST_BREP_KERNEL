@@ -1,7 +1,9 @@
-//! `BREP_FILLET_ROLLOVER_BUILD` (default off): a closed RING of convex lip
+//! `BREP_FILLET_ROLLOVER_BUILD`: a closed RING of convex lip
 //! edges over one planar underside strip narrower than the ball's reach, the
 //! strip's far loop bounded by tangent rounds (the "pads") on which the ball
 //! rides instead. The strip is consumed whole.
+//! A uniform concave ring can use the same construction over convex round
+//! pads (`BREP_FILLET_CONCAVE_CONSUMED_RING`).
 //!
 //! The pads' far edges are not abreast of the lip edges (a roof's corner arcs
 //! and its cabin's rounded corners have different centres), and along one lip
@@ -89,6 +91,30 @@ pub(crate) fn blend_consumed_ring(
     corner_name: &dyn Fn(&[usize]) -> Option<String>,
     wrap_concave: bool,
 ) -> Result<Option<BrepSolid>, KernelRefusal> {
+    build_ring(solid, edge_ids, radius, names, corner_name, wrap_concave, false)
+}
+
+/// A ring whose second round ends exactly on the far boundary of the strip.
+pub(crate) fn blend_touching_ring(
+    solid: &BrepSolid,
+    edge_ids: &[u64],
+    radius: f64,
+    names: &[Option<String>],
+    corner_name: &dyn Fn(&[usize]) -> Option<String>,
+    wrap_concave: bool,
+) -> Result<Option<BrepSolid>, KernelRefusal> {
+    build_ring(solid, edge_ids, radius, names, corner_name, wrap_concave, true)
+}
+
+fn build_ring(
+    solid: &BrepSolid,
+    edge_ids: &[u64],
+    radius: f64,
+    names: &[Option<String>],
+    corner_name: &dyn Fn(&[usize]) -> Option<String>,
+    wrap_concave: bool,
+    touching: bool,
+) -> Result<Option<BrepSolid>, KernelRefusal> {
     let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     let say = |what: &str| {
         if debug {
@@ -155,10 +181,14 @@ pub(crate) fn blend_consumed_ring(
     }
     let rho_strip = lips[0].rho_strip;
     let strip_sense = if strip.same_sense { 1.0 } else { -1.0 };
-    if rho_strip * strip_sense >= 0.0 || lips.iter().any(|lip| lip.rho_strip != rho_strip) {
+    let concave = rho_strip * strip_sense >= 0.0;
+    if (concave && !touching && !crate::switch!("BREP_FILLET_CONCAVE_CONSUMED_RING", true))
+        || lips.iter().any(|lip| lip.rho_strip != rho_strip)
+    {
         say("the lip ring is not convex over the strip");
         return decline(line!());
     }
+    let seam_tolerance = 1e-9 * (1.0 + crate::solid_scale(solid).max(radius));
 
     // Each far edge: the pad across it, tangent to the strip, and its radius.
     struct Far<'a> {
@@ -181,6 +211,10 @@ pub(crate) fn blend_consumed_ring(
             say(&format!("the pad {} does not continue the strip tangentially along edge {}", pad.id, edge.id));
             return decline(line!());
         };
+        if concave && convex_round_pad(pad, pad_coedge, edge, seam_tolerance).is_none() {
+            say(&format!("the pad {} is not an outward cylindrical or toroidal round", pad.id));
+            return decline(line!());
+        }
         fars.push(Far { edge, forward: coedge.forward, pad, pad_loop, pad_coedge, rho_pad });
     }
     // One far edge per pad face, so a pad run pairs with one far edge.
@@ -192,6 +226,8 @@ pub(crate) fn blend_consumed_ring(
     }
     let pad_rho = |pad: u64| fars.iter().find(|far| far.pad.id == pad).map(|far| far.rho_pad);
     let boundary: Vec<&EdgeRecord> = lips.iter().map(|lip| lip.edge).chain(fars.iter().map(|far| far.edge)).collect();
+    let bounded_strip = std::cell::OnceCell::new();
+    let endpoint_seam = touching || crate::switch!("BREP_FILLET_ROLLOVER_ENDPOINT_SEAM", true);
 
     // The itinerary: along each lip edge, which pad face carries the contact.
     let radius_at = |_: f64| radius;
@@ -234,7 +270,6 @@ pub(crate) fn blend_consumed_ring(
         };
         const COUNT: usize = 32;
         let readings: Vec<Option<Vec<(f64, Vec3, bool, Vec3)>>> = fars.iter().map(|far| read(far, [edge.t0, edge.t1], COUNT)).collect();
-        // Per station, the one pad face whose trim holds the contact.
         // Per station, the pad faces whose trims hold the contact.
         let holding: Vec<Vec<usize>> = (0..=COUNT)
             .map(|station| (0..fars.len()).filter(|&far| readings[far].as_ref().is_some_and(|read| read[station].2)).collect())
@@ -245,13 +280,34 @@ pub(crate) fn blend_consumed_ring(
         // read as held by neither, or by both.
         let mut owner: Vec<usize> = Vec::with_capacity(COUNT + 1);
         for station in 0..=COUNT {
+            let single = |index: usize| match holding.get(index).map(Vec::as_slice) {
+                Some([one]) => Some(*one),
+                _ => None,
+            };
             let own = match holding[station].as_slice() {
                 [one] => *one,
+                [first, second] if endpoint_seam && (station == 0 || station == COUNT) => {
+                    // On an aligned lip/pad seam each side of the lip vertex
+                    // belongs to its own pad. Use its interior station only
+                    // when both readings describe the very same contact on
+                    // one shared pad edge.
+                    let inner = if station == 0 { 1 } else { COUNT - 1 };
+                    let one = single(inner).filter(|own| own == first || own == second);
+                    let same_contact = readings[*first].as_ref().zip(readings[*second].as_ref()).is_some_and(|(a, b)| {
+                        let (_, pa, _, ca) = a[station];
+                        let (_, pb, _, cb) = b[station];
+                        pa.sub(pb).length() <= seam_tolerance && ca.sub(cb).length() <= seam_tolerance
+                            && contact_on_pad_seam(fars[*first].pad, fars[*second].pad, &edge_of, pa, pb, seam_tolerance)
+                    });
+                    match one.filter(|_| same_contact) {
+                        Some(own) => {
+                            crate::blend::record_count("count.consumed_ring.endpoint_seam", 1);
+                            own
+                        }
+                        None => return decline(line!()),
+                    }
+                }
                 _ => {
-                    let single = |index: usize| match holding.get(index).map(Vec::as_slice) {
-                        Some([one]) => Some(*one),
-                        _ => None,
-                    };
                     let before = station.checked_sub(1).and_then(single);
                     let after = single(station + 1);
                     match (before, after) {
@@ -264,10 +320,17 @@ pub(crate) fn blend_consumed_ring(
                 }
             };
             // The ball clears the strip it consumes, at every station.
-            let Some(centre) = readings[own].as_ref().map(|read| read[station].3) else {
+            let Some((_, foot, _, centre)) = readings[own].as_ref().map(|read| read[station]) else {
                 return decline(line!());
             };
-            if !super::edge::consumed_clears_strip(strip, &boundary, centre, radius)? {
+            if touching && !contact_on_edge(fars[own].edge, foot, seam_tolerance) {
+                return decline(line!());
+            }
+            let clear = super::edge::consumed_clears_strip(strip, &boundary, centre, radius)?;
+            let clear = clear || (concave && bounded_strip
+                .get_or_init(|| BoundedStrip::read(strip, &boundary, seam_tolerance))
+                .as_ref().is_some_and(|strip| strip.clears(centre, radius)));
+            if !clear {
                 say(&format!("the ball at {centre:?} touches the strip {}", strip.id));
                 return decline(line!());
             }
@@ -295,6 +358,9 @@ pub(crate) fn blend_consumed_ring(
             let cut = 0.5 * (low + high);
             let contact = read(&fars[here], [t_here, cut], 8).and_then(|read| read.last().map(|last| last.1));
             let Some(contact) = contact else { return decline(line!()) };
+            if touching && ![here, next].into_iter().all(|owner| contact_on_edge(fars[owner].edge, contact, seam_tolerance)) {
+                return decline(line!());
+            }
             pieces.push(Piece { lip: edge.id, t: [start, cut], pad: fars[here].pad.id });
             contacts.push((edge.id, cut, contact));
             start = cut;
@@ -522,14 +588,219 @@ pub(crate) fn blend_consumed_ring(
     crate::blend::record_count("count.network.consumed_ring.scratch", 1);
     let previous = SIGNED_RADII.with(|cell| cell.replace(Some(radii)));
     let _restore = Restore(previous);
-    let built = super::blend_star_network_with_corner_policy(&scratch, &piece_ids, radius, false, &piece_names, corner_name, wrap_concave)?;
+    let touching_ring = if touching {
+        let mut original_pad_vertices = rustc_hash::FxHashMap::default();
+        for (&original, &mapped) in &identify {
+            let Some(point) = vertex_point(solid, &[], original) else { return decline(line!()) };
+            if original_pad_vertices.insert(mapped, point).is_some() {
+                return decline(line!());
+            }
+        }
+        Some(super::network::TouchingRingSeams { original_pad_vertices })
+    } else {
+        None
+    };
+    let built = super::network::blend_star_network_with_touching_ring(
+        &scratch, &piece_ids, radius, false, &piece_names, corner_name, wrap_concave, touching_ring.as_ref(),
+    )
+    .inspect_err(|refusal| say(&format!("scratch network refuses: {}", refusal.message)))?;
     let issues = built.validate();
     if !issues.is_empty() {
         say(&format!("the built body does not validate: {issues:?}"));
         return decline(line!());
     }
     crate::blend::record_count("count.network.consumed_ring", 1);
+    if touching {
+        crate::blend::record_count("count.network.consumed_ring.touching", 1);
+    } else if concave {
+        crate::blend::record_count("count.network.consumed_ring.concave", 1);
+    }
     Ok(Some(built))
+}
+
+/// Read the pad's transverse circular section at the strip seam, and prove
+/// the surface sweeps it as a cylinder or an ordinary ring torus.
+fn convex_round_pad(pad: &FaceRecord, coedge: &CoedgeRecord, edge: &EdgeRecord, tolerance: f64) -> Option<()> {
+    let uv = super::stations::edge_uv_on_face(coedge, edge, 0.5 * (edge.t0 + edge.t1)).ok()?;
+    let surface = &pad.surface;
+    let (section, t, axis, origin) = if let Some(extrusion) = surface.linear_extrusion() {
+        let (section, t) = if extrusion.profile_is_u {
+            (surface.iso_curve_v(uv[1]).ok()?, uv[0])
+        } else {
+            (surface.iso_curve_u(uv[0]).ok()?, uv[1])
+        };
+        (section, t, extrusion.direction.normalized().ok()?, None)
+    } else {
+        let frame = match surface.analytic()? {
+            crate::AnalyticSurface::Revolution { frame, .. } | crate::AnalyticSurface::Torus { frame, .. } => frame,
+            _ => return None,
+        };
+        (surface.iso_curve_u(uv[0]).ok()?, uv[1], frame.axis, Some(frame.origin))
+    };
+    let circle = circular_span(&section, tolerance)?;
+    if let Some(origin) = origin {
+        let offset = circle.centre.sub(origin);
+        let radial = offset.sub(axis.scale(offset.dot(axis)));
+        if radial.length() <= circle.radius + tolerance || circle.axis.dot(axis).abs() > 1e-8
+            || circle.axis.dot(radial).abs() > tolerance
+        {
+            return None;
+        }
+    } else if circle.axis.cross(axis).length() > 1e-8 {
+        return None;
+    }
+    let foot = section.evaluate(t).ok()?;
+    let normal = super::stations::raw_normal(surface, uv[0], uv[1]).ok()?.normalized().ok()?;
+    let sense = if pad.same_sense { 1.0 } else { -1.0 };
+    (normal.dot(foot.sub(circle.centre)) * sense > (1.0 - 1e-8) * circle.radius).then_some(())
+}
+
+/// Certify one rational quadratic arc from its complete control polygon.
+/// The middle control lies at the two endpoint tangents' intersection and
+/// its relative weight is the cosine of half the turn.
+fn circular_span(curve: &NurbsCurve, tolerance: f64) -> Option<crate::analytic_surface::RecognizedCircle> {
+    let [first, mid, last] = curve.control_points.as_slice() else { return None };
+    if curve.degree != 2 || [first.w, mid.w, last.w].into_iter().any(|w| !w.is_finite() || w <= 0.0) {
+        return None;
+    }
+    let [start, end] = curve.domain().ok()?;
+    if curve.knots.as_slice() != [start, start, start, end, end, end] {
+        return None;
+    }
+    let circle = crate::analytic_surface::recognize_circle(curve, start, end, tolerance)?;
+    let a = first.point().ok()?.sub(circle.centre).normalized().ok()?;
+    let b = last.point().ok()?.sub(circle.centre).normalized().ok()?;
+    let half_turn = ((1.0 + a.dot(b).clamp(-1.0, 1.0)) * 0.5).sqrt();
+    if circle.radius <= 100.0 * tolerance || half_turn <= 1e-8 {
+        return None;
+    }
+    let control = circle.centre.add(a.add(b).normalized().ok()?.scale(circle.radius / half_turn));
+    let position_matches = mid.point().ok()?.sub(control).length() <= tolerance;
+    let weight_band = (tolerance * half_turn / (8.0 * circle.radius)).min(1e-10);
+    let weights_match = (last.w / first.w - 1.0).abs() <= weight_band
+        && (mid.w / first.w - half_turn).abs() <= weight_band;
+    (position_matches && weights_match).then_some(circle)
+}
+
+enum StripEdge {
+    Line { start: Vec3, step: Vec3 },
+    Arc { centre: Vec3, axis: Vec3, radius: f64, start: Vec3, end: Vec3 },
+}
+
+impl StripEdge {
+    fn distance(&self, point: Vec3, tolerance: f64) -> f64 {
+        match *self {
+            Self::Line { start, step } => {
+                let delta = point.sub(start);
+                let fraction = (delta.dot(step) / step.dot(step)).clamp(0.0, 1.0);
+                delta.sub(step.scale(fraction)).length()
+            }
+            Self::Arc { centre, axis, radius, start, end } => {
+                let delta = point.sub(centre);
+                let height = delta.dot(axis);
+                let radial = delta.sub(axis.scale(height));
+                let direction = |a: Vec3, b: Vec3| a.cross(b).dot(axis);
+                // Widen the angular range by the comparison band. Close to
+                // an end this uses the whole circle, a lower bound on the
+                // arc distance, even if the radial foot has just left it.
+                if direction(start, radial) >= -tolerance * radius
+                    && direction(radial, end) >= -tolerance * radius
+                {
+                    (radial.length() - radius).hypot(height)
+                } else {
+                    delta.sub(start).length().min(delta.sub(end).length())
+                }
+            }
+        }
+    }
+}
+
+struct BoundedStrip<'a> {
+    face: &'a FaceRecord,
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    normal: Vec3,
+    boundary: Vec<StripEdge>,
+    tolerance: f64,
+}
+
+impl<'a> BoundedStrip<'a> {
+    fn read(face: &'a FaceRecord, edges: &[&EdgeRecord], tolerance: f64) -> Option<Self> {
+        let crate::AnalyticSurface::Plane { origin, u_dir, v_dir, .. } = face.surface.analytic()? else { return None };
+        let normal = u_dir.cross(*v_dir).normalized().ok()?;
+        let on_plane = |p: Vec3| p.sub(*origin).dot(normal).abs() <= tolerance;
+        let mut boundary = Vec::with_capacity(edges.len());
+        for edge in edges {
+            let t0 = edge.t0.min(edge.t1);
+            let t1 = edge.t0.max(edge.t1);
+            let a = edge.curve.evaluate(t0).ok()?;
+            let b = edge.curve.evaluate(t1).ok()?;
+            if !on_plane(a) || !on_plane(b) || b.sub(a).length() <= tolerance {
+                return None;
+            }
+            if edge.curve.straight_segment(tolerance).is_some() {
+                boundary.push(StripEdge::Line { start: a, step: b.sub(a) });
+            } else {
+                let circle = circular_span(&edge.curve, tolerance)?;
+                if !on_plane(circle.centre) || circle.axis.cross(normal).length() * circle.radius > tolerance {
+                    return None;
+                }
+                let start = a.sub(circle.centre);
+                let end = b.sub(circle.centre);
+                if start.cross(end).dot(circle.axis) <= 0.0 {
+                    return None;
+                }
+                boundary.push(StripEdge::Arc { centre: circle.centre, axis: circle.axis, radius: circle.radius, start, end });
+            }
+        }
+        Some(Self { face, origin: *origin, u: *u_dir, v: *v_dir, normal, boundary, tolerance })
+    }
+
+    /// A ball intersects the plane in a disk. The disk misses the bounded
+    /// strip only if it clears every boundary piece and its centre lies
+    /// outside the trimmed face. Use the affine plane without clamping.
+    fn clears(&self, centre: Vec3, radius: f64) -> bool {
+        let offset = centre.sub(self.origin);
+        let height = offset.dot(self.normal);
+        if height.abs() > radius + self.tolerance {
+            return true;
+        }
+        let in_plane = offset.sub(self.normal.scale(height));
+        let foot = self.origin.add(in_plane);
+        let disk = (radius * radius - height * height).max(0.0).sqrt();
+        if !self.boundary.iter().all(|edge| edge.distance(foot, self.tolerance) > disk + 4.0 * self.tolerance) {
+            return false;
+        }
+        let cross = self.u.cross(self.v);
+        let denom = cross.dot(cross);
+        let u = in_plane.cross(self.v).dot(cross) / denom;
+        let v = self.u.cross(in_plane).dot(cross) / denom;
+        crate::parameter_point_in_face(self.face, crate::Vec2 { x: u, y: v }, 1e-9)
+            .is_ok_and(|class| class == crate::PolygonClass::Outside)
+    }
+}
+
+
+fn contact_on_pad_seam<'a>(
+    first: &FaceRecord,
+    second: &FaceRecord,
+    edge_of: &impl Fn(u64) -> Option<&'a EdgeRecord>,
+    pa: Vec3,
+    pb: Vec3,
+    tolerance: f64,
+) -> bool {
+    first.loops.iter().flat_map(|lp| &lp.coedges).any(|a| {
+        second.loops.iter().flat_map(|lp| &lp.coedges).any(|b| b.edge_id == a.edge_id)
+            && edge_of(a.edge_id).is_some_and(|edge| [pa, pb].into_iter().all(|point| contact_on_edge(edge, point, tolerance)))
+    })
+}
+
+fn contact_on_edge(edge: &EdgeRecord, point: Vec3, tolerance: f64) -> bool {
+    !edge.degenerate && super::rollover::edge_parameter_near(edge, point).ok().is_some_and(|t| {
+        let t = t.clamp(edge.t0.min(edge.t1), edge.t0.max(edge.t1));
+        edge.curve.evaluate(t).is_ok_and(|on_seam| on_seam.sub(point).length() <= tolerance)
+    })
 }
 
 fn vertex_point(scratch: &BrepSolid, extra: &[VertexRecord], id: u64) -> Option<Vec3> {

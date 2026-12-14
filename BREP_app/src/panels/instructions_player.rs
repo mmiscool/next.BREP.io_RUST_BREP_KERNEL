@@ -150,6 +150,7 @@ impl InstructionsPlayerPanel {
             ui.label("Open instructions to play them: New from assembly on the toolbar makes some.");
             return;
         }
+        if self.mode == Mode::Shop { super::bom::weld_schedule(ui,engine); }
         let mut go = self.request.take();
         let block = match engine.instructions() {
             Ok(Some(block)) => block,

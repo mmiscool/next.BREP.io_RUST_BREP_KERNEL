@@ -620,6 +620,7 @@ pub fn enforce_reference_fence(
             | "DATIUM"
             | "P"
             | "PLANE"
+            | "LINK"
             | "ACOMP"
             | "ASSEMBLY COMPONENT"
             | "APAT"

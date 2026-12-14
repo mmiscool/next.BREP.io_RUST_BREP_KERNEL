@@ -286,13 +286,16 @@ pub fn fill_button_ink(ui: &egui::Ui, selected: bool) -> egui::Color32 {
 /// error, a partial fulfilment (between the warning and the danger colour), a
 /// repair note (the warning colour) and an approximation (always BLUE, the
 /// proposed accent's text colour for this mode, so it reads apart from the
-/// other three whatever accent the user chose).
+/// other three whatever accent the user chose), and a neutral reading (the
+/// secondary text colour: a measurement that met its tolerance, not a
+/// warning).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StatusColors {
     pub error: egui::Color32,
     pub partial: egui::Color32,
     pub note: egui::Color32,
     pub info: egui::Color32,
+    pub neutral: egui::Color32,
 }
 
 pub fn status_colors(theme: &Theme) -> StatusColors {
@@ -302,6 +305,7 @@ pub fn status_colors(theme: &Theme) -> StatusColors {
         partial: crate::theme::mix(c.warning, c.danger, 0.5),
         note: c.warning,
         info: c.info,
+        neutral: c.text_secondary,
     }
 }
 

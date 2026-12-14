@@ -25,10 +25,11 @@ pub static WELDING: Workbench = Workbench {
     glyph: "\u{E0D6}",
     includes: |feature: &FeatureInfo<'_>| {
         is_weld_type(feature.type_code)
-            || matches!(feature.type_code, "S" | "D" | "P" | "ACOMP" | "APAT")
+            || matches!(feature.type_code, "FRAME" | "FRAME.PLATE" | "S" | "D" | "P" | "ACOMP" | "APAT")
     },
     buttons: &[],
     panels: &[
+        super::cam::PANEL_ID,
         super::pmi::PANEL_ID,
         super::assembly::CONSTRAINTS_PANEL_ID,
         super::assembly::BOM_PANEL_ID,

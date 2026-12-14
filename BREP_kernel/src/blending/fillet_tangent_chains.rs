@@ -2,6 +2,7 @@
 //! the fillet feature's "Follow tangent" selection, as one public call; and
 //! the fillet with the caller's options (follow tangents, refuse a pinch);
 //! and the equal-distance chamfer with the caller's options (follow tangents).
+use crate::feature_pipeline::features::common::{walk_tangent_chains, TangentWalk};
 use crate::{fillet_edges, BrepSolid, KernelRefusal, KernelStage, Vec3};
 
 /// [`fillet_edges`] of `edge_points`' edges and every unselected edge on the
@@ -10,7 +11,9 @@ use crate::{fillet_edges, BrepSolid, KernelRefusal, KernelStage, Vec3};
 /// loop). The chains are walked as the fillet feature walks them
 /// (`tangent_chain_expansion`: from each end vertex the single edge whose
 /// tangent continues the chain within 1e-6, stopping at a sharp or ambiguous
-/// junction). `edge_names`, when given, names the picked edges; the edges the
+/// junction, and at straight changes of convexity when
+/// `BREP_FILLET_STOP_AT_CONVEXITY_CHANGE` is enabled).
+/// `edge_names`, when given, names the picked edges; the edges the
 /// chains add carry their own names.
 pub fn fillet_edges_tangent_chains(
     solid: &BrepSolid,
@@ -60,6 +63,23 @@ pub enum FilletCornerStyle {
     Mitre,
 }
 
+/// What a concave round does where its ball cannot reach the floor it would
+/// rest on: the floor ends at a convex rim nearer the wall than the ball's
+/// contact (a wall standing back from a ledge's front edge by less than the
+/// radius; a boss on a disc whose ledge is narrower than the round).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FilletRim {
+    /// The ball rolled on the floor's extension and its fill cut at the rim's
+    /// wall (the outline clip), where that clip applies. What a fillet
+    /// feature saved before the option reads as.
+    Clip,
+    /// The ball rides the rim: resting on the wall and on the rim, its centre
+    /// the radius from each (`brep_blend::fillet::with_ridden_rims`), where it
+    /// is built exactly; anything else is built as with `Clip`. The default.
+    #[default]
+    Ride,
+}
+
 /// How [`fillet_edges_with_options`] reads a selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FilletOptions {
@@ -76,6 +96,8 @@ pub struct FilletOptions {
     /// ball to touch both faces it rolls on asks for the refusal
     /// (`brep_blend::fillet::pinch_refusal`).
     pub refuse_pinch: bool,
+    /// A concave round whose ball must ride its floor's rim.
+    pub rim: FilletRim,
 }
 
 /// [`fillet_edges`] read with `options`: the selection widened along its
@@ -92,7 +114,23 @@ pub fn fillet_edges_with_options(
     if options.corner_style == FilletCornerStyle::Mitre && !brep_blend::blend::mitre_sharp_corners_on() {
         return brep_blend::blend::with_mitre_sharp_corners(|| fillet_edges_with_options(solid, edge_points, edge_names, radius, options, name));
     }
-    let (points, names) = widen_along_tangent_chains(solid, edge_points, edge_names, options.follow_tangent_chains)?;
+    match options.rim {
+        FilletRim::Ride => brep_blend::fillet::with_ridden_rims(|| fillet_edges_with_rim(solid, edge_points, edge_names, radius, options, name)),
+        FilletRim::Clip => brep_blend::fillet::with_clipped_rims(|| fillet_edges_with_rim(solid, edge_points, edge_names, radius, options, name)),
+    }
+}
+
+/// [`fillet_edges_with_options`] once its rim choice is in force.
+fn fillet_edges_with_rim(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    radius: f64,
+    options: FilletOptions,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
+    let walk = options.follow_tangent_chains.then_some(TangentWalk::Fillet);
+    let (points, names) = widen_along_tangent_chains(solid, edge_points, edge_names, walk)?;
     if options.refuse_pinch {
         if let Some(refusal) = brep_blend::fillet::pinch_refusal(solid, &points, radius) {
             return Err(refusal);
@@ -133,26 +171,27 @@ pub fn chamfer_edges_with_options(
     options: ChamferOptions,
     name: Option<&str>,
 ) -> Result<BrepSolid, KernelRefusal> {
-    let (points, names) = widen_along_tangent_chains(solid, edge_points, edge_names, options.follow_tangent_chains)?;
+    let walk = options.follow_tangent_chains.then_some(TangentWalk::Chamfer);
+    let (points, names) = widen_along_tangent_chains(solid, edge_points, edge_names, walk)?;
     crate::chamfer_edges_asymmetric(solid, &points, names.as_deref(), distance, distance, name)
 }
 
-/// `edge_points` (and their names) plus, when `follow`, a point on (and the
+/// `edge_points` (and their names) plus, when following, a point on (and the
 /// name of) every unpicked edge on the picked edges' tangent chains.
 fn widen_along_tangent_chains(
     solid: &BrepSolid,
     edge_points: &[Vec3],
     edge_names: Option<&[String]>,
-    follow: bool,
+    walk: Option<TangentWalk>,
 ) -> Result<(Vec<Vec3>, Option<Vec<String>>), KernelRefusal> {
     let mut points = edge_points.to_vec();
     let mut names = edge_names.map(|names| names.to_vec());
-    if follow {
+    if let Some(walk) = walk {
         let seeds = edge_points
             .iter()
             .map(|point| brep_blend::fillet::edges::resolve_edge_by_point(solid, *point))
             .collect::<Result<Vec<u64>, KernelRefusal>>()?;
-        let added = crate::feature_pipeline::features::common::tangent_chain_expansion(solid, &seeds, &seeds)
+        let added = walk_tangent_chains(solid, &seeds, &seeds, walk)
             .map_err(|error| KernelRefusal::internal(KernelStage::Collect, "tangent_chain", error))?;
         points.extend(added.iter().map(|(_, point, _)| *point));
         if let Some(names) = names.as_mut() {

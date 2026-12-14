@@ -319,6 +319,9 @@ fn main() {
                         }
                     };
                     let out_dir = pass_root.join(&script.name);
+                    // Step files from an earlier run of this script are not this
+                    // run's (the output-contracts stage would read them as its).
+                    brep_mcp::runner::clear_step_files(&out_dir);
                     // A script that only uses catalogue tools needs no app.
                     // Nor does one that only talks to its PLM fixture.
                     let needs_app = match &program {

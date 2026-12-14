@@ -1,6 +1,11 @@
 use crate::{KernelRefusal, KernelStage, OrRefuse};
 use super::*;
 
+#[path = "chamfer_cap.rs"]
+mod chamfer_cap;
+#[path = "chamfer_join.rs"]
+mod chamfer_join;
+
 /// Piece of a support rim assigned to one mate face.
 pub(super) struct RimPiece {
     /// Global-parameter window of this piece.
@@ -504,6 +509,18 @@ fn blend_closed_smooth_chain_unmemoized(
                 super::march::ClimbCensus::rung(&mut census, per_segment, deviation);
                 if super::march::plain_ladder_topped(&budget) {
                     super::march::ClimbCensus::end(&mut census, format!("top@{per_segment}/{}", budget.largest()));
+                    if chamfer && crate::switch!("BREP_CHAMFER_CAP_CHARTS", true) {
+                        if let Some(body) = chamfer_cap::try_cap(solid, segments, radius, name, bar) {
+                            return Ok(body);
+                        }
+                    }
+                    if chamfer && matches!(crate::blend::setback::active(), Some(crate::blend::setback::SetbackLaw::Distances { .. }))
+                        && crate::switch!("BREP_CHAMFER_JOIN_RAILS", true)
+                    {
+                        if let Some(body) = chamfer_join::retry(solid, segments, radius, name, bar) {
+                            return Ok(body);
+                        }
+                    }
                     let (best_rung, best, listing) = ladder_trend(&trend);
                     LAST_LADDER_TOP.with(|last| last.set(Some((best, bar))));
                     return Err(KernelRefusal::non_convergence(KernelStage::Refine, "chain_ladder_top", format!(
@@ -950,6 +967,11 @@ fn locate_foot_read_prepared(p: Vec3, nodes: &[Vec3], j: usize, radius: f64, pre
                 tried.push(at);
                 let next = (base as f64 + s).round();
                 let next = if next.is_finite() { next.clamp(1.0, (n - 2) as f64) as usize } else { at };
+                if (tried.contains(&next) || next.abs_diff(j) > FOOT_TRAVEL) && wall_nearest_foot_on() {
+                    if let Some(read) = nearest_window_minimum(p, nodes, j, radius, prepared) {
+                        return Some(read);
+                    }
+                }
                 if tried.contains(&next) || next.abs_diff(j) > FOOT_TRAVEL {
                     wall_decline(|| format!(
                         "foot search from node {j} of {n}: tried {tried:?}, next {next} ({})",
@@ -968,6 +990,7 @@ fn locate_foot_read_prepared(p: Vec3, nodes: &[Vec3], j: usize, radius: f64, pre
 fn sweep_residual_on(p: Vec3, nodes: &[Vec3], base: usize, j: usize, radius: f64) -> Option<f64> {
     match stencil_solve(p, nodes, base, j, radius) {
         Solve::Read(distance) => Some(distance),
+        Solve::Window(_) if wall_nearest_foot_on() => stencil_window_minimum(p, nodes, base, j, radius, None),
         Solve::Window(_) | Solve::Unread => None,
     }
 }
@@ -1098,6 +1121,93 @@ fn stencil_solve_prepared(p: Vec3, nodes: &[Vec3], base: usize, j: usize, radius
     }
 }
 
+/// `BREP_BLEND_WALL_NEAREST_FOOT`: where the wall reader would decline
+/// because Newton left a stencil's window (the foot search's next node already
+/// tried or beyond [`FOOT_TRAVEL`], or a second stencil's solve), it reads the
+/// distance's MINIMUM over a window instead (golden section on `|C − p|`): in
+/// the foot search, the interior minimum nearest the probe's node over the
+/// windows of the nodes within [`FOOT_TRAVEL`] of it (the travel limit
+/// stands: a foot farther away still declines); on a second stencil, that stencil's own. Near a pole of the
+/// centre curve the centres barely move (1.6e-3 mm over a 32-node interval on
+/// the reported shell's mixed-corner foot), and node noise in `C′` sets the
+/// sign of `g = (C − p)·C′`, so Newton jumps anywhere. It does not move the
+/// distance. The interval was reported UNREAD, though an independent dense
+/// read put the wall 8.3e-11 off its balls. A minimum read where a fold wants a
+/// maximum reads a larger magnitude: it can reject, never falsely accept.
+/// Default on (`=0` for the old behaviour): every probe the old path read is
+/// read bit for bit the same, since only its declines change.
+fn wall_nearest_foot_on() -> bool {
+    switch!(live "BREP_BLEND_WALL_NEAREST_FOOT", true)
+}
+
+/// The minimum of `|C(s) − p|` over `[low, high]` by golden section, and
+/// where: `(s, distance)`. For the wall reader's flat
+/// profiles near a pole of the centre curve, where Newton on `g = (C − p)·C′`
+/// follows node noise out of its window; the distance itself is read to
+/// rounding. A minimum at an end means the foot lies beyond it.
+fn window_minimum(p: Vec3, curve: &dyn Fn(f64) -> (Vec3, Vec3, Vec3), low: f64, high: f64) -> (f64, f64) {
+    let distance = |s: f64| curve(s).0.sub(p).length();
+    let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let (mut a, mut b) = (low, high);
+    let mut c = b - ratio * (b - a);
+    let mut d = a + ratio * (b - a);
+    let (mut fc, mut fd) = (distance(c), distance(d));
+    for _ in 0..80 {
+        if fc <= fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - ratio * (b - a);
+            fc = distance(c);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + ratio * (b - a);
+            fd = distance(d);
+        }
+    }
+    let s = 0.5 * (a + b);
+    let ends = [(low, distance(low)), (high, distance(high)), (s, distance(s))];
+    ends.into_iter().fold((f64::NAN, f64::INFINITY), |best, (at, value)| if value < best.1 { (at, value) } else { best })
+}
+
+/// [`window_minimum`] on the stencil `nodes[base..base + 4]` around node `j`:
+/// `Some(distance − radius)` when the minimum lies inside the node window, or
+/// else inside the stencil's four-node span.
+fn stencil_window_minimum(p: Vec3, nodes: &[Vec3], base: usize, j: usize, radius: f64, prepared: Option<&StencilPreparation>) -> Option<f64> {
+    let n = nodes.len();
+    if n < 4 || j == 0 || j + 1 >= n || base + 4 > n || j < base {
+        return None;
+    }
+    let [p0, d1, d2, d3] = prepared.map_or_else(|| wall_coefficients(nodes, base), |cache| cache.coefficients(nodes, base));
+    let curve = |s: f64| -> (Vec3, Vec3, Vec3) {
+        let c = p0.add(d1.scale(s)).add(d2.scale(s * (s - 1.0))).add(d3.scale(s * (s - 1.0) * (s - 2.0)));
+        (c, Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0))
+    };
+    // The node window first; a minimum at its end is then looked for over the
+    // stencil's own four nodes, where the cubic still interpolates: two
+    // stencils through neighbouring nodes can place a flat minimum a hair
+    // either side of a window's end.
+    let start = (j - base) as f64;
+    let inside = |at: f64, low: f64, high: f64, distance: f64| distance.is_finite() && at > low + 1e-6 && at < high - 1e-6;
+    let (at, distance) = window_minimum(p, &curve, start - 1.0, start + 1.0);
+    if inside(at, start - 1.0, start + 1.0, distance) {
+        return Some(distance - radius);
+    }
+    let (at, distance) = window_minimum(p, &curve, 0.0, 3.0);
+    inside(at, 0.0, 3.0, distance).then_some(distance - radius)
+}
+
+/// Where the foot search declines: the interior distance minimum, over the
+/// windows of the nodes within [`FOOT_TRAVEL`] of node `j`, nearest `j` (`BREP_BLEND_WALL_NEAREST_FOOT`).
+fn nearest_window_minimum(p: Vec3, nodes: &[Vec3], j: usize, radius: f64, prepared: Option<&StencilPreparation>) -> Option<(usize, f64)> {
+    let n = nodes.len();
+    let mut order: Vec<usize> = (1..n - 1).filter(|&k| k.abs_diff(j) <= FOOT_TRAVEL).collect();
+    order.sort_by_key(|&k| k.abs_diff(j));
+    order.into_iter().find_map(|k| stencil_window_minimum(p, nodes, (k - 1).min(n - 4), k, radius, prepared).map(|read| (k, read)))
+}
+
 /// One wall probe read on TWO overlapping four-centre stencils around node
 /// `j` (the one [`sweep_residual`] uses and its neighbour): `(worst, spread)`
 /// — the larger magnitude, which keeps ONE stencil's under-read from passing,
@@ -1158,6 +1268,7 @@ fn declared_wall_probe_prepared(p: Vec3, fine: &[Vec3], jf: usize, radius: f64, 
             let second = if second == first { if first >= 1 { first - 1 } else { first + 1 } } else { second };
             let b = match stencil_solve_prepared(p, fine, second, j, radius, prepared.map(|c| &c.fine_stencils)) {
                 Solve::Read(distance) => distance,
+                _ if wall_nearest_foot_on() => stencil_window_minimum(p, fine, second, j, radius, prepared.map(|c| &c.fine_stencils))?,
                 _ => return None,
             };
             Some((a.abs().max(b.abs()), (a - b).abs(), a))
@@ -1671,6 +1782,13 @@ fn build_closed_chain_from_samples(
     let seam_low = (0.0 - low) / range;
     let seam_high = (1.0 - low) / range;
     let fit_row = |row: &[Vec4]| -> Result<NurbsCurve, KernelRefusal> {
+        if chamfer && matches!(crate::blend::setback::active(), Some(crate::blend::setback::SetbackLaw::Distances { .. }))
+            && crate::switch!("BREP_CHAMFER_JOIN_RAILS", true)
+        {
+            if let Some(curve) = chamfer_join::fit(&global, &normalized, row, degree) {
+                return Ok(curve);
+            }
+        }
         let curve = fit::interpolate_homogeneous(row, degree, &normalized).or_refuse(KernelStage::Refine, "interpolate_homogeneous")?;
         let (_, tail) = curve.split(seam_low).or_refuse(KernelStage::Refine, "split")?;
         let (middle, _) = tail.split(seam_high).or_refuse(KernelStage::Refine, "split")?;
@@ -2078,6 +2196,8 @@ fn build_closed_chain_from_samples(
             name: name.map(str::to_string),
             surface,
             request: model,
+            // The chain rung's acceptance bar.
+            fit_tolerance: bar,
             residual,
             detail: request_detail,
             budget: crate::ApproximationBudget {

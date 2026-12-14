@@ -2,6 +2,9 @@ use super::*;
 pub use super::recognition::{generatrix_is_meridional_half_ray, surface_scale};
 use super::revolution::{intersect_coaxial_revolutions, intersect_cylinder_radius_invariant, rotate_curve_about_axis};
 
+#[path = "cylinder_pair.rs"]
+mod cylinder_pair;
+
 /// Exact plane data extracted from an affine patch.
 struct PlaneData {
     origin: Vec3,
@@ -214,6 +217,11 @@ pub fn intersect_analytic_pair_with(
     // A ball and a cylinder tangent inside it: Viviani's curve, exact
     // (`BREP_SPHERE_CYLINDER_TANGENT_SECTION`).
     if let Some(curves) = super::sphere_cylinder_tangent::intersect_sphere_cylinder_tangent(first, second, tolerance) {
+        return Some(curves);
+    }
+    // A ball nearly coincident with a cylinder, its centre a hair off the axis
+    // (`BREP_SPHERE_CYLINDER_NEAR_SECTION`, default on).
+    if let Some(curves) = super::sphere_cylinder_tangent::intersect_sphere_cylinder_near(first, second, tolerance) {
         return Some(curves);
     }
     if let Some(curves) = intersect_recognized_pair(first, second, tolerance, gate) {
@@ -509,12 +517,18 @@ fn intersect_recognized_pair(
     if let Some(curves) = intersect_equal_cylinders_meeting_axes(first, second, a, b, tolerance, gate) {
         return Some(curves);
     }
+    if let Some(curves) = cylinder_pair::intersect_cylinder_pair(first, second, a, b, tolerance, gate) {
+        return Some(curves);
+    }
     // The residual conic is cut from the first carrier and checked on the
     // second; a wide partial cone first can fail where the other order
     // reads the same section, so both orders are asked.
     if let Some(curves) = intersect_cones_sharing_a_ruling(a, b, tolerance, gate)
         .or_else(|| intersect_cones_sharing_a_ruling(b, a, tolerance, gate))
     {
+        return Some(curves);
+    }
+    if let Some(curves) = intersect_cones_sharing_an_apex(a, b, tolerance, gate) {
         return Some(curves);
     }
     // Plane×plane is deliberately NOT special-cased: the iso path
@@ -947,6 +961,93 @@ fn intersect_cones_sharing_a_ruling(
                 let slack = tolerance.max(1e-12) * scale;
                 curves.extend(pieces_within_extent(&conic, &second, slack)?);
             }
+        }
+    }
+    Some(curves)
+}
+
+/// `BREP_CONE_SHARED_APEX` (default off, `1` on): two cones with one apex
+/// whose axes are not parallel ([`intersect_cones_sharing_an_apex`]).
+fn cone_shared_apex_enabled() -> bool {
+    crate::switch!(live "BREP_CONE_SHARED_APEX", false)
+}
+
+/// Two cones with ONE APEX and axes that are not parallel. Every point of
+/// either double cone lies on a ruling through the apex, so the two meet
+/// exactly in the rulings whose direction `d` (a unit vector) makes each
+/// cone's half-angle with its axis: `d·a₁ = ±cos α₁` and `d·a₂ = ±cos α₂`.
+/// Writing `d = p a₁ + q a₂ + r n` with `n` square to both axes, each choice of
+/// signs fixes `p` and `q` and leaves `r² = 1 − |p a₁ + q a₂|²`: two rulings
+/// where that is positive, none where it is negative. Each ruling is returned
+/// over both carriers' axial extents and within both sweeps.
+///
+/// The marcher has no start on such a pair that it can carry through the
+/// apex, where both carriers are singular: two spherical sectors sharing their
+/// centre crossed in two rulings, and with one operand order the march fitted
+/// one cubic through the apex for both, a curve 0.34 off the rulings that cut
+/// the cone faces short on one side and long on the other. A pair the
+/// construction cannot settle (rulings that meet, where the cones touch along
+/// one, or a ruling that does not check on both) is left to the paths it took
+/// before.
+fn intersect_cones_sharing_an_apex(
+    a: &AnalyticSurface,
+    b: &AnalyticSurface,
+    tolerance: f64,
+    gate: RuledGate,
+) -> Option<Vec<NurbsCurve>> {
+    if !cone_shared_apex_enabled() {
+        return None;
+    }
+    let (first, second) = (cone_data(a, tolerance, gate)?, cone_data(b, tolerance, gate)?);
+    let scale = 1.0 + first.size.max(second.size);
+    if first.apex.sub(second.apex).length() > 1e-9 * scale {
+        return None;
+    }
+    let normal = first.axis.cross(second.axis);
+    let sine = normal.length();
+    if !(sine > 1e-6) {
+        return None;
+    }
+    let normal = normal.scale(1.0 / sine);
+    let apex = first.apex.add(second.apex).scale(0.5);
+    let g = first.axis.dot(second.axis);
+    let det = 1.0 - g * g;
+    let (c1, c2) = (first.cos2.sqrt(), second.cos2.sqrt());
+    let mut curves = Vec::new();
+    for sign in [1.0, -1.0] {
+        let (u, v) = (c1, sign * c2);
+        let (p, q) = ((u - g * v) / det, (v - g * u) / det);
+        let base = first.axis.scale(p).add(second.axis.scale(q));
+        let r2 = 1.0 - base.dot(base);
+        if r2.abs() <= 1e-9 {
+            // The two rulings of this pair of nappes meet: the cones touch
+            // along one.
+            return None;
+        }
+        if r2 < 0.0 {
+            continue;
+        }
+        for side in [1.0, -1.0] {
+            let line = base.add(normal.scale(side * r2.sqrt()));
+            let (Some([a0, a1]), Some([b0, b1])) = (first.extent_along(apex, line), second.extent_along(apex, line)) else {
+                continue;
+            };
+            let (s0, s1) = (a0.max(b0), a1.min(b1));
+            if !(s1 - s0 > tolerance.max(1e-12)) {
+                continue;
+            }
+            let (start, end) = (apex.add(line.scale(s0)), apex.add(line.scale(s1)));
+            let middle = start.add(end).scale(0.5);
+            if !(first.within_sweep(middle, 1e-9) && second.within_sweep(middle, 1e-9)) {
+                continue;
+            }
+            for k in 0..=4 {
+                let point = start.add(end.sub(start).scale(k as f64 / 4.0));
+                if first.distance(point) > tolerance.max(1e-12) * scale || second.distance(point) > tolerance.max(1e-12) * scale {
+                    return None;
+                }
+            }
+            curves.push(crate::make_line(start, end).ok()?);
         }
     }
     Some(curves)
@@ -1412,6 +1513,73 @@ pub fn plane_ruled_section_arc(
     Ok(curve)
 }
 
+/// The two arcs of an oblique plane section that cross the cylinder's axial
+/// band from end to end. Near parallel, the full ellipse has control points
+/// proportional to 1 / alignment. Starting at the band's end circles avoids
+/// clipping tiny parameter intervals out of that distant ellipse.
+fn cylinder_plane_band_arcs(
+    plane: &PlaneData,
+    frame: &RevolutionFrame,
+    radius: f64,
+    height: f64,
+    alignment: f64,
+    tolerance: f64,
+) -> Option<Vec<NurbsCurve>> {
+    let radial_normal = plane.normal.sub(frame.axis.scale(alignment));
+    let radial_length = radial_normal.length();
+    let across = radial_normal.normalized().ok()?;
+    let along = frame.axis.cross(across).normalized().ok()?;
+    let plane_offset = plane.origin.sub(frame.origin).dot(plane.normal);
+
+    // In each end circle solve the line/circle crossing in the orthonormal
+    // frame (across, along). Both crossings must be resolved at both ends.
+    let first = plane_offset / radial_length;
+    let drift = -alignment * height / radial_length;
+    let last = first + drift;
+    if !((first.abs().max(last.abs()) + tolerance) < radius) || height == 0.0 {
+        return None;
+    }
+    let half_chord = |x: f64| ((radius - x) * (radius + x)).sqrt();
+    let first_chord = half_chord(first);
+    let last_chord = half_chord(last);
+
+    // A rational circular arc has middle weight cos(half sweep). Compute
+    // sin²(half sweep) from the endpoint separation, retaining a small
+    // difference before dividing the axial component by the alignment.
+    let chord_drift = -drift * (first + last) / (first_chord + last_chord);
+    let sin_half_squared = (drift.hypot(chord_drift) / (2.0 * radius)).powi(2);
+    let weight_squared = 1.0 - sin_half_squared;
+    let middle_height = (height * 0.5 - (plane_offset / alignment) * sin_half_squared) / weight_squared;
+    if !(0.0_f64.min(height)..=0.0_f64.max(height)).contains(&middle_height) {
+        return None;
+    }
+
+    // The radial controls describe the minor circle arc on one side of
+    // the chord. Lifting the middle control onto the plane is an affine
+    // map, so its weight and knots also represent the spatial arc exactly.
+    [-1.0, 1.0].into_iter().map(|sign| {
+        let point = |x: f64, y: f64, z: f64| {
+            frame.origin.add(across.scale(x)).add(along.scale(sign * y)).add(frame.axis.scale(z))
+        };
+        let start = point(first, first_chord, 0.0);
+        let middle = point(
+            (first + last) * 0.5 / weight_squared,
+            (first_chord + last_chord) * 0.5 / weight_squared,
+            middle_height,
+        );
+        let end = point(last, last_chord, height);
+        NurbsCurve::new(
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![
+                crate::Vec4::from_point(start, 1.0),
+                crate::Vec4::from_point(middle, weight_squared.sqrt()),
+                crate::Vec4::from_point(end, 1.0),
+            ],
+        ).ok()
+    }).collect()
+}
+
 fn intersect_plane_quadric(
     plane: &PlaneData,
     quadric: &AnalyticSurface,
@@ -1438,12 +1606,22 @@ fn intersect_plane_quadric(
                 }
                 return Some(vec![frame_circle(frame, rho, z)?]);
             }
-            if (rho1 - rho0).abs() <= 1e-12 || degenerate_apex_frustum(*rho0, *rho1, *height) {
+            let cylindrical_radii = (rho1 - rho0).abs() <= 1e-12;
+            if cylindrical_radii || degenerate_apex_frustum(*rho0, *rho1, *height) {
                 // Cylinder.
                 if alignment.abs() <= 1e-12 {
                     // Plane parallel to the axis: zero, one, or two
                     // generatrix lines at the circle/line crossing angles.
                     return cylinder_parallel_plane_lines(plane, frame, *rho0, *height, tolerance);
+                }
+                if cylindrical_radii && alignment.abs() <= 1e-6
+                    && crate::switch!(live "BREP_PLANE_CYLINDER_BAND_ARCS", true)
+                {
+                    if let Some(arcs) = cylinder_plane_band_arcs(
+                        plane, frame, *rho0, *height, alignment, tolerance,
+                    ) {
+                        return Some(arcs);
+                    }
                 }
                 // Oblique section: exact ellipse as the affine image of a
                 // base circle along the axis direction.
@@ -1781,6 +1959,7 @@ fn intersect_sphere_sphere(
     )
     .ok()?])
 }
+
 
 
 

@@ -240,10 +240,12 @@ fn add_part(
     // holds those components as welded, not as the shared parts: it is
     // written flat, every snapshot body its own, with no child products.
     let namespace = crate::component_namespace(&entry.document);
+    let tools = crate::feature_pipeline::links::tools(&entry.document);
     let flat = prepared_in_context(&restored.solids, &namespace);
     let bodies: Vec<(String, BrepSolid)> = restored
         .solids
         .into_iter()
+        .filter(|solid| !tools.contains(&solid.name))
         .filter(|solid| flat || component_prefix(&solid.name, &namespace).is_none())
         .map(|solid| (solid.name, solid.solid))
         .collect();

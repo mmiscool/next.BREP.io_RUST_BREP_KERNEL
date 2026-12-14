@@ -135,6 +135,33 @@ pub fn execute(ctx: &FeatureContext) -> FeatureResult {
     }
 }
 
+pub(crate) fn instance_pose(env: &crate::feature_pipeline::Env, transform_value: Option<&serde_json::Value>) -> Result<AffineTransform, String> {
+    // The rigid instance pose (expression-capable vec3s, ONE shared compose).
+    let translate = common::vec3_from_value(
+        env,
+        transform_value.and_then(|value| value.get("translate")),
+        "transform.translate",
+        [0.0, 0.0, 0.0],
+    )?;
+    let rotate_deg = common::vec3_from_value(
+        env,
+        transform_value.and_then(|value| value.get("rotateEulerDeg")),
+        "transform.rotateEulerDeg",
+        [0.0, 0.0, 0.0],
+    )?;
+    let matrix = common::compose_trs_matrix(
+        translate,
+        [
+            rotate_deg[0].to_radians(),
+            rotate_deg[1].to_radians(),
+            rotate_deg[2].to_radians(),
+        ],
+        [1.0, 1.0, 1.0],
+        [0.0, 0.0, 0.0],
+    );
+    AffineTransform::new(matrix)
+}
+
 fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     // The feature id is the namespace prefix of every member name. Names are
     // read against the document's components ([`crate::ComponentNamespace`],
@@ -156,31 +183,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         format!("part '{part_name}' is not in the parts library")
     })?;
 
-    // The rigid instance pose (expression-capable vec3s, ONE shared compose).
-    let transform_value = ctx.param("transform");
-    let translate = common::vec3_from_value(
-        ctx.env,
-        transform_value.and_then(|value| value.get("translate")),
-        "transform.translate",
-        [0.0, 0.0, 0.0],
-    )?;
-    let rotate_deg = common::vec3_from_value(
-        ctx.env,
-        transform_value.and_then(|value| value.get("rotateEulerDeg")),
-        "transform.rotateEulerDeg",
-        [0.0, 0.0, 0.0],
-    )?;
-    let matrix = common::compose_trs_matrix(
-        translate,
-        [
-            rotate_deg[0].to_radians(),
-            rotate_deg[1].to_radians(),
-            rotate_deg[2].to_radians(),
-        ],
-        [1.0, 1.0, 1.0],
-        [0.0, 0.0, 0.0],
-    );
-    let transform = AffineTransform::new(matrix)?;
+    let transform = instance_pose(ctx.env, ctx.param("transform"))?;
 
     // Auto-ground: absent -> grounded iff no component precedes this one.
     let fixed = match ctx.param("isFixed") {
@@ -231,9 +234,11 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         }
     };
 
+    let tools = crate::feature_pipeline::links::hidden_tools(&entry.document, ctx.param("visibleReferenceSets"));
     let members: Vec<(String, crate::BrepSolid)> = restored
         .solids
         .into_iter()
+        .filter(|solid| !tools.contains(&solid.name))
         .map(|solid| (solid.name, solid.solid))
         .collect();
     // The part's MOUNT FRAME (`part_mount`): the whole part (members, ports and
@@ -298,6 +303,17 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     stamp_part_metadata(&ctx.id, restored.metadata, &entry.document);
 
     let mut result = FeatureResult::empty(ctx.id.clone(), ctx.feature_type.clone());
+    // A managed member contributes the actual blank built in its part.
+    // Repeated placements share the library rebuild memo, but each has its
+    // own material, density and stock count in the assembly.
+    if ctx.param("frameLayout").is_some() {
+        let built = crate::feature_pipeline::parts_library::rebuild_part(&entry.document)?;
+        if let [cut] = built.member_cuts.as_slice() {
+            let mut row = cut.clone();
+            row.id = format!("{}:{}",ctx.id,row.id);
+            result.member_cut = Some(row);
+        }
+    }
     result.added = added;
     result.components = vec![record];
     result.notes.extend(note);

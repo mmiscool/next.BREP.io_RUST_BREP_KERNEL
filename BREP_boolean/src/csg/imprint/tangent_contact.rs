@@ -557,6 +557,79 @@ pub(super) fn tangency_runs_off_carrier(
     Ok(held(first, second)? || held(second, first)?)
 }
 
+/// `BREP_IMPRINT_SADDLE_NEAR_MISS` (default off; `=1` marches it): a tangency
+/// witness whose refinement settles, on neither carrier's open edge, where
+/// the two normals agree but the carriers stand apart by more than the
+/// tolerance, on a saddle of their height difference, is marched as an
+/// ordinary section instead of refused as an unproven contact. See
+/// [`tangency_near_misses_a_saddle`].
+pub(super) fn saddle_near_miss_on() -> bool {
+    switch!("BREP_IMPRINT_SADDLE_NEAR_MISS", false)
+}
+
+/// Normal disagreement (radians) below which the refinement's best iterate
+/// counts as a point where the two normals agree. The suite's near misses
+/// settle at `1e-16` to `1.5e-11`; a witness never near a tangency stalls
+/// orders above.
+const SADDLE_TANGENCY: f64 = 1e-9;
+
+/// Smallest `min|λ| / κ` of `H = II_a − II_b` at which a near miss counts as
+/// a saddle: a rank-2, indefinite `H`, as [`NODE_RANK_FLOOR`] reads a node.
+const SADDLE_RANK_FLOOR: f64 = 1e-3;
+
+/// Does the witness's refinement settle on a NEAR MISS AT A SADDLE? Where the
+/// normals agree and the carriers stand `g` apart along them, the height
+/// difference is `g + ½ xᵀ H x` nearby; with `H` indefinite its zero set is a
+/// hyperbola for either sign of `g`, two smooth branches passing
+/// `√(2|g| / |λ|)` from the point, and no node (a box face a hair off the
+/// inner equator of a torus, parallel to its axis: one loop with a waist, or
+/// two ovals). The section there is an ordinary curve and the march stands.
+/// An elliptic `H` (a dimple: no curve, or a small oval) or a rank-deficient
+/// one (a contact that runs on) is not this, nor a gap within the tolerance,
+/// which [`classify_tangent_contact`] reads as a contact.
+pub(super) fn tangency_near_misses_a_saddle(
+    first: &NurbsSurface,
+    second: &NurbsSurface,
+    witness: Vec3,
+    tolerance: f64,
+) -> Result<bool, KernelRefusal> {
+    let Some(reading) = refine_contact_reading(first, second, witness)? else {
+        return Ok(false);
+    };
+    if reading.pinned || reading.residual <= tolerance || reading.tangency > SADDLE_TANGENCY {
+        return Ok(false);
+    }
+    let parameters = reading.parameters;
+    let normal_a = first.normal(parameters.ua, parameters.va).or_refuse(KernelStage::Intersect, "normal")?;
+    let normal_b = second.normal(parameters.ub, parameters.vb).or_refuse(KernelStage::Intersect, "normal")?;
+    let orientation = if normal_a.dot(normal_b) < 0.0 { -1.0 } else { 1.0 };
+    let (basis_u, basis_v) = tangent_basis(normal_a)?;
+    let (Some(form_a), Some(form_b)) = (
+        second_fundamental_form(first, parameters.ua, parameters.va, basis_u, basis_v, normal_a),
+        second_fundamental_form(second, parameters.ub, parameters.vb, basis_u, basis_v, normal_b.scale(orientation)),
+    ) else {
+        return Ok(false);
+    };
+    let mut difference = [[0.0f64; 2]; 2];
+    for row in 0..2 {
+        for column in 0..2 {
+            difference[row][column] = form_a[row][column] - form_b[row][column];
+        }
+    }
+    let curvature_scale = spectral_norm(form_a).max(spectral_norm(form_b));
+    let (lambda_first, lambda_second) = eigenvalues(difference);
+    let saddle = curvature_scale > 0.0
+        && lambda_first * lambda_second < 0.0
+        && lambda_first.abs().min(lambda_second.abs()) >= SADDLE_RANK_FLOOR * curvature_scale;
+    if brep_geometry::env_read::var("BREP_DEBUG_PAIRS").is_ok() {
+        eprintln!(
+            "  saddle near miss: gap {:.3e} tangency {:.3e} H eigenvalues ({lambda_first:.4e}, {lambda_second:.4e}) scale {curvature_scale:.4e} saddle {saddle}",
+            reading.residual, reading.tangency
+        );
+    }
+    Ok(saddle)
+}
+
 /// The second fundamental form of `surface` at `(u, v)`, expressed in the
 /// orthonormal tangent basis `(basis_u, basis_v)` and measured against
 /// `normal`.  For a surface written as a graph over that basis with a

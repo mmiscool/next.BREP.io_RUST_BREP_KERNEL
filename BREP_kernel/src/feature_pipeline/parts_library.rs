@@ -163,7 +163,7 @@ fn document_stamp(document: &serde_json::Value) -> String {
 
 impl PartsLibraryEntry {
     /// The rows of the run that just made this entry's snapshot, to save.
-    fn save_rows(&mut self) {
+    pub(super) fn save_rows(&mut self) {
         self.nested_rows = self.nested_constraints.as_ref().map(|constraints| SavedRows {
             producer: self.snapshot_producer.clone(),
             document: document_stamp(&self.document),
@@ -625,6 +625,20 @@ pub fn install_parts_library(incoming: &PartsLibraryMap) -> bool {
     changed
 }
 
+/// Link updates run from an isolated working set. Commit only after every
+/// changed definition built successfully, including downstream receivers.
+pub(super) fn linked_library() -> Option<PartsLibraryMap> {
+    ROOT.with(|root| {
+        let root = root.borrow();
+        root.values().any(|entry| super::links::has_links(&entry.document)).then(|| root.clone())
+    })
+}
+
+pub(super) fn commit_links(updates: PartsLibraryMap) {
+    ROOT.with(|root| root.borrow_mut().extend(updates));
+    bump_revision();
+}
+
 /// A CLONE of the root store — what the app hands a runner through
 /// [`install_parts_library`]. (`parts_library_json` is the SAVE door; this is
 /// the in-process one, with no JSON round trip on the native paths.)
@@ -749,6 +763,25 @@ fn run_isolated_document(
     document: &serde_json::Value,
     pmi: Option<&mut Option<crate::feature_pipeline::pmi::PmiReport>>,
 ) -> Result<IsolatedRun, String> {
+    run_inspected_document(document, pmi, None)
+}
+
+/// Read exact entities while their temporary handles are still live. The
+/// visitor returns owned data and never moves handles across the boundary.
+pub(super) fn inspect_part<T>(document: &serde_json::Value, mut read: impl FnMut(&SceneMap) -> Result<T,String>) -> Result<T,String> {
+    let saved = scene_metadata::take_store();
+    let mut result = None;
+    let outcome = run_inspected_document(document, None, Some(&mut |scene| result = Some(read(scene))));
+    scene_metadata::restore_store(saved);
+    outcome?;
+    result.ok_or("Source part did not build")?
+}
+
+fn run_inspected_document(
+    document: &serde_json::Value,
+    pmi: Option<&mut Option<crate::feature_pipeline::pmi::PmiReport>>,
+    visitor: Option<&mut dyn FnMut(&SceneMap)>,
+) -> Result<IsolatedRun, String> {
     let mut request: HistoryRequest = serde_json::from_value(document.clone())
         .map_err(|error| format!("embedded part document does not parse: {error}"))?;
     // A stale editor stop point saved into a library part must not silently
@@ -786,7 +819,8 @@ fn run_isolated_document(
     let outcome = run_isolated_features(
         &request,
         pmi,
-        electronics_part,
+        electronics_part || visitor.is_some() || super::links::has_links(document),
+        visitor,
         crate::feature_pipeline::ports::document_is_boundary(document),
         &saved_colours,
     );
@@ -809,12 +843,14 @@ type IsolatedRun = (
     Vec<NestedConstraint>,
     BTreeMap<String, crate::AffineTransform>,
     Option<crate::feature_pipeline::ports::PortsReport>,
+    Vec<super::MemberCut>,
 );
 
 fn run_isolated_features(
     request: &HistoryRequest,
     pmi: Option<&mut Option<crate::feature_pipeline::pmi::PmiReport>>,
-    electronics_part: bool,
+    allow_empty: bool,
+    visitor: Option<&mut dyn FnMut(&SceneMap)>,
     boundary: bool,
     saved_colours: &std::collections::HashSet<String>,
 ) -> Result<IsolatedRun, String> {
@@ -956,6 +992,9 @@ fn run_isolated_features(
         .as_ref()
         .map(|report| report.points.iter().map(|row| row.address.clone()).collect())
         .unwrap_or_default();
+    if error.is_none() {
+        if let Some(read) = visitor { read(&scene); }
+    }
     for handle in all_handles {
         sheet_metal::remove_tree(handle);
         crate::free_registered_solid(handle);
@@ -976,9 +1015,10 @@ fn run_isolated_features(
         // An electronics part may have a symbol and ports before a 3D model is
         // available. Keep the occurrence and its endpoints without inventing a
         // solid. A generic empty modeling document remains an error.
-        None if members.is_empty() && !electronics_part =>
+        None if members.is_empty() && !allow_empty =>
             Err("embedded part document produced no solids".into()),
-        None => Ok((members, ports, nested_constraints, nested_poses, ports_report)),
+        None => Ok((members, ports, nested_constraints, nested_poses, ports_report,
+            results.into_iter().filter_map(|r| r.member_cut).collect())),
     }
 }
 
@@ -997,6 +1037,7 @@ pub(crate) fn rebuild_snapshot(
 /// the constraint rows of the one run, which the library entry keeps together.
 #[derive(Debug, Clone)]
 pub(crate) struct RebuiltPart {
+    pub member_cuts: Vec<super::MemberCut>,
     pub snapshot: String,
     pub ports: BTreeMap<String, PortRecord>,
     pub nested_constraints: Vec<NestedConstraint>,
@@ -1055,7 +1096,7 @@ pub(crate) fn rebuild_part(document: &serde_json::Value) -> Result<RebuiltPart, 
 
 fn rebuild_part_uncached(document: &serde_json::Value) -> Result<RebuiltPart, String> {
     let saved = scene_metadata::take_store();
-    let outcome = run_isolated_document(document, None).and_then(|(members, ports, nested_constraints, nested_poses, _)| {
+    let outcome = run_isolated_document(document, None).and_then(|(members, ports, nested_constraints, nested_poses, _, member_cuts)| {
         // A Pattern or Mirror copy among the part's solids carries what it
         // copies in its snapshot record (the store here is the isolated run's,
         // put back below), so a component of the part shows the copy in its
@@ -1075,6 +1116,7 @@ fn rebuild_part_uncached(document: &serde_json::Value) -> Result<RebuiltPart, St
             .map(|(name, solid)| (name.as_str(), solid))
             .collect();
         crate::snapshot_solids(&refs).map(|snapshot| RebuiltPart {
+            member_cuts,
             snapshot,
             ports,
             nested_constraints,
@@ -1110,7 +1152,7 @@ pub fn part_pin_geometry(document: &serde_json::Value, lod_factor: f64) -> Resul
     let saved = scene_metadata::take_store();
     let outcome = run_isolated_document(document, None);
     scene_metadata::restore_store(saved);
-    let (members, _, _, _, ports) = outcome?;
+    let (members, _, _, _, ports, _) = outcome?;
     let solids = members
         .iter()
         .map(|(name, solid)| crate::display_payload_of_solid(solid, lod_factor).map(|payload| (name.clone(), payload)))
@@ -1249,7 +1291,7 @@ pub fn add_part_to_library_impl(
     // Stamp BEFORE the hash and the snapshot so both describe the stored form —
     // a later re-stamp then finds nothing to change and cannot dirty the entry.
     stamp_document_loop_ids(&mut document);
-    let RebuiltPart { snapshot, ports, nested_constraints, nested_poses } = rebuild_part(&document)
+    let RebuiltPart { snapshot, ports, nested_constraints, nested_poses, .. } = rebuild_part(&document)
         .map_err(|error| format!("add_part_to_library: {error}"))?;
     let mut entry = PartsLibraryEntry {
         source_key: source_key.to_string(),

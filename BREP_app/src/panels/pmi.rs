@@ -292,6 +292,17 @@ impl PmiPanel {
         // The shared parse and a BORROWED report: this runs every frame, and a
         // 500-step view's block is milliseconds to parse and its report to copy.
         let pmi = state.pmi_state_shared();
+        if pmi.weld_standard.is_some() || (0..state.history_len()).any(|i|
+            state.feature_type_at(i).is_some_and(|code|brep_render::brep_kernel::is_weld_type(&code))) {
+            let current = pmi.weld_standard.as_deref().unwrap_or("AWS");
+            let mut standard = current;
+            ui.add_enabled_ui(self.locked.is_none(),|ui| {
+                egui::ComboBox::from_label("Document weld standard").selected_text(current).show_ui(ui,|ui| {
+                    for option in ["AWS","ISO"] { ui.selectable_value(&mut standard,option,option); }
+                });
+            });
+            if standard!=current { let _ = state.set_weld_standard(standard); }
+        }
         let stale_form = self.plugin_form.as_ref().is_some_and(|form| {
             if let Some(id) = &form.id {
                 state.pmi_open_annotation() != Some(id.as_str()) || pmi.find_annotation(id).is_none()

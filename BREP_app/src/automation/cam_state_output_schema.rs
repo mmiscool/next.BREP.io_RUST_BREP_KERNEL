@@ -15,6 +15,7 @@ struct ModelFields {
     nc_programs: Vec<crate::document::cam::NcProgram>,
     orientations: BTreeMap<String, crate::document::cam::SetupOrientation>,
     machines: Vec<brep_cam::model::Machine>,
+    weld_paths: BTreeMap<String,crate::document::cam::WeldPath>,
     multi_axis_sources: BTreeMap<String, String>,
     id_counter: u64,
 }

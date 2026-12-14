@@ -1,4 +1,4 @@
-//! `BREP_FILLET_ROLLOVER_BUILD` (default off): a convex closed rim whose one
+//! `BREP_FILLET_ROLLOVER_BUILD`: a convex closed rim whose one
 //! mate is a planar STRIP narrower than the ball's reach, bounded on its far
 //! side by a single closed edge across which a tangent round continues.
 //!
@@ -10,6 +10,9 @@
 //! is exact only when the two edges run the same way and start abreast: that
 //! is checked, and anything else declines. The surgery trims the pad at that
 //! far edge and deletes the strip.
+//! A concave rim can consume the strip in the same way when its next
+//! support is a convex round on the same axis
+//! (`BREP_FILLET_CONCAVE_CONSUMED_STRIP`).
 //!
 //! Every answer other than a built body is `Ok(None)` or an error the caller
 //! drops, so the ordinary refusal stands unchanged.
@@ -55,13 +58,13 @@ pub(super) fn blend_consumed_strip(
         }
         return Ok(None);
     }
-    // Signed radii from the wall and the strip, which meet at the edge. The
-    // ball is inside the material (a convex rim), and the pad is tangent to
-    // the strip along the far edge, so its centre side carries over.
+    // Signed radii from the wall and the strip, which meet at the edge.
+    // Tangency along the far edge carries the centre side onto the pad.
     let (rho_first, rho_second) = signed_radii(edge, wall.face, wall.coedge, strip.face, strip.coedge, radius)?;
     let (rho_wall, rho_strip) = (rho_first, rho_second);
     let strip_sense = if strip.face.same_sense { 1.0 } else { -1.0 };
-    if rho_strip * strip_sense >= 0.0 {
+    let concave = rho_strip * strip_sense >= 0.0;
+    if concave && !crate::switch!("BREP_FILLET_CONCAVE_CONSUMED_STRIP", true) {
         return Ok(None);
     }
     let Some(rho_pad) = pad_rho(strip.face, far_coedge, rim, pad, pad_coedge, rho_strip)? else {
@@ -82,6 +85,9 @@ pub(super) fn blend_consumed_strip(
     let anchor_u = if anchored { Some(first.face.surface.domain_u().or_refuse(KernelStage::Refine, "domain_u")?[0]) } else { None };
 
     let exact_revolution = crate::blend::stations::closed_revolution_axis(&first, &second).is_some();
+    if concave && (!exact_revolution || !convex_turned_pad(pad, pad_coedge, rim)?) {
+        return Ok(None);
+    }
     let depth_budget = if exact_revolution { 0 } else { MAX_REFINEMENT_DEPTH };
     use crate::blend::chain::FoldPolicy;
     let march = |anchor: Option<f64>| {
@@ -143,6 +149,27 @@ pub(super) fn blend_consumed_strip(
     let consumed = ConsumedStrip { pad_face: pad.id, pad_rim: rim.clone(), strip_face: strip.face.id };
     let built = build_surgery(solid, edge, &first, &second, rows, second_split, name, None, Some(&consumed))?;
     Ok(Some(built))
+}
+
+/// In a meridian, the earlier round must be a convex circular arc. Check
+/// both the arc and its outward side before asking the concave ball to roll
+/// completely past the strip.
+fn convex_turned_pad(pad: &FaceRecord, coedge: &CoedgeRecord, rim: &EdgeRecord) -> Result<bool, KernelRefusal> {
+    let Some(analytic) = pad.surface.analytic() else { return Ok(false) };
+    let Some(frame) = analytic.frame() else { return Ok(false) };
+    if pad.surface.closed_directions().or_refuse(KernelStage::Classify, "closed_directions")? != (true, false) {
+        return Ok(false);
+    }
+    let uv = edge_uv_on_face(coedge, rim, 0.5 * (rim.t0 + rim.t1))?;
+    let section = pad.surface.iso_curve_u(uv[0]).or_refuse(KernelStage::Classify, "pad_meridian")?;
+    let [a, b] = section.domain().or_refuse(KernelStage::Classify, "pad_meridian_domain")?;
+    let point = section.evaluate(uv[1]).or_refuse(KernelStage::Classify, "pad_meridian_point")?;
+    let Some(circle) = crate::analytic_surface::recognize_circle(&section, a, b, 1e-9 * (1.0 + point.sub(frame.origin).length())) else {
+        return Ok(false);
+    };
+    let normal = raw_normal(&pad.surface, uv[0], uv[1])?.normalized().or_refuse(KernelStage::Classify, "pad_normal")?;
+    let sense = if pad.same_sense { 1.0 } else { -1.0 };
+    Ok(normal.dot(point.sub(circle.centre)) * sense > (1.0 - 1e-8) * circle.radius)
 }
 
 /// The strip's far loop when `mate` is a planar strip of two loops: the
@@ -248,3 +275,4 @@ pub(in crate::blend) fn pad_rho(
     }
     Ok(rho_pad)
 }
+

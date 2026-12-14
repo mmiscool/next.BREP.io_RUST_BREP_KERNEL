@@ -181,6 +181,8 @@ impl EngineState {
         let request: HistoryRequest = serde_json::from_value(self.run_request_value())
             .map_err(|e| format!("export STEP: history request: {e}"))?;
         let mut named = self.plugin_resident_handles(&request)?;
+        let tools = self.tool_bodies();
+        named.retain(|(name, _)| !tools.contains(name));
         if let Some(only) = only {
             if !self.assembly_components.is_empty() {
                 return Err("export STEP: a subset of solids is exported from a part document, not an assembly".into());
@@ -579,6 +581,8 @@ impl EngineState {
         let request: HistoryRequest = serde_json::from_value(self.run_request_value())
             .map_err(|e| format!("export IGES: history request: {e}"))?;
         let mut named = self.plugin_resident_handles(&request)?;
+        let tools = self.tool_bodies();
+        named.retain(|(name, _)| !tools.contains(name));
         if let Some(only) = only {
             if !self.assembly_components.is_empty() {
                 return Err("export IGES: a subset of solids is exported from a part document, not an assembly".into());
@@ -670,6 +674,8 @@ impl EngineState {
         let request: HistoryRequest = serde_json::from_value(self.run_request_value())
             .map_err(|e| format!("export Parasolid: history request: {e}"))?;
         let mut named = self.plugin_resident_handles(&request)?;
+        let tools = self.tool_bodies();
+        named.retain(|(name, _)| !tools.contains(name));
         if let Some(only) = only {
             for name in only {
                 if !named.iter().any(|(n, _)| n == name) {
@@ -753,7 +759,8 @@ impl EngineState {
     fn stl_facets(&self) -> Result<Vec<([f32; 3], [[f32; 3]; 3])>, String> {
         self.plugin_export_ready()?;
         let mut facets = Vec::new();
-        for solid in self.scene.solids() {
+        let tools = self.tool_bodies();
+        for solid in self.scene.solids().iter().filter(|s| !tools.contains(&s.name)) {
             let positions = &solid.mesh.positions;
             for tri in solid.mesh.indices.chunks_exact(3) {
                 let a = positions[tri[0] as usize];
@@ -776,7 +783,8 @@ impl EngineState {
     pub fn export_obj_text(&self) -> Result<String, String> {
         self.plugin_export_ready()?;
         let mut mesh = brep_kernel::Mesh::default();
-        for solid in self.scene.solids() {
+        let tools = self.tool_bodies();
+        for solid in self.scene.solids().iter().filter(|s| !tools.contains(&s.name)) {
             let base = (mesh.positions.len() / 3) as u32;
             for (position, normal) in solid.mesh.positions.iter().zip(&solid.mesh.normals) {
                 mesh.positions.extend(position.iter().map(|value| f64::from(*value)));
@@ -813,7 +821,8 @@ impl EngineState {
             .iter()
             .filter_map(|(name, record)| Some((name.clone(), rgb_of(record.get(brep_kernel::COLOR_METADATA_KEY)?)?)))
             .collect();
-        for solid in self.scene.solids() {
+        let tools = self.tool_bodies();
+        for solid in self.scene.solids().iter().filter(|s| !tools.contains(&s.name)) {
             let names = std::iter::once(solid.name.as_str())
                 .chain(solid.faces.iter().map(|face| face.name.as_str()))
                 .chain(solid.edges.iter().map(|edge| edge.name.as_str()));
@@ -868,10 +877,12 @@ impl EngineState {
         self.plugin_export_ready()?;
         let colors: std::collections::BTreeMap<String, [u8; 3]> =
             self.export_colors().into_iter().collect();
+        let tools = self.tool_bodies();
         let solids: Vec<brep_kernel::GlbSolid> = self
             .scene
             .solids()
             .iter()
+            .filter(|s| !tools.contains(&s.name))
             .map(|solid| {
                 let mut mesh = brep_kernel::Mesh::default();
                 for (position, normal) in solid.mesh.positions.iter().zip(&solid.mesh.normals) {
@@ -952,9 +963,11 @@ impl EngineState {
         let colors: std::collections::BTreeMap<String, [u8; 3]> =
             self.export_colors().into_iter().collect();
         let hashed = self.settings.face_color_mode == crate::style::FaceColorMode::HashedBySolid;
+        let tools = self.tool_bodies();
         self.scene
             .solids()
             .iter()
+            .filter(|s| !tools.contains(&s.name))
             .map(|solid| {
                 let mut mesh = brep_kernel::Mesh::default();
                 for (position, normal) in solid.mesh.positions.iter().zip(&solid.mesh.normals) {
@@ -988,9 +1001,11 @@ impl EngineState {
     pub fn pdf3d_bodies(&self) -> Vec<crate::sheets::pdf3d::Body> {
         let colors: std::collections::BTreeMap<String, [u8; 3]> =
             self.export_colors().into_iter().collect();
+        let tools = self.tool_bodies();
         self.scene
             .solids()
             .iter()
+            .filter(|s| !tools.contains(&s.name))
             .map(|shown| self.pmi_explode_originals.get(&shown.name).unwrap_or(shown))
             .filter(|solid| solid.visible && !solid.is_sketch && solid.mesh.indices.len() >= 3)
             .map(|solid| {

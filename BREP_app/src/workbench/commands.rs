@@ -659,9 +659,9 @@ pub fn validate_builtin_presentations() -> Result<(), String> {
         let path = feature["ribbonPath"]
             .as_str()
             .ok_or_else(|| format!("feature has no ribbonPath: {}", feature["type"]))?;
-        // Features sit on Home; the weld types, and only they, on Welding; the gear types on Gears.
+        // Features sit on Home; welds and structural members on Welding; the gear types on Gears.
         let ty = feature["type"].as_str().unwrap_or("");
-        let tab = if super::welding::is_weld_type(ty) {
+        let tab = if matches!(ty, "FRAME" | "FRAME.PLATE") || super::welding::is_weld_type(ty) {
             super::welding::TAB
         } else if super::gears::is_gear_type(ty) {
             super::gears::TAB

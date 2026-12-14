@@ -36,7 +36,7 @@ pub(super) struct JointFace {
     handle: u32,
     face_id: u64,
     /// The outward normal at the seam's start.
-    normal: Vec3,
+    pub(super) normal: Vec3,
     /// For a picked face across a root gap from a straight seam: the offset
     /// from the seam to its foot on the face (constant along the seam).
     gap: Option<Vec3>,

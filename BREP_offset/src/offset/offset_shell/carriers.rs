@@ -2199,13 +2199,16 @@ fn nearest_on_trimmed_face(
 /// A point on ONE side of both faces is not this: two faces' offsets meeting
 /// along a miter touch it only on a curve, never at a fragment's interior test
 /// point, and coplanar neighbours put the point on the same side of both.
+/// Returns the other face, the separation, and the cosine between the
+/// directions from the two feet to the point (-1 for faces exactly opposite;
+/// any obtuse pair is returned, see [`coincide_opposed_on`]).
 pub(super) fn coincident_offset_face(
     point: Vec3,
     own_face_id: u64,
     retained_faces: &[(&FaceRecord, Vec<&EdgeRecord>)],
     distance: f64,
     tolerance: f64,
-) -> Result<Option<(u64, f64)>, KernelRefusal> {
+) -> Result<Option<(u64, f64, f64)>, KernelRefusal> {
     let Some(own_foot) = retained_foot(point, own_face_id, retained_faces)? else {
         return Ok(None);
     };
@@ -2220,13 +2223,34 @@ pub(super) fn coincident_offset_face(
         let (separation, Some(foot)) = nearest_on_trimmed_face(face, edges, point)? else {
             continue;
         };
-        if (separation - target).abs() <= tolerance
-            && point.sub(own_foot).dot(point.sub(foot)) < 0.0
-        {
-            return Ok(Some((face.id, separation)));
+        let (to_own, to_other) = (point.sub(own_foot), point.sub(foot));
+        if (separation - target).abs() <= tolerance && to_own.dot(to_other) < 0.0 {
+            let cosine = to_own.dot(to_other) / (to_own.length() * to_other.length());
+            return Ok(Some((face.id, separation, cosine)));
         }
     }
     Ok(None)
+}
+
+/// `BREP_OFFSET_COINCIDE_OPPOSED` (default off; `=1` enables): a coincidence
+/// refuses the shell as a pinched cavity only where the faces lie on OPPOSITE
+/// sides of the point, their feet within [`CROSSING_OPPOSITION`] of
+/// antiparallel, as [`crossing_face_at`] reads a crossing; a selected fragment
+/// wider than the skin band whose coincidence is not opposed is kept as skin.
+/// A fragment no wider than the band keeps its old answer. Off, any obtuse pair of
+/// feet refuses, and a pair square to each other passes on round-off alone.
+/// Band-wide corner debris is dropped as before either way
+/// ([`coincide_debris_on`]), and the skin reading's thin construction reads
+/// every obtuse coincidence as before.
+///
+/// Cause: a box open at its top, shelled inward a few thousandths short of its
+/// height. The cavity is a tray shallower than the skin band; a test point on a
+/// wall's offset, square above the bottom face, lies the shell distance from
+/// the bottom to within the band, and the feet's directions, at right angles,
+/// read a dot product of -1e-19. The whole shell was refused as a cavity
+/// pinched to zero thickness, which it is not.
+pub(super) fn coincide_opposed_on() -> bool {
+    switch!("BREP_OFFSET_COINCIDE_OPPOSED", false)
 }
 
 /// `BREP_OFFSET_TANGENT_TOUCH` (default on; `=0` restores): a coincidence that

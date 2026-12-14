@@ -55,6 +55,7 @@ fn build_shell_faces_in_namespace(
     builder.split_off_plane_planar_faces(&mut pending)?;
     builder.seat_vertices_on_conic_ends()?;
     builder.reconcile_edges_onto_surfaces(&pending)?;
+    builder.cover_reconciled_trim_extents(&mut pending);
     let mut faces = Vec::with_capacity(pending.len());
     // The planar split can have minted more pending faces than STEP faces, so
     // each pending face carries its own source reference.
@@ -75,37 +76,10 @@ fn build_shell_faces_in_namespace(
 /// (`step::shells_enclose_volume`), so it never writes a body its own reader
 /// refuses.
 pub(crate) fn brep_with_voids_volume_tolerance(solid: &BrepSolid) -> f64 {
-    let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-    let mut hi = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    let mut coordinate_scale = 0.0f64;
-    for vertex in &solid.vertices {
-        lo = Vec3::new(
-            lo.x.min(vertex.point.x),
-            lo.y.min(vertex.point.y),
-            lo.z.min(vertex.point.z),
-        );
-        hi = Vec3::new(
-            hi.x.max(vertex.point.x),
-            hi.y.max(vertex.point.y),
-            hi.z.max(vertex.point.z),
-        );
-        coordinate_scale = coordinate_scale
-            .max(vertex.point.x.abs())
-            .max(vertex.point.y.abs())
-            .max(vertex.point.z.abs());
-    }
-    let extent = if solid.vertices.is_empty() {
-        0.0
-    } else {
-        hi.sub(lo).length()
-    };
-    let face_count = solid
-        .shells
-        .iter()
-        .map(|shell| shell.faces.len())
-        .sum::<usize>()
-        .max(1) as f64;
-    256.0 * f64::EPSILON * face_count * coordinate_scale.max(extent) * extent * extent
+    crate::step_import::cusp_void::void_volume_floor(
+        solid.vertices.iter().map(|vertex| vertex.point),
+        solid.shells.iter().map(|shell| shell.faces.len()).sum(),
+    )
 }
 
 /// The slug every `BREP_WITH_VOIDS` certification refuses under: the file's
@@ -336,6 +310,19 @@ pub(in crate::step_import) fn certify_brep_with_voids_containment(solid: &BrepSo
         for vertex_id in &ids {
             let point = vertex_map[vertex_id];
             let class = outer_classifier.classify(point).or_refuse(KernelStage::Validate, "brep_with_voids_classify")?.class;
+            if class == crate::PointClass::On {
+                use crate::step_import::{cusp_void, void_ring_contact};
+                if cusp_void::cusp_void_enabled()
+                    && cusp_void::opposing_shell_cusps(&solid.shells[0], shell, point, &edge_map, &vertex_map)
+                {
+                    continue;
+                }
+                if void_ring_contact::enabled()
+                    && void_ring_contact::cylindrical_void_contact(&solid.shells[0], shell, *vertex_id, point, &edge_map)
+                {
+                    continue;
+                }
+            }
             if class != crate::PointClass::In {
                 let projection_distance = outer.shells[0]
                     .faces
@@ -555,30 +542,34 @@ pub(in crate::step_import) fn build_brep_with_voids_captured(
         .iter()
         .map(crate::mass_properties::shell_signed_volume)
         .collect::<Result<Vec<_>, _>>()?;
-    if shell_volumes
-        .iter()
-        .any(|volume| !volume.is_finite() || volume.abs() <= tolerance)
-    {
+    let volume_resolves = |(index, volume): (usize, &f64)| {
+        volume.is_finite() && (volume.abs() > tolerance || (
+            index > 0 && crate::step_import::cusp_void_volume_floor(
+                &solid, &solid.shells[index], Some(&solid.shells[0]),
+            ).is_some_and(|floor| volume.abs() > floor)
+        ))
+    };
+    if !shell_volumes.iter().enumerate().all(volume_resolves) {
         return Err(brep_with_voids_input(format!(
             "step_import: BREP_WITH_VOIDS shell volume is below tolerance {tolerance}: {shell_volumes:?}"
         )).into());
     }
-    let authored_roles = shell_volumes[0] > tolerance
+    let authored_roles = shell_volumes[0] > 0.0
         && shell_volumes
             .iter()
             .skip(1)
-            .all(|volume| *volume < -tolerance);
-    let globally_reversed = shell_volumes[0] < -tolerance
+            .all(|volume| *volume < 0.0);
+    let globally_reversed = shell_volumes[0] < 0.0
         && shell_volumes
             .iter()
             .skip(1)
-            .all(|volume| *volume > tolerance);
+            .all(|volume| *volume > 0.0);
     if globally_reversed {
         crate::orientation::flip_all_faces(&mut solid)?;
         for volume in &mut shell_volumes {
             *volume = -*volume;
         }
-    } else if !authored_roles && shell_volumes[0] > tolerance {
+    } else if !authored_roles && shell_volumes[0] > 0.0 {
         // A void encloses positive volume: its base shell already faces into
         // the void and the `.F.` wrapper turned it outward again (one CAD
         // exporter writes every void this way), or a `.T.` wrapper was given a
@@ -586,7 +577,7 @@ pub(in crate::step_import) fn build_brep_with_voids_captured(
         // the shell is turned to face the void; the containment check below
         // still refuses a "void" that does not lie inside the outer shell.
         for (shell, volume) in solid.shells.iter_mut().zip(&mut shell_volumes).skip(1) {
-            if *volume > tolerance {
+            if *volume > 0.0 {
                 crate::orientation::flip_shell_faces(shell)?;
                 *volume = -*volume;
             }
@@ -709,6 +700,7 @@ pub(in crate::step_import) fn build_solid_from_shell_captured(
     lap("planar_split", &mut lap_started, &mut laps);
     builder.seat_vertices_on_conic_ends()?;
     builder.reconcile_edges_onto_surfaces(&pending)?;
+    builder.cover_reconciled_trim_extents(&mut pending);
     lap("reconcile", &mut lap_started, &mut laps);
     // `BREP_STEP_PREFIT`: a large body's projection fits start on idle
     // threads; the loop below takes the finished ones (`builder/prefit.rs`).

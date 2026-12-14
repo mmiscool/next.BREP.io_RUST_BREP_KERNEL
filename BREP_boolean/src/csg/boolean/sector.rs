@@ -140,6 +140,7 @@ pub struct SelectCensus {
 /// Everything the sector needs of one boolean, built once per selection.
 pub struct SectorContext<'a> {
     pieces: HashMap<u64, &'a ImprintPieceRecord>,
+    tangent_pieces: HashSet<u64>,
     faces: HashMap<FaceKey, &'a FaceRecord>,
     edges: HashMap<(u8, u64), &'a EdgeRecord>,
     cosurface: HashSet<FaceKey>,
@@ -162,6 +163,9 @@ impl<'a> SectorContext<'a> {
         tolerance: f64,
     ) -> Self {
         let pieces = imprint.pieces.iter().map(|piece| (piece.id, piece)).collect();
+        let tangent_pieces = imprint.tangent_sections.iter()
+            .flat_map(|section| section.piece_ids.iter().copied())
+            .collect();
         let mut faces: HashMap<FaceKey, &FaceRecord> = HashMap::default();
         let mut edges: HashMap<(u8, u64), &EdgeRecord> = HashMap::default();
         for (operand, solid) in [(0u8, pristine_a), (1u8, pristine_b)] {
@@ -182,6 +186,7 @@ impl<'a> SectorContext<'a> {
         let extent = bounds.maximum.sub(bounds.minimum).length().max(1.0);
         Self {
             pieces,
+            tangent_pieces,
             faces,
             edges,
             cosurface,
@@ -254,6 +259,7 @@ fn sample(
     t: f64,
     other: &FaceRecord,
     refine_projection: bool,
+    traced_tangent: bool,
 ) -> Result<Sample, KernelRefusal> {
     let Ok(derivatives) = pcurve.derivatives(t, 1) else {
         return Ok(Sample::Skip);
@@ -293,11 +299,15 @@ fn sample(
     if side.abs() >= TANGENT_BAND_SIN {
         return Ok(Sample::Class(if side > 0.0 { PointClass::Out } else { PointClass::In }, 0));
     }
+    // Fitting can slightly tilt the sampled normals of a traced tangent run
+    // even when the point is on both carriers. Only a transverse section can
+    // use that small angle as crossing evidence.
+    let exact_crossing = !traced_tangent && exact_side_enabled();
     // A nearest-foot query can stop at the model's on-carrier band while
     // this sector needs a round-off-sized residual. Refine only that existing
     // branch, and retain every original fallback unless it meets the same
     // exact-side admission test.
-    if refine_projection && exact_side_enabled() && side.abs() >= EXACT_SIDE_FLOOR {
+    if refine_projection && exact_crossing && side.abs() >= EXACT_SIDE_FLOOR {
         if let Some(foot) = precise_sector_foot(&other.surface, point, projection) {
             if let Some(n) = oriented_normal(other, foot.u, foot.v) {
                 if let Ok(n) = n.sub(tangent.scale(n.dot(tangent))).normalized() {
@@ -321,7 +331,7 @@ fn sample(
     // stepped past the far rim and read Out (thin-lens: no boundary faces).
     // A tangent pair's exact section reads `side` at round-off and still
     // takes the ladder; a fitted section sits off the carrier and does too.
-    if exact_side_enabled()
+    if exact_crossing
         && side.abs() >= EXACT_SIDE_FLOOR
         && point.sub(projection.point).length() <= 1e-12 * (1.0 + point.length())
     {
@@ -477,22 +487,46 @@ fn sector_class_impl(context: &SectorContext<'_>, fragment: &FaceFragmentRecord,
             }
         }
         if coedge_verdict.is_none() {
+        let traced_tangent = context.tangent_pieces.contains(&piece_id);
+        // TRANSVERSE FIRST (`BREP_IMPRINT_SADDLE_NEAR_MISS`): a section that
+        // passes a saddle a hair off contact is near-tangent there and
+        // crosses well elsewhere; the ladder stepped off at the neck reaches
+        // the other branch of the hyperbola and reads the wrong side. Every
+        // fraction is tried for a reading at the section itself before the
+        // first stepped-off one (the reading taken without the switch) stands.
+        let transverse_first = !traced_tangent && crate::imprint::saddle_near_miss_on();
+        let mut first_off: Option<Sample> = None;
         for fraction in SAMPLE_FRACTIONS {
             samples += 1;
-            match sample(context, fragment, &coedge.pcurve, t0 + (t1 - t0) * fraction, other, refine_projection)? {
-                Sample::Class(class, steps) => {
-                    ladder_steps += steps;
-                    if steps > 0 {
-                        route = "ladder";
+            let reading = sample(
+                context, fragment, &coedge.pcurve, t0 + (t1 - t0) * fraction,
+                other, refine_projection, traced_tangent,
+            )?;
+            let reading = match reading {
+                Sample::Skip => continue,
+                Sample::Class(_, steps) | Sample::Coincident(steps) if transverse_first && steps > 0 => {
+                    if first_off.is_none() {
+                        first_off = Some(reading);
                     }
-                    coedge_verdict = Some(class);
-                    break;
+                    continue;
                 }
-                Sample::Coincident(steps) => {
-                    return Ok(SectorVerdict::declined("coincident", ladder_steps + steps, samples));
+                reading => reading,
+            };
+            first_off = Some(reading);
+            break;
+        }
+        match first_off {
+            Some(Sample::Class(class, steps)) => {
+                ladder_steps += steps;
+                if steps > 0 {
+                    route = "ladder";
                 }
-                Sample::Skip => {}
+                coedge_verdict = Some(class);
             }
+            Some(Sample::Coincident(steps)) => {
+                return Ok(SectorVerdict::declined("coincident", ladder_steps + steps, samples));
+            }
+            Some(Sample::Skip) | None => {}
         }
         }
         if ruling_check && ruling.is_some() && ruling != coedge_verdict {

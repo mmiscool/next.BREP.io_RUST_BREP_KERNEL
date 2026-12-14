@@ -234,6 +234,7 @@ mod ball_align;
 mod rejoin;
 mod window_retry;
 mod isotropic_chart;
+mod planar_sliver;
 mod dedicated;
 pub mod closed_form;
 pub use dedicated::{register_dedicated_boolean, DedicatedBoolean};
@@ -378,6 +379,13 @@ pub fn boolean_operation(
         // The isotropic-chart attempt was made on the first refusal; the
         // window retry's own attempts do not repeat it.
         isotropic_chart::suppressed(|| window_retry::retry(first, second, operation, options, refused, boolean_operation_unscaled))
+    }).map(|solid| {
+        if brep_topology::mass_properties::reuse_operand_measurement(&solid, [first, second])
+            && crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES")
+        {
+            eprintln!("boolean operand mass memo: reused an identical boundary");
+        }
+        solid
     })
 }
 
@@ -388,7 +396,21 @@ fn boolean_operation_unscaled(
     operation: BooleanOperation,
     options: &BooleanOptions,
 ) -> Result<BrepSolid, KernelRefusal> {
-    match boolean_operation_with_diagnostics(first, second, operation, options) {
+    let result = boolean_operation_with_diagnostics(first, second, operation, options);
+    if matches!(operation, BooleanOperation::Intersect)
+        && crate::switch!("BREP_BOOLEAN_PLANAR_SLIVER_RESCALE", true)
+    {
+        let original = result.as_ref().ok().map(|outcome| &outcome.value);
+        if let Some(answer) = planar_sliver::retry(first, second, options, original) {
+            return Ok(answer);
+        }
+    }
+    if crate::switch!("BREP_BOOLEAN_ECCENTRIC_BORE", true) {
+        if let Some(answer) = closed_form::eccentric_bore::build(first, second, operation, options) {
+            return Ok(answer);
+        }
+    }
+    match result {
         Ok(outcome) => {
             // An empty difference or common part of two solids whose faces only
             // nearly coincide is the near pair read as one, not the answer.
@@ -1991,6 +2013,28 @@ pub fn zero_area_face_fold_enabled() -> bool {
     crate::switch!("BREP_ZERO_AREA_FACE_FOLD", true)
 }
 
+/// `BREP_ZERO_AREA_FACE_FOLD_AT_POLES` (default off; `=1` enables): the fold
+/// also takes a face whose only loop is two edges on one curve and the point
+/// edges of a pole used by that face alone ([`crate::zero_area_faces_through_poles`]),
+/// and the point edges go with the face. A ball whose seam meridian runs a
+/// micrometre beside a cutting plane through its pole left the strip between
+/// the seam and the cut arc as a face about 2e-6 wide; the solid validated with
+/// it, and its STEP file, which drops the point edge, read back with a face of
+/// no area.
+pub fn zero_area_face_fold_at_poles_enabled() -> bool {
+    crate::switch!("BREP_ZERO_AREA_FACE_FOLD_AT_POLES", false)
+}
+
+/// The faces [`fold_zero_area_faces`] folds: [`crate::zero_area_faces`], and
+/// with [`zero_area_face_fold_at_poles_enabled`] those through a pole as well.
+fn zero_area_faces_to_fold(solid: &BrepSolid, weld: f64) -> Vec<crate::ZeroAreaFace> {
+    let mut found = crate::zero_area_faces(solid, weld);
+    if zero_area_face_fold_at_poles_enabled() {
+        found.extend(crate::zero_area_faces_through_poles(solid, weld));
+    }
+    found
+}
+
 /// Folds the zero-area faces of `solid` (see [`zero_area_face_fold_enabled`])
 /// and returns how many went.
 pub fn fold_zero_area_faces(solid: &mut BrepSolid) -> usize {
@@ -1998,7 +2042,7 @@ pub fn fold_zero_area_faces(solid: &mut BrepSolid) -> usize {
         return 0;
     }
     let weld = crate::tolerance::COINCIDENCE_DISTANCE_FLOOR;
-    let found = crate::zero_area_faces(solid, weld);
+    let found = zero_area_faces_to_fold(solid, weld);
     if found.is_empty() {
         return 0;
     }
@@ -2053,7 +2097,21 @@ pub fn fold_zero_area_faces(solid: &mut BrepSolid) -> usize {
 /// kept edge.
 fn fold_one_zero_area_face(solid: &mut BrepSolid, face: &crate::ZeroAreaFace) {
     let (kept, gone, same) = (face.kept_edge, face.along_edge, face.same_direction);
+    // A pole's point edges in the face's loop, used by no other face (only
+    // read through a pole: `zero_area_faces` takes loops of two edges alone).
+    let points: Vec<u64> = solid.shells[face.shell_index]
+        .faces
+        .iter()
+        .filter(|candidate| candidate.id == face.face_id)
+        .flat_map(|candidate| &candidate.loops)
+        .flat_map(|lp| &lp.coedges)
+        .map(|coedge| coedge.edge_id)
+        .filter(|id| *id != kept && *id != gone)
+        .collect();
     solid.shells[face.shell_index].faces.retain(|candidate| candidate.id != face.face_id);
+    if !points.is_empty() {
+        solid.edges.retain(|edge| !(edge.degenerate && points.contains(&edge.id)));
+    }
     for coedge in solid.shells.iter_mut().flat_map(|shell| &mut shell.faces).flat_map(|face| &mut face.loops).flat_map(|lp| &mut lp.coedges) {
         if coedge.edge_id == gone {
             coedge.edge_id = kept;
@@ -2082,7 +2140,7 @@ fn fold_zero_area_faces_one_by_one(solid: &mut BrepSolid, weld: f64) -> usize {
             *uses.entry(coedge.edge_id).or_default() += 1;
         }
         // Each of the two edges used once more, by a neighbour.
-        let Some(face) = crate::zero_area_faces(solid, weld)
+        let Some(face) = zero_area_faces_to_fold(solid, weld)
             .into_iter()
             .find(|face| uses.get(&face.kept_edge) == Some(&2) && uses.get(&face.along_edge) == Some(&2))
         else {
@@ -4365,8 +4423,14 @@ fn boolean_pipeline(
     diagnostics.measure_max("timing.edge_split_ms", stage_ms);
     let stage_started = Instant::now();
     crate::classification::classify_profile_begin();
-    let fragments_a = crate::fragment::fragment_solid_against(&split_first, 0, &imprint, crate::fragment::bounded_carriers(second).then_some((bounds[1], policy.sew_search)))?;
-    let fragments_b = crate::fragment::fragment_solid_against(&split_second, 1, &imprint, crate::fragment::bounded_carriers(first).then_some((bounds[0], policy.sew_search)))?;
+    let fragments_a = crate::fragment::face_split::fragment_boolean_operand(
+        &split_first, 0, &imprint,
+        crate::fragment::bounded_carriers(second).then_some((bounds[1], policy.sew_search)), second,
+    )?;
+    let fragments_b = crate::fragment::face_split::fragment_boolean_operand(
+        &split_second, 1, &imprint,
+        crate::fragment::bounded_carriers(first).then_some((bounds[0], policy.sew_search)), first,
+    )?;
     crate::classification::classify_profile_report("fragment");
     let stage_ms = stage_started.elapsed().as_secs_f64() * 1_000.0;
     profile_stage("fragment_ms", stage_ms);
@@ -4835,5 +4899,7 @@ fn boolean_pipeline(
         candidates,
     ))
 }
+
+
 
 

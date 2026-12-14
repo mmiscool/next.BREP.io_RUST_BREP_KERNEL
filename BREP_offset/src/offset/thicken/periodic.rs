@@ -97,7 +97,9 @@ pub(super) fn build(
             return Ok(Some(solid));
         }
     }
-    thicken_one_region(surface, loops, bottom_distance, top_distance).map(Some)
+    // A trim across the seam is not one the proved-regular entry vouches
+    // for: it keeps the soundness scan.
+    super::scanned(|| thicken_one_region(surface, loops, bottom_distance, top_distance)).map(Some)
 }
 
 /// `BREP_THICKEN_CLOSED_POLES` (default on; `=0` restores): a whole sheet

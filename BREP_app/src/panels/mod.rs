@@ -76,6 +76,7 @@ pub mod history;
 pub mod info;
 pub mod info_windows;
 pub mod auto_constraints;
+pub mod links;
 pub mod interference;
 /// The Draft Analysis window (Modeling > Blend > Draft Analysis).
 pub mod draft_analysis;

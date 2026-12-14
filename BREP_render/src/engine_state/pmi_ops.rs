@@ -269,6 +269,7 @@ impl EngineState {
     pub fn pmi_state_value(&self) -> serde_json::Value {
         let state = self.pmi_state();
         serde_json::json!({
+            "weldStandard": state.weld_standard.as_deref().unwrap_or("AWS"),
             "views": state.views,
             "idCounter": state.id_counter,
             "activeView": self.pmi_active_view,
@@ -291,6 +292,17 @@ impl EngineState {
         let block = if state.is_empty() { None } else { serde_json::to_value(&state).ok() };
         self.history.set_pmi_block(block, None);
         self.rerun_history()
+    }
+
+    pub fn set_weld_standard(&mut self,standard:&str) -> Result<(),String> {
+        let mut state = self.pmi_state();
+        state.weld_standard = match standard {
+            "AWS" => None,
+            "ISO" => Some("ISO".into()),
+            _ => return Err("choose AWS or ISO".into()),
+        };
+        self.write_pmi_state(state);
+        Ok(())
     }
 
     // --- views ---------------------------------------------------------------

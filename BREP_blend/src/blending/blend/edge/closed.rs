@@ -9,6 +9,10 @@ pub(in crate::blend) use consumed::{abreast as consumed_abreast, clears_strip as
 // BREP_FILLET_RING_COLLAPSE: a mate face left as two coincident rings is consumed.
 #[path = "closed_ring_collapse.rs"]
 mod ring_collapse;
+#[path = "sphere_rechart.rs"]
+mod sphere_rechart;
+#[path = "chamfer_polar.rs"]
+mod chamfer_polar;
 
 /// General closed-edge rolling-ball fillet or chamfer by direct §6.9 topology
 /// surgery. The refusal class of a concave closed rim whose fill overruns the
@@ -161,7 +165,62 @@ pub fn blend_closed_edge(
     if !(radius > 0.0) || !radius.is_finite() {
         return Err(KernelRefusal::input(KernelStage::Collect, "radius", "blend: radius must be positive"));
     }
-    blend_closed_edge_impl(solid, edge_id, &|_| radius, Some(radius), chamfer, name)
+    let build = |body: &BrepSolid| blend_closed_edge_impl(body, edge_id, &|_| radius, Some(radius), chamfer, name);
+    let result = build(solid);
+    let station_failed = result.as_ref().is_err_and(|error| match &error.class {
+        crate::RefusalClass::NonConvergence { what } => what == "tangency_newton",
+        crate::RefusalClass::Internal { what } => error.stage == KernelStage::Refine && what == "solve_small",
+        _ => false,
+    });
+    if !chamfer
+        && station_failed
+        && crate::switch!("BREP_FILLET_SPHERE_CHART_RETRY", true)
+    {
+        // Try once after any station-march refusal, including one from
+        // refinement. Preserve the original refusal if the chart or build
+        // cannot be proved.
+        let retry = || {
+            let (first, loop_index, _) = locate_mate(solid, edge_id, None).ok()?;
+            let (second, _, _) = locate_mate(solid, edge_id, Some((first.id, loop_index))).ok()?;
+            if ![first, second].into_iter().any(external_cylinder) {
+                return None;
+            }
+            let recharted = sphere_rechart::away_from_cylinder(solid, first, second)?;
+            let built = build(&recharted).ok()?;
+            built.validate().is_empty().then_some(built)
+        };
+        if let Some(built) = retry() {
+            crate::blend::record_count("count.closed.sphere_chart_retry", 1);
+            return Ok(built);
+        }
+    }
+    if chamfer && matches!(crate::blend::setback::active(), Some(crate::blend::setback::SetbackLaw::Distances { .. }))
+        && crate::switch!("BREP_CHAMFER_POLAR_RAIL", true)
+        && matches!(&result, Err(e) if matches!(&e.class, crate::RefusalClass::NonConvergence { what } if what == "setback_station"))
+    {
+        if let Some(body) = chamfer_polar::retry(solid, edge_id, build) {
+            return Ok(body);
+        }
+    }
+    result
+}
+
+/// The closed fillet retry uses an externally facing rod as the second
+/// carrier. Read the material side from its normal and the analytic axis.
+fn external_cylinder(face: &FaceRecord) -> bool {
+    let Some(crate::AnalyticSurface::RuledRevolution { frame, rho0, rho1, .. }) = face.surface.analytic() else {
+        return false;
+    };
+    if (rho0 - rho1).abs() > 1e-10 * rho0.abs() {
+        return false;
+    }
+    let Ok(d) = face.surface.derivatives(0.5, 0.5, 1) else { return false };
+    let offset = d[0][0].sub(frame.origin);
+    let radial = offset.sub(frame.axis.scale(offset.dot(frame.axis)));
+    let normal = d[1][0].cross(d[0][1]);
+    let (Ok(radial), Ok(normal)) = (radial.normalized(), normal.normalized()) else { return false };
+    let sign = if face.same_sense { 1.0 } else { -1.0 };
+    normal.dot(radial) * sign > 1.0 - 1e-8
 }
 
 /// `BREP_BLEND_CLOSED_REFUSAL_REUSE` (on unless `=0`/`off`; `check` reruns and
@@ -954,6 +1013,8 @@ fn blend_closed_edge_impl(
             surface,
             request: crate::KernelTolerances::for_solid(solid, 1e-7).model,
             residual: declared,
+            // The closed wall check's acceptance bar.
+            fit_tolerance: crate::KernelTolerances::for_solid(solid, 1e-7).intersection_fit,
             // The request covers the rails (the shipped support curves) and
             // the wall; the residual is the worse of the two.
             detail: request_rails.map(|(rails, unread, wall)| {

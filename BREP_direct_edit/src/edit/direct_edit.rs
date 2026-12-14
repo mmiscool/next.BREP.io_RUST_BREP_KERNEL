@@ -197,6 +197,7 @@ pub mod fill_gap;
 mod flat_on_round;
 #[path = "direct_edit/turned_heal.rs"]
 mod turned_heal;
+pub use turned_heal::offset_turned_faces;
 #[path = "direct_edit/blend_network_heal.rs"]
 mod blend_network_heal;
 

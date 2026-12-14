@@ -853,10 +853,13 @@ impl EngineState {
     /// instructions, and the `weld_list` command. Only the weld's own bead
     /// bodies count (`{id}`, `{id}:Bead{n}`): a prepared groove's cut parts
     /// are the parts', not weld metal.
-    pub fn weld_list_json(&self) -> String {
+    pub fn weld_list_json(&self) -> String { self.weld_list().to_string() }
+
+    pub fn weld_list(&self) -> serde_json::Value {
         let handles = self.resident_solid_handles();
         let mut rows = Vec::new();
         let (mut total_volume, mut total_mass) = (0.0_f64, 0.0_f64);
+        let mut csv = String::from("Weld,Kind,Status,Size,Run,Seam (mm),Deposited (mm),Bodies,Volume (mm3),Mass,Joint solids,Prepared solids\r\n");
         let env = brep_kernel::Env::build(&self.history.expressions(), &self.history.configurator()).ok();
         for index in 0..self.history_len() {
             let Some(kind) = self.feature_type_at(index) else { continue };
@@ -890,26 +893,56 @@ impl EngineState {
             }
             total_volume += volume;
             total_mass += mass;
+            let record = self.weld_records.get(&id);
+            let status = match record {
+                _ if self.run_pending() => "PENDING",
+                None => "UNRESOLVED",
+                Some(r) if r.beads>0 && bodies.is_empty() => "CONSUMED",
+                Some(r) if r.beads>bodies.len() => "PARTIAL",
+                Some(r) => r.status.as_str(),
+            };
+            let joints = record.map(|r|r.joints.as_slice()).unwrap_or_default();
+            let prepared = record.map(|r|r.prepared.as_slice()).unwrap_or_default();
+            // Linear deposition counts every actual stretch, including the far
+            // side. Area fills and resistance processes have no such measure.
+            let deposited = record.filter(|r|r.beads>0 && status!="PENDING" && status!="UNRESOLVED")
+                .and_then(|r|r.deposited.or_else(|| {
+                    (matches!(kind.as_str(),"WELD"|"WELD.EDGE"|"WELD.CORNER"|"WELD.GROOVE") && length>0.)
+                        .then_some(length)
+                }));
+            let name = crate::features::feature_plain_name(&kind);
+            let run = symbol.as_ref().map(|symbol|symbol.length.clone()).unwrap_or_default();
+            use super::cut_list::csv_text;
+            csv.push_str(&format!("{},{},{},{},{},{},{},{},{},{},{},{}\r\n",
+                csv_text(&id),csv_text(&name),status,csv_text(&size),csv_text(&run),length,
+                deposited.map(|v|v.to_string()).unwrap_or_default(),bodies.len(),volume,mass,
+                csv_text(&joints.join(", ")),csv_text(&prepared.join(", "))));
             rows.push(serde_json::json!({
                 "id": id,
                 "type": kind,
-                "name": crate::features::feature_plain_name(&kind),
+                "name": name,
+                "status": status,
+                "jointSolids": joints,
+                "preparedSolids": prepared,
+                "depositedLength": deposited,
                 "size": size,
-                "run": symbol.as_ref().map(|symbol| symbol.length.clone()).unwrap_or_default(),
+                "run": run,
                 "seamLength": length,
                 "bodies": bodies.len(),
                 "volume": volume,
                 "mass": mass,
             }));
         }
-        serde_json::json!({ "welds": rows, "volume": total_volume, "mass": total_mass }).to_string()
+        serde_json::json!({ "welds": rows, "volume": total_volume, "mass": total_mass, "csv":csv })
     }
 
     /// The solids a mass read measures, with their resident handles: a named solid (must be resident) or, for
     /// the whole model, every scene solid that has resident geometry (draw order). `Err` is the reply's message.
-    fn mass_targets(&self, name: Option<&str>) -> Result<(HashMap<String, u32>, Vec<String>), String> {
+    fn mass_targets(&self, name: Option<&str>,gross:bool) -> Result<(HashMap<String, u32>, Vec<String>), String> {
         let handles = self.resident_solid_handles();
+        let tools = self.tool_bodies();
         let targets: Vec<String> = match name {
+            Some(name) if tools.contains(name) => return Err(format!("'{name}' is a TOOL body")),
             Some(name) if handles.contains_key(name) => vec![name.to_string()],
             Some(name) => return Err(format!("solid '{name}' has no resident geometry")),
             None => self
@@ -917,7 +950,7 @@ impl EngineState {
                 .solids()
                 .iter()
                 .map(|solid| solid.name.clone())
-                .filter(|name| handles.contains_key(name))
+                .filter(|name| handles.contains_key(name) && !tools.contains(name) && (gross || !self.resistance_nugget(name)))
                 .collect(),
         };
         if targets.is_empty() {
@@ -930,7 +963,11 @@ impl EngineState {
     /// [`Self::mass_properties_json`] without the second-moment sweep, which costs as much again. Both
     /// numbers are bit-identical to that reply's `volume` and `surfaceArea`.
     pub fn volume_json(&self, name: Option<&str>) -> String {
-        let (handles, targets) = match self.mass_targets(name) {
+        self.volume_mode_json(name,false)
+    }
+
+    pub fn volume_mode_json(&self, name: Option<&str>,gross:bool) -> String {
+        let (handles, targets) = match self.mass_targets(name,gross) {
             Ok(found) => found,
             Err(message) => return serde_json::json!({ "ok": false, "message": message }).to_string(),
         };
@@ -958,7 +995,11 @@ impl EngineState {
     }
 
     pub fn mass_properties_json(&self, name: Option<&str>, density: f64) -> String {
-        let (handles, targets) = match self.mass_targets(name) {
+        self.mass_properties_mode_json(name,density,false)
+    }
+
+    pub fn mass_properties_mode_json(&self, name: Option<&str>, density: f64,gross:bool) -> String {
+        let (handles, targets) = match self.mass_targets(name,gross) {
             Ok(found) => found,
             Err(message) => return serde_json::json!({ "ok": false, "message": message }).to_string(),
         };

@@ -235,6 +235,10 @@ impl BrepSolid {
             bbox_hi.sub(bbox_lo).length()
         };
         let pcurve_limit = tolerances.pcurve_acceptance(model_diagonal);
+        // `BREP_VALIDATE_KERNEL_PCURVE_BAR` (see [`kernel_pcurve_bar_enabled`]).
+        let kernel_bar = kernel_pcurve_bar_enabled().then(|| kernel_pcurve_bar(tolerances.pcurve_consistency, model_diagonal));
+        // Listed after every other issue, so a body refused today keeps its first issue.
+        let mut kernel_bar_issues = Vec::new();
         let census = pcurve_census_enabled();
         let (mut census_coedges, mut census_worst) = (0usize, 0.0f64);
         // `BREP_PCURVE_STRICT_COUNT` (count only): coedges over each candidate
@@ -412,6 +416,23 @@ impl BrepSolid {
                         ) {
                             Ok(error) => {
                                 max_pcurve_error = max_pcurve_error.max(error);
+                                // The kernel-built bar, on the point sets: read only past a
+                                // tenth of it (the adaptive matched read can under-read the
+                                // geometric gap), and never on a pair read from a file.
+                                // The coedge already past the acceptance limit is reported
+                                // below, once.
+                                if let Some(bar) = kernel_bar {
+                                    if error > 0.1 * bar && error <= pcurve_limit && !current.pcurve.is_imported() && !current_edge.curve.is_imported() {
+                                        let matched_at = |q: f64| pcurve.domain().ok().and_then(|[q0, q1]| coedge_sample(surface, &pcurve, &curve, current_edge, current.forward, (q - q0) / (q1 - q0)).ok()).map(|sample| sample.0);
+                                        let (geometric, unmeasured, _) = geometric_pcurve_gap_at(surface, &pcurve, &curve, current_edge.t0, current_edge.t1, matched_at);
+                                        if unmeasured == 0 && geometric > bar {
+                                            kernel_bar_issues.push(ValidationIssue::error(format!(
+                                                "coedge {} of face {} pcurve departs from edge {} by {:.6} (point sets), beyond the kernel-built bar {:.6}",
+                                                current.id, face.id, current_edge.id, geometric, bar,
+                                            )));
+                                        }
+                                    }
+                                }
                                 if strict && (current.pcurve.is_imported() || current_edge.curve.is_imported()) {
                                     // A pair read from a file is not the kernel's to answer for.
                                     strict_exempt += 1;
@@ -830,6 +851,7 @@ impl BrepSolid {
                 )));
             }
         }
+        issues.extend(kernel_bar_issues);
         ValidationReport {
             issues,
             wire_warnings,
@@ -2267,6 +2289,29 @@ fn pcurve_census_enabled() -> bool {
 /// geometric gap, `s` speed-only, `.` under).
 fn pcurve_strict_count_enabled() -> bool {
     debug_flag!("BREP_PCURVE_STRICT_COUNT")
+}
+
+/// `BREP_VALIDATE_KERNEL_PCURVE_BAR` (default off, `=1` on): a coedge the
+/// kernel built (neither its pcurve nor its edge's curve read from a file) is
+/// an error when its lifted pcurve lies farther from the edge's curve, as point
+/// sets, than [`kernel_pcurve_bar`]. The acceptance limit
+/// (`pcurve_acceptance`, 2.5% of the diagonal) was set for vendor files whose
+/// edges and surfaces disagree by their export precision; it also passed a
+/// kernel-built edge 0.34 off both its surfaces on a body 16 across (two
+/// spherical sectors sharing their centre, the intersection marched as one
+/// cubic through the apex). Read on the point sets, a pcurve that only runs at
+/// another pace along the same curve is not an error.
+fn kernel_pcurve_bar_enabled() -> bool {
+    crate::switch!("BREP_VALIDATE_KERNEL_PCURVE_BAR", false)
+}
+
+/// The kernel-built bar: the absolute pcurve consistency, or a thousandth of
+/// the model diagonal where that is larger. Measured over the conformance
+/// suite and the case corpus (2026-12), no kernel-built body that passes today
+/// departs past it; the closest are sphere trims through a pole at 0.06% to
+/// 0.13% of the diagonal.
+fn kernel_pcurve_bar(pcurve_consistency: f64, model_diagonal: f64) -> f64 {
+    pcurve_consistency.max(1e-3 * model_diagonal)
 }
 
 /// The candidate bars, as fractions of the model diagonal, smallest first.

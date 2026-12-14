@@ -15,7 +15,10 @@
 //!   models, views: [`crate::project_workspaces`]), without its `PLM/` folder
 //!   (the PLM's own read-only copies of linked records, written again at every
 //!   start) and without `.git`. Not the project's `home/` (an agent's own
-//!   login lives there) nor `run/` (the running room's secrets).
+//!   login lives there) nor `run/` (the running room's secrets);
+//! - `projects/<id>/history/…`, `projects/<id>/briefs/…` and
+//!   `projects/<id>/agents/…` — each hosted room's run records, shared briefs
+//!   and canvas agents ([`crate::project_store`]).
 //!
 //! The manifest lists every file with its size and SHA-256, and the snapshot's
 //! row counts.
@@ -496,6 +499,20 @@ fn copy_canvases(data: &Path, stage: &Path) -> io::Result<Vec<FileEntry>> {
     let left_out = |path: &str, error: &dyn std::fmt::Display| {
         eprintln!("brep-plm: backup: left out {path}, which cannot be read: {error}");
     };
+    for (id, kept) in ids.iter().flat_map(|id| [crate::project_store::HISTORY_DIR, crate::project_store::BRIEFS_DIR, crate::project_store::AGENTS_DIR].map(|kept| (id, kept))) {
+        let history = root.join(id).join(kept);
+        for relative in walk_readable(&history, &|relative, error| left_out(&format!("projects/{id}/{kept}/{relative}"), error)) {
+            let path = format!("{}/{id}/{kept}/{relative}", crate::project_workspaces::DIR);
+            match copy_hashed(&history.join(&relative), &stage.join(&path)) {
+                Ok(Some((size, sha256))) => files.push(FileEntry { path, size, sha256 }),
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = fs::remove_file(stage.join(&path));
+                    left_out(&path, &error);
+                }
+            }
+        }
+    }
     for id in ids {
         let canvas = root.join(&id).join("workspace");
         for relative in walk_readable(&canvas, &|relative, error| left_out(&format!("projects/{id}/workspace/{relative}"), error)) {

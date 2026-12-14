@@ -74,8 +74,10 @@ impl<J: Send + 'static, R: Send + 'static> ClaimSlots<J, R> {
             let slots: Arc<Vec<Mutex<Slot<J, R>>>> =
                 Arc::new(jobs.into_iter().map(|job| Mutex::new(Slot::Unstarted(job))).collect());
             let cancelled = Arc::new(AtomicBool::new(false));
+            // A test's forced switches reach the helpers (they run on other threads).
+            let carried = Arc::new(crate::env_read::Carried::here());
             for index in (0..count).rev() {
-                let (slots, cancelled) = (Arc::clone(&slots), Arc::clone(&cancelled));
+                let (slots, cancelled, carried) = (Arc::clone(&slots), Arc::clone(&cancelled), Arc::clone(&carried));
                 rayon::spawn(move || {
                     if cancelled.load(Ordering::Relaxed) {
                         return;
@@ -90,7 +92,7 @@ impl<J: Send + 'static, R: Send + 'static> ClaimSlots<J, R> {
                             }
                         }
                     };
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(job)));
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| carried.run(|| work(job))));
                     let mut slot = lock(&slots[index]);
                     if matches!(*slot, Slot::Running) {
                         *slot = match result {
@@ -126,3 +128,4 @@ impl<J, R> ClaimSlots<J, R> {
     }
 
 }
+

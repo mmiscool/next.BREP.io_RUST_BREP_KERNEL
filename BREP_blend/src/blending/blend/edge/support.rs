@@ -307,6 +307,33 @@ pub(in crate::blend) fn overshoot_reach_active() -> bool {
     OVERSHOOT_REACH.with(|cell| cell.borrow().is_some())
 }
 
+/// A plane against a sheet with one interior double cubic knot. The
+/// sheet has continuous normals there, but its curvature can jump. A
+/// contact crossing the knot needs a break in the fitted section rows.
+fn contact_knot(first: &NurbsSurface, second: &NurbsSurface) -> Option<(usize, f64)> {
+    let mut result = None;
+    for (index, (sheet, other)) in [(first, second), (second, first)].into_iter().enumerate() {
+        if !matches!(other.analytic(), Some(crate::AnalyticSurface::Plane { .. })) {
+            continue;
+        }
+        let axes = [(sheet.degree_u, &sheet.knots_u), (sheet.degree_v, &sheet.knots_v)];
+        for (axis, (degree, knots)) in axes.into_iter().enumerate() {
+            if degree != 3 {
+                continue;
+            }
+            for k in knots.windows(4) {
+                if k[0] < k[1] && k[1] == k[2] && k[2] < k[3] {
+                    if result.is_some() {
+                        return None;
+                    }
+                    result = Some((2 * index + axis, k[1]));
+                }
+            }
+        }
+    }
+    result
+}
+
 pub fn march_open_stations_core(
     edge: &EdgeRecord,
     first: &BlendMate,
@@ -389,8 +416,15 @@ pub fn march_open_stations_core(
     let section_frame = |t: f64| -> Result<(Vec3, Vec3), KernelRefusal> {
         march_section(edge, t, station_step, "blend march")
     };
+    // Down the crease of two equal rounds whose axes cross, the ball's centre
+    // runs on the crease scaled about the crossing, and the stations are its
+    // closed form (`homothetic_crease`).
+    let crease = crate::blend::homothetic_crease::HomotheticCrease::of(edge, first, second, radius_at, scale);
     let solve_centered = |t: f64, seed: [f64; 4]| -> Result<([f64; 4], Vec3), KernelRefusal> {
         let (section_point, section_tangent) = section_frame(t)?;
+        if let Some(station) = crease.as_ref().and_then(|crease| crease.station([surface1, surface2], rho_at(t), seed, (section_point, section_tangent), scale)) {
+            return Ok((station.0, station.1));
+        }
         solve_station_centered(
             surface1,
             surface2,
@@ -730,16 +764,43 @@ pub fn march_open_stations_core(
         // Only the open-pad composition's network takes these stations: a
         // plain network keeps the march it always had (its bodies are landed
         // fixtures; `with_open_pad_network`).
-        let scoped_on = crate::blend::open_pad_network_on();
+        // `BREP_BLEND_NETWORK_BOUNDARY_STATIONS` opens them to a network
+        // stripe's second ladder (`with_network_boundary_stations`).
+        let open_pad = crate::blend::open_pad_network_on();
+        let scoped_on = open_pad || network_boundary_scope();
+        // A change of curvature matters at the ball contact, which
+        // generally crosses the knot at a different station than the
+        // edge point. Use the same bisection and one-sided spacing as
+        // for a patch boundary, only between the vertices.
+        let knot = if !scoped_on && dense > 0 && crate::switch!("BREP_BLEND_KNOT_SECTION", true) {
+            contact_knot(surface1, surface2)
+        } else {
+            None
+        };
         let mut index = 0usize;
-        while scoped_on && index + 1 < station_ts.len() && found < breaks.len() {
+        while (scoped_on || knot.is_some()) && index + 1 < station_ts.len() && found < breaks.len() {
             let mut crossing: Option<f64> = None;
+            let mut crossed: Option<(usize, f64)> = None;
             'axes: for mate in 0..2 {
                 for axis in 0..2 {
                     let Some([low, high]) = bounds[mate][axis] else { continue };
                     let slot = 2 * mate + axis;
                     let (a, b) = (solutions[index][slot], solutions[index + 1][slot]);
-                    for limit in [low, high] {
+                    let limits = if let Some((coord, value)) = knot {
+                        if coord != slot || index < vertex_indices[0] || index >= vertex_indices[1] {
+                            continue;
+                        }
+                        [Some(value), None]
+                    } else {
+                        [Some(low), Some(high)]
+                    };
+                    for limit in limits.into_iter().flatten() {
+                        if knot.is_some() && a == limit && index > vertex_indices[0]
+                            && (solutions[index - 1][slot] - limit) * (b - limit) < 0.0
+                        {
+                            crossing = Some(station_ts[index]);
+                            break 'axes;
+                        }
                         if (a - limit) * (b - limit) < 0.0 {
                             // Bisect the march between the two stations.
                             let (mut lo, mut hi) = (station_ts[index], station_ts[index + 1]);
@@ -747,7 +808,12 @@ pub fn march_open_stations_core(
                             let mut seed = solutions[index];
                             for _ in 0..60 {
                                 let mid = 0.5 * (lo + hi);
-                                let Ok(uv) = solve_at(mid, seed) else { break };
+                                let Ok(uv) = solve_at(mid, seed) else {
+                                    if knot.is_some() {
+                                        break 'axes;
+                                    }
+                                    break;
+                                };
                                 let value = uv[slot] - limit;
                                 if value.abs() <= 1e-13 * (1.0 + limit.abs()) {
                                     lo = mid;
@@ -763,28 +829,113 @@ pub fn march_open_stations_core(
                                 seed = uv;
                             }
                             crossing = Some(0.5 * (lo + hi));
+                            crossed = Some((slot, limit));
                             break 'axes;
                         }
                     }
                 }
             }
             if let Some(t) = crossing {
+                // Confirm the contact before moving any nearby station.
+                let contact = if let Some((slot, limit)) = knot {
+                    let solved = solve_centered(t, solutions[index]);
+                    let confirmed = solved.as_ref().is_ok_and(|(uv, _)| {
+                        (uv[slot] - limit).abs() <= 1e-10 * (1.0 + limit.abs())
+                    });
+                    if !confirmed {
+                        index += 1;
+                        continue;
+                    }
+                    if crate::debug_flag!("BREP_DEBUG_KNOT_SECTION") {
+                        eprintln!("knot section: edge {}, crossing at {t}", edge.id);
+                    }
+                    Some(solved)
+                } else {
+                    None
+                };
                 let (left, right) = (station_ts[index], station_ts[index + 1]);
                 // Within a hair of an existing station: that station is the break.
                 let hair = 1e-9 * (right - left).abs().max(1e-300);
+                // Under the network scope a crossing within 1e-6 of the
+                // edge's span of a VERTEX station is that station (the rows
+                // already break there): a patch boundary through the vertex
+                // (the wrap suites' t 1.6e-8 of an end) or a flush join's
+                // station on the boundary (a rim selection on a sphere-cylinder
+                // union at r 1.30, 6e-8 of a spacing)
+                // otherwise gets plain stations that crowd the vertex, and the
+                // wall reader's stencil leaves its window there.
+                let at_vertex = |station: usize| vertex_indices.iter().any(|vertex| *vertex == station);
+                let snap = if open_pad { hair } else { hair.max(1e-6 * (edge.t1 - edge.t0).abs()) };
+                let hair_left = if at_vertex(index) { snap } else { hair };
+                let hair_right = if at_vertex(index + 1) { snap } else { hair };
                 if brep_geometry::env_read::var_os("BREP_DEBUG_NETWORK").is_some() {
                     eprintln!(
                         "boundary station: edge {} crossing at t {t:.9} between stations {index}/{} ({left:.9}, {right:.9}), gap fraction {:.3e}",
                         edge.id, index + 1, ((t - left) / (right - left)).min((right - t) / (right - left))
                     );
                 }
-                if (t - left).abs() <= hair {
+                // Down a crease (`homothetic_crease`) a contact can reach its
+                // boundary at a vertex where the crease turns square to it: there
+                // it meets the boundary to second order, and the bisection reads
+                // the crossing a hair's square root off the vertex. A vertex
+                // station whose own contact stands on the boundary is the break.
+                let on_boundary = |station: usize| {
+                    crease.is_some()
+                        && at_vertex(station)
+                        && crossed.is_some_and(|(slot, limit)| (solutions[station][slot] - limit).abs() <= 1e-9 * (1.0 + limit.abs()))
+                };
+                let within_left = (t - left).abs() <= hair_left || on_boundary(index);
+                let within_right = (t - right).abs() <= hair_right || on_boundary(index + 1);
+                // Under the network scope a crossing within a quarter spacing
+                // of a PLAIN station (not a vertex, a break or an earlier
+                // crossing's station) takes that station's place: the plain
+                // stations put at fractions of a 3%-of-a-spacing gap made
+                // intervals the wall reader's stencil could not read (the same
+                // rim selection at r 1.75 and r 1.30: rails 3e-9 and 3e-10, wall UNREAD, the
+                // wall shipped unaccepted).
+                let kept = |station: usize| {
+                    at_vertex(station)
+                        || breaks.iter().flatten().any(|placed| *placed == station)
+                        || inserted_indices[..inserted_count].contains(&station)
+                };
+                let left_plain = index > 0 && !kept(index);
+                let right_plain = index + 2 < station_ts.len() && !kept(index + 1);
+                if !open_pad && !within_left && !within_right {
+                    let near_left = left_plain && (t - left) < 0.25 * (right - left);
+                    let near_right = !near_left && right_plain && (right - t) < 0.25 * (right - left);
+                    if near_left || near_right {
+                        let gone = if near_left { index } else { index + 1 };
+                        station_ts.remove(gone);
+                        solutions.remove(gone);
+                        final_centers.remove(gone);
+                        for vertex_index in vertex_indices.iter_mut() {
+                            if *vertex_index > gone {
+                                *vertex_index -= 1;
+                            }
+                        }
+                        for inserted in inserted_indices[..inserted_count].iter_mut() {
+                            if *inserted > gone {
+                                *inserted -= 1;
+                            }
+                        }
+                        for placed in breaks.iter_mut().flatten() {
+                            if *placed > gone {
+                                *placed -= 1;
+                            }
+                        }
+                        if near_left {
+                            index -= 1;
+                        }
+                        crate::blend::record_count("count.march.network_boundary_moved", 1);
+                    }
+                }
+                if within_left {
                     breaks[found] = Some(index);
                     found += 1;
-                } else if (t - right).abs() <= hair {
+                } else if within_right {
                     breaks[found] = Some(index + 1);
                     found += 1;
-                } else if let Ok((uv, center)) = solve_centered(t, solutions[index]) {
+                } else if let Ok((uv, center)) = contact.unwrap_or_else(|| solve_centered(t, solutions[index])) {
                     // The crossing station, with two plain stations on each
                     // side at a quarter and a half of the old spacing: the
                     // rows are fitted in pieces broken here, and a clamped
@@ -837,6 +988,16 @@ pub fn march_open_stations_core(
         }
         if found > 0 {
             crate::blend::record_count("count.march.boundary_stations", found as u64);
+            if !open_pad {
+                crate::blend::record_count("count.march.network_boundary_stations", found as u64);
+                if brep_geometry::env_read::var("BREP_DEBUG_BOUNDARY_STATIONS").is_ok() {
+                    eprintln!(
+                        "network boundary stations: [{}] edge {}: {found} crossing(s) of a mate's patch boundary",
+                        std::thread::current().name().unwrap_or("main"),
+                        edge.id,
+                    );
+                }
+            }
         }
         (station_ts, vertex_indices, solutions, final_centers, breaks, inserted_indices, inserted_count)
     };
@@ -1841,8 +2002,8 @@ pub(in crate::blend) struct ExactRevolution {
 /// rows' at that station's parameter. Declines by name: no revolution
 /// carrier among the mates; a contact drifting across the carrier or not
 /// monotone along it; a window shorter than three stations; a section that
-/// reaches the axis, or a centre circle inside the ball (the wall would
-/// fold, which this lane does not probe); a circle whose extension would
+/// reaches the axis, or a centre circle inside the ball unless a concave
+/// fill lies wholly on its outside; a circle whose extension would
 /// carry a non-positive weight.
 pub(in crate::blend) fn exact_revolution_rows(
     stations: &[Station],
@@ -1964,11 +2125,35 @@ pub(in crate::blend) fn exact_revolution_rows(
     };
     let centre_radius = radial(seat.center).length();
     let section_radius = radial(seat.p1).length().min(radial(seat.p2).length()).min(radial(seat.apex).length());
-    if section_radius <= 1e-6 * scale {
+    // A nearly collapsed convex cap has a small but positive inner
+    // parallel. Its outer quarter stays regular even when the full
+    // swept ball would fold. Check all stations before mapping the
+    // section and keep the row witness below.
+    let near_pole = !chamfer && crate::switch!("BREP_BLEND_RIM_CLEARANCE", true)
+        && crate::blend::stations::rim_clearance(window, first, second, origin, axis).is_some();
+    if !near_pole && section_radius <= 1e-6 * scale {
         return Err("the section reaches the axis".to_string());
     }
-    if !chamfer && centre_radius <= radius.abs() * (1.0 + 1e-6) {
-        return Err("the centre circle is inside the ball (the wall would fold)".to_string());
+    if !near_pole && !chamfer && centre_radius <= radius.abs() * (1.0 + 1e-6) {
+        // A concave fill adds the part up to the ball, with its centre
+        // outside both supports. Keep the fold guard for cuts into material.
+        // The inside of the swept ball can fold while its outer section
+        // remains regular. On the outside, every parallel advances at
+        // least as fast as the centre. Positive weights keep the whole
+        // arc in the half-plane witnessed by its three control points.
+        let outward = radial(seat_contact).scale(1.0 / contact_radius);
+        let outer = crate::switch!("BREP_BLEND_OUTER_REVOLUTION", true)
+            && [first, second].iter().all(|m| (m.rho > 0.0) == m.face.same_sense)
+            && is_plane(mate)
+            && seat.weight > 0.0
+            && radial(seat.center).dot(outward) > bar
+            && [seat.p1, seat.apex, seat.p2].iter().all(|&p| radial(p).dot(outward) >= centre_radius - bar);
+        if !outer {
+            return Err("the centre circle is inside the ball (the wall would fold)".to_string());
+        }
+        if crate::debug_flag!("BREP_DEBUG_OUTER_REVOLUTION") {
+            eprintln!("outer revolution: centre radius {centre_radius}, ball radius {radius}");
+        }
     }
     let (cr, cs) = if carrier_is_second { (map_row(seat.p1)?, rail.clone()) } else { (rail.clone(), map_row(seat.p2)?) };
     let apex = map_row(seat.apex)?;
@@ -4179,6 +4364,47 @@ pub fn transverse_curve_with_ends(
     Ok(best.expect("one build at least").0)
 }
 
+/// `BREP_BLEND_NETWORK_BOUNDARY_STATIONS` (default on since 0.39.0; `=0`
+/// restores the open-pad-only stations): the open march's CARRIER-BOUNDARY STATIONS,
+/// until now the open-pad composition's alone, for a network stripe whose
+/// plain ladder ships short of the model (`blend_network`'s second ladder,
+/// inside [`with_network_boundary_stations`]); that stripe ships only when it
+/// reads no worse than the plain one. On
+/// the sphere-cylinder rim selection the arc stripe's contact on the rim wall
+/// leaves the wall's patch at its v = 1 line (where the rim wall meets the
+/// sphere) and runs on along the extension. One cubic through stations on
+/// both sides rings in the spans before the crossing, so local refinement
+/// stops at NoProgress (the interval round t 0.954 kept 7e-4 to 1.2e-3 under
+/// halving) and the rim|arc edge shipped 5.9e-7 off the rim wall at r 1.50.
+/// With a station at the crossing and the row fit broken there, the rails
+/// read 3.7e-8 and the rung is accepted at 64 stations.
+pub(in crate::blend) fn network_boundary_stations_on() -> bool {
+    crate::switch!(live "BREP_BLEND_NETWORK_BOUNDARY_STATIONS", true)
+}
+
+thread_local! {
+    static NETWORK_BOUNDARY_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the march running on this thread takes carrier-boundary stations
+/// as a network stripe's second ladder ([`with_network_boundary_stations`]).
+fn network_boundary_scope() -> bool {
+    NETWORK_BOUNDARY_SCOPE.with(|scope| scope.get())
+}
+
+/// Run `action` with every open march on this thread taking the
+/// carrier-boundary stations ([`network_boundary_stations_on`]).
+pub(in crate::blend) fn with_network_boundary_stations<T>(action: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NETWORK_BOUNDARY_SCOPE.with(|scope| scope.set(self.0));
+        }
+    }
+    let _restore = Restore(NETWORK_BOUNDARY_SCOPE.with(|scope| scope.replace(true)));
+    action()
+}
+
 /// `BREP_TRANSVERSE_POINTWISE` (default on): see [`transverse_curve_with_ends`].
 fn transverse_pointwise_on() -> bool {
     crate::switch!(live "BREP_TRANSVERSE_POINTWISE", true)
@@ -4262,6 +4488,66 @@ fn transverse_sliver(rows: &FittedRows, built: &(NurbsCurve, NurbsCurve, NurbsCu
         length += p1.sub(p0).length();
     }
     (area.length(), length)
+}
+
+/// At a tangential crossing the normals give no line, but the two
+/// branches have distinct tangents. Along either branch the two surfaces
+/// have the same normal acceleration. Write the wall parameters as
+/// (t(z), z) and solve that equality for dt/dz. The sampled branch must
+/// already distinguish one of the two roots.
+fn tangent_cutback(
+    rows: &FittedRows,
+    wall_uv: Vec4,
+    end: &FaceRecord,
+    end_uv: [f64; 2],
+    normal: Vec3,
+    pullback: impl Fn(Vec3) -> Vec3,
+    sampled: Vec3,
+) -> Option<(Vec3, Vec3)> {
+    if !rows.exact_extrusion || !crate::switch!("BREP_BLEND_TANGENT_CUTBACK", true) {
+        return None;
+    }
+    let w = rows.surface.derivatives_extended_small(wall_uv.x, wall_uv.y, 2).ok()?;
+    // A root round fills a hollow. At its smooth seam with the end
+    // face, the section bends towards the exterior of that face.
+    // A convex round removing a sliver bends inward and must taper.
+    let outward = if end.same_sense { normal } else { normal.scale(-1.0) };
+    if !(outward.dot(w[0][2]) > 0.0) {
+        return None;
+    }
+    let e = end.surface.derivatives_extended_small(end_uv[0], end_uv[1], 2).ok()?;
+    if w[0][0].sub(e[0][0]).length() > crate::KernelTolerances::default().model {
+        return None;
+    }
+    let (u, v) = (pullback(w[1][0]), pullback(w[0][1]));
+    let difference = |wall: Vec3, a: Vec3, b: Vec3| {
+        normal.dot(wall)
+            - normal.dot(e[2][0]) * a.x * b.x
+            - normal.dot(e[1][1]) * (a.x * b.y + a.y * b.x)
+            - normal.dot(e[0][2]) * a.y * b.y
+    };
+    let c0 = difference(w[0][2], v, v);
+    let c1 = 2.0 * difference(w[1][1], u, v);
+    let c2 = difference(w[2][0], u, u);
+    // The wall's across and along directions must separate the branches.
+    if !(c0 * c2 < 0.0) {
+        return None;
+    }
+    let roots = brep_geometry::poly::solve_quadratic(c0, c1, c2);
+    let mut candidates = roots.iter().filter_map(|&slope| {
+        let tangent = w[0][1].add(w[1][0].scale(slope));
+        // The free fit through the transverse samples also estimates speed.
+        // Reject either line if the estimate differs by more than one percent.
+        (tangent.sub(sampled).length() < 0.01 * sampled.length()).then_some((tangent, Vec3::new(slope, 1.0, 0.0)))
+    });
+    let chosen = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    if crate::debug_flag!("BREP_DEBUG_TANGENT_CUTBACK") {
+        eprintln!("tangent cutback: dt/dz {} at z {}", chosen.1.x, wall_uv.y);
+    }
+    Some(chosen)
 }
 
 /// One build of [`transverse_curve_with_ends`] on `sections` sections.
@@ -4364,6 +4650,10 @@ fn transverse_curve_sections(
         let end_uv4: Vec<Vec4> = end_uv.iter().map(|uv| Vec4::from_point(Vec3::new(uv[0], uv[1], 0.0), 1.0)).collect();
         let free_uv = fit::interpolate_homogeneous(&end_uv4, FIT_DEGREE, &parameters).or_refuse(KernelStage::Refine, "interpolate_homogeneous")?;
         let free_blend = fit::interpolate_homogeneous(&blend_uv, FIT_DEGREE, &parameters).or_refuse(KernelStage::Refine, "interpolate_homogeneous")?;
+        let mut blend_derivatives = [
+            free_blend.derivatives(parameters[0], 1).or_refuse(KernelStage::Refine, "derivatives")?[1],
+            free_blend.derivatives(parameters[sections], 1).or_refuse(KernelStage::Refine, "derivatives")?[1],
+        ];
         let mut derivatives3 = [Vec3::default(); 2];
         let mut derivatives_uv = [Vec3::default(); 2];
         for (side, index) in [(0usize, 0usize), (1, sections)] {
@@ -4380,30 +4670,39 @@ fn transverse_curve_sections(
             let d = end_face.surface.derivatives_extended(u, v, 1).or_refuse(KernelStage::Refine, "derivatives_extended")?;
             let (su, sv) = (d[1][0], d[0][1]);
             let end_normal = su.cross(sv).normalized().or_refuse(KernelStage::Refine, "normalized")?;
-            // Parallel normals at a cusp do not define a transverse end.
-            // The network still gets its tapered-runout attempt. If that
-            // cannot fit either, preserve this classification rather than
-            // spending minutes composing cutters over the same support.
-            let mut direction = wall.cross(end_normal).normalized().map_err(|_| {
-                KernelRefusal::unsupported(
+            let (a11, a12, a22) = (su.dot(su), su.dot(sv), sv.dot(sv));
+            let det = a11 * a22 - a12 * a12;
+            let pullback = |vector: Vec3| {
+                let (b1, b2) = (su.dot(vector), sv.dot(vector));
+                Vec3::new((b1 * a22 - b2 * a12) / det, (a11 * b2 - a12 * b1) / det, 0.0)
+            };
+            let Ok(mut direction) = wall.cross(end_normal).normalized() else {
+                if let Some((tangent, uv)) = tangent_cutback(
+                    rows, blend_uv[index], end_face, [u, v], end_normal, pullback, free_d3,
+                ).filter(|_| det.abs() > 1e-300) {
+                    derivatives3[side] = tangent;
+                    derivatives_uv[side] = pullback(tangent);
+                    blend_derivatives[side] = uv;
+                    continue;
+                }
+                // Keep the network's tapered-runout attempt for an unresolved
+                // cusp, without falling through to repeated cutter retries.
+                return Err(KernelRefusal::unsupported(
                     KernelStage::Refine,
                     super::super::TANGENTIAL_TRANSVERSE_END,
                     "blend: the end is tangent to the neighbouring face and its tapered runout \
                      cannot fit at this radius; reduce the radius or change the edge selection",
-                )
-            })?;
+                ));
+            };
+            if !(det.abs() > 1e-300) {
+                return Err(KernelRefusal::non_convergence(KernelStage::Refine, "transverse_exact_end", "blend: the end face's extension is singular at a transverse end"));
+            }
             if direction.dot(free_d3) < 0.0 {
                 direction = direction.scale(-1.0);
             }
             let tangent = direction.scale(free_d3.dot(direction));
-            let (a11, a12, a22) = (su.dot(su), su.dot(sv), sv.dot(sv));
-            let (b1, b2) = (su.dot(tangent), sv.dot(tangent));
-            let det = a11 * a22 - a12 * a12;
-            if !(det.abs() > 1e-300) {
-                return Err(KernelRefusal::non_convergence(KernelStage::Refine, "transverse_exact_end", "blend: the end face's extension is singular at a transverse end"));
-            }
             derivatives3[side] = tangent;
-            derivatives_uv[side] = Vec3::new((b1 * a22 - b2 * a12) / det, (a11 * b2 - a12 * b1) / det, 0.0);
+            derivatives_uv[side] = pullback(tangent);
             if brep_geometry::env_read::var("BREP_DEBUG_RULED_CHART").is_ok() {
                 let tilt = free_d3.normalized().map(|free| (1.0 - free.dot(direction)).max(0.0)).unwrap_or(f64::NAN);
                 eprintln!("transverse exact end {side}: the free fit's end tangent stood 1 - cos = {tilt:.3e} off the wall ∩ end-face direction");
@@ -4415,10 +4714,6 @@ fn transverse_curve_sections(
         // its two pcurves agree between the samples only if they share it
         // (with the blend pcurve left on the free fit's knots).
         let blend_points: Vec<Vec3> = blend_uv.iter().map(|p| p.point()).collect::<Result<_, _>>().or_refuse(KernelStage::Refine, "point")?;
-        let blend_derivatives = [
-            free_blend.derivatives(parameters[0], 1).or_refuse(KernelStage::Refine, "derivatives")?[1],
-            free_blend.derivatives(parameters[sections], 1).or_refuse(KernelStage::Refine, "derivatives")?[1],
-        ];
         if let Ok(path) = brep_geometry::env_read::var("BREP_DUMP_TRANSVERSE_ENDS") {
             // The samples and end derivatives as JSON lines: the regression
             // case for `fit::interpolate_curve_with_end_tangents`'s knot fix.
@@ -4677,6 +4972,27 @@ pub fn trim_edge_at(
             .flat_map(|loop_record| &loop_record.coedges)
             .any(|coedge| coedge.edge_id == edge_id && coedge.pcurve.degree != 1);
         if curved {
+            // A new vertex that already sits on the old end, to the model tolerance, needs no
+            // extension: there the carriers may touch rather than cross (a taper dying where its
+            // faces meet), the march across them has no transversal solution, and samples a
+            // few 1e-12 apart would throw the refit far off the edge. The edge keeps its curve
+            // and range and takes the new vertex.
+            if extend_within_tolerance_on() {
+                let edge = solid.edges.iter().find(|edge| edge.id == edge_id).unwrap();
+                let end = edge
+                    .curve
+                    .evaluate(if trims_start { old_t0 } else { old_t1 })
+                    .or_refuse(KernelStage::Refine, "evaluate")?;
+                if end.sub(target).length() <= crate::KernelTolerances::for_solid(solid, 1e-7).model {
+                    let edge = solid.edges.iter_mut().find(|edge| edge.id == edge_id).unwrap();
+                    if trims_start {
+                        edge.start_vertex_id = new_vertex;
+                    } else {
+                        edge.end_vertex_id = new_vertex;
+                    }
+                    return Ok(());
+                }
+            }
             return extend_edge_on_carriers(solid, edge_id, parameter, old_vertex, new_vertex);
         }
     }
@@ -4864,6 +5180,12 @@ fn refit_midpoint_misses(
         readings.push(solved.map_or(f64::INFINITY, |exact| exact.sub(point).length()));
     }
     readings
+}
+
+/// `BREP_EXTEND_WITHIN_TOLERANCE` (default on; `=0` restores the march): a curved boundary
+/// whose new vertex lies on its old end to the model tolerance takes the vertex unextended.
+fn extend_within_tolerance_on() -> bool {
+    crate::switch!("BREP_EXTEND_WITHIN_TOLERANCE", true)
 }
 
 /// Stations per original edge span, and per extension, of the refit in

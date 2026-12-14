@@ -47,7 +47,71 @@ pub(super) fn check_chamfer_extent(solid: &BrepSolid, edge_id: u64, distances: [
     if !chamfer_extent_on() {
         return Ok(());
     }
-    check_extent_by_station(solid, edge_id, &|k, _| distances[k], entry)
+    check_extent_by_station(solid, edge_id, &|k, _| distances[k], entry)?;
+    if !crate::switch!("BREP_CHAMFER_PLANAR_FOLD", true) {
+        return Ok(());
+    }
+    let Ok((edge, faces)) = edge_and_faces(solid, edge_id) else { return Ok(()) };
+    if edge.curve.degree != 2 || faces.len() != 2 {
+        return Ok(());
+    }
+    for (face, d) in faces.iter().zip(distances) {
+        if !is_plane(face) || !d.is_finite() || d <= 0.0 {
+            continue;
+        }
+        if let Some(radius) = folded_setback(edge, face, d) {
+            return Err(KernelRefusal::input(
+                KernelStage::Classify,
+                "support_extent",
+                format!("{entry}: setback {d} on face {} passes the centre of curvature of edge {edge_id} (radius {radius}) and folds the bevel", face.id),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// On a plane the rail has signed speed 1 - d κ relative to the edge.
+/// Orient κ into the face so an outward offset around a hole cannot fold
+/// at a convex bend of the hole. Equality allows the rail to collapse.
+fn folded_setback(edge: &crate::topology::EdgeRecord, face: &FaceRecord, d: f64) -> Option<f64> {
+    let curve = &edge.curve;
+    let mid = 0.5 * (edge.t0 + edge.t1);
+    let p = curve.evaluate(mid).ok()?;
+    let tangent = curve.unit_tangent(mid, edge.t0, edge.t1).ok()?;
+    let into = into_face_direction(face, p, tangent, p, tangent, 1e-3 * d.min(1.0)).ok()?;
+    let normal = tangent.cross(into);
+    let curvature = |t| {
+        let jet = curve.derivatives(t, 2).ok()?;
+        let speed = jet[1].length();
+        let k = normal.dot(jet[1].cross(jet[2])) / speed.powi(3);
+        k.is_finite().then_some(k)
+    };
+    for span in curve.knots.windows(2) {
+        let mut lo = span[0].max(edge.t0);
+        let mut hi = span[1].min(edge.t1);
+        if hi <= lo {
+            continue;
+        }
+        // Check each conic span from inside at both ends, then search
+        // for a tighter turn between them. Only a measured fold counts.
+        let step = (hi - lo) * 1e-10;
+        let mut k = curvature(lo + step)?.max(curvature(hi - step)?);
+        for _ in 0..32 {
+            let third = (hi - lo) / 3.0;
+            let a = curvature(lo + third)?;
+            let b = curvature(hi - third)?;
+            k = k.max(a).max(b);
+            if k * d > 1.0 + 1e-9 {
+                return Some(k.recip());
+            }
+            if a < b {
+                lo += third;
+            } else {
+                hi -= third;
+            }
+        }
+    }
+    None
 }
 
 /// [`check_chamfer_extent`] with the setback on face `k` at the station
@@ -136,3 +200,6 @@ pub(super) fn check_ball_extent(solid: &BrepSolid, edge_id: u64, radius: &dyn Fn
     let cot = 1.0 / (0.5 * inside).tan();
     check_extent_by_station(solid, edge_id, &|_, f| radius(f) * cot, entry)
 }
+
+#[path = "chamfer_section.rs"]
+pub(super) mod chamfer_section;

@@ -13,6 +13,9 @@
 use super::*;
 use super::edges::resolve_edge_by_point;
 
+#[path = "eave.rs"]
+pub(super) mod eave;
+
 /// `BREP_FILLET_G1_SUPPORT_MERGE` (default on since 2026-11-28; `=0` off).
 pub(super) fn g1_support_merge_on() -> bool {
     switch!(live "BREP_FILLET_G1_SUPPORT_MERGE", true)

@@ -11,6 +11,11 @@
 //! parallel (C1 in parameter), and merged into one face before the round.
 //! Exact: the controls are the faces' own (a straight row raised to degree
 //! 2), and every trim keeps its pcurve, moved by an affine map of v.
+//!
+//! With `BREP_FILLET_CUBIC_RIM` a closed convex rim on a plane and
+//! a turned spline can try a single join between cubic pieces before
+//! the ordinary round. Otherwise the ordinary round may stop at that
+//! parallel and lose tangency to the spline.
 use super::*;
 use super::edges::resolve_edge_by_point;
 
@@ -28,7 +33,7 @@ fn faces_of_edge(solid: &BrepSolid, edge_id: u64) -> Vec<&FaceRecord> {
         .collect()
 }
 
-/// One face's side of the joined carrier: its rows as degree-2 curves in v,
+/// One face's side of the joined carrier: its rows as curves of common degree in v,
 /// oriented to END at the join (`first`) or START there, and the affine map
 /// `v -> scale * v + offset` of its own v onto [0, 1] in that orientation.
 struct Side {
@@ -47,7 +52,7 @@ fn side(surface: &crate::NurbsSurface, at_last: bool, first: bool) -> Option<Sid
     let mut rows: Vec<Vec<crate::Vec4>> = surface.control_points.clone();
     let mut knots: Vec<f64> = surface.knots_v.iter().map(|t| (t - v0) / (v1 - v0)).collect();
     match surface.degree_v {
-        2 => {}
+        2 | 3 => {}
         1 if rows.iter().all(|row| row.len() == 2) => {
             // A straight row raised to degree 2 (homogeneous midpoint).
             for row in &mut rows {
@@ -98,14 +103,18 @@ fn merged_carrier(f: &crate::NurbsSurface, g: &crate::NurbsSurface) -> Option<(c
     let (f_last, g_last, weight) = [(true, false), (true, true), (false, false), (false, true)]
         .into_iter()
         .find_map(|(fl, gl)| same(&column(f, fl), &column(g, gl)).map(|scale| (fl, gl, scale)))?;
+    let degree = f.degree_v.max(2);
+    if degree != g.degree_v.max(2) {
+        return None;
+    }
     let first = side(f, f_last, true)?;
     let second = side(g, g_last, false)?;
     // One parameter speed across the join for every row: read on the row of
     // the largest weight (a row's own curve is the meridian through it,
     // scaled about the axis, so the ratio is the same on each).
     let row = (0..first.rows.len()).max_by(|a, b| first.rows[*a][0].w.total_cmp(&first.rows[*b][0].w))?;
-    let ca = NurbsCurve::new(2, first.knots.clone(), first.rows[row].clone()).ok()?;
-    let cb = NurbsCurve::new(2, second.knots.clone(), second.rows[row].clone()).ok()?;
+    let ca = NurbsCurve::new(degree, first.knots.clone(), first.rows[row].clone()).ok()?;
+    let cb = NurbsCurve::new(degree, second.knots.clone(), second.rows[row].clone()).ok()?;
     let da = ca.derivatives(1.0, 1).ok()?[1];
     let db = cb.derivatives(0.0, 1).ok()?[1];
     let (speed_a, speed_b) = (da.length(), db.length());
@@ -114,7 +123,7 @@ fn merged_carrier(f: &crate::NurbsSurface, g: &crate::NurbsSurface) -> Option<(c
     }
     let la = speed_a / speed_b;
     let mut knots: Vec<f64> = first.knots[..first.knots.len() - 1].iter().map(|t| t * la).collect();
-    knots.extend(second.knots[3..].iter().map(|t| la + t));
+    knots.extend(second.knots[degree + 1..].iter().map(|t| la + t));
     let rows: Vec<Vec<crate::Vec4>> = first
         .rows
         .iter()
@@ -125,7 +134,7 @@ fn merged_carrier(f: &crate::NurbsSurface, g: &crate::NurbsSurface) -> Option<(c
             joined
         })
         .collect();
-    let carrier = crate::NurbsSurface::new(f.degree_u, 2, f.knots_u.clone(), knots, rows).ok()?;
+    let carrier = crate::NurbsSurface::new(f.degree_u, degree, f.knots_u.clone(), knots, rows).ok()?;
     Some((carrier, [(first.scale * la, first.offset * la, first.reversed), (second.scale, second.offset + la, second.reversed)]))
 }
 
@@ -275,6 +284,49 @@ pub(super) fn merge_revolved_supports(solid: &BrepSolid, edge_points: &[Vec3], r
     if !revolved_support_merge_on() {
         return None;
     }
+
+    merge_supports(solid, edge_points, radius, false)
+}
+
+/// A closed rim can reach the next piece of a turned spline. Keeping
+/// the parallel as an edge can then produce a round ending at the join
+/// without tangency. Try the joined meridian before preserving that edge.
+pub(super) fn round_across_parallel(
+    solid: &BrepSolid,
+    picks: &[Vec3],
+    names: Option<&[String]>,
+    radius: f64,
+    name: Option<&str>,
+) -> Option<BrepSolid> {
+    if picks.is_empty() || !solid.shells.iter().flat_map(|s| &s.faces).any(|f| f.surface.degree_v == 3) {
+        return None;
+    }
+    for &pick in picks {
+        let id = resolve_edge_by_point(solid, pick).ok()?;
+        let (edge, faces) = analyze::edge_and_faces(solid, id).ok()?;
+        if edge.start_vertex_id != edge.end_vertex_id || faces.len() != 2
+            || !faces.iter().any(|f| matches!(f.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. })))
+            || !faces.iter().any(|f| cubic_wall(f)) {
+            return None;
+        }
+        let profile = analyze::scan_dihedral(solid, id).ok()?;
+        if !profile.any_convex || profile.any_concave {
+            return None;
+        }
+    }
+    let merged = merge_supports(solid, picks, radius, true)?;
+    let result = edges::fillet_edges_on_supports(&merged, picks, names, radius, false, name, true).ok()?;
+    if crate::debug_flag!("BREP_DEBUG_CUBIC_RIM") {
+        eprintln!("cubic rim: {} picks, radius {radius}", picks.len());
+    }
+    Some(result)
+}
+
+fn cubic_wall(face: &FaceRecord) -> bool {
+    face.surface.degree_v == 3 && matches!(face.surface.analytic(), Some(crate::AnalyticSurface::Revolution { .. }))
+}
+
+pub(super) fn merge_supports(solid: &BrepSolid, edge_points: &[Vec3], radius: f64, cubic: bool) -> Option<BrepSolid> {
     let debug = brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok();
     let selected: Vec<u64> = edge_points.iter().filter_map(|p| resolve_edge_by_point(solid, *p).ok()).collect();
     // Points of the selection, to read how near a parallel runs.
@@ -312,7 +364,8 @@ pub(super) fn merge_revolved_supports(solid: &BrepSolid, edge_points: &[Vec3], r
     let cut_back = |face: &FaceRecord| if closed { shrunk(face) } else { (face.surface.clone(), 1.0, 0.0) };
     let mut body = solid.clone();
     let mut merged_any = false;
-    for _pass in 0..4 {
+    let passes = if cubic { 1 } else { 4 };
+    for _pass in 0..passes {
         let mut next: Option<BrepSolid> = None;
         'search: for &selected_id in &selected {
             for mate in faces_of_edge(&body, selected_id) {
@@ -325,6 +378,13 @@ pub(super) fn merge_revolved_supports(solid: &BrepSolid, edge_points: &[Vec3], r
                     let [a, b] = both.as_slice() else { continue };
                     let (f, g) = if a.id == mate.id { (*a, *b) } else { (*b, *a) };
                     if f.id != mate.id || f.id == g.id {
+                        continue;
+                    }
+                    if cubic {
+                        if edge.start_vertex_id != edge.end_vertex_id || !cubic_wall(f) || !cubic_wall(g) {
+                            continue;
+                        }
+                    } else if f.surface.degree_v == 3 || g.surface.degree_v == 3 {
                         continue;
                     }
                     // Within reach of the round: a rail stands at most 2r from its edge.

@@ -33,6 +33,11 @@ fn needs_component_button(state: &ButtonState<'_>) -> bool {
     !super::includes_feature(&state.engine.settings.workbench, "ACOMP")
 }
 
+// Keep All's full toolbar on one row, as for Draft Analysis.
+fn offer_links(state: &ButtonState<'_>) -> bool {
+    state.engine.settings.workbench != "all" && !state.engine.any_sketch_mode()
+}
+
 /// The assembly toolbar tools. A click surfaces the button id out of the
 /// toolbar to the shell: `"assembly.add_component"` opens the insert-component
 /// modal (the same `FileAction::InsertComponent` flow the ACOMP palette pick
@@ -42,7 +47,7 @@ fn needs_component_button(state: &ButtonState<'_>) -> bool {
 /// "All" carries them automatically via the deduped union. PCB BORROWS the
 /// first of them ([`super::BORROWED`]), which is why this is a named array:
 /// [`ADD_COMPONENT`] points INTO it rather than beside it.
-static BUTTONS: [WorkbenchButton; 4] = [
+static BUTTONS: [WorkbenchButton; 10] = [
     WorkbenchButton {
         id: ADD_COMPONENT_BUTTON_ID,
         // The same placed-instance artwork as Assembly Component.
@@ -64,6 +69,42 @@ static BUTTONS: [WorkbenchButton; 4] = [
         disabled: None,
         caption: None,
         menu: &[],
+    },
+    WorkbenchButton {
+        id: "assembly.reference_sets", glyph: "\u{E120}",
+        ribbon_path: "Home/Assembly/Reference sets", size: crate::workbench::CommandSize::Large,
+        tooltip: "Group construction bodies or show sets on a component",
+        when: Some(offer_links), pressed: None, disabled: None, caption: None, menu: &[],
+    },
+    WorkbenchButton {
+        id: "assembly.link_geometry", glyph: "\u{E121}",
+        ribbon_path: "Home/Assembly/Link geometry", size: crate::workbench::CommandSize::Large,
+        tooltip: "Copy a body into another component",
+        when: Some(offer_links), pressed: None, disabled: None, caption: None, menu: &[],
+    },
+    WorkbenchButton {
+        id: "assembly.create_linked_part", glyph: "\u{E124}",
+        ribbon_path: "Home/Assembly/Create linked part", size: crate::workbench::CommandSize::Large,
+        tooltip: "Create a part from assembly or component geometry",
+        when: Some(offer_links), pressed: None, disabled: None, caption: None, menu: &[],
+    },
+    WorkbenchButton {
+        id: "assembly.create_members", glyph: "\u{E125}",
+        ribbon_path: "Home/Assembly/Create members", size: crate::workbench::CommandSize::Large,
+        tooltip: "Build linked structural members from sketch lines",
+        when: Some(offer_links), pressed: None, disabled: None, caption: None, menu: &[],
+    },
+    WorkbenchButton {
+        id: "assembly.cutout", glyph: "\u{E122}",
+        ribbon_path: "Home/Assembly/Cutout", size: crate::workbench::CommandSize::Large,
+        tooltip: "Link mounting bodies from CUT OUT and add or subtract them",
+        when: Some(offer_links), pressed: None, disabled: None, caption: None, menu: &[],
+    },
+    WorkbenchButton {
+        id: "assembly.links", glyph: "\u{E123}",
+        ribbon_path: "Home/Assembly/Link manager", size: crate::workbench::CommandSize::Large,
+        tooltip: "Review and update linked bodies",
+        when: Some(offer_links), pressed: None, disabled: None, caption: None, menu: &[],
     },
     WorkbenchButton {
         id: "assembly.auto_constrain",

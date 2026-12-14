@@ -239,6 +239,12 @@ pub struct EngineState {
     /// entries are the display input (the whole-chain `{id}` entry duplicates them
     /// and `{id}:REF:{source}` is projected reference geometry).
     sketch_paths: Vec<(String, Vec<brep_kernel::NurbsCurve>)>,
+    member_cuts: Vec<brep_kernel::feature_pipeline::MemberCut>,
+    weld_records: std::collections::BTreeMap<String,crate::pipeline::WeldRecord>,
+    pub(crate) groove_fills: Vec<brep_kernel::feature_pipeline::GrooveFill>,
+    pub(crate) weld_path_limits: std::collections::BTreeMap<String,String>,
+    pub(crate) fillet_runs: Vec<brep_kernel::feature_pipeline::FilletRun>,
+    pub(crate) fillet_joints: Vec<brep_kernel::feature_pipeline::FilletJoint>,
     /// The named world POINTS the last history run produced `(point name, point)`.
     /// Stored alongside [`sketch_paths`](Self::sketch_paths) so
     /// [`refresh_committed_sketches`](Self::refresh_committed_sketches) can draw the
@@ -931,6 +937,12 @@ impl Default for EngineState {
             draft_analysis: None,
             sketch_profiles: Vec::new(),
             sketch_paths: Vec::new(),
+            member_cuts: Vec::new(),
+            weld_records: Default::default(),
+            groove_fills: Vec::new(),
+            weld_path_limits: Default::default(),
+            fillet_runs: Vec::new(),
+            fillet_joints: Vec::new(),
             sketch_points: Vec::new(),
             sketch_axes: Vec::new(),
             sketch_face_charts: Vec::new(),
@@ -1130,6 +1142,7 @@ mod bom;
 /// PART carries (never per occurrence), and the load-time migration of old
 /// occurrence-stored Mass/Material onto the part.
 pub mod part_mass;
+mod cut_list;
 /// Camera & view commands (zoom-to-fit, resize, pointer/wheel ingestion,
 /// projection, standard views, camera state/matrices, world→screen) plus the
 /// widget-overlay feeds (datums/overlay/dimensions/transform JSON), the

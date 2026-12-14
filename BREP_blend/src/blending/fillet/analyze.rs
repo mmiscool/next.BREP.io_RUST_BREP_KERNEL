@@ -108,6 +108,10 @@ pub fn into_face_direction(
         match (inside(1.0, step)?, inside(-1.0, step)?) {
             (true, false) => return Ok(construct_candidate),
             (false, true) => return Ok(construct_candidate.scale(-1.0)),
+            // Out both ways: inside the ridden rim's build (`ridden_rim.rs`),
+            // the face may be a strip narrower than the step (a ledge in front
+            // of a wall, its rim nearer than the step), so it is probed closer.
+            (false, false) if super::ridden_rim::narrow_probe() => step *= 0.25,
             (false, false) => break,
             (true, true) => step *= 0.25,
         }
@@ -120,6 +124,125 @@ pub fn into_face_direction(
         }
     }
     Err(support_direction_refusal(face))
+}
+
+/// A skew corner between affine planes can leave a positive strip too narrow
+/// for the ordinary probe. Square corners keep their existing rollover probe
+/// and diagnostic paths.
+fn skew_planar_probe_on(first: &FaceRecord, second: &FaceRecord) -> bool {
+    if !switch!("BREP_FILLET_NARROW_PLANAR_PROBE", false) {
+        return false;
+    }
+    let normal = |face: &FaceRecord| match face.surface.analytic() {
+        Some(crate::AnalyticSurface::Plane { u_dir, v_dir, .. }) => u_dir.cross(*v_dir).normalized().ok(),
+        _ => None,
+    };
+    let (Some(a), Some(b)) = (normal(first), normal(second)) else { return false };
+    let cosine = a.dot(b).abs();
+    (1e-6..1.0 - 1e-6).contains(&cosine)
+}
+
+/// Clearance from an interior station on one straight coedge to its endpoints
+/// and to the other sides of a planar quadrilateral.
+fn planar_coedge_probe_clearance(
+    face: &FaceRecord,
+    construct_point: Vec3,
+    probe_point: Vec3,
+    tangent: Vec3,
+) -> Option<f64> {
+    let crate::AnalyticSurface::Plane { origin, u_dir, v_dir, u_domain, v_domain } = face.surface.analytic()? else {
+        return None;
+    };
+    let [boundary] = face.loops.as_slice() else { return None };
+    if boundary.coedges.len() != 4 {
+        return None;
+    }
+
+    let tolerance = 1e-7_f64.max(64.0 * f64::EPSILON * probe_point.length());
+    let lift = |uv: Vec3| origin.add(u_dir.scale(uv.x - u_domain[0])).add(v_dir.scale(uv.y - v_domain[0]));
+    let mut clearance = f64::INFINITY;
+    let mut matched = false;
+    for coedge in &boundary.coedges {
+        let curve = &coedge.pcurve;
+        if curve.degree != 1
+            || curve.control_points.len() != 2
+            || !curve.control_points.iter().all(|point| point.w.is_finite() && point.w > 0.0)
+        {
+            return None;
+        }
+        let [t0, t1] = curve.domain().ok()?;
+        let a = lift(curve.evaluate(t0).ok()?);
+        let b = lift(curve.evaluate(t1).ok()?);
+        let span = b.sub(a);
+        let length = span.length();
+        if !length.is_finite() || length <= 2.0 * tolerance {
+            return None;
+        }
+        let direction = span.scale(1.0 / length);
+        let on_segment = |point: Vec3| {
+            let along = point.sub(a).dot(direction);
+            let gap = point.sub(a.add(direction.scale(along.clamp(0.0, length)))).length();
+            (along, gap)
+        };
+        let (along, gap) = on_segment(probe_point);
+        if !gap.is_finite() {
+            return None;
+        }
+        if gap > tolerance {
+            clearance = clearance.min(gap);
+            continue;
+        }
+        let (_, construct_gap) = on_segment(construct_point);
+        if matched
+            || along <= tolerance
+            || length - along <= tolerance
+            || direction.dot(tangent).abs() < 1.0 - 1e-10
+            || !construct_gap.is_finite()
+            || construct_gap > tolerance
+        {
+            return None;
+        }
+        matched = true;
+        clearance = clearance.min(along.min(length - along));
+    }
+    matched.then_some(clearance - tolerance)
+}
+
+fn closer_planar_direction(
+    face: &FaceRecord,
+    construct_point: Vec3,
+    construct_tangent: Vec3,
+    probe_point: Vec3,
+    probe_tangent: Vec3,
+    probe_step: f64,
+) -> Option<Vec3> {
+    if construct_tangent.dot(probe_tangent) < 1.0 - 1e-10 {
+        return None;
+    }
+    let clearance = planar_coedge_probe_clearance(face, construct_point, probe_point, probe_tangent)?;
+    let closer = 0.25 * probe_step.min(clearance);
+    if closer < 1e-5 {
+        return None;
+    }
+    // The normal is constant on the affine carrier.
+    let (_, normal) = face_plane_normal(face, probe_point).ok()?;
+    let across = normal.cross(probe_tangent).normalized().ok()?;
+    let construct = normal.cross(construct_tangent).normalized().ok()?;
+    let side = |sign: f64| {
+        let point = probe_point.add(across.scale(sign * closer));
+        let projection = project_point_to_surface(&face.surface, point).ok()?;
+        if projection.distance > closer * 0.5 {
+            // The probe is in the affine plane. Its foot on the bounded
+            // carrier is clamped to the patch, so the probe is outside.
+            return Some(PolygonClass::Outside);
+        }
+        parameter_point_in_face(face, Vec2 { x: projection.u, y: projection.v }, 1e-6).ok()
+    };
+    match (side(1.0)?, side(-1.0)?) {
+        (PolygonClass::Inside, PolygonClass::Outside) => Some(construct),
+        (PolygonClass::Outside, PolygonClass::Inside) => Some(construct.scale(-1.0)),
+        _ => None,
+    }
 }
 
 /// Neither in-plane probe landed inside the face's trim, so the side the
@@ -165,6 +288,7 @@ fn into_face_direction_probed(
     construct_tangent: Vec3,
     station: &dyn Fn(f64) -> Result<(Vec3, Vec3), KernelRefusal>,
     probe_step: f64,
+    allow_closer_planar: bool,
 ) -> Result<Vec3, KernelRefusal> {
     let mut refusal = None;
     for fraction in SIGN_PROBE_FRACTIONS {
@@ -181,6 +305,24 @@ fn into_face_direction_probed(
         ) {
             Ok(direction) => return Ok(direction),
             Err(error) => refusal = Some(error),
+        }
+    }
+    if allow_closer_planar {
+        for fraction in SIGN_PROBE_FRACTIONS {
+            let Ok((probe_point, probe_tangent)) = station(fraction) else {
+                continue;
+            };
+            if let Some(direction) = closer_planar_direction(
+                face,
+                construct_point,
+                construct_tangent,
+                probe_point,
+                probe_tangent,
+                probe_step,
+            ) {
+                crate::blend::record_count("count.selection.narrow_planar_probe", 1);
+                return Ok(direction);
+            }
         }
     }
     Err(refusal.unwrap_or_else(|| support_direction_refusal(face)))
@@ -409,10 +551,11 @@ pub(super) fn analyze_edge(
         let point = evaluate(edge.t0 + (edge.t1 - edge.t0) * fraction)?;
         Ok((point, tangent_at(point)?))
     };
+    let closer_planar = straight && skew_planar_probe_on(faces[0], faces[1]);
     let into_first =
-        into_face_direction_probed(faces[0], start, start_tangent, &station, probe_step)?;
+        into_face_direction_probed(faces[0], start, start_tangent, &station, probe_step, closer_planar)?;
     let into_second =
-        into_face_direction_probed(faces[1], start, start_tangent, &station, probe_step)?;
+        into_face_direction_probed(faces[1], start, start_tangent, &station, probe_step, closer_planar)?;
     // Convex edge: the material corner points along the inward bisector,
     // so a probe nudged along the OUTWARD bisector leaves the solid.
     // Convex edge: one face's into-material direction dives BELOW the
@@ -429,6 +572,10 @@ pub(super) fn analyze_edge(
         convex,
     })
 }
+
+/// The stations [`scan_dihedral`] reads along an edge; a profile whose
+/// `samples` equals this read every one of them.
+pub const DIHEDRAL_SCAN_STATIONS: usize = 32;
 
 /// How an edge's dihedral behaves along its whole length.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -615,10 +762,11 @@ fn scan_dihedral_with(
         let t = edge.t0 + span * fraction;
         Ok((evaluate(t)?, tangent_at(t)?))
     };
+    let closer_planar = skew_planar_probe_on(faces[0], faces[1]);
     let mut signs = [1.0f64; 2];
     for (index, face) in faces.iter().enumerate() {
         let into =
-            into_face_direction_probed(face, middle, middle_tangent, &station, probe_step)?;
+            into_face_direction_probed(face, middle, middle_tangent, &station, probe_step, closer_planar)?;
         let (_, outward) = face_plane_normal(face, middle)?;
         let candidate = outward
             .cross(middle_tangent)
@@ -626,7 +774,7 @@ fn scan_dihedral_with(
             .or_refuse(KernelStage::Classify, "scan_candidate")?;
         signs[index] = if candidate.dot(into) >= 0.0 { 1.0 } else { -1.0 };
     }
-    const SAMPLES: usize = 32;
+    const SAMPLES: usize = DIHEDRAL_SCAN_STATIONS;
     let mut profile = DihedralProfile {
         min_angle: f64::INFINITY,
         max_angle: f64::NEG_INFINITY,
@@ -1439,20 +1587,21 @@ fn support_extent_pass(
             .map(|neighbour| neighbour.id)
             .collect();
         let tangent: Vec<u64> = tangent.iter().map(|neighbour| neighbour.id).collect();
+        let station_at = |fraction: f64| match &cross.path {
+            EdgePath::Straight { direction, length } if straight => {
+                (cross.start.add(direction.scale(length * fraction)), into)
+            }
+            _ => {
+                let angle = sweep * fraction;
+                (
+                    center.add(rotate_about(cross.start.sub(center), axis, angle)),
+                    rotate_about(into, axis, angle),
+                )
+            }
+        };
         for step in 0..=SAMPLES {
             let fraction = step as f64 / SAMPLES as f64;
-            let (station, direction) = match &cross.path {
-                EdgePath::Straight { direction, length } if straight => {
-                    (cross.start.add(direction.scale(length * fraction)), into)
-                }
-                _ => {
-                    let angle = sweep * fraction;
-                    (
-                        center.add(rotate_about(cross.start.sub(center), axis, angle)),
-                        rotate_about(into, axis, angle),
-                    )
-                }
-            };
+            let (station, direction) = station_at(fraction);
             let extent = boundary
                 .iter()
                 .map(|point| point.sub(station).dot(direction))
@@ -1520,6 +1669,40 @@ fn support_extent_pass(
                 })
                 .fold(f64::NEG_INFINITY, f64::max);
             if !contact_off && extent >= required {
+                continue;
+            }
+            // `BREP_FILLET_SAME_CONVEXITY_CREASE`, read only where the station
+            // would otherwise be an overrun: past a tangent edge onto a
+            // neighbour that bends toward the ball's side (the earlier round of
+            // a short side's other corner, of this edge's own convexity), the
+            // ball riding this face's carrier on keeps its radius as if the face
+            // ran on, and the result is trimmed against the neighbour along a
+            // crease. Its carrier runs on only through what the blend leaves as
+            // it is: over air for a convex edge, whose cutter removes, inside the
+            // body for a concave one, whose fill adds. Read in the unsigned pass;
+            // a neighbour bending the other way is a rollover, read as before.
+            // At an end station the contact lies on the face's end edge; the
+            // test reads it a hair inside the edge instead.
+            let crease = side.is_none()
+                && same_convexity_crease_on()
+                && region.as_ref().is_some_and(|region| {
+                    let (station, direction) = if interior { (station, direction) } else { station_at(fraction.clamp(1e-3, 1.0 - 1e-3)) };
+                    let contact = station.add(direction.scale(reach));
+                    if region.contains(contact) {
+                        return false;
+                    }
+                    let Some(across) = region.first_crossing(station, contact, edge_id).and_then(|edge| face_across_edge(solid, face, edge)) else {
+                        return false;
+                    };
+                    across != other
+                        && tangent.contains(&across)
+                        && class_of(contact) == Some(if cross.convex { PointClass::Out } else { PointClass::In })
+                });
+            if crease {
+                // `BREP_DEBUG_SAME_CONVEXITY_CREASE=1` reports each such station.
+                if brep_geometry::env_read::var_os("BREP_DEBUG_SAME_CONVEXITY_CREASE").is_some() {
+                    eprintln!("same convexity crease: {entry}: edge {edge_id} size {size} face {} station {step}", face.id);
+                }
                 continue;
             }
             let reaches = if contact_off && extent >= required {
@@ -1593,7 +1776,16 @@ fn support_extent_pass(
         _ => return Err(refusal),
     };
     match concave_clip_outline(solid, faces[support], edge_id, angular) {
-        Some(_) => Ok(SupportExtent::ConcaveClip { face: faces[support].id, refusal }),
+        Some(_) => {
+            // `BREP_DEBUG_CONCAVE_CLIP=1` reports each admitted clip and how many
+            // stations ran off the support (all of them: the ball rides the
+            // outline the whole way; some: it rides part of it).
+            if brep_geometry::env_read::var_os("BREP_DEBUG_CONCAVE_CLIP").is_some() {
+                let off = overrun_faces.iter().filter(|bits| **bits != 0).count();
+                eprintln!("concave clip: {entry}: edge {edge_id} size {size} face {} stations off {off}/{} thread {:?}", faces[support].id, overrun_faces.len(), std::thread::current().name());
+            }
+            Ok(SupportExtent::ConcaveClip { face: faces[support].id, refusal })
+        }
         None => Err(refusal),
     }
 }
@@ -3893,6 +4085,15 @@ pub fn check_blend_wall_loops(result: &BrepSolid, entry: &str) -> Result<(), Ker
 /// `BREP_FILLET_CONTACT_CONTAINMENT` (default on; `=0` restores the bound
 /// alone): `support_extent` places
 /// each station's contact on a planar support exactly (see the station loop).
+/// `BREP_FILLET_SAME_CONVEXITY_CREASE` (default on; `0` restores the refusal): a contact carried past
+/// a tangent edge onto a neighbour of the edge's own convexity, over air for a
+/// convex edge or inside the body for a concave one, is not an overrun: the
+/// blend keeps its radius as if its face ran on and is trimmed against the
+/// neighbour along a crease (`support_extent_pass`).
+fn same_convexity_crease_on() -> bool {
+    switch!("BREP_FILLET_SAME_CONVEXITY_CREASE", true)
+}
+
 /// `BREP_FILLET_CONCAVE_FILL_OVER_AIR` (default on): a concave edge's
 /// contact carried past a tangent edge over air is an overrun of its support
 /// (`support_extent_pass`); `0` admits it as before.
@@ -3916,7 +4117,7 @@ fn face_across_edge(solid: &BrepSolid, face: &FaceRecord, edge_id: u64) -> Optio
 
 /// A planar face's region in its plane: every loop as a polygon of boundary
 /// samples, each segment tagged with its edge, and the samples' chord error.
-struct PlanarRegion {
+pub(super) struct PlanarRegion {
     origin: Vec3,
     u: Vec3,
     w: Vec3,
@@ -3927,7 +4128,7 @@ struct PlanarRegion {
 impl PlanarRegion {
     const SAMPLES: usize = 64;
 
-    fn of(solid: &BrepSolid, face: &FaceRecord) -> Option<Self> {
+    pub(super) fn of(solid: &BrepSolid, face: &FaceRecord) -> Option<Self> {
         if !matches!(face.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. })) {
             return None;
         }
@@ -3982,7 +4183,7 @@ impl PlanarRegion {
     /// The first boundary edge other than `except` that the segment
     /// `from → to` crosses, nearest `from`: where a contact run from the
     /// blended edge leaves the face.
-    fn first_crossing(&self, from: Vec3, to: Vec3, except: u64) -> Option<u64> {
+    pub(super) fn first_crossing(&self, from: Vec3, to: Vec3, except: u64) -> Option<u64> {
         let (a, b) = (self.flat(from), self.flat(to));
         let r = (b.0 - a.0, b.1 - a.1);
         self.segments
@@ -4004,7 +4205,7 @@ impl PlanarRegion {
     }
 }
 
-/// `BREP_FILLET_ROLLOVER_BUILD` (default off): the rollover row's second
+/// `BREP_FILLET_ROLLOVER_BUILD`: the rollover row's second
 /// piece. A ball that rolls off a narrow support onto the tangent round beside
 /// it is built by the existing rollover lanes where they reach it: the
 /// crossing is read as tangent at its foot on the crossed edge
@@ -4014,5 +4215,5 @@ impl PlanarRegion {
 /// with a tangent round beyond it, is consumed whole: the ball rides the
 /// wall and that round (`blend/edge/closed_consumed.rs`).
 pub(crate) fn rollover_build_on() -> bool {
-    switch!("BREP_FILLET_ROLLOVER_BUILD", false)
+    switch!("BREP_FILLET_ROLLOVER_BUILD", true)
 }

@@ -1,6 +1,9 @@
 use crate::{KernelRefusal, KernelStage, OrRefuse};
 use super::*;
 
+#[path = "chamfer_free_reach.rs"]
+mod chamfer_free_reach;
+
 /// Fitted rows + end caps for an OPEN smooth chain.
 struct OpenChainRows {
     surface: NurbsSurface,
@@ -174,7 +177,18 @@ fn blend_open_smooth_chain_unmemoized(
         march.stop();
         let deepest = std::cell::Cell::new(0);
         let rung = crate::blend::BlendTimer::start("timing.open_chain.rung_ms");
-        let outcome = open_chain_rung(solid, chain, radius, chamfer, name, &budget, bar, samples, 0, &deepest)?;
+        let outcome = open_chain_rung(solid, chain, radius, chamfer, name, &budget, bar, samples, 0, &deepest).or_else(|first| {
+            if chamfer && matches!(crate::blend::setback::active(), Some(crate::blend::setback::SetbackLaw::Distances { .. }))
+                && crate::switch!("BREP_CHAMFER_FREE_REACH", true)
+            {
+                if let Some(body) = chamfer_free_reach::retry(&first, || {
+                    blend_open_smooth_chain_unmemoized(solid, chain, radius, chamfer, name)
+                }) {
+                    return Ok(OpenRung::Built(body));
+                }
+            }
+            Err(first)
+        })?;
         rung.stop();
         match outcome {
             OpenRung::Built(built) => {
@@ -516,10 +530,22 @@ fn open_chain_rung(
             .iter()
             .find(|candidate| candidate.id == second_edge_id)
             .ok_or(KernelRefusal::internal(KernelStage::Sew, "end_boundary_edge", "blend: end boundary edge missing"))?;
-        let (cr_parameter, first_edge_parameter, _, cr_escalated) =
-            support_crossing(solid, &rows.cr, first_boundary, at_start)?;
-        let (cs_parameter, second_edge_parameter, _, cs_escalated) =
-            support_crossing(solid, &rows.cs, second_boundary, at_start)?;
+        let crossing = |rail: &NurbsCurve, boundary: &EdgeRecord, face: &FaceRecord| {
+            support_crossing(solid, rail, boundary, at_start).or_else(|first| {
+                if chamfer && matches!(crate::blend::setback::active(), Some(crate::blend::setback::SetbackLaw::Distances { .. }))
+                    && crate::switch!("BREP_CHAMFER_FREE_REACH", true)
+                    && matches!(&first.class, crate::RefusalClass::UnsupportedGeometry { what } if what == "support_crossing_none")
+                {
+                    let at = normalize(if at_start { 0. } else { 1. });
+                    if let Some(hit) = chamfer_free_reach::crossing(solid, rail, boundary, face, end_face, corner, at, radius) {
+                        return Ok(hit);
+                    }
+                }
+                Err(first)
+            })
+        };
+        let (cr_parameter, first_edge_parameter, _, cr_escalated) = crossing(&rows.cr, first_boundary, first_face)?;
+        let (cs_parameter, second_edge_parameter, _, cs_escalated) = crossing(&rows.cs, second_boundary, second_face)?;
         let end_record = solid
             .shells
             .iter()
@@ -572,6 +598,8 @@ fn open_chain_rung(
             name: name.map(str::to_string),
             surface,
             request: model,
+            // The chain rung's acceptance bar.
+            fit_tolerance: bar,
             residual,
             detail: None,
             budget: crate::ApproximationBudget {
@@ -681,6 +709,45 @@ fn refit_open_piece_pcurve(
         )));
     }
     Ok(fitted)
+}
+
+/// `BREP_OPEN_CHAIN_CONSUMED_END` (default on; `=0` restores the refusal): an
+/// end boundary edge whose crossing with the rail is its far vertex, to the
+/// model tolerance, is consumed whole rather than trimmed to nothing.
+fn open_chain_consumed_end_on() -> bool {
+    crate::switch!("BREP_OPEN_CHAIN_CONSUMED_END", true)
+}
+
+/// The far vertex of the end boundary edge `edge_id` when the rail's crossing
+/// (`parameter`, the rim vertex `rim`) lies on it: the trim that keeps the
+/// edge from the rim to its far end would keep nothing (an earlier chamfer
+/// with the same setback leaves its rail's end exactly where this rail meets
+/// the edge).  The crossing must be in the far half of the edge and the rim
+/// point on the far vertex to the model tolerance; anything else is `None`
+/// and the edge is trimmed as before.
+fn consumed_end_edge(solid: &BrepSolid, edge_id: u64, parameter: f64, corner: u64, rim: u64) -> Result<Option<u64>, KernelRefusal> {
+    if !open_chain_consumed_end_on() {
+        return Ok(None);
+    }
+    let Some(edge) = solid.edges.iter().find(|edge| edge.id == edge_id) else {
+        return Ok(None);
+    };
+    let (far, far_parameter, near_parameter) = if edge.start_vertex_id == corner {
+        (edge.end_vertex_id, edge.t1, edge.t0)
+    } else if edge.end_vertex_id == corner {
+        (edge.start_vertex_id, edge.t0, edge.t1)
+    } else {
+        return Ok(None);
+    };
+    if far == corner || (parameter - far_parameter).abs() >= (parameter - near_parameter).abs() {
+        return Ok(None);
+    }
+    let point = |id: u64| solid.vertices.iter().find(|vertex| vertex.id == id).map(|vertex| vertex.point);
+    let (Some(far_point), Some(rim_point)) = (point(far), point(rim)) else {
+        return Ok(None);
+    };
+    let model = crate::KernelTolerances::for_solid(solid, 1e-7).model;
+    Ok((far_point.sub(rim_point).length() <= model).then_some(far))
 }
 
 fn open_chain_surgery(
@@ -972,6 +1039,10 @@ fn open_chain_surgery(
     }
 
     // ---- trim the four end boundary edges to their crossings ---------
+    // A boundary edge the rail meets at its FAR vertex is consumed whole: it
+    // is dropped (with its coedges) once the transverse edge is spliced in
+    // beside it, and the rim vertex is that far vertex.
+    let mut consumed: Vec<(u64, u64, u64)> = Vec::new();
     for (boundary_id, boundary_param, corner, rim) in [
         (
             start_end.first_edge_id,
@@ -998,6 +1069,10 @@ fn open_chain_surgery(
             rim_vertices[1][1],
         ),
     ] {
+        if let Some(far) = consumed_end_edge(&result, boundary_id, boundary_param, corner, rim)? {
+            consumed.push((boundary_id, rim, far));
+            continue;
+        }
         trim_edge_at(&mut result, boundary_id, boundary_param, corner, rim)?;
     }
 
@@ -1193,6 +1268,23 @@ fn open_chain_surgery(
             }
         }
         loop_record.coedges = rebuilt;
+    }
+
+    // ---- consumed end edges: drop them, the rim vertex is the far one --
+    for &(edge_id, rim, far) in &consumed {
+        for loop_record in result.shells.iter_mut().flat_map(|shell| &mut shell.faces).flat_map(|face| &mut face.loops) {
+            loop_record.coedges.retain(|coedge| coedge.edge_id != edge_id);
+        }
+        result.edges.retain(|edge| edge.id != edge_id);
+        for edge in &mut result.edges {
+            if edge.start_vertex_id == rim {
+                edge.start_vertex_id = far;
+            }
+            if edge.end_vertex_id == rim {
+                edge.end_vertex_id = far;
+            }
+        }
+        result.vertices.retain(|vertex| vertex.id != rim);
     }
 
     // ---- blend face -------------------------------------------------

@@ -219,3 +219,14 @@ pub(super) fn interference() -> Value {
         "unresolvedCount":count(),"interferenceCount":count(),"complete":boolean(),"allClear":boolean(),
         "continuationToken":null_or(text()),"volumeToleranceMm3":number(),"contactToleranceMm":number(),"contactVerification":text()}))
 }
+
+pub(super) fn links() -> Value {
+    let source = closed_object_required(json!({
+        "document":text(), "occurrence":text(), "entity":text(), "revision":null_or(text()), "lineage":array(text())
+    }), &["document","occurrence","entity"]);
+    let row = closed_object_required(json!({
+        "id":text(), "part":text(), "target":text(), "kind":text(), "placement":text(),
+        "status":text(), "source":source, "warnings":array(text())
+    }), &["id","source","kind","placement","status"]);
+    closed_object_required(json!({"links":array(row)}),&["links"])
+}

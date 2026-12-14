@@ -114,7 +114,7 @@ pub use mill_program::{flat_mill_region_prisms, MillMove, MILL_REGION_REFUSAL};
 #[path = "geometry/closed_curves.rs"]
 #[doc(hidden)]
 pub mod closed_curves;
-pub use closed_curves::{make_ellipse, make_ellipse_arc, make_ellipsoid_brep, make_periodic_bspline};
+pub use closed_curves::{make_ellipse, make_ellipse_arc, make_ellipsoid_brep, make_periodic_bspline, make_periodic_bspline_on_knots};
 #[path = "construction/surface_faces.rs"]
 #[doc(hidden)]
 pub mod surface_faces;

@@ -331,10 +331,38 @@ pub fn vertex_position(name: &str) -> Option<Point3> {
     Some(position)
 }
 
+/// Offline inputs only. The accepted joint geometry is never saved here.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature="automation", derive(schemars::JsonSchema))]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct WeldPath {
+    pub weld: String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub technique: Option<brep_cam::weld::layers::Technique>,
+    #[serde(default,skip_serializing_if="String::is_empty")]
+    pub procedure: String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub strategy: Option<brep_cam::weld::sequence::Strategy>,
+    #[serde(default,skip_serializing_if="String::is_empty")]
+    pub run_order: String,
+    #[serde(default,skip_serializing_if="String::is_empty")]
+    pub locked: String,
+    #[serde(default,skip_serializing_if="String::is_empty")]
+    pub source_fingerprint: String,
+    pub reverse: bool,
+    pub work_deg: f64,
+    pub travel_deg: f64,
+    pub ctwd: f64,
+    pub speed: f64,
+    pub clearance: f64,
+}
+
 /// The `cam` block.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CamDocument {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub weld_paths: BTreeMap<String,WeldPath>,
     pub setups: Vec<Setup>,
     pub tools: Vec<Tool>,
     pub operations: Vec<Operation>,
@@ -382,7 +410,7 @@ pub fn strategy_of_kind(kind: &str) -> Result<Strategy, String> {
 impl CamDocument {
     /// Whether the block holds nothing — then it is omitted from the file.
     pub fn is_empty(&self) -> bool {
-        self.setups.is_empty() && self.tools.is_empty() && self.operations.is_empty() && self.nc_programs.is_empty() && self.machines.is_empty()
+        self.weld_paths.is_empty() && self.setups.is_empty() && self.tools.is_empty() && self.operations.is_empty() && self.nc_programs.is_empty() && self.machines.is_empty()
     }
 
     /// A setup's orientation picks (empty when none were made).
@@ -616,6 +644,7 @@ impl CamDocument {
         };
         self.setups.retain(|s| s.id.as_str() != id);
         self.orientations.remove(id);
+        self.weld_paths.remove(id);
         self.multi_axis_sources.retain(|finish, source| !gone.contains(finish) && !gone.contains(source));
         self.tools.retain(|t| t.id.as_str() != id);
         self.machines.retain(|m| m.id.as_str() != id);

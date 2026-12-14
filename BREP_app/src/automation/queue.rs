@@ -921,6 +921,7 @@ pub const ENGINE_ONLY: &[&str] = &[
     "model_inspect",
     "mass_properties",
     "volume",
+    "cut_list",
     "weld_list",
     "history_listing",
     "frame_info",

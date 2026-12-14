@@ -193,10 +193,21 @@ pub fn offset_faces(solid: &BrepSolid, face_points: &[Vec3], distance: f64) -> R
     // face pushed first against a neighbour not yet moved, which it no longer reaches). Only
     // a refused push is answered so; the push's refusal stands where the body refuses too.
     let whole = solid.shells.iter().flat_map(|shell| &shell.faces).all(|face| faces.contains(&face.id));
-    match pushed {
+    let pushed = match pushed {
         Err(refusal) if whole => crate::offset_solid(solid, distance, OffsetCorners::Sharp)
             .and_then(|body| crate::accept_sound(body.solid, "offset_faces"))
             .map_err(|_| refusal),
+        pushed => pushed,
+    };
+    // A turned part whose push refused, offset by its meridian (`BREP_OFFSET_TURNED_LANE`,
+    // on by default, `=0` turns it off): a piece the moved faces no longer reach goes, a change of the part's
+    // topology is refused as ill-posed. The push's own ill-posed refusal stands.
+    match pushed {
+        Err(refusal) if !matches!(refusal.class, crate::RefusalClass::IllPosed { .. }) => match brep_direct_edit::direct_edit::offset_turned_faces(solid, &faces, distance) {
+            Some(Ok(body)) => Ok(body),
+            Some(Err(turned)) if matches!(turned.class, crate::RefusalClass::IllPosed { .. }) => Err(turned),
+            _ => Err(refusal),
+        },
         pushed => pushed,
     }
 }

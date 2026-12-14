@@ -1,4 +1,6 @@
-//! The splice (`BREP_EMBOSS_SPLICE`, default off): put a slab into the body
+//! The splice (`BREP_EMBOSS_SPLICE`, default on; `=0` restores the booleans
+//! for every emboss; only an Emboss carrying the `keepPieces` marker, so one
+//! saved before it replays its booleans as saved): put a slab into the body
 //! by its topology instead of a boolean, when it is proved that the slab
 //! touches the body on its base alone.
 //!
@@ -23,7 +25,7 @@
 //!   hull against the slab's sampled extent, grown by its sampling margin);
 //! * the slab's base edges match R's edges one for one, and each wall's
 //!   parameter curve still lies on its wall against R's edge to the fitting
-//!   tolerance;
+//!   tolerance of the two fits it joins;
 //! * the spliced solid validates.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,7 +35,7 @@ use crate::topology::{EdgeRecord, VertexRecord};
 use crate::{BrepSolid, FaceRecord, Vec3};
 
 pub(super) fn enabled() -> bool {
-    crate::switch!("BREP_EMBOSS_SPLICE", false)
+    crate::switch!("BREP_EMBOSS_SPLICE", true)
 }
 
 /// One slab to splice: the region face it stands on, in the split solid, and
@@ -153,7 +155,12 @@ fn attempt(split: &BrepSolid, slabs: &[Slab], deboss: bool) -> Result<(BrepSolid
             let slab_edge = solid.edges.iter().find(|edge| edge.id == id).ok_or("a slab edge is missing")?;
             let ends = [slab_vertex(slab_edge.start_vertex_id)?, slab_vertex(slab_edge.end_vertex_id)?];
             let at = |record: &EdgeRecord, fraction: f64| record.curve.evaluate(record.t0 + (record.t1 - record.t0) * fraction);
-            let mut found = None;
+            // The closest region edge, by its worst reading: the ends, and a
+            // quarter, half and three quarters along (the midpoint reads the
+            // same both ways, and a closed edge's ends coincide). On a large
+            // body the snap can hold several short glyph spans, so the first
+            // within it is not enough.
+            let mut found: Option<(&EdgeRecord, bool, f64)> = None;
             for candidate in &region_edges {
                 if taken.contains(&candidate.id) {
                     continue;
@@ -161,25 +168,20 @@ fn attempt(split: &BrepSolid, slabs: &[Slab], deboss: bool) -> Result<(BrepSolid
                 let theirs = [region_vertex(candidate.start_vertex_id)?, region_vertex(candidate.end_vertex_id)?];
                 for reversed in [false, true] {
                     let (first, last) = if reversed { (theirs[1], theirs[0]) } else { (theirs[0], theirs[1]) };
+                    let mut worst = ends[0].sub(first).length().max(ends[1].sub(last).length());
                     if !(near(ends[0], first) && near(ends[1], last)) {
                         continue;
                     }
-                    // A quarter and three quarters along: the midpoint reads the
-                    // same both ways, and a closed edge's ends coincide.
-                    let mut agrees = true;
                     for fraction in [0.25, 0.5, 0.75] {
                         let other = if reversed { 1.0 - fraction } else { fraction };
-                        if !near(at(slab_edge, fraction)?, at(candidate, other)?) {
-                            agrees = false;
-                            break;
-                        }
+                        worst = worst.max(at(slab_edge, fraction)?.sub(at(candidate, other)?).length());
                     }
-                    if agrees && found.is_none() {
-                        found = Some((candidate, reversed));
+                    if worst <= 1e3 * snap && found.is_none_or(|(_, _, best)| worst < best) {
+                        found = Some((candidate, reversed, worst));
                     }
                 }
             }
-            let Some((matched, reversed)) = found else {
+            let Some((matched, reversed, _)) = found else {
                 return Err(format!("a base edge of the slab on region face {} matches no edge of the region", region.id));
             };
             taken.insert(matched.id);
@@ -221,6 +223,19 @@ fn attempt(split: &BrepSolid, slabs: &[Slab], deboss: bool) -> Result<(BrepSolid
             if slab_face.id == slab.base {
                 continue;
             }
+            // What each base-edge coedge carries before it is re-pointed: its
+            // error against the slab's own edge, plus the region's coedge's
+            // error against the region's edge (Split Face's fit), by region edge.
+            let mut carried: BTreeMap<u64, f64> = BTreeMap::new();
+            for coedge in slab_face.loops.iter().flat_map(|l| &l.coedges) {
+                let Some(&(onto, _)) = edge_map.get(&coedge.edge_id) else { continue };
+                let slab_edge = solid.edges.iter().find(|edge| edge.id == coedge.edge_id).ok_or("a slab edge is missing")?;
+                let own = crate::topology::adaptive_coedge_error(&slab_face.surface, &coedge.pcurve, &slab_edge.curve, slab_edge, coedge.forward, fit)?;
+                let region_edge = edge(onto)?;
+                let region_coedge = region.loops.iter().flat_map(|l| &l.coedges).find(|c| c.edge_id == onto).ok_or("a region coedge is missing")?;
+                let theirs = crate::topology::adaptive_coedge_error(&region.surface, &region_coedge.pcurve, &region_edge.curve, region_edge, region_coedge.forward, fit)?;
+                carried.insert(onto, own + theirs);
+            }
             let mut face = slab_face.clone();
             face.id = next;
             next += 1;
@@ -242,19 +257,47 @@ fn attempt(split: &BrepSolid, slabs: &[Slab], deboss: bool) -> Result<(BrepSolid
                 crate::orientation::flip_face_orientation(&mut face).map_err(|error| error.to_string())?;
             }
             // Each wall's parameter curve against the region's edge it now
-            // stands on.
+            // stands on. The slab's base edge and the region's edge are two
+            // fits of one trim curve (the thickener's image and Split Face's),
+            // each made to the fitting tolerance, so they may part by twice
+            // it; on top of that, what each coedge already carried against its
+            // own edge.
             for coedge in face.loops.iter().flat_map(|l| &l.coedges) {
                 if !taken.contains(&coedge.edge_id) {
                     continue;
                 }
                 let onto = edge(coedge.edge_id)?;
                 let error = crate::topology::adaptive_coedge_error(&face.surface, &coedge.pcurve, &onto.curve, onto, coedge.forward, fit)?;
-                if !(error <= fit) {
-                    return Err(format!("a wall's parameter curve is {error:e} off the region's edge (fitting tolerance {fit:e})"));
+                let carried = carried.get(&coedge.edge_id).copied().unwrap_or(0.0);
+                if !(error <= 2.0 * fit + carried) {
+                    return Err(format!(
+                        "a wall's parameter curve is {error:e} off the region's edge (fitting tolerance {fit:e}; the slab's and the region's fits carried {carried:e})"
+                    ));
                 }
                 worst = worst.max(error);
             }
             added.push(face);
+        }
+        // Wall faces that share a name (one region edge the thickener walled
+        // in several faces) are told apart as the boolean tells apart the
+        // fragments of one face: the first keeps the name, later ones take
+        // `_1`, `_2` (csg assemble), so a document reads the same names
+        // whichever path built it.
+        let mut used: BTreeSet<String> = out.shells.iter().flat_map(|shell| &shell.faces).filter(|face| face.id != slab.region).filter_map(|face| face.name.clone()).collect();
+        for face in &mut added {
+            let Some(base) = face.name.clone() else { continue };
+            if used.insert(base.clone()) {
+                continue;
+            }
+            let mut suffix = 1usize;
+            let name = loop {
+                let candidate = format!("{base}_{suffix}");
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+                suffix += 1;
+            };
+            face.name = Some(name);
         }
         let shell = out
             .shells

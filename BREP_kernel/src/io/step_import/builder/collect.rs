@@ -1,5 +1,22 @@
 use super::*;
 
+/// Uniform sampling can step over a narrow axial extremum of a spline
+/// trim. An unbounded STEP cylinder must cover those extrema before the
+/// pcurve projection fixes any of the trim's coordinates to a chart end.
+fn cover_cylindrical_trims<'a>(
+    surface: &NurbsSurface,
+    edges: impl Iterator<Item = &'a EdgeRecord>,
+) -> Option<NurbsSurface> {
+    let crate::AnalyticSurface::RuledRevolution { frame, rho0, rho1, height } =
+        surface.analytic()? else { return None };
+    if (rho0 - rho1).abs() > 1e-12 * rho0.abs().max(1.0) || *height <= 0.0 {
+        return None;
+    }
+    let placement = Frame { origin: frame.origin, x: frame.x_axis, y: frame.y_axis, z: frame.axis };
+    let (base, new_height, _) = super::reconciled_trims::axial_trim_extent(&placement, *height, edges)?;
+    build_cylinder(&placement, *rho0, base, new_height).ok()
+}
+
 impl<'a> SolidBuilder<'a> {
     pub(super) fn fresh(&mut self) -> u64 {
         let id = self.next_id;
@@ -553,6 +570,15 @@ impl<'a> SolidBuilder<'a> {
         let surface = self
             .resolver
             .surface_for_face(surface_ref, &samples, sphere_seam, sphere_axis)?;
+        let surface = if switch!("BREP_STEP_CYLINDER_TRIM_EXTENT", true)
+            && self.resolver.get(surface_ref)?.has("CYLINDRICAL_SURFACE")
+        {
+            let edges = bounds.iter().flat_map(|(specs, _)| specs.iter())
+                .map(|(edge_id, _)| self.edge_record(*edge_id));
+            cover_cylindrical_trims(&surface, edges).unwrap_or(surface)
+        } else {
+            surface
+        };
         // Route a vendor v-periodic POLE-CAP surface of revolution (angle on v,
         // meridian on u, capped by a degenerate VERTEX_LOOP apex) through the
         // kernel's universal u-periodic convention so the rim/apex loops stitch

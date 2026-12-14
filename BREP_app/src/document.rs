@@ -614,6 +614,21 @@ impl Document {
             return;
         }
         if now.revision != last.revision {
+            // A refreshed link changes a part we own. Keep its original
+            // baseline for the same conflict-checked Save as a BOM edit.
+            if let Some(library) = self.engine.history.parts_library().as_object() {
+                if library.values().any(|e| brep_render::brep_kernel::feature_pipeline::links::has_links(&e["document"])) {
+                    let baseline = self.saved_signature.as_deref()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()).unwrap_or_default();
+                    if library.iter().any(|(name, e)| {
+                        brep_render::brep_kernel::feature_pipeline::links::has_links(&e["document"])
+                            && baseline["partsLibrary"][name]["document"] != e["document"]
+                    }) {
+                        self.settle = None;
+                        return;
+                    }
+                }
+            }
             self.saved_signature = Some(signature(&self.engine));
             self.saved_sources = Some(sources_of(self.engine.history.parts_library()));
             self.baseline_generation += 1;

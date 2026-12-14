@@ -168,7 +168,7 @@ mod seam;
 pub mod validate;
 #[path = "topology/zero_area.rs"]
 pub mod zero_area;
-pub use zero_area::{edge_runs_along, zero_area_faces, ZeroAreaFace};
+pub use zero_area::{edge_runs_along, zero_area_faces, zero_area_faces_through_poles, ZeroAreaFace};
 #[path = "topology/primitives.rs"]
 mod primitives;
 #[path = "topology/kind.rs"]

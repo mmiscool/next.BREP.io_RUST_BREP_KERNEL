@@ -189,8 +189,23 @@ pub fn link_or_update(
     if world_poly.len() < 2 {
         return false;
     }
-    let uv = project_polyline(plane, world_poly);
-    let link = classify_uv(&uv);
+    link_or_update_uv(doc, refs, edge_name, solid_name, &project_polyline(plane, world_poly))
+}
+
+/// [`link_or_update`] for an edge already read into the sketch's `(u, v)`: a
+/// sketch on a curved face reads it into the face's chart
+/// (`FaceSketchView::chart_polyline`), not onto a plane.
+pub fn link_or_update_uv(
+    doc: &mut SketchDoc,
+    refs: &mut Vec<ExternalRef>,
+    edge_name: &str,
+    solid_name: &str,
+    uv: &[(f64, f64)],
+) -> bool {
+    if uv.len() < 2 {
+        return false;
+    }
+    let link = classify_uv(uv);
     let new_uvs = link.point_uvs();
 
     if let Some(pos) = refs.iter().position(|r| r.edge_name == edge_name) {

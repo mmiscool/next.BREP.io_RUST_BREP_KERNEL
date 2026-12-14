@@ -40,6 +40,46 @@ impl FaceSketchView {
         Ok(Self { map, boundary: chart.boundary.clone(), seams: chart.seams.clone() })
     }
 
+    /// The whole periods that take `p` to the copy of the chart nearest `target`.
+    fn turns_toward(&self, p: [f64; 2], target: [f64; 2]) -> f64 {
+        match self.map.period() {
+            Some(ChartPeriod::Translate(period)) if period > 0.0 => ((target[0] - p[0]) / period).round(),
+            Some(ChartPeriod::Rotate { center, angle }) if angle > 0.0 => {
+                let polar = |q: [f64; 2]| (q[1] - center[1]).atan2(q[0] - center[0]);
+                ((polar(target) - polar(p)) / angle).round()
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// A model edge's world polyline read into the chart, to link it: each
+    /// point mapped by the chart, unwrapped so the edge is one continuous line
+    /// across the chart's cut, then moved as one by whole periods so its middle
+    /// sits nearest `near` (the copy an existing link's points are on), or the
+    /// chart origin. The kernel reads the edge the same way when it moves the
+    /// linked points (`sketch/face.rs`, `chart_samples`). An edge that does not
+    /// lie on the face's surface cannot be drawn in the chart: refused, saying so.
+    pub(crate) fn chart_polyline(&self, world: &[[f64; 3]], near: Option<(f64, f64)>) -> Result<Vec<(f64, f64)>, String> {
+        let tolerance = 1e-5 * self.map.scale().max(1.0);
+        let mut chart: Vec<[f64; 2]> = Vec::with_capacity(world.len());
+        for w in world {
+            let p = brep_kernel::Vec3::new(w[0], w[1], w[2]);
+            let mut q = self.map.to_chart(p)?;
+            if self.map.to_face(q[0], q[1])?.sub(p).length() > tolerance {
+                return Err("This edge does not lie on the face's surface, so it cannot be drawn in the face's chart: link an edge of this face, or one on the same cylinder, cone or extrusion".to_string());
+            }
+            if let Some(&previous) = chart.last() {
+                q = self.shifted(q, self.turns_toward(q, previous));
+            }
+            chart.push(q);
+        }
+        let count = chart.len().max(1) as f64;
+        let middle = chart.iter().fold([0.0, 0.0], |m, p| [m[0] + p[0] / count, m[1] + p[1] / count]);
+        let target = near.map_or([0.0, 0.0], |(u, v)| [u, v]);
+        let turns = self.turns_toward(middle, target);
+        Ok(chart.into_iter().map(|p| self.shifted(p, turns)).map(|p| (p[0], p[1])).collect())
+    }
+
     /// The chart is cut open along a seam: the face is a full turn.
     fn closed(&self) -> bool {
         !self.seams.is_empty()

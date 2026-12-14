@@ -161,6 +161,21 @@ pub struct PmiAdded {
     pub id: String,
 }
 
+#[derive(Deserialize,schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WeldStandardArgs { standard:String }
+
+fn pmi_weld_standard(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
+    let a:WeldStandardArgs = parse_args(args)?;
+    ctx.app.docs.engine_mut().set_weld_standard(&a.standard)?;
+    Ok(Outcome::Done(json!({"standard":a.standard})))
+}
+
+fn standard_schema() -> Value {
+    json!({"type":"object","properties":{"standard":{"type":"string","enum":["AWS","ISO"]}},
+        "required":["standard"],"additionalProperties":false})
+}
+
 fn pmi_state(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     read_engine(ctx, args, |e| e.pmi_state_value())
 }
@@ -271,6 +286,7 @@ fn pmi_move_annotation_to_view(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome
 }
 
 pub static COMMANDS: &[CommandSpec] = &[
+    app_command!("pmi", "pmi_weld_standard", "Set the document standard for DOCUMENT weld callouts to AWS or ISO.", WeldStandardArgs, pmi_weld_standard, Mutate, MUTATE, standard_schema),
     app_command!("pmi", "pmi_state", "The document's PMI block: every view with its annotations, the active view, the datum letters in use and the last run's PMI report.", NoArgs, pmi_state, Read, READ, super::pmi_output_schema::pmi_state_schema),
     app_command!("pmi", "pmi_catalogue", "Every PMI annotation type the kernel offers, with its parameter schema — the types `pmi_add_annotation` takes.", NoArgs, pmi_catalogue, Read, READ, super::catalogue_output_schema::pmi_catalogue_schema),
     app_command!("pmi", "pmi_capture_view", "Capture the CURRENT camera, visibility and display style as a new PMI view (point the camera first with `standard_view` / `camera_set`). Returns the view id.", CaptureViewArgs, pmi_capture_view, Mutate, MUTATE, schema_of::<PmiAdded>),

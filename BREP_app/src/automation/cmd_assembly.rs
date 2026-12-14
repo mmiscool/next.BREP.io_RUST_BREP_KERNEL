@@ -536,7 +536,182 @@ fn bom_set_occurrence_attribute(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcom
     engine_call(ctx, args, |e, a: OccurrenceAttributeArgs| e.set_occurrence_attribute(&a.ids, &a.key, a.value))
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkArgs {
+    /// BODY (default), FACE, CURVE, SKETCH, DATUM or POINT.
+    pub kind: Option<String>,
+    /// Resolve the source after this feature id, ignoring later features.
+    pub at_feature: Option<String>,
+    /// Additional local names for a single connected CURVE path.
+    pub join_curves: Option<Vec<String>>,
+    /// Entity name, e.g. ACOMP2:Cutout or @assembly:Layout:G1.
+    pub source: String,
+    /// Receiving occurrence id.
+    pub target: String,
+    /// IN ASSEMBLY POSITION (default) or AT SOURCE ORIGIN.
+    pub placement: Option<String>,
+    /// Default true. False takes a one-time copy.
+    pub associative: Option<bool>,
+    /// Optional receiving body to subtract the linked tool from.
+    pub subtract: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CutoutArgs {
+    /// Source occurrence with a CUT OUT set.
+    pub source: String,
+    /// Receiving occurrence.
+    pub target: String,
+    /// Product body in the receiving occurrence.
+    pub body: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetBodyArgs {
+    pub body: String,
+    pub set: String,
+    /// SUBTRACT or UNION for CUT OUT, SHOW for other sets, REMOVE to unassign.
+    pub operation: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetVisibleArgs {
+    pub component: String,
+    pub set: String,
+    pub visible: bool,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+pub struct LinkIds {
+    pub ids: Vec<String>,
+}
+
+#[derive(Deserialize,schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkedPartArgs {
+    pub name: String,
+    pub sources: Vec<crate::panels::links::Source>,
+}
+
+#[derive(Serialize,schemars::JsonSchema)]
+pub struct LinkedPartAdded {
+    pub id: String,
+    pub ids: Vec<String>,
+}
+
+fn create_members(ctx:&mut Ctx<'_>,args:Value) -> Result<Outcome,String> {
+    let ids = crate::panels::links::create_members(&mut ctx.app.docs,parse_args(args)?)?;
+    Ok(Outcome::Done(json!({"ids":ids})))
+}
+
+fn create_linked_part(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
+    let a: LinkedPartArgs = parse_args(args)?;
+    let (id,ids) = crate::panels::links::linked_part(&mut ctx.app.docs,&a.name,&a.sources)?;
+    Ok(Outcome::Done(json!({"id":id,"ids":ids})))
+}
+
+fn link_geometry(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
+    let a: LinkArgs = parse_args(args)?;
+    require_assembly(ctx)?;
+    let ids = crate::panels::links::create(&mut ctx.app.docs, &a.source, &a.target,
+        a.placement.as_deref().unwrap_or(brep_render::brep_kernel::feature_pipeline::links::ASSEMBLY),
+        a.associative.unwrap_or(true), a.subtract.as_deref(), false,
+        brep_render::brep_kernel::feature_pipeline::links::Selection {
+            kind:a.kind.as_deref().unwrap_or("BODY"), at_feature:a.at_feature.as_deref(),
+            join:a.join_curves.as_deref().unwrap_or_default(),
+        })?;
+    Ok(Outcome::Done(json!({"ids":ids})))
+}
+
+fn cutout(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
+    let a: CutoutArgs = parse_args(args)?;
+    require_assembly(ctx)?;
+    let ids = crate::panels::links::create(&mut ctx.app.docs, &a.source, &a.target,
+        brep_render::brep_kernel::feature_pipeline::links::ASSEMBLY,true,Some(&a.body),true,Default::default())?;
+    Ok(Outcome::Done(json!({"ids":ids})))
+}
+
+fn link_list(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
+    let _: NoArgs = parse_args(args)?;
+    let rows = brep_render::brep_kernel::feature_pipeline::links::list(&ctx.app.docs.engine().history.request_value())?;
+    Ok(Outcome::Done(json!({"links":rows})))
+}
+
+fn link_update(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
+    let _: NoArgs = parse_args(args)?;
+    require_assembly(ctx)?;
+    crate::panels::links::manage(ctx.app.docs.engine_mut(),"","",
+        brep_render::brep_kernel::feature_pipeline::links::Action::UpdateAll)?;
+    Ok(Outcome::Done(json!({})))
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelayArgs {
+    pub enabled: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManageArgs {
+    /// Receiving library entry from link_list. Omit for a standalone part.
+    pub part: Option<String>,
+    /// Link feature id in that part.
+    pub id: String,
+    /// UPDATE, FREEZE, RESUME, BREAK or REPLACE.
+    pub action: String,
+    /// New occurrence-qualified source for REPLACE.
+    pub source: Option<String>,
+}
+
+fn link_delay(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
+    let a: DelayArgs = parse_args(args)?;
+    crate::panels::links::delay(ctx.app.docs.engine_mut(),a.enabled)?;
+    Ok(Outcome::Done(json!({})))
+}
+
+fn link_manage(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
+    use brep_render::brep_kernel::feature_pipeline::links::Action;
+    let a: ManageArgs = parse_args(args)?;
+    let action = match a.action.as_str() {
+        "UPDATE" => Action::Update,
+        "FREEZE" => Action::Freeze,
+        "RESUME" => Action::Resume,
+        "BREAK" => Action::Break,
+        "REPLACE" => Action::Replace(a.source.as_deref().ok_or("REPLACE requires a source")?),
+        _ => return Err("Expected UPDATE, FREEZE, RESUME, BREAK or REPLACE".into()),
+    };
+    crate::panels::links::manage(ctx.app.docs.engine_mut(),a.part.as_deref().unwrap_or(""),&a.id,action)?;
+    Ok(Outcome::Done(json!({})))
+}
+
+fn set_body(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
+    let a: SetBodyArgs = parse_args(args)?;
+    crate::panels::links::membership(ctx.app.docs.engine_mut(),&a.body,&a.set,&a.operation)?;
+    Ok(Outcome::Done(json!({})))
+}
+
+fn show_set(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
+    let a: SetVisibleArgs = parse_args(args)?;
+    crate::panels::links::visibility(ctx.app.docs.engine_mut(),&a.component,&a.set,a.visible)?;
+    Ok(Outcome::Done(json!({})))
+}
+
 pub static COMMANDS: &[CommandSpec] = &[
+    app_command!("assembly", "assembly_create_members", "Create linked FRAME parts from assembly sketch lines such as S1:G2. Choose MITER, BUTT FIRST, BUTT SECOND or SQUARE. Returns layout id followed by occurrence ids. Matching stock shares a part. Save for separate files.", crate::panels::links::Members, create_members, Mutate, MUTATE, schema_of::<LinkIds>),
+    app_command!("assembly", "assembly_create_linked_part", "Create a part and occurrence from linked geometry in assembly position. Use @assembly:Layout:G1 for an assembly source. Save for its own file. Returns the occurrence id and link ids.", LinkedPartArgs, create_linked_part, Mutate, MUTATE, schema_of::<LinkedPartAdded>),
+    app_command!("assembly", "assembly_link_geometry", "Link a body, face, curve chain, sketch, datum or point into another part in assembly position or at its origin. Returns the LINK id in ids. Save the assembly to write the receiving part.", LinkArgs, link_geometry, Mutate, MUTATE, schema_of::<LinkIds>),
+    app_command!("assembly", "assembly_link_list", "List linked entities, source, target, status and position warnings. A standalone part uses its cache.", NoArgs, link_list, Read, READ, super::assembly_output_schema::links),
+    app_command!("assembly", "assembly_link_delay", "Turn delayed link updates on or off for this assembly. New links still get a cache. Update one with link_manage or all with link_update.", DelayArgs, link_delay, Mutate, MUTATE, super::assembly_output_schema::mutation_empty),
+    app_command!("assembly", "assembly_link_manage", "Update, freeze, resume, break into a copy or replace one link in its receiving part. Use the part and id from link_list.", ManageArgs, link_manage, Mutate, MUTATE, super::assembly_output_schema::mutation_empty),
+    app_command!("assembly", "assembly_link_update", "Refresh links at the current assembly poses. Wait for idle before reading link_list.", NoArgs, link_update, Mutate, MUTATE, super::assembly_output_schema::mutation_empty),
+    app_command!("assembly", "assembly_cutout", "Apply the source component's CUT OUT reference set to a receiving body. Links and unions mounting material before subtracting clearance in one edit.", CutoutArgs, cutout, Mutate, MUTATE, schema_of::<LinkIds>),
+    app_command!("assembly", "assembly_reference_set_body", "Assign a construction body in the open part to a named reference set or remove its membership. Set members are hidden in assemblies by default.", SetBodyArgs, set_body, Mutate, MUTATE, super::assembly_output_schema::mutation_empty),
+    app_command!("assembly", "assembly_reference_set_visible", "Show or hide a reference set on one occurrence. Its bodies remain excluded from product mass, interference and exports.", SetVisibleArgs, show_set, Mutate, MUTATE, super::assembly_output_schema::mutation_empty),
     app_command!("assembly", "assembly_state", "The assembly: component instances, constraints, per-constraint solve statuses and the remaining degrees of freedom. `hasAssembly` is false for a document with no components.", NoArgs, assembly_state, Read, READ, super::assembly_output_schema::state),
     app_command!("assembly", "assembly_constraint_catalogue", "Every mate constraint the kernel offers, with its parameter schema — the types `assembly_add_constraint` takes.", NoArgs, assembly_constraint_catalogue, Read, READ, super::assembly_output_schema::catalogue),
     app_command!("assembly", "assembly_add_constraint", "Add a mate constraint and (when auto-solve is on) re-solve. Returns the minted constraint id. There is no `fixed` constraint: a part is fixed by its own setting (`component_set_fixed`), and `type: fixed` is refused naming it.", AddConstraintArgs, assembly_add_constraint, Mutate, MUTATE, schema_of::<ConstraintAdded>),

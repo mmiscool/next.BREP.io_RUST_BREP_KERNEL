@@ -853,11 +853,22 @@ impl SheetsPanel {
                 *table = enabled.then(brep_render::sheets::BomTable::default); bom_changed.set(true);
             }
             if let Some(table) = table.as_mut() {
+                use brep_render::sheets::TableSource;
+                let before = table.source;
+                egui::ComboBox::from_id_salt(("schedule",id)).selected_text(match before {
+                    TableSource::Parts => "Parts", TableSource::Cuts => "Member cuts", TableSource::Welds => "Welds",
+                }).show_ui(ui,|ui| {
+                    for (source,label) in [(TableSource::Parts,"Parts"),(TableSource::Cuts,"Member cuts"),(TableSource::Welds,"Welds")] {
+                        ui.selectable_value(&mut table.source,source,label);
+                    }
+                });
+                if table.source != before { bom_changed.set(true); }
                 ui.horizontal(|ui| {
                     ui.label("Position (mm)");
                     for coordinate in &mut table.position { if ui.add(egui::DragValue::new(coordinate).speed(1.)).changed() { bom_changed.set(true); } }
                 });
                 ui.horizontal(|ui| { ui.label("Column width (mm)"); if ui.add(egui::DragValue::new(&mut table.column_width_mm).range(8.0..=200.0)).changed() { bom_changed.set(true); } });
+                if table.source == TableSource::Parts {
                 ui.label("Columns");
                 egui::ScrollArea::vertical().id_salt(("bom-columns", id)).max_height(180.0).show(ui, |ui| {
                 for column in &columns {
@@ -870,6 +881,7 @@ impl SheetsPanel {
                     }
                 }
                 });
+                }
             }
             ui.separator();
             ui.label("Revisions");

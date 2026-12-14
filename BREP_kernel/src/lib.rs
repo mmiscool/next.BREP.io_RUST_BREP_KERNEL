@@ -158,7 +158,7 @@ pub use brep_construction::{mill_dome, mill_envelope, mill_faces, mill_plan};
 pub use brep_construction::solid_sweep_thread;
 pub use brep_construction::solid_sweep_apex::{sweep_pyramid_within, Pyramid, APEX_SWEEP_REFUSAL};
 pub use brep_construction::solid_sweep_caps::{sweep_solid, sweep_prism_along, sweep_solid_along, sweep_solid_clipped, sweep_solid_parts, sweep_solid_rising, sweep_solid_tumbled, sweep_tube_slid_across, FrameCurve, RisingTurn, TwoTurns, SolidTool, SOLID_SWEEP_WHOLE_REFUSAL};
-pub use brep_construction::closed_curves::{make_ellipse, make_ellipse_arc, make_ellipsoid_brep, make_periodic_bspline};
+pub use brep_construction::closed_curves::{make_ellipse, make_ellipse_arc, make_ellipsoid_brep, make_periodic_bspline, make_periodic_bspline_on_knots};
 pub use brep_construction::planar_region::{cut_planar_sweep_from_prism, region_cut_on, swept_region_holds, target_outline_holds};
 pub use brep_construction::surface_faces::{face_from_surface, face_from_surface_trimmed, sheet_from_sheets, solid_from_sheets, SURFACE_FACE_REFUSAL};
 pub use brep_construction::slab::{make_slab_brep, SLAB_REFUSAL};
@@ -208,7 +208,7 @@ pub use brep_blend::fillet::{
 pub use brep_blend::law::{LawSegment, RadiusLaw};
 pub use brep_offset::thicken_faces::{extrude_curves_to_sheet, thicken_sheet_faces, THICKEN_FACES_REFUSAL};
 pub use brep_offset::shell_rounded::{offset_shell_rounded, SHELL_ROUNDED_REFUSAL};
-pub use brep_offset::thicken::{thicken_face_sheet, thicken_trimmed_sheet};
+pub use brep_offset::thicken::{thicken_face_sheet, thicken_trimmed_sheet, thicken_trimmed_sheet_proved_regular};
 pub use brep_offset::offset_shell::{
     offset_shell, offset_shell_by_boolean, offset_shell_closed, offset_shell_with_diagnostics, offset_shell_with_options, offset_solid, OffsetCorners, ShellOptions,
     OffsetFaceRole, OffsetShellFaceImageRecord, OffsetShellResultRecord,
@@ -359,7 +359,7 @@ pub use brep_topology::solid_codec::{decode_solid, encode_solid, SolidNames, SOL
 pub use brep_topology::topology::{
     make_box_brep, make_cylinder_brep, make_pyramid_brep, topology_kind, BodyKind, BrepSolid, CellRecord, CoedgeRecord,
     FaceRecord, IssueKind, KindReport, LoopRecord, TopologyKind, ValidationReport,
-    zero_area_faces, ZeroAreaFace,
+    zero_area_faces, zero_area_faces_through_poles, ZeroAreaFace,
 };
 pub use brep_topology::soundness::{
     face_self_intersections, loop_self_crossings, shell_vector_areas, solid_connectivity,
@@ -435,7 +435,7 @@ static RUSTY_ALLOC: wall_profile::Allocator<rusty_alloc_api::RustyAlloc> = wall_
 mod draft_roof;
 #[path = "blending/fillet_tangent_chains.rs"]
 mod fillet_tangent_chains;
-pub use fillet_tangent_chains::{chamfer_edges_with_options, fillet_edges_tangent_chains, fillet_edges_with_options, ChamferOptions, FilletCornerStyle, FilletOptions};
+pub use fillet_tangent_chains::{chamfer_edges_with_options, fillet_edges_tangent_chains, fillet_edges_with_options, ChamferOptions, FilletCornerStyle, FilletOptions, FilletRim};
 pub use draft_roof::{extrude_profile_brep_draft_roof, DRAFT_ROOF_REFUSAL};
 // The Rust feature-history execution engine (migration-plan Stage 4/5 foundation).
 // Deserializes the serialized `{ type, inputParams, ... }` descriptor shape, runs
@@ -652,6 +652,9 @@ pub use appearance::{BodyAppearance, ImportedColor, COLOR_METADATA_KEY};
 #[path = "solid_face_calls.rs"]
 mod solid_face_calls;
 pub use solid_face_calls::{offset_faces, solid_interference, thicken_faces, transform_faces, Interference};
+#[path = "loft_with_holes.rs"]
+mod loft_with_holes;
+pub use loft_with_holes::loft_profile_with_holes;
 mod solid_display;
 pub use solid_display::{solid_display, DisplayEdge, DisplayFace, SolidDisplay};
 #[path = "plane_section.rs"]
@@ -660,7 +663,7 @@ pub use plane_section::{solid_section, solid_section_area};
 #[path = "io/step_import/mod.rs"]
 mod step_import;
 pub use step_import::{
-    import_step, import_step_bodies, import_step_report, sew_step, import_step_trim_readings, import_step_with_appearance,
+    import_step, import_step_bodies, import_step_report, import_step_solid_set, sew_step, import_step_trim_readings, import_step_with_appearance,
     occurrence_ref_parts, read_step_assembly, read_step_assembly_outline, read_step_pmi, rewrite_occurrence_refs,
     ImportedStep, StepAssembly, StepBodyError, StepBodyTrimReadings, StepEdgeReading, StepFaceReading, StepImportReport,
     StepAssemblyOutline, StepOccurrence, StepProduct, StepSuppliedTrim, StepTrimReadings, OCCURRENCE_REF_PREFIX,

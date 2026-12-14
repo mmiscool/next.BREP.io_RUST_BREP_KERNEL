@@ -812,6 +812,16 @@ pub fn thicken_trimmed_sheet(
     // that, and its vertex-fan detector already treats two cones meeting at
     // their apex as two pieces. Where a division leaves ONE piece this is a
     // one-element vector and nothing about the result changes.
+    // A carved trim is no longer the one the caller proved regular: its
+    // pieces keep the soundness scan.
+    let proved = PROVED_REGULAR.with(|cell| cell.replace(carved.is_none() && cell.get()));
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROVED_REGULAR.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(proved);
     let mut bodies = Vec::with_capacity(regions.len());
     for region_loops in &regions {
         bodies.push(thicken_one_region(
@@ -1341,8 +1351,80 @@ fn thicken_one_region(
     // which is what a carved trim needs: two pieces that share no edge have to
     // be sound each on its own, and a scan over their union would have to know
     // they are separate to avoid reading the gap between them.
+    if PROVED_REGULAR.with(std::cell::Cell::get) {
+        return Ok(solid);
+    }
     crate::accept_sound(solid, "thickenSheet")
 }
+
+thread_local! {
+    /// Set while [`thicken_trimmed_sheet_proved_regular`] runs.
+    static PROVED_REGULAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `build` with the soundness scan on whatever the caller proved.
+fn scanned<T>(build: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROVED_REGULAR.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(PROVED_REGULAR.with(|cell| cell.replace(false)));
+    build()
+}
+
+/// `BREP_THICKEN_PROVED_REGULAR` (default on; `=0` restores the scan): whether
+/// [`thicken_trimmed_sheet_proved_regular`] skips the soundness scan.
+fn proved_regular_on() -> bool {
+    switch!("BREP_THICKEN_PROVED_REGULAR", true)
+}
+
+/// [`thicken_trimmed_sheet`] for a caller that has proved the offset regular
+/// over the whole trim, so the body the ordinary cap-and-wall builder makes
+/// is the image of `trim × [bottom, top]` under `(p, t) ↦ p + t·n(p)`, a map
+/// that is one to one. With `BREP_THICKEN_PROVED_REGULAR` on, that builder's
+/// closing soundness scan ([`crate::accept_sound`]: self-intersection and
+/// the hole-containment floor, a tessellation of the body) is skipped; the
+/// validation and the signed-volume check before it still run. With the
+/// switch off, this is [`thicken_trimmed_sheet`].
+///
+/// What the caller must hold, all three:
+///
+/// * the carrier is a plane, a cylinder or a cone: normal lines from two
+///   points of it meet nowhere (a plane), or only on the axis (each lies in
+///   its meridian plane and crosses the axis; in one meridian they are
+///   parallel), so normal segments shorter than the distance to the axis do
+///   not meet;
+/// * the offset does not reach a centre of curvature anywhere on the trim,
+///   with margin (`1 − t·κ` well above zero): no segment reaches the axis;
+/// * the trim's loops neither cross nor touch: walls stand on disjoint
+///   curves and the cap's holes are images of holes inside its outer loop.
+///
+/// Then no two faces of the body cross and every hole stays in its face,
+/// which is what the scan looks for. The thickener's own certified
+/// regularity scan of the trim still runs, and a trim it has to carve (a fold
+/// inside it) keeps the soundness scan, as do the fold band route and the
+/// periodic route's own builder.
+pub fn thicken_trimmed_sheet_proved_regular(
+    surface: &NurbsSurface,
+    loops: &[Vec<NurbsCurve>],
+    thickness: f64,
+    symmetric: bool,
+) -> Result<Vec<BrepSolid>, KernelRefusal> {
+    if !proved_regular_on() {
+        return thicken_trimmed_sheet(surface, loops, thickness, symmetric);
+    }
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROVED_REGULAR.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(PROVED_REGULAR.with(|cell| cell.replace(true)));
+    thicken_trimmed_sheet(surface, loops, thickness, symmetric)
+}
+
 
 /// `BREP_THICKEN_SEAMED_POLE` (default on; `=0` restores): a seamed
 /// sheet's pole (a revolved cap's, brep-bench `thicken/hemisphere-both-sides`)

@@ -51,6 +51,7 @@ pub struct PartPropertiesPanel {
     /// Properties button and by the window's own `×`; public so the toolbar can
     /// bind it, exactly as the Settings window's flag is.
     pub open: bool,
+    gross_document: Option<u64>,
     /// Per-frame egui widget screen rects (keyed `field:<Field>`), published for
     /// the automation layer. Rebuilt every frame.
     hits: HashMap<String, egui::Rect>,
@@ -135,10 +136,17 @@ impl PartPropertiesPanel {
         let stored = state.document_part_attributes();
         // Mass and Volume are COMPUTED from this document's geometry and the
         // density it names; a document with no geometry types its Mass.
-        let report = state.document_mass();
+        let has_nuggets = state.has_resistance_nuggets();
+        let mut gross = self.gross_document==Some(document) && has_nuggets;
+        if has_nuggets {
+            ui.checkbox(&mut gross,"Gross (include internal resistance nuggets)");
+            ui.small("BOM totals exclude internal nuggets.");
+        }
+        self.gross_document=gross.then_some(document);
+        let report = state.document_mass_mode(gross);
         let derived = brep_render::engine_state::part_mass::MassStatus::Override != report.status
             && report.solid_count > 0;
-        let shown = state.document_bom_record();
+        let shown = state.document_record_for_mass(&report);
         // Through `effective_text`, exactly as the BOM table reads its columns:
         // the stored setting is EMPTY until the user configures it, and the
         // shipped default is what the table is ordered by. Reading the raw

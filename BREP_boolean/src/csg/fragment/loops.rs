@@ -1053,6 +1053,9 @@ fn build_loop_uses<U: LoopUse>(
                 for usage in run {
                     eprintln!("   use fwd={} a=({:.9},{:.9}) b=({:.9},{:.9})", usage.forward(), usage.a().x, usage.a().y, usage.b().x, usage.b().y);
                 }
+                for (a, b) in &chain.segments {
+                    eprintln!("   chain segment ({:.9},{:.9}) -> ({:.9},{:.9})", a.x, a.y, b.x, b.y);
+                }
             }
             return Err(KernelRefusal::internal(KernelStage::Fragment, "fragment.loops", format!(
                 "fragment_face: chain {chain_id} fragmented into an incomplete run"

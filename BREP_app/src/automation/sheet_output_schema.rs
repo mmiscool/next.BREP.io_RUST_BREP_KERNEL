@@ -20,7 +20,7 @@ pub(super) fn sheet_state_schema() -> Value {
     defs["Dimension"]=dimension;
     defs["Ordinate"]=toleranced(json!({"id":text,"axis":text,"datum":text,"members":strings,"offsetMm":number,"precision":precision}));
     defs["Revision"]=closed_object_optional(json!({"rev":text,"date":text,"description":text}), &[]);
-    defs["BomTable"]=closed_object_optional(json!({"position":v2,"columnWidthMm":number,"columns":strings}), &[]);
+    defs["BomTable"]=closed_object_optional(json!({"position":v2,"columnWidthMm":number,"columns":strings,"source":{"type":"string","enum":["parts","cuts","welds"]}}), &["source"]);
     defs["Sheet"]=closed_object_optional(json!({"id":text,"name":text,"size":text,"widthMm":number,"heightMm":number,"border":boolean,"borderInsetMm":number,
         "titleBlock":boolean,"notes":text,"views":array(reference("PlacedView")),"dimensions":array(reference("Dimension")),
         "ordinates":array(reference("Ordinate")),"revisions":array(reference("Revision")),"bomTable":reference("BomTable")}), &["revisions","bomTable"]);

@@ -2789,6 +2789,83 @@ pub(in crate::blend) fn closed_revolution_axis(first: &BlendMate, second: &Blend
     Some((axis_origin, base_axis))
 }
 
+/// For a round on a planar cap a small inner parallel need not be a
+/// noisy pole. Its signed radius is the cylinder radius less the ball
+/// radius. Verify the signed displacement on every section
+/// in the near-axis band of the revolution builder. The plane contact,
+/// the ball centre and the two outer controls then all have strictly
+/// positive radii on one ray, so convex combinations stay off the axis.
+pub(in crate::blend) fn rim_clearance(
+    stations: &[Station],
+    first: &BlendMate,
+    second: &BlendMate,
+    origin: Vec3,
+    axis: Vec3,
+) -> Option<Vec3> {
+    let is_plane = |m: &BlendMate| matches!(m.face.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. }));
+    let plane_first = is_plane(first);
+    if plane_first == is_plane(second) || [first, second].iter().any(|m| (m.rho > 0.0) == m.face.same_sense) {
+        return None;
+    }
+    let radial = |p: Vec3| {
+        let d = p.sub(origin);
+        d.sub(axis.scale(axis.dot(d)))
+    };
+    let contacts = |s: &Station| if plane_first { (s.p1, s.p2) } else { (s.p2, s.p1) };
+    let seat = stations.first()?;
+    let (cap, wall) = contacts(seat);
+    let outer = radial(wall).length();
+    let r = first.rho.abs();
+    let clearance = outer - r;
+    let model = crate::KernelTolerances::default().model;
+    if !(clearance > 10.0 * model && clearance <= 1e-4 * outer + model
+        && (seat.weight - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9) {
+        return None;
+    }
+    let bar = model.min(1e-9 * (1.0 + outer));
+    for s in stations {
+        let (p, q) = contacts(s);
+        let direction = radial(q).normalized().ok()?;
+        let cap_offset = p.sub(s.center);
+        let radial_step = direction.scale(r);
+        if (s.weight - seat.weight).abs() > 1e-9
+            || radial(p).sub(direction.scale(clearance)).length() > bar
+            || axis.dot(p.sub(cap)).abs() > bar || axis.dot(q.sub(wall)).abs() > bar
+            || (cap_offset.dot(axis).abs() - r).abs() > bar || cap_offset.cross(axis).length() > bar
+            || q.sub(s.center).sub(radial_step).length() > bar
+            || s.apex.sub(p).sub(radial_step).length() > bar {
+            return None;
+        }
+    }
+    if crate::debug_flag!("BREP_DEBUG_RIM_CLEARANCE") {
+        eprintln!("rim clearance: outer {outer}, ball {r}, cap {clearance}");
+    }
+    radial(wall).normalized().ok()
+}
+
+/// Revolve each control of the certified section on its own circle
+/// with common angular parameter. Keep the apex weight in the tensor.
+fn rim_with_clearance(
+    stations: &[Station],
+    first: &BlendMate,
+    second: &BlendMate,
+    origin: Vec3,
+    axis: Vec3,
+) -> Option<crate::NurbsSurface> {
+    let x = rim_clearance(stations, first, second, origin, axis)?;
+    let seat = stations.first()?;
+    let circle = |p: Vec3| {
+        let d = p.sub(origin);
+        let center = origin.add(axis.scale(axis.dot(d)));
+        crate::make_arc(center, x, axis.cross(x), d.dot(x), 0.0, std::f64::consts::TAU).ok()
+    };
+    let mut apex = circle(seat.apex)?;
+    for control in &mut apex.control_points {
+        *control = control.scale(seat.weight);
+    }
+    crate::blend::rows::surface_from_rows(2, &circle(seat.p1)?, &circle(seat.p2)?, Some(&apex), true).ok()
+}
+
 pub(super) fn exact_closed_revolution_rows(
     stations: &[Station],
     first: &BlendMate,
@@ -2828,8 +2905,14 @@ pub(super) fn exact_closed_revolution_rows(
                 ],
             ).or_refuse(KernelStage::Refine, "new")?
         };
-        let surface =
-            crate::make_revolution(axis_origin, axis, &generatrix, std::f64::consts::TAU).or_refuse(KernelStage::Refine, "make_revolution")?;
+        let surface = crate::make_revolution(axis_origin, axis, &generatrix, std::f64::consts::TAU)
+            .or_else(|error| {
+                if !chamfer && crate::switch!("BREP_BLEND_RIM_CLEARANCE", true) {
+                    rim_with_clearance(stations, first, second, axis_origin, axis).ok_or(error)
+                } else {
+                    Err(error)
+                }
+            }).or_refuse(KernelStage::Refine, "make_revolution")?;
         let cr = surface.iso_curve_v(0.0).or_refuse(KernelStage::Refine, "iso_curve_v")?;
         let cs = surface.iso_curve_v(1.0).or_refuse(KernelStage::Refine, "iso_curve_v")?;
         // The exact 3D rims are circles about the centre line, but on a

@@ -31,7 +31,7 @@ pub fn symbol_fields() -> Vec<(&'static str, Value)> {
     vec![
         ("style", json!({"type": "options", "label": "Style", "options": ["SYMBOL", "TEXT"], "default_value": "SYMBOL",
             "hint": "SYMBOL draws the standard weld symbol; TEXT keeps the plain text leader."})),
-        ("standard", json!({"type": "options", "label": "Standard", "options": ["AWS", "ISO"], "default_value": "AWS",
+        ("standard", json!({"type": "options", "label": "Standard", "options": ["DOCUMENT", "AWS", "ISO"], "default_value": "DOCUMENT",
             "hint": "AWS A2.4 (the arrow side's symbol below the reference line) or ISO 2553 (solid and dashed reference lines, z leg size)."})),
         ("side", json!({"type": "options", "label": "Weld side", "options": ["ARROW", "OTHER", "BOTH"], "default_value": "ARROW",
             "hint": "Which side of the joint the weld is on, relative to the arrow. A weld on both sides (a fillet's Sides BOTH, a double groove) draws both."})),

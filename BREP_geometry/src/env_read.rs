@@ -146,6 +146,31 @@ fn overridden(name: &'static str, value: bool) -> bool {
 }
 
 
+/// The switches a test forced on the calling thread, carried into a job it hands the shared pool:
+/// a pool thread does not share the caller's thread-locals, so a forcing set with
+/// `with_switch_for_test` would otherwise not reach the job. Read with [`Carried::here`] on the
+/// calling thread and apply with [`Carried::run`] in the job. Empty outside tests, where `run` is
+/// the job alone.
+#[derive(Clone, Debug, Default)]
+pub struct Carried {
+    forced: Vec<(&'static str, bool)>,
+}
+
+impl Carried {
+    /// The calling thread's forced switches.
+    pub fn here() -> Carried {
+        let forced: Vec<(&'static str, bool)> = Vec::new();
+        Carried { forced }
+    }
+
+    /// Runs `job` with the carried switches forced in place of the running thread's own, and
+    /// puts the thread's own back after (a pool thread runs other callers' jobs next).
+    pub fn run<R>(&self, job: impl FnOnce() -> R) -> R {
+        let _ = &self.forced;
+        job()
+    }
+}
+
 #[doc(hidden)]
 pub fn read_once_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

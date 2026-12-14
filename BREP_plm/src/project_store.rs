@@ -849,3 +849,236 @@ impl Db {
         Ok(saved)
     }
 }
+
+// ===========================================================================
+// Run history
+// ===========================================================================
+
+/// A room's run history in the PLM: one record per run (the brief, the
+/// agent's reply, which model it ran with, a goal turn and its report), sent
+/// by the room when a run ends or its queue, hold or goal changes, and read
+/// back when the room starts. So a room stop (its working copy goes) keeps
+/// the record of what the agent did and why a goal paused.
+///
+/// The records are files beside the project's canvas,
+/// `<data>/projects/<id>/history/<run>.json`: in the backup with the canvas,
+/// never in the metadata held in memory. The room decides what a record
+/// holds and leaves out anything secret; the PLM bounds its size and count.
+/// Only the project's running room reads or writes them (its room token);
+/// people see them in the room, which only the project's members reach.
+pub const HISTORY_DIR: &str = "history";
+/// The largest run record the PLM keeps, in bytes.
+pub const RUN_RECORD_MAX: usize = 64 * 1024;
+/// The newest this many run records of a project are kept; older ones are
+/// removed as new ones arrive.
+pub const RUN_RECORDS_KEPT: usize = 300;
+
+static HISTORY_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A room's run id: the milliseconds it was made at (20 digits, so the
+/// names sort by age) and a short random tail.
+pub fn valid_run_id(id: &str) -> bool {
+    let Some((millis, tail)) = id.split_once('-') else { return false };
+    millis.len() == 20
+        && millis.bytes().all(|b| b.is_ascii_digit())
+        && (1..=32).contains(&tail.len())
+        && tail.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn history_dir(data: &std::path::Path, project_id: &str) -> Result<std::path::PathBuf, Error> {
+    Ok(crate::project_workspaces::paths(data, project_id)?.root.join(HISTORY_DIR))
+}
+
+/// Keep `bytes` as the record of run `id` of project `project_id`, replacing
+/// an earlier one; then keep only the newest [`RUN_RECORDS_KEPT`].
+pub fn save_run_record(data: &std::path::Path, project_id: &str, id: &str, bytes: &[u8]) -> Result<(), Error> {
+    if !valid_run_id(id) {
+        return Err(Error::bad_request("not a run id"));
+    }
+    if bytes.len() > RUN_RECORD_MAX {
+        return Err(Error {
+            status: axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            message: format!("a run record is at most {} KB", RUN_RECORD_MAX / 1024),
+        });
+    }
+    let record: Value = serde_json::from_slice(bytes).map_err(|_| Error::bad_request("a run record is JSON"))?;
+    if record.get("id").and_then(Value::as_str) != Some(id) {
+        return Err(Error::bad_request("the record is not of that run"));
+    }
+    let dir = history_dir(data, project_id)?;
+    let _turn = HISTORY_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(&dir).map_err(Error::internal)?;
+    let target = dir.join(format!("{id}.json"));
+    let part = dir.join(format!("{id}.json.part"));
+    std::fs::write(&part, bytes).and_then(|_| std::fs::rename(&part, &target)).map_err(Error::internal)?;
+    let mut names = record_names(&dir);
+    if names.len() > RUN_RECORDS_KEPT {
+        names.sort();
+        for old in &names[..names.len() - RUN_RECORDS_KEPT] {
+            let _ = std::fs::remove_file(dir.join(format!("{old}.json")));
+        }
+    }
+    Ok(())
+}
+
+fn record_names(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter_map(|name| name.strip_suffix(".json").map(str::to_string))
+        .filter(|id| valid_run_id(id))
+        .collect()
+}
+
+/// The project's run records, oldest first (at most [`RUN_RECORDS_KEPT`]).
+/// A record that cannot be read is left out.
+pub fn run_records(data: &std::path::Path, project_id: &str) -> Result<Vec<Value>, Error> {
+    let dir = history_dir(data, project_id)?;
+    let mut names = record_names(&dir);
+    names.sort();
+    let skip = names.len().saturating_sub(RUN_RECORDS_KEPT);
+    Ok(names[skip..]
+        .iter()
+        .filter_map(|id| std::fs::read(dir.join(format!("{id}.json"))).ok())
+        .filter_map(|bytes| serde_json::from_slice(&bytes).ok())
+        .collect())
+}
+
+/// How many run records project `project_id` keeps and their bytes, for the
+/// administrator's room list.
+pub fn run_history_size(data: &std::path::Path, project_id: &str) -> (usize, u64) {
+    let Ok(dir) = history_dir(data, project_id) else { return (0, 0) };
+    record_names(&dir)
+        .iter()
+        .filter_map(|id| std::fs::metadata(dir.join(format!("{id}.json"))).ok())
+        .fold((0, 0), |(n, bytes), m| (n + 1, bytes + m.len()))
+}
+
+// ===========================================================================
+// Shared briefs
+// ===========================================================================
+
+/// A room's shared briefs (saved briefs the room's members open and reuse),
+/// kept by the PLM so a room stop does not lose them: one file each,
+/// `<data>/projects/<id>/briefs/<brief>.json`, beside the run history and in
+/// the backup. Saved by a person, so none is ever dropped to make room: past
+/// [`SHARED_BRIEFS_KEPT`] a new one is refused (saving over one is not).
+pub const BRIEFS_DIR: &str = "briefs";
+/// The largest shared brief the PLM keeps, in bytes.
+pub const SHARED_BRIEF_MAX: usize = 512 * 1024;
+/// The most shared briefs a project keeps.
+pub const SHARED_BRIEFS_KEPT: usize = 500;
+
+/// A shared brief's id: 48 hex digits, as the room makes them.
+pub fn valid_brief_id(id: &str) -> bool {
+    id.len() == 48 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn briefs_dir(data: &std::path::Path, project_id: &str) -> Result<std::path::PathBuf, Error> {
+    Ok(crate::project_workspaces::paths(data, project_id)?.root.join(BRIEFS_DIR))
+}
+
+fn brief_names(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter_map(|name| name.strip_suffix(".json").map(str::to_string))
+        .filter(|id| valid_brief_id(id))
+        .collect()
+}
+
+/// Keep `bytes` as shared brief `id` of project `project_id`.
+pub fn save_shared_brief(data: &std::path::Path, project_id: &str, id: &str, bytes: &[u8]) -> Result<(), Error> {
+    if !valid_brief_id(id) {
+        return Err(Error::bad_request("not a shared brief id"));
+    }
+    if bytes.len() > SHARED_BRIEF_MAX {
+        return Err(Error {
+            status: axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            message: format!("a shared brief is at most {} KB", SHARED_BRIEF_MAX / 1024),
+        });
+    }
+    let brief: Value = serde_json::from_slice(bytes).map_err(|_| Error::bad_request("a shared brief is JSON"))?;
+    if brief.get("id").and_then(Value::as_str) != Some(id) {
+        return Err(Error::bad_request("the brief is not that one"));
+    }
+    let dir = briefs_dir(data, project_id)?;
+    let _turn = HISTORY_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let target = dir.join(format!("{id}.json"));
+    if !target.exists() && brief_names(&dir).len() >= SHARED_BRIEFS_KEPT {
+        return Err(Error::bad_request(format!(
+            "the project keeps at most {SHARED_BRIEFS_KEPT} shared briefs; save over one instead"
+        )));
+    }
+    std::fs::create_dir_all(&dir).map_err(Error::internal)?;
+    let part = dir.join(format!("{id}.json.part"));
+    std::fs::write(&part, bytes).and_then(|_| std::fs::rename(&part, &target)).map_err(Error::internal)?;
+    Ok(())
+}
+
+/// The project's shared briefs. One that cannot be read is left out.
+pub fn shared_briefs(data: &std::path::Path, project_id: &str) -> Result<Vec<Value>, Error> {
+    let dir = briefs_dir(data, project_id)?;
+    let mut names = brief_names(&dir);
+    names.sort();
+    Ok(names
+        .iter()
+        .filter_map(|id| std::fs::read(dir.join(format!("{id}.json"))).ok())
+        .filter_map(|bytes| serde_json::from_slice(&bytes).ok())
+        .collect())
+}
+
+// ===========================================================================
+// Canvas agents
+// ===========================================================================
+
+/// A room's canvas agents (their settings, turns and what each has seen of
+/// the board), kept by the PLM as one document so a room stop does not lose
+/// them: `<data>/projects/<id>/agents/canvas.json`, in the backup. The room
+/// sends the whole document after each change; the newest replaces the last.
+pub const AGENTS_DIR: &str = "agents";
+const CANVAS_AGENTS_FILE: &str = "canvas.json";
+/// The largest canvas agents document the PLM keeps, in bytes.
+pub const CANVAS_AGENTS_MAX: usize = 8 * 1024 * 1024;
+
+/// Keep `bytes` as project `project_id`'s canvas agents.
+pub fn save_canvas_agents(data: &std::path::Path, project_id: &str, bytes: &[u8]) -> Result<(), Error> {
+    if bytes.len() > CANVAS_AGENTS_MAX {
+        return Err(Error {
+            status: axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            message: format!("the canvas agents are at most {} MB", CANVAS_AGENTS_MAX / (1024 * 1024)),
+        });
+    }
+    if !serde_json::from_slice::<Value>(bytes).is_ok_and(|v| v.is_object()) {
+        return Err(Error::bad_request("the canvas agents are a JSON object"));
+    }
+    let dir = crate::project_workspaces::paths(data, project_id)?.root.join(AGENTS_DIR);
+    let _turn = HISTORY_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(&dir).map_err(Error::internal)?;
+    let part = dir.join(format!("{CANVAS_AGENTS_FILE}.part"));
+    std::fs::write(&part, bytes).and_then(|_| std::fs::rename(&part, dir.join(CANVAS_AGENTS_FILE))).map_err(Error::internal)?;
+    Ok(())
+}
+
+/// The project's canvas agents, when the PLM keeps them.
+pub fn canvas_agents(data: &std::path::Path, project_id: &str) -> Result<Option<Value>, Error> {
+    let file = crate::project_workspaces::paths(data, project_id)?.root.join(AGENTS_DIR).join(CANVAS_AGENTS_FILE);
+    match std::fs::read(&file) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::internal(error)),
+    }
+}
+
+/// The size in bytes of the canvas agents project `project_id` keeps (0:
+/// none), for the administrator's room list.
+pub fn canvas_agents_size(data: &std::path::Path, project_id: &str) -> u64 {
+    crate::project_workspaces::paths(data, project_id)
+        .ok()
+        .and_then(|p| std::fs::metadata(p.root.join(AGENTS_DIR).join(CANVAS_AGENTS_FILE)).ok())
+        .map_or(0, |m| m.len())
+}

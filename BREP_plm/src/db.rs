@@ -505,21 +505,34 @@ impl Db {
 
     /// A change that writes files before its metadata ([`Db::write_document`]):
     /// `prepare` runs the checks and computes the change under a read,
-    /// `files` writes the files with no lock held (a sync to a slow disk holds
-    /// only this request), and `apply` makes the change under the exclusive
-    /// lock. The store's writer is held from before `prepare` until the commit,
-    /// so no other change can come between the checks and the change. The
-    /// files land before the metadata that describes them, as before.
+    /// `files` writes the files, and `apply` makes the change under the
+    /// exclusive lock. The files land before the metadata that describes them.
+    ///
+    /// The store's writer, which every change queues on, is NOT held while a
+    /// file is written and synced: on a starved disk that sync took minutes
+    /// and every other change (a part created, a small save) waited behind it
+    /// (live, 2026-12-10). So `prepare` and `files` run twice. First with no
+    /// writer: each file [`write_atomic`] writes goes to its temporary and is
+    /// synced, but not renamed into place. Then, holding the writer from
+    /// before `prepare` until the commit, as before, so no other change comes
+    /// between the checks and the change: the checks again, and `files`
+    /// again, where a file whose bytes match the synced temporary is only
+    /// renamed into place (quick), and any other file is written as before.
+    /// A temporary not used is removed.
     pub(crate) fn mutate_with_files<P, F, R>(
         &self,
-        prepare: impl FnOnce(&State) -> Result<P, Error>,
-        files: impl FnOnce(&P) -> Result<F, Error>,
+        prepare: impl Fn(&State) -> Result<P, Error>,
+        files: impl Fn(&P) -> Result<F, Error>,
         apply: impl FnOnce(&mut State, P, F) -> Result<R, Error>,
     ) -> Result<R, Error> {
         off_the_runtime(|| {
+            let staged = match self.read(&prepare) {
+                Ok(plan) => stage_files(|| files(&plan).map(|_| ())),
+                Err(_) => StagedFiles::default(),
+            };
             let writer = self.sql.begin_change();
-            let plan = self.read(prepare)?;
-            let written = files(&plan)?;
+            let plan = self.read(&prepare)?;
+            let written = staged.use_for(|| files(&plan))?;
             self.mutate_holding(writer, move |state| apply(state, plan, written))
         })
     }
@@ -1070,6 +1083,42 @@ pub fn delay_file_syncs(delay: std::time::Duration) {
 }
 
 pub(crate) fn write_atomic(path: &Path, body: impl AsRef<[u8]>) -> io::Result<()> {
+    let body = body.as_ref();
+    match STAGING.with(|s| s.borrow().as_ref().map(|s| s.collecting)) {
+        // The first pass of [`Db::mutate_with_files`]: synced, not yet in place.
+        Some(true) => {
+            let temp = write_synced_temp(path, body)?;
+            STAGING.with(|s| {
+                if let Some(s) = s.borrow_mut().as_mut() {
+                    s.files.push(StagedFile { path: path.to_path_buf(), digest: digest(body), temp });
+                }
+            });
+            return Ok(());
+        }
+        // Its second pass, under the writer: the same bytes are only renamed.
+        Some(false) => {
+            let staged = STAGING.with(|s| {
+                let mut s = s.borrow_mut();
+                let s = s.as_mut()?;
+                let at = s.files.iter().position(|f| f.path == path && f.digest == digest(body))?;
+                Some(s.files.remove(at))
+            });
+            if let Some(file) = staged {
+                return fs::rename(&file.temp, path).inspect_err(|_| {
+                    let _ = fs::remove_file(&file.temp);
+                });
+            }
+        }
+        None => {}
+    }
+    let temp = write_synced_temp(path, body)?;
+    fs::rename(&temp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })
+}
+
+/// `body` in a new temporary beside `path`, synced; removed if any step fails.
+fn write_synced_temp(path: &Path, body: &[u8]) -> io::Result<PathBuf> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1079,19 +1128,103 @@ pub(crate) fn write_atomic(path: &Path, body: impl AsRef<[u8]>) -> io::Result<()
     let temp = path.with_file_name(temp_name);
     let written = (|| {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
-        file.write_all(body.as_ref())?;
+        file.write_all(body)?;
         let delay = FILE_SYNC_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed);
         if delay > 0 {
             std::thread::sleep(std::time::Duration::from_millis(delay));
         }
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)
+        file.sync_all()
     })();
-    if written.is_err() {
-        let _ = fs::remove_file(&temp);
+    match written {
+        Ok(()) => Ok(temp),
+        Err(error) => {
+            let _ = fs::remove_file(&temp);
+            Err(error)
+        }
     }
-    written
+}
+
+fn digest(body: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(body).into()
+}
+
+/// A file written and synced by the first pass of [`Db::mutate_with_files`].
+struct StagedFile {
+    path: PathBuf,
+    digest: [u8; 32],
+    temp: PathBuf,
+}
+
+struct Staging {
+    /// The first pass (no writer held); `false` is the second, under it.
+    collecting: bool,
+    files: Vec<StagedFile>,
+}
+
+thread_local! {
+    static STAGING: std::cell::RefCell<Option<Staging>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether this thread is in the first pass of [`Db::mutate_with_files`]: a
+/// step that moves a file into place ([`crate::attach::place`]) waits for
+/// the second.
+pub(crate) fn staging_files() -> bool {
+    STAGING.with(|s| s.borrow().as_ref().is_some_and(|s| s.collecting))
+}
+
+/// The files the first pass wrote; any not used are removed when dropped.
+#[derive(Default)]
+struct StagedFiles(Vec<StagedFile>);
+
+impl StagedFiles {
+    /// Run the second pass with these files to hand.
+    fn use_for<T>(mut self, files: impl FnOnce() -> T) -> T {
+        let mut restore = Restore(Some(STAGING.with(|s| s.replace(Some(Staging { collecting: false, files: std::mem::take(&mut self.0) })))));
+        let out = files();
+        if let Some(left) = STAGING.with(|s| s.replace(restore.0.take().expect("restored once"))) {
+            self.0 = left.files;
+        }
+        out
+    }
+}
+
+impl Drop for StagedFiles {
+    fn drop(&mut self) {
+        for file in self.0.drain(..) {
+            let _ = fs::remove_file(&file.temp);
+        }
+    }
+}
+
+/// Puts back this thread's staging state if a pass panics, so a later write
+/// on the thread is not taken for a staged one; the pass's temporaries go.
+struct Restore(Option<Option<Staging>>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0.take() {
+            if let Some(left) = STAGING.with(|s| s.replace(previous)) {
+                for file in left.files {
+                    let _ = fs::remove_file(&file.temp);
+                }
+            }
+        }
+    }
+}
+
+/// Run the first pass: every file written is synced to its temporary and
+/// kept for the second. A pass that fails keeps nothing (the second pass then
+/// writes every file itself, as it always could).
+fn stage_files(files: impl FnOnce() -> Result<(), Error>) -> StagedFiles {
+    let mut restore = Restore(Some(STAGING.with(|s| s.replace(Some(Staging { collecting: true, files: Vec::new() })))));
+    let result = files();
+    let previous = restore.0.take().expect("restored once");
+    let staged = StagedFiles(STAGING.with(|s| s.replace(previous)).map(|s| s.files).unwrap_or_default());
+    match result {
+        Ok(()) => staged,
+        Err(_) => StagedFiles::default(),
+    }
 }
 
 // ===========================================================================

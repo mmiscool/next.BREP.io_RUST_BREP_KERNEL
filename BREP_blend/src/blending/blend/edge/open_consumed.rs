@@ -1,4 +1,4 @@
-//! `BREP_FILLET_ROLLOVER_BUILD` (default off): an OPEN convex edge whose one
+//! `BREP_FILLET_ROLLOVER_BUILD`: an OPEN convex edge whose one
 //! mate is a planar STRIP narrower than the ball's reach, a quad whose far
 //! edge runs abreast of the blended edge with a tangent round (the "pad")
 //! beyond it, and whose two end edges lie on the faces that cap the edge.

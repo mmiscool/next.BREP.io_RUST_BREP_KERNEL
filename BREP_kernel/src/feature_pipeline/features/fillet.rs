@@ -19,6 +19,21 @@ pub fn execute(ctx: &FeatureContext) -> FeatureResult {
 }
 
 fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
+    // "Rim": RIDE rounds a concave edge whose ball cannot reach its floor
+    // (the floor ends at a rim nearer than the ball's contact) with the ball
+    // riding that rim; absent (a document saved before the option) or CLIP
+    // keeps the outline clip, so no saved document changes shape. A new
+    // fillet is seeded RIDE (the schema default). The choice holds for every
+    // build below: the options call, the variable radius, the wrapped and
+    // reseamed corners, the rerun along a tangent chain.
+    if ride_rims(ctx) {
+        brep_blend::fillet::with_ridden_rims(|| build_with_rim(ctx, crate::FilletRim::Ride))
+    } else {
+        brep_blend::fillet::with_clipped_rims(|| build_with_rim(ctx, crate::FilletRim::Clip))
+    }
+}
+
+fn build_with_rim(ctx: &FeatureContext, rim: crate::FilletRim) -> Result<FeatureResult, FeatureRefusal> {
     let selection = common::resolve_blend_selection(ctx)?;
     let mut result = FeatureResult::empty(ctx.id.clone(), ctx.feature_type.clone());
     result.unresolved = selection.unresolved;
@@ -68,6 +83,34 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         }
     }
 
+    // A picked FACE means the corners along its boundary. A boundary edge
+    // where the face runs on smoothly into its neighbour (tangent along its
+    // whole length: a plane leaving a round, or a shelled body's offset of
+    // one) has no corner, and the blend refused the whole selection over it
+    // ("dihedral angle too degenerate"). Such an edge is skipped with a note.
+    // An edge picked by name is never skipped.
+    let smooth = drop_smooth_face_edges(&mut target)?;
+    if !smooth.is_empty() {
+        if target.edge_points.is_empty() {
+            let refusal = KernelRefusal::input(
+                KernelStage::Collect,
+                "smooth_face_edges",
+                format!(
+                    "fillet: every edge of the picked face{} meets its neighbour smoothly ({}), so there is no corner to round",
+                    if smooth.len() == 1 { "" } else { "s" },
+                    smooth.join(", ")
+                ),
+            );
+            return Ok(ctx.fail(refusal));
+        }
+        result.notes.push(format!(
+            "Fillet: {} {} a picked face smoothly into its neighbour (no corner to round) and {} skipped",
+            smooth.join(", "),
+            if smooth.len() == 1 { "joins" } else { "join" },
+            if smooth.len() == 1 { "was" } else { "were" },
+        ));
+    }
+
     let radius = ctx.number("radius")?;
     // A non-positive / non-finite radius is a soft no-op.
     if !(radius.is_finite() && radius > 0.0) {
@@ -80,13 +123,29 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         .filter(|value| value.is_finite() && *value > 0.0 && (*value - radius).abs() > 1e-9);
 
     // "Follow tangent": every edge picked AS AN EDGE grows to its whole G1
-    // tangent chain on the solid (a picked face keeps meaning its own
-    // boundary edges, unchanged), derived
+    // tangent chain on the solid (a picked face, without the marker below,
+    // keeps meaning its own boundary edges), derived
     // afresh on every run from the resolved references, so replay re-reads
     // it by name and never stores it. A key the document does not carry
     // reads as OFF: documents written before the option exist are unchanged;
     // a new feature takes the schema's `true`.
-    let followed = if follow_tangent(ctx) { follow_tangent_chains(&mut target)? } else { Vec::new() };
+    //
+    // A fillet made since the `faceTangentChains` marker exists (the schema
+    // default; no form draws it) grows a picked FACE's boundary edges the same
+    // way, so a face whose edge runs on tangentially past the face's corner
+    // rounds the whole run. A walked edge along which the faces meet smoothly
+    // has no corner and is not added. A saved fillet without the marker keeps
+    // its face picks to their own edges.
+    let faces_follow = follow_tangent(ctx) && face_tangent_chains(ctx);
+    let (followed, smooth_walked) = if follow_tangent(ctx) { follow_tangent_chains(&mut target, faces_follow)? } else { (Vec::new(), Vec::new()) };
+    if !smooth_walked.is_empty() {
+        result.notes.push(format!(
+            "Fillet: {} {} a picked face's tangent chain smoothly (no corner to round) and {} not added",
+            smooth_walked.join(", "),
+            if smooth_walked.len() == 1 { "continues" } else { "continue" },
+            if smooth_walked.len() == 1 { "was" } else { "were" },
+        ));
+    }
     if !followed.is_empty() {
         let requested = common::reference_names(ctx.param("edges"));
         let fulfilment = result.fulfilment.get_or_insert_with(|| crate::feature_pipeline::Fulfilment {
@@ -126,7 +185,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
             &target.edge_points,
             Some(&blend_names),
             radius,
-            crate::FilletOptions { follow_tangent_chains: false, refuse_pinch: false, ..Default::default() },
+            crate::FilletOptions { follow_tangent_chains: false, refuse_pinch: false, rim, ..Default::default() },
             Some(&blend_base),
         ),
     })
@@ -230,6 +289,12 @@ fn wrap_corners(ctx: &FeatureContext) -> bool {
     ctx.param("wrapCorners").and_then(|value| value.as_bool()).unwrap_or(false)
 }
 
+/// The `rim` input: only an explicit `RIDE` asks for the ridden rim; absent
+/// (a document saved before the option) or `CLIP` is the outline clip.
+fn ride_rims(ctx: &FeatureContext) -> bool {
+    ctx.param("rim").and_then(|value| value.as_str()).is_some_and(|rim| rim.eq_ignore_ascii_case("RIDE"))
+}
+
 /// The `cornerStyle` input: only an explicit `MITRE` asks for mitres; absent
 /// (a document saved before the option) or `ROLLED` is the rolled corner.
 fn mitre_corners(ctx: &FeatureContext) -> bool {
@@ -283,10 +348,19 @@ fn follow_tangent(ctx: &FeatureContext) -> bool {
     ctx.param("followTangent").and_then(|value| value.as_bool()).unwrap_or(false)
 }
 
-/// Append the tangent-chain edges of `target`'s edge picks to it, keeping its
-/// points, names and ids parallel; returns the added edges' names. An edge a
-/// picked face already gathered is not added twice: the walk treats every
-/// selected edge as taken.
+/// The `faceTangentChains` marker, read RAW: only an explicit `true` (every
+/// fillet made since the marker exists, by its schema default) lets a picked
+/// face's edges follow their tangent chains; a fillet saved before reads off.
+fn face_tangent_chains(ctx: &FeatureContext) -> bool {
+    ctx.param("faceTangentChains").and_then(|value| value.as_bool()).unwrap_or(false)
+}
+
+/// The fillet's always-hidden params: `faceTangentChains` is a marker, never
+/// drawn, so editing a fillet saved without it never writes it.
+pub fn hidden_params(_values: &serde_json::Value) -> Vec<&'static str> {
+    vec!["faceTangentChains"]
+}
+
 /// Remove the target's seam edges (the same face on both sides), returning
 /// their names.
 fn drop_seam_edges(target: &mut common::BlendTarget) -> Result<Vec<String>, FeatureRefusal> {
@@ -329,19 +403,89 @@ fn drop_seam_edges(target: &mut common::BlendTarget) -> Result<Vec<String>, Feat
     Ok(names)
 }
 
-fn follow_tangent_chains(target: &mut common::BlendTarget) -> Result<Vec<String>, FeatureRefusal> {
-    let expansion = crate::with_registered_solid_str(target.handle, |solid| {
-        common::tangent_chain_expansion(solid, &target.picked_edge_ids, &target.edge_ids)
+/// Remove the edges a picked face contributed (not picked by name) along
+/// which the two faces meet smoothly, returning their names. Smooth means the
+/// dihedral scan read every station and each is within the blend's own
+/// degenerate-angle bar (1e-6 rad) of flat; an edge the scan cannot read, or
+/// one that creases anywhere, stays in the selection.
+fn drop_smooth_face_edges(target: &mut common::BlendTarget) -> Result<Vec<String>, FeatureRefusal> {
+    const FLAT: f64 = 1e-6;
+    let smooth: Vec<u64> = crate::with_registered_solid_str(target.handle, |solid| {
+        Ok(target
+            .edge_ids
+            .iter()
+            .copied()
+            .filter(|edge_id| !target.picked_edge_ids.contains(edge_id))
+            .filter(|edge_id| {
+                brep_blend::fillet::scan_dihedral(solid, *edge_id).is_ok_and(|profile| {
+                    let pi = std::f64::consts::PI;
+                    profile.samples == brep_blend::fillet::DIHEDRAL_SCAN_STATIONS
+                        && profile.min_angle >= pi - FLAT
+                        && profile.max_angle <= pi + FLAT
+                })
+            })
+            .collect())
+    })
+    .map_err(|error| KernelRefusal::internal(KernelStage::Collect, "smooth_face_edges", error))?;
+    let mut names = Vec::new();
+    let mut index = 0;
+    while index < target.edge_ids.len() {
+        if smooth.contains(&target.edge_ids[index]) {
+            target.edge_ids.remove(index);
+            target.edge_points.remove(index);
+            names.push(target.edge_names.remove(index));
+        } else {
+            index += 1;
+        }
+    }
+    Ok(names)
+}
+
+/// Append the tangent-chain edges of `target`'s edge picks (with
+/// `faces_follow`, of every selected edge, a picked face's included) to it,
+/// keeping its points, names and ids parallel; returns the added edges' names
+/// and, with `faces_follow`, the names of walked edges left out because their
+/// faces meet smoothly. An edge a picked face already gathered is not added
+/// twice: the walk treats every selected edge as taken.
+fn follow_tangent_chains(target: &mut common::BlendTarget, faces_follow: bool) -> Result<(Vec<String>, Vec<String>), FeatureRefusal> {
+    const FLAT: f64 = 1e-6;
+    let seeds = if faces_follow { target.edge_ids.clone() } else { target.picked_edge_ids.clone() };
+    let (expansion, smooth) = crate::with_registered_solid_str(target.handle, |solid| {
+        let expansion = common::tangent_chain_expansion(solid, &seeds, &target.edge_ids)?;
+        // With face seeds, a walked edge whose faces meet smoothly (the
+        // same test as a picked face's own smooth edges) is not a corner.
+        let smooth: Vec<u64> = if faces_follow {
+            expansion
+                .iter()
+                .map(|(id, _, _)| *id)
+                .filter(|id| {
+                    brep_blend::fillet::scan_dihedral(solid, *id).is_ok_and(|profile| {
+                        let pi = std::f64::consts::PI;
+                        profile.samples == brep_blend::fillet::DIHEDRAL_SCAN_STATIONS
+                            && profile.min_angle >= pi - FLAT
+                            && profile.max_angle <= pi + FLAT
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok((expansion, smooth))
     })
     .map_err(|error| KernelRefusal::internal(KernelStage::Collect, "tangent_chain", error))?;
     let mut added = Vec::with_capacity(expansion.len());
+    let mut skipped = Vec::new();
     for (id, point, name) in expansion {
+        if smooth.contains(&id) {
+            skipped.push(name);
+            continue;
+        }
         target.edge_ids.push(id);
         target.edge_points.push(point);
         target.edge_names.push(name.clone());
         added.push(name);
     }
-    Ok(added)
+    Ok((added, skipped))
 }
 
 /// The fallback for a selection that refused while ending inside a tangent
@@ -441,7 +585,12 @@ pub fn schema() -> serde_json::Value {
             "type": "boolean",
             "default_value": true,
             "label": "Follow tangent",
-            "hint": "Grow each selected edge to its whole tangent (G1) chain: pick one edge of a rounded rectangle and the fillet runs around the whole loop. A chain stops at a sharp corner and at a vertex where more than one edge continues it tangentially. The added edges are listed on the feature. New fillets start with it on; a fillet saved before the option existed reads as off."
+            "hint": "Grow each selected edge, and each edge of a selected face, to its whole tangent (G1) chain: pick one edge of a rounded rectangle and the fillet runs around the whole loop. An edge along which the faces meet smoothly is not added. A chain stops at a sharp corner and at a vertex where more than one edge continues it tangentially. The added edges are listed on the feature. New fillets start with it on; a fillet saved before the option existed reads as off, and in one saved before December 2026 a selected face's edges are not grown."
+        },
+        "faceTangentChains": {
+            "type": "boolean",
+            "default_value": true,
+            "hint": "Marker, never drawn: a fillet made since it exists lets Follow tangent grow a picked face's boundary edges to their tangent chains as well. A fillet saved before reads as off, so its face picks keep meaning their own edges."
         },
         "wrapCorners": {
             "type": "boolean",
@@ -459,6 +608,16 @@ pub fn schema() -> serde_json::Value {
             "default_value": "ROLLED",
             "label": "Corners",
             "hint": "How two selected fillets close where they meet over an unselected sharp edge of the other kind: the foot of a boss with corners, the rim of a pocket with corners. ROLLED (the default) rolls the ball round that edge, a smooth corner tangent to both fillets (on a curved face only with Wrap sharp corners on). MITRE runs the two fillets on until they meet in a sharp seam down to the edge, as most CAD systems do; it overrides Wrap sharp corners, and a corner that cannot be mitred fails the fillet rather than being rolled. The two differ only inside the corner."
+        },
+        "rim": {
+            "type": "options",
+            "options": [
+                "CLIP",
+                "RIDE"
+            ],
+            "default_value": "RIDE",
+            "label": "Rim",
+            "hint": "An inside (concave) fillet whose ball cannot reach the floor it would rest on, because the floor ends at an outside edge nearer the wall than the fillet's contact (a wall standing back from a ledge's front edge by less than the radius; a boss on a disc whose ledge is narrower than the fillet). CLIP rolls the ball on the floor's extension and cuts the fill at that edge's face, as some CAD systems do; it leaves a band of that face standing above the ledge. RIDE (the default for a new fillet) rests the ball on the wall and on that edge, so the fill meets the edge itself. A fillet saved before the option reads as CLIP. RIDE is built where the floor's edge runs parallel to the fillet (or round the same axis); elsewhere the fillet is built as with CLIP."
         }
     }
 })

@@ -535,12 +535,242 @@ pub(super) fn heal_turned(solid: &BrepSolid, face_ids: &[u64]) -> Option<Result<
             i = j;
         }
     }
-    Some(rebuild(solid, &axis, &healed, tol))
+    Some(rebuild(solid, &axis, &healed, tol, "delete_faces_and_heal"))
+}
+
+/// `BREP_OFFSET_TURNED_LANE`: faces of a turned part offset by its meridian
+/// where the push refuses (on by default; `=0` leaves the push's refusal standing).
+fn offset_turned_on() -> bool {
+    crate::switch!("BREP_OFFSET_TURNED_LANE", true)
+}
+
+/// The points of a piece's line or arc, ends included.
+fn piece_polyline(p: &Piece) -> Vec<P2> {
+    match (p.arc, p.turn()) {
+        (Some((c, r, ccw)), Some(turn)) => {
+            let a0 = (p.start[1] - c[1]).atan2(p.start[0] - c[0]);
+            (0..=32)
+                .map(|k| {
+                    let a = a0 + if ccw { 1.0 } else { -1.0 } * turn * k as f64 / 32.0;
+                    [c[0] + r * a.cos(), c[1] + r * a.sin()]
+                })
+                .collect()
+        }
+        _ => vec![p.start, p.end],
+    }
+}
+
+/// The least distance between the segments `a` and `b`.
+fn segment_distance(a: (P2, P2), b: (P2, P2)) -> f64 {
+    let point = |p: P2, s: (P2, P2)| {
+        let d = sub(s.1, s.0);
+        let len2 = dot(d, d);
+        let t = if len2 > 0.0 { (dot(sub(p, s.0), d) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        length(sub(p, [s.0[0] + t * d[0], s.0[1] + t * d[1]]))
+    };
+    let (d1, d2) = (sub(a.1, a.0), sub(b.1, b.0));
+    let den = cross(d1, d2);
+    if den.abs() > 1e-300 {
+        let s = cross(sub(b.0, a.0), d2) / den;
+        let t = cross(sub(b.0, a.0), d1) / den;
+        if (0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t) {
+            return 0.0;
+        }
+    }
+    point(a.0, b).min(point(a.1, b)).min(point(b.0, a)).min(point(b.1, a))
+}
+
+/// Where `a` (run to its end) and `b` (run from its start) meet once moved: their
+/// own end and start where those still coincide (a tangent join offset alike),
+/// else the meeting of their lines or circles nearest the two.
+fn join(a: &Piece, b: &Piece, tol: f64) -> Option<P2> {
+    let hint = [0.5 * (a.end[0] + b.start[0]), 0.5 * (a.end[1] + b.start[1])];
+    if length(sub(a.end, b.start)) <= tol {
+        return Some(hint);
+    }
+    a.meets(b).into_iter().filter(|x| x[0] >= -tol).min_by(|x, y| length(sub(*x, hint)).total_cmp(&length(sub(*y, hint))))
+}
+
+/// Whether the piece `new`, moved and re-trimmed, has run past itself: a line
+/// turned round or shrunk to nothing, an arc whose ends crossed.
+fn turned_over(old: &Piece, new: &Piece, tol: f64) -> bool {
+    match new.arc {
+        None => {
+            let (d0, d1) = (sub(old.end, old.start), sub(new.end, new.start));
+            length(d1) <= tol || dot(d0, d1) <= 0.0
+        }
+        Some((_, r, _)) => {
+            let (turn, before) = (new.turn().unwrap_or(0.0), old.turn().unwrap_or(0.0));
+            turn * r <= tol || turn > std::f64::consts::PI + 0.5 * before
+        }
+    }
+}
+
+/// The faces `face_ids` of a turned part moved `distance` along their outward
+/// normals (out of the material for a positive distance) by its meridian: each
+/// named piece offset in the half-plane (a line shifted, an arc's radius
+/// changed about its centre), the pieces round it carried on along their own
+/// lines and circles to meet it, and the meridian revolved again with each
+/// kept face's id. A piece the moved ones no longer reach, or one run past
+/// itself, goes (a flat a ball shrank away from, a round that closes).
+///
+/// Refused where the meridian would change its topology: a part that reached
+/// the axis no longer reaching it or reaching it twice, one that did not
+/// reaching it (a bore closing), or two pieces not next to each other meeting
+/// (the part pinched in two). None where the part is not a turned part this
+/// lane reads or its switch is off; the body it builds is checked for
+/// soundness.
+pub fn offset_turned_faces(solid: &BrepSolid, face_ids: &[u64], distance: f64) -> Option<Result<BrepSolid, KernelRefusal>> {
+    if !offset_turned_on() || !distance.is_finite() || distance == 0.0 {
+        return None;
+    }
+    let faces: Vec<&FaceRecord> = solid.shells.iter().flat_map(|shell| &shell.faces).collect();
+    if !matches!(solid.kind, crate::BodyKind::Solid) || !solid.cells.is_empty() || face_ids.is_empty() || solid.shells.len() != 1 || !face_ids.iter().all(|id| faces.iter().any(|f| f.id == *id)) {
+        return None;
+    }
+    let scale = crate::solid_model_scale(solid).max(1.0);
+    let tol = 1e-7 * scale;
+    let axis = read_axis(solid, tol)?;
+    for face in &faces {
+        if let Some(AnalyticSurface::Plane { u_dir, v_dir, .. }) = face.surface.analytic() {
+            if u_dir.cross(*v_dir).normalized().ok()?.cross(axis.axis).length() > 1e-9 {
+                return None;
+            }
+        }
+    }
+    let pieces: Vec<Piece> = faces.iter().map(|face| read_piece(face, solid, &axis, tol)).collect::<Option<_>>()?;
+    let meridian = chain(pieces, tol)?;
+    let n = meridian.len();
+    let moved: Vec<bool> = meridian.iter().map(|p| p.face.is_some_and(|id| face_ids.contains(&id))).collect();
+    if !moved.iter().any(|m| *m) {
+        return None;
+    }
+    // The meridian's sense: material lies to its left where it runs counter-clockwise.
+    let ring: Vec<P2> = meridian.iter().flat_map(|p| piece_polyline(p).into_iter().skip(1)).collect();
+    let area: f64 = 0.5 * (0..ring.len()).map(|k| cross(ring[k], ring[(k + 1) % ring.len()])).sum::<f64>();
+    if area.abs() <= tol * tol {
+        return None;
+    }
+    let ccw = area > 0.0;
+    let op = "offset_faces";
+    let topology = |message: &str| Some(Err(KernelRefusal::ill_posed(KernelStage::Refine, "turned_offset_topology", format!("{op}: {message}"))));
+    let mut alive = vec![true; n];
+    let offset: Vec<Piece> = meridian
+        .iter()
+        .enumerate()
+        .map(|(k, p)| {
+            if !moved[k] {
+                return p.clone();
+            }
+            match p.arc {
+                None => {
+                    let d = sub(p.end, p.start);
+                    let len = length(d);
+                    let out = if ccw { [d[1] / len, -d[0] / len] } else { [-d[1] / len, d[0] / len] };
+                    let shift = |q: P2| [q[0] + distance * out[0], q[1] + distance * out[1]];
+                    Piece { start: shift(p.start), end: shift(p.end), arc: None, face: p.face }
+                }
+                Some((c, r, arc_ccw)) => {
+                    let grown = r + if arc_ccw == ccw { distance } else { -distance };
+                    if grown <= tol {
+                        // A round closed to its centre: it goes.
+                        alive[k] = false;
+                        return p.clone();
+                    }
+                    let at = |q: P2| [c[0] + (q[0] - c[0]) * grown / r, c[1] + (q[1] - c[1]) * grown / r];
+                    Piece { start: at(p.start), end: at(p.end), arc: Some((c, grown, arc_ccw)), face: p.face }
+                }
+            }
+        })
+        .collect();
+    let mut healed: Option<Vec<Piece>> = None;
+    for _ in 0..=n {
+        let live: Vec<usize> = (0..n).filter(|k| alive[*k]).collect();
+        let m = live.len();
+        if m < 2 {
+            return topology("the moved faces leave too little of the meridian to close");
+        }
+        if live.iter().any(|k| meridian[*k].face.is_none()) != meridian.iter().any(|p| p.face.is_none()) {
+            return topology("the part would no longer reach its axis (its genus would change)");
+        }
+        let mut joins: Vec<P2> = Vec::with_capacity(m);
+        let mut dropped = false;
+        for i in 0..m {
+            let (a, b) = (live[i], live[(i + 1) % m]);
+            if !moved[a] && !moved[b] && b == (a + 1) % n {
+                joins.push(meridian[a].end);
+                continue;
+            }
+            match join(&offset[a], &offset[b], tol) {
+                Some(x) => joins.push(x),
+                None => {
+                    // A piece the moved one no longer reaches goes; two moved
+                    // pieces that no longer meet are not this lane's.
+                    match (moved[a], moved[b]) {
+                        (true, false) => alive[b] = false,
+                        (false, true) => alive[a] = false,
+                        _ => {
+                            return Some(Err(KernelRefusal::unsupported(
+                                KernelStage::Refine,
+                                "turned_offset_no_meeting",
+                                format!("{op}: two pieces of the turned part's moved meridian no longer meet"),
+                            )))
+                        }
+                    }
+                    dropped = true;
+                    break;
+                }
+            }
+        }
+        if dropped {
+            continue;
+        }
+        let mut trimmed: Vec<Piece> = live.iter().map(|k| offset[*k].clone()).collect();
+        for i in 0..m {
+            trimmed[i].end = joins[i];
+            trimmed[(i + 1) % m].start = joins[i];
+        }
+        let over: Vec<usize> = (0..m).filter(|i| turned_over(&meridian[live[*i]], &trimmed[*i], tol)).collect();
+        if over.is_empty() {
+            healed = Some(trimmed);
+            break;
+        }
+        for i in over {
+            alive[live[i]] = false;
+        }
+    }
+    let healed = healed?;
+    // The axis is reached where it was and nowhere else.
+    let mut on_axis: Vec<P2> = Vec::new();
+    for p in healed.iter().flat_map(|piece| [piece.start, piece.end]) {
+        if p[0] <= tol && !on_axis.iter().any(|q| length(sub(*q, p)) <= tol) {
+            on_axis.push(p);
+        }
+    }
+    let reaches = meridian.iter().any(|p| p.face.is_none());
+    if on_axis.len() != if reaches { 2 } else { 0 } {
+        return topology("the moved meridian would meet its axis where the part did not (a bore closing, or the part splitting along it)");
+    }
+    // No two pieces apart in the meridian may touch: the part would pinch in two.
+    let lines: Vec<Vec<P2>> = healed.iter().map(piece_polyline).collect();
+    let m = healed.len();
+    for i in 0..m {
+        for j in i + 1..m {
+            if j == i + 1 || (i == 0 && j == m - 1) {
+                continue;
+            }
+            let near = lines[i].windows(2).flat_map(|a| lines[j].windows(2).map(move |b| segment_distance((a[0], a[1]), (b[0], b[1])))).fold(f64::INFINITY, f64::min);
+            if near <= tol {
+                return topology("two pieces of the moved meridian would touch, pinching the part in two");
+            }
+        }
+    }
+    Some(rebuild(solid, &axis, &healed, tol, op).and_then(|body| crate::accept_sound(body, op)))
 }
 
 /// The healed meridian revolved, each face given its source face's id and name.
-fn rebuild(solid: &BrepSolid, axis: &Axis, meridian: &[Piece], tol: f64) -> Result<BrepSolid, KernelRefusal> {
-    let refuse = |message: String| KernelRefusal::internal(KernelStage::Refine, "turned_heal_rebuild", format!("delete_faces_and_heal: {message}"));
+fn rebuild(solid: &BrepSolid, axis: &Axis, meridian: &[Piece], tol: f64, op: &str) -> Result<BrepSolid, KernelRefusal> {
+    let refuse = |message: String| KernelRefusal::internal(KernelStage::Refine, "turned_heal_rebuild", format!("{op}: {message}"));
     // Pieces shrunk to nothing go; the rest must not cross each other.
     let meridian: Vec<&Piece> = meridian.iter().filter(|p| length(sub(p.end, p.start)) > tol || p.arc.is_some()).collect();
     let polyline = |p: &Piece| -> Vec<P2> {
@@ -571,14 +801,14 @@ fn rebuild(solid: &BrepSolid, axis: &Axis, meridian: &[Piece], tol: f64) -> Resu
             for a in lines[i].windows(2) {
                 for b in lines[j].windows(2) {
                     if crosses((a[0], a[1]), (b[0], b[1])) {
-                        return Err(KernelRefusal::unsupported(KernelStage::Refine, "turned_heal_crossing", "delete_faces_and_heal: the turned part's healed meridian crosses itself".to_string()));
+                        return Err(KernelRefusal::unsupported(KernelStage::Refine, "turned_heal_crossing", format!("{op}: the turned part's healed meridian crosses itself")));
                     }
                 }
             }
         }
     }
     if meridian.iter().any(|p| p.start[0] < -tol || p.end[0] < -tol) {
-        return Err(KernelRefusal::unsupported(KernelStage::Refine, "turned_heal_past_axis", "delete_faces_and_heal: the turned part's healed meridian crosses the axis".to_string()));
+        return Err(KernelRefusal::unsupported(KernelStage::Refine, "turned_heal_past_axis", format!("{op}: the turned part's healed meridian crosses the axis")));
     }
     let up = axis.axis;
     let mut curves = Vec::new();

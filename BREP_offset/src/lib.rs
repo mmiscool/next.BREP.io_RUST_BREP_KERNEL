@@ -77,7 +77,7 @@ pub use shell_rounded::{offset_shell_rounded, SHELL_ROUNDED_REFUSAL};
 #[path = "offset/thicken.rs"]
 #[doc(hidden)]
 pub mod thicken;
-pub use thicken::{thicken_face_sheet, thicken_trimmed_sheet};
+pub use thicken::{thicken_face_sheet, thicken_trimmed_sheet, thicken_trimmed_sheet_proved_regular};
 #[path = "offset/offset_shell.rs"]
 #[doc(hidden)]
 pub mod offset_shell;

@@ -92,10 +92,14 @@ fn solid_mass_properties_cached(solid: &BrepSolid) -> Result<MassProperties, Str
             return Ok(properties);
         }
     }
+    if let Some(properties) = super::operand_memo::read(solid, identity) {
+        return Ok(properties);
+    }
     // Never retain a failed computation, nor an old entry for modified geometry.
     solid.mass_properties_cache.entry.set(None);
     let properties = solid_mass_properties_inner(solid)?;
     solid.mass_properties_cache.entry.set(Some((identity, properties)));
+    super::operand_memo::record(solid, identity, properties);
     Ok(properties)
 }
 
@@ -1647,6 +1651,10 @@ pub fn solid_mass_properties_full_memo(solid: &BrepSolid) -> Result<FullMassProp
 /// changes what a face reads), or while a test forces a switch or a mass
 /// route on this thread. The memo then steps aside.
 fn moments_memo_holds() -> bool {
+    mass_memo_policy_is_stable(None)
+}
+
+pub(super) fn mass_memo_policy_is_stable(_permitted_switch: Option<&str>) -> bool {
     if !crate::env_read::read_once_enabled() || super::trimmed::sign_scope_open() {
         return false;
     }
@@ -1891,7 +1899,9 @@ fn full_one_read(solid: &BrepSolid) -> Option<FullMassProperties> {
         return None;
     }
     let identity = face_set_identity(solid);
-    if matches!(solid.mass_properties_cache.entry.get(), Some((held, _)) if held == identity) {
+    if matches!(solid.mass_properties_cache.entry.get(), Some((held, _)) if held == identity)
+        || super::operand_memo::read(solid, identity).is_some()
+    {
         return None;
     }
     match mode {
@@ -1936,6 +1946,7 @@ fn full_one_read_keep(solid: &BrepSolid, identity: FaceSetIdentity) -> Option<Fu
     match solid_mass_properties_inner_with_moments(solid) {
         Ok((properties, Ok(full))) => {
             solid.mass_properties_cache.entry.set(Some((identity, properties)));
+            super::operand_memo::record(solid, identity, properties);
             Some(full)
         }
         _ => None,

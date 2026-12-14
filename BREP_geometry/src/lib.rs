@@ -322,6 +322,8 @@ pub mod tangent_curve;
 #[path = "intersect/crossing_node.rs"]
 #[doc(hidden)]
 pub mod crossing_node;
+#[path = "intersect/node_near_miss.rs"]
+mod node_near_miss;
 pub use crossing_node::{crossing_node_split_enabled, split_at_crossing_nodes};
 pub use tangent_curve::{
     classify_tangent_contact_at, find_tangent_contact, trace_tangent_curve, TangentContact,

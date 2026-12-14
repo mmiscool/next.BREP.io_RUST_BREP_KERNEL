@@ -40,6 +40,9 @@ impl<'a> SolidBuilder<'a> {
         &mut self,
         pending: &mut Vec<PendingFace>,
     ) -> Result<usize, String> {
+        if switch!("BREP_STEP_SEAT_PLANAR_LINES", true) {
+            self.seat_planar_lines_on_vertices(pending);
+        }
         let band = crate::tolerance::assembler_weld(crate::BooleanOptions::default().tolerance);
         let debug = brep_geometry::env_read::var("BREP_DEBUG_PLANAR_SPLIT").is_ok();
         let mut split = 0usize;
@@ -68,6 +71,51 @@ impl<'a> SolidBuilder<'a> {
             eprintln!("PLANAR SPLIT replaced {split} face(s) (band {band:.1e})");
         }
         Ok(split)
+    }
+
+    /// When two planes agree on both endpoints, their intersection gives the
+    /// line between them. Prefer that line when the file's separate edge
+    /// carrier only disagrees by its stated uncertainty.
+    fn seat_planar_lines_on_vertices(&mut self, pending: &[PendingFace]) {
+        let Some(precision) = self.resolver.stated_precision_mm() else { return };
+        let mut owners = HashMap::<u64, Vec<Option<(Vec3, Vec3)>>>::default();
+        for face in pending {
+            let plane = affine_plane(&face.surface);
+            for &(id, _) in face.bounds.iter().flat_map(|(bounds, _)| bounds) {
+                owners.entry(id).or_default().push(plane);
+            }
+        }
+        for (id, planes) in owners {
+            let [Some((p, n)), Some((q, m))] = planes.as_slice() else { continue };
+            if n.cross(*m).length() < 1e-5 {
+                continue;
+            }
+            let edge = self.edge_record(id);
+            if edge.degenerate || edge.curve.degree != 1 || edge.curve.control_points.len() != 2 {
+                continue;
+            }
+            let start = self.vertex_point(edge.start_vertex_id);
+            let end = self.vertex_point(edge.end_vertex_id);
+            let scale = p.length().max(q.length()).max(start.length()).max(end.length());
+            let roundoff = 64.0 * f64::EPSILON * scale.max(start.sub(end).length());
+            if [start, end].into_iter().any(|vertex| {
+                vertex.sub(*p).dot(*n).abs() > roundoff || vertex.sub(*q).dot(*m).abs() > roundoff
+            }) {
+                continue;
+            }
+            let (Ok(a), Ok(b)) = (edge.curve.evaluate(edge.t0), edge.curve.evaluate(edge.t1)) else { continue };
+            let departure = start.sub(a).length().max(end.sub(b).length());
+            if !(departure > roundoff && departure <= precision + roundoff) {
+                continue;
+            }
+            let Ok(curve) = make_line(start, end) else { continue };
+            let index = self.edge_index[&id];
+            self.edges[index].curve = curve;
+            self.edges[index].t0 = 0.0;
+            self.edges[index].t1 = 1.0;
+            self.reconciled_edges.insert(id);
+            self.capture_stage(id, || "straight edge seated on its common planar vertices".into());
+        }
     }
 
     fn plan_planar_split(&self, face: &PendingFace, band: f64) -> Result<Option<SplitPlan>, String> {
@@ -272,6 +320,16 @@ impl<'a> SolidBuilder<'a> {
         }
         Ok(pieces)
     }
+}
+
+fn affine_plane(surface: &NurbsSurface) -> Option<(Vec3, Vec3)> {
+    if !surface.is_affine().ok()? {
+        return None;
+    }
+    let origin = surface.control_points[0][0].point().ok()?;
+    let u = surface.control_points[1][0].point().ok()?.sub(origin);
+    let v = surface.control_points[0][1].point().ok()?.sub(origin);
+    Some((origin, u.cross(v).normalized().ok()?))
 }
 
 /// The boundary polygon of a face that needs splitting: vertex ids in loop

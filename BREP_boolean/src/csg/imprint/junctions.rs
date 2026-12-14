@@ -834,6 +834,53 @@ fn edge_hull_floors(edge_curves: &HashMap<(u8, u64), &EdgeRecord>) -> HashMap<(u
     floors
 }
 
+/// Two crossings of a straight operand edge through the same circular cylinder.
+/// The edge and the carrier fix the roots independently of the residual
+/// merge band, which can exceed the chord's entire sagitta.
+fn separate_cylinder_roots(edge: &EdgeRecord, cylinder: &NurbsSurface, points: [Vec3; 2]) -> bool {
+    let Some(crate::AnalyticSurface::RuledRevolution { frame, rho0, rho1, .. }) = cylinder.analytic() else {
+        return false;
+    };
+    if (rho0 - rho1).abs() > 1e-12 * rho0.abs()
+        || edge.curve.degree != 1
+        || edge.curve.control_points.len() != 2
+    {
+        return false;
+    }
+    let (Ok(start), Ok(end)) = (edge.curve.evaluate(edge.t0), edge.curve.evaluate(edge.t1)) else {
+        return false;
+    };
+    let segment = end.sub(start);
+    let Ok(direction) = segment.normalized() else { return false };
+    let radial = |vector: Vec3| vector.sub(frame.axis.scale(vector.dot(frame.axis)));
+    let radial_direction = radial(direction);
+    let radial_speed = radial_direction.length();
+    let Ok(across) = radial_direction.normalized() else { return false };
+    let radial_start = radial(start.sub(frame.origin));
+    let to_axis = radial_start.dot(across);
+    let near_radius = radial_start.sub(across.scale(to_axis)).length();
+    let roundoff = 1e-10 * (1.0 + rho0.abs() + segment.length() + radial_start.length());
+    let depth = rho0 - near_radius;
+    if depth <= 4.0 * roundoff {
+        return false;
+    }
+    let half_chord = (depth * (rho0 + near_radius)).sqrt();
+    let roots = [
+        (-half_chord - to_axis) / radial_speed,
+        (half_chord - to_axis) / radial_speed,
+    ];
+    if roots[0] < -roundoff || roots[1] > segment.length() + roundoff {
+        return false;
+    }
+    let [a, b] = roots.map(|root| start.add(direction.scale(root)));
+    // Propagate radial round-off into root location. Keep the matching
+    // neighbourhoods disjoint even for a badly conditioned secant.
+    let reach = (roundoff * rho0 / (half_chord * radial_speed)).min((roots[1] - roots[0]) * 0.25);
+    let matches = |p: Vec3, q: Vec3| p.sub(q).length() <= reach;
+    (matches(points[0], a) && matches(points[1], b))
+        || (matches(points[0], b) && matches(points[1], a))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn merge_residual_coincident_vertices(
     result: &mut ImprintResultRecord,
@@ -872,6 +919,7 @@ pub(super) fn merge_residual_coincident_vertices(
     // cut onto the other's ends.
     let edge_guard = crate::switch!("BREP_RESIDUAL_MERGE_EDGE_GUARD", true);
     let evidence_reach = crate::switch!("BREP_RESIDUAL_MERGE_EDGE_GUARD_EVIDENCE", true);
+    let cylinder_secant_guard = crate::switch!("BREP_RESIDUAL_MERGE_CYLINDER_SECANT_GUARD", true);
     // HULL BOUND (exact): every point of a curve, and so every foot the
     // projector returns, lies in the box of its control points (positive
     // weights, a clamped domain), so a point farther than a reach from that
@@ -973,9 +1021,25 @@ pub(super) fn merge_residual_coincident_vertices(
             }
         })
     };
+    let separate_secant_roots = |id_a: u64, p_a: Vec3, id_b: u64, p_b: Vec3| {
+        let (Some(faces_a), Some(faces_b)) = (incident_faces.get(&id_a), incident_faces.get(&id_b)) else {
+            return false;
+        };
+        let on_a = on_edges(id_a, p_a, radius_of(id_a));
+        let on_b = on_edges(id_b, p_b, radius_of(id_b));
+        on_a.iter().filter(|key| on_b.contains(key)).any(|key| {
+            faces_a.intersection(faces_b).filter(|face| face.operand != key.0).any(|face| {
+                face_map.get(face).is_some_and(|face| separate_cylinder_roots(edge_curves[key], &face.surface, [p_a, p_b]))
+            })
+        })
+    };
+    let must_stay_apart = |id_a, p_a, id_b, p_b| {
+        on_different_edges(id_a, p_a, id_b, p_b)
+            || (cylinder_secant_guard && separate_secant_roots(id_a, p_a, id_b, p_b))
+    };
 
-    // COSURFACE CARRIERS (`BREP_RESIDUAL_MERGE_COSURFACE_CARRIERS`, default
-    // off): the proof below asks for three distinct carriers, and two faces
+    // COSURFACE CARRIERS (`BREP_RESIDUAL_MERGE_COSURFACE_CARRIERS`): the
+    // proof below asks for three distinct carriers, and two faces
     // the imprint read as ONE surface (`cosurface_pairs`, each operand's copy
     // of a shared plane) are one carrier, not two. Two half-space boxes 3000
     // wide meeting in a slab 5 thick share their four side planes; each
@@ -986,7 +1050,11 @@ pub(super) fn merge_residual_coincident_vertices(
     // rims became one and assembly left open edges (conformance
     // fillets/corner-radius-equals-round, rim-after-a-concave-round and
     // every-edge-of-a-convex-polyhedron build their bases so).
-    let cosurface_classes: Option<HashMap<FaceKey, FaceKey>> = crate::switch!("BREP_RESIDUAL_MERGE_COSURFACE_CARRIERS", false).then(|| {
+    // The carrier-count proof is qualified for plane imprints. Mixed and
+    // curved imprints keep the original residual junction proof.
+    let planar_cosurface_proof = crate::switch!("BREP_RESIDUAL_MERGE_COSURFACE_CARRIERS", true)
+        && face_map.values().all(|face| matches!(face.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. })));
+    let cosurface_classes: Option<HashMap<FaceKey, FaceKey>> = planar_cosurface_proof.then(|| {
         let mut class: HashMap<FaceKey, FaceKey> = HashMap::default();
         fn root(class: &HashMap<FaceKey, FaceKey>, mut key: FaceKey) -> FaceKey {
             while let Some(&up) = class.get(&key) {
@@ -1065,9 +1133,13 @@ pub(super) fn merge_residual_coincident_vertices(
                     }
                 }
             }
-            if on_different_edges(id_a, p_a, id_b, p_b) {
+            if must_stay_apart(id_a, p_a, id_b, p_b) {
                 if debug_junction {
-                    eprintln!("residual-merge v{id_a}/v{id_b} sep={sep:.4e}: REFUSED on two different operand edges");
+                    if on_different_edges(id_a, p_a, id_b, p_b) {
+                        eprintln!("residual-merge v{id_a}/v{id_b} sep={sep:.4e}: REFUSED on two different operand edges");
+                    } else {
+                        eprintln!("residual-merge v{id_a}/v{id_b} sep={sep:.4e}: REFUSED distinct cylinder secant roots");
+                    }
                 }
                 continue;
             }
@@ -1174,14 +1246,14 @@ pub(super) fn merge_residual_coincident_vertices(
             }
             // The guard holds for the groups the two join, not the pair alone:
             // a third junction on neither edge would join both into one.
-            if edge_guard {
+            if edge_guard || cylinder_secant_guard {
                 let members = |parent: &mut HashMap<u64, u64>, root: u64| -> Vec<(u64, Vec3)> {
                     verts.iter().copied().filter(|&(id, _)| junction_find(parent, id) == root).collect()
                 };
                 let (group_a, group_b) = (members(&mut parent, ra), members(&mut parent, rb));
-                if group_a.iter().any(|&(x, px)| group_b.iter().any(|&(y, py)| on_different_edges(x, px, y, py))) {
+                if group_a.iter().any(|&(x, px)| group_b.iter().any(|&(y, py)| must_stay_apart(x, px, y, py))) {
                     if debug_junction {
-                        eprintln!("residual-merge v{id_a}/v{id_b}: REFUSED, their groups hold junctions on two different operand edges");
+                        eprintln!("residual-merge v{id_a}/v{id_b}: REFUSED, their groups hold distinct edge crossings");
                     }
                     continue;
                 }
@@ -1208,7 +1280,7 @@ pub(super) fn merge_residual_coincident_vertices(
         relocate_junctions(result, &mut parent, &merged_point, face_map, charts, emitted_pcurves, tolerance, (4.0 * sep_cap).max(1e-3), false)?;
         return Ok(true);
     }
-    absorb_junctions_enclosed_by_merged_groups(result, face_map, incident_faces, &verts, &mut parent, band, sep_cap, &on_different_edges)?;
+    absorb_junctions_enclosed_by_merged_groups(result, face_map, incident_faces, &verts, &mut parent, band, sep_cap, &must_stay_apart)?;
     let retracted = place_merged_groups_on_operand_edges(result, edge_curves, operand_vertices, &verts, &mut parent, &mut merged_point, tolerance, band, evidence)?;
     // Only a merged group's representative counts as moved: the pieces that
     // reference it are snapped to the group's position, every other piece is

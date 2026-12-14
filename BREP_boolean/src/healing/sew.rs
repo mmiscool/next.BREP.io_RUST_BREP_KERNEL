@@ -126,6 +126,14 @@ fn plan_rebind(
     tolerance: f64,
 ) -> Result<Vec<RebindPatch>, KernelRefusal> {
     let identical = same_parametrization(keep, remove, tolerance)?;
+    // A sewn boundary can be a subrange of its carrier. Refit that span so the
+    // coedge does not inherit the unused ends of the surviving curve.
+    let bounded = if identical {
+        None
+    } else {
+        Some(crate::trimmed_curve::trimmed_curve(&keep.curve, keep.t0, keep.t1)
+            .or_refuse(KernelStage::Sew, "trim_curve")?)
+    };
     let closed = keep.start_vertex_id == keep.end_vertex_id;
     let period = keep.t1 - keep.t0;
     let mut patches = Vec::new();
@@ -151,15 +159,15 @@ fn plan_rebind(
                     } else {
                         t_next > t_start
                     };
-                    let pcurve = if identical {
-                        None
-                    } else {
+                    let pcurve = if let Some(bounded) = &bounded {
                         let traversal = if forward {
-                            keep.curve.clone()
+                            bounded.clone()
                         } else {
-                            keep.curve.reversed().or_refuse(KernelStage::Sew, "reversed")?
+                            bounded.reversed().or_refuse(KernelStage::Sew, "reversed")?
                         };
                         Some(build_pcurve_on_surface(&face.surface, &traversal).or_refuse(KernelStage::Sew, "build_pcurve_on_surface")?)
+                    } else {
+                        None
                     };
                     patches.push(RebindPatch {
                         shell: shell_index,

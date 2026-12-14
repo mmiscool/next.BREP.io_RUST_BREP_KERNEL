@@ -431,6 +431,13 @@ pub fn sweep_profile_twisted_within(
     }
     const MAX_TURNS: f64 = 16.0;
     if twist_angle.abs() > MAX_TURNS * TAU {
+        if placement == SectionPlacement::Rigid && switch!("BREP_SWEEP_STRAIGHT_TWIST", true) {
+            if let Ok(tolerance) = sweep_tolerance(tolerance) {
+                if let Some(swept) = sweep_straight_twist(profile, path, twist_angle, tolerance) {
+                    return Ok(swept);
+                }
+            }
+        }
         return Err(KernelRefusal::unsupported(
             KernelStage::Collect,
             "twist_cap",
@@ -447,6 +454,77 @@ pub fn sweep_profile_twisted_within(
     let stations = (quarter_turns * 16).clamp(32, 1024).max(path_turning_stations(path));
     sweep_profile_along_path_stations(profile, path, name, stations, twist_angle, anchor, placement, tolerance, true)
         .map_err(|error| error.with_message(|error| format!("sweep_profile_twisted: {error}")))
+}
+
+fn sweep_straight_twist(
+    profile: &[NurbsCurve],
+    path: &NurbsCurve,
+    angle: f64,
+    tolerance: f64,
+) -> Option<SweptChain> {
+    let [lo, hi] = path.domain().ok()?;
+    let origin = path.evaluate(lo).ok()?;
+    let displacement = path.evaluate(hi).ok()?.sub(origin);
+    let length = displacement.length();
+    let direction = displacement.normalized().ok()?;
+    let mut scale = length.max(origin.length());
+    let mut reach: f64 = 0.0;
+    let mut profile_off_plane: f64 = 0.0;
+    for control in profile.iter().flat_map(|curve| &curve.control_points) {
+        let point = control.point().ok()?;
+        scale = scale.max(point.length());
+        let delta = point.sub(origin);
+        reach = reach.max(delta.length());
+        profile_off_plane = profile_off_plane.max(delta.dot(direction).abs());
+    }
+    let alignment = 128.0 * f64::EPSILON * scale;
+    let roundoff = alignment + 8.0 * f64::EPSILON * angle.abs() * reach;
+    if profile_off_plane > alignment || roundoff >= tolerance * 0.25 {
+        return None;
+    }
+    // Positive weights and monotone ordinates keep the path on one traversal
+    // of the axis regardless of how its parameter is spaced.
+    let mut previous = f64::NEG_INFINITY;
+    for control in &path.control_points {
+        let delta = control.point().ok()?.sub(origin);
+        let height = delta.dot(direction);
+        if height < previous || delta.sub(direction.scale(height)).length() > alignment {
+            return None;
+        }
+        previous = height;
+    }
+    let section = profile_anchor(profile).ok()?;
+    if !crate::solid_sweep::section_is_simple(profile, direction, reach) {
+        return None;
+    }
+    let (area, _, _) = super::stations::section_moments(profile, section.origin, section.pu, section.pv).ok()?;
+    let ideal_volume = area.abs() * length;
+    let carried = crate::solid_sweep::sweep_level_screw(
+        profile, origin, direction, length, angle, reach, tolerance * 0.25,
+    )?;
+    let wall_deviation = carried.unit_error * reach + roundoff;
+    Some(SweptChain {
+        solid: carried.solid,
+        report: Some(SweepStationReport {
+            budget: StationBudget {
+                initial: carried.stations,
+                stations: carried.stations,
+                rounds: 0,
+                at_cap: false,
+                rounds_exhausted: false,
+            },
+            tolerance,
+            spine_deviation: carried.unit_error * section.origin.sub(origin).length() + roundoff,
+            frame_deviation: carried.unit_error,
+            frame_slide: 0.0,
+            wall_deviation,
+            reach,
+            built_volume: carried.volume,
+            ideal_volume,
+            volume_residual: (carried.volume - ideal_volume).abs(),
+            crude_bound: false,
+        }),
+    })
 }
 
 /// Sweep a CLOSED PLANAR profile along a CHAIN of path curves joined

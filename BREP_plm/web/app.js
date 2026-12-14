@@ -592,6 +592,11 @@ function pwSince(startedAt) {
 
 function pwConnected(w, recent) {
   if (w.connected.length) return w.connected.map(escape).join(', ');
+  const g = w.kept_alive_by_goal;
+  if (g) {
+    return `<strong>Kept running by ${escape(g.author)}'s goal</strong> “${escape(g.goal)}”: turn ${g.turn} of ${g.max_turns}, `
+      + `${Math.floor(g.used_secs / 60)} of ${Math.floor(g.time_limit_secs / 60)} min of agent time. It stops by itself at the goal's limits; Stop ends it now.`;
+  }
   const last = w.members_seen[0];
   if (!last) return '<span class="muted">nobody yet</span>';
   const minutes = Math.floor(last.seconds_ago / 60);
@@ -611,7 +616,7 @@ async function renderProjectWorkspacesTable() {
   const rows = overview.workspaces.map((w) => `<tr><td><a href="#/projects/${encodeURIComponent(w.project)}">${escape(w.name || w.project)}</a></td>`
     + `<td>${pwConnected(w, overview.member_recent_seconds)}</td>`
     + `<td>${escape(pwSince(w.started_at))}</td>`
-    + `<td>${(w.memory_bytes / 1048576).toFixed(0)} MB</td>`
+    + `<td>${(w.memory_bytes / 1048576).toFixed(0)} MB${w.run_history && w.run_history.runs ? `<br><span class="muted">run history: ${w.run_history.runs} runs, ${(w.run_history.bytes / 1024).toFixed(0)} KB</span>` : ''}${w.canvas_agents_bytes ? `<br><span class="muted">canvas agents: ${(w.canvas_agents_bytes / 1024).toFixed(0)} KB</span>` : ''}</td>`
     + `<td><button type="button" data-stop-project-workspace="${escape(w.project)}">Stop</button></td></tr>`);
   $('pw-table').querySelector('tbody').innerHTML = rows.join('') || '<tr><td colspan="5" class="muted">None running.</td></tr>';
   return overview;

@@ -251,6 +251,35 @@ impl Default for BomPanel {
     }
 }
 
+/// The same schedule appears alongside playback and in the document BOM.
+pub(super) fn weld_schedule(ui: &mut egui::Ui, state: &EngineState) {
+    if !(0..state.history_len()).any(|i| state.feature_type_at(i).is_some_and(|s|brep_render::brep_kernel::is_weld_type(&s))) {
+        return;
+    }
+    ui.collapsing("Weld list", |ui| {
+        let list = state.weld_list();
+        if ui.button("Copy weld CSV").clicked() {
+            ui.ctx().copy_text(list["csv"].as_str().unwrap_or_default().to_owned());
+        }
+        egui::ScrollArea::both().id_salt("weld-list").max_height(180.).show(ui,|ui| {
+            egui::Grid::new("welds").striped(true).show(ui,|ui| {
+                for title in ["Weld","Kind","Status","Size","Run","Seam mm","Deposited mm","Bodies","Volume mm³","Mass","Joint solids","Prepared solids"] { ui.strong(title); }
+                ui.end_row();
+                for row in list["welds"].as_array().into_iter().flatten() {
+                    for key in ["id","name","status","size","run"] { ui.label(row[key].as_str().unwrap_or_default()); }
+                    for key in ["seamLength","depositedLength","bodies","volume","mass"] {
+                        ui.label(row[key].as_f64().map(|v|brep_render::formatting::compact_decimal(v,4)).unwrap_or_else(||"—".into()));
+                    }
+                    for key in ["jointSolids","preparedSolids"] {
+                        ui.label(row[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    });
+}
+
 impl BomPanel {
     pub fn new() -> Self {
         Self {
@@ -318,6 +347,32 @@ impl BomPanel {
         self.hits.insert("bom:panel:clip".into(), ui.clip_rect());
         let mut outcome = BomOutcome::default();
 
+        if !self.plm.active { weld_schedule(ui,state); }
+        if state.has_member_cuts() && !self.plm.active {
+            ui.collapsing("Member cut list", |ui| {
+                let list = state.cut_list();
+                if ui.button("Copy CSV").clicked() {
+                    ui.ctx().copy_text(list["csv"].as_str().unwrap_or_default().to_owned());
+                }
+                egui::ScrollArea::both().id_salt("member-cuts").max_height(180.).show(ui, |ui| {
+                    egui::Grid::new("cuts").striped(true).show(ui, |ui| {
+                        for title in ["Item","Profile","Material","mm","End 1°","End 2°","Clock 1°","Clock 2°","Qty","kg"] {
+                            ui.strong(title);
+                        }
+                        ui.end_row();
+                        for row in list["cuts"].as_array().into_iter().flatten() {
+                            ui.label(row["item"].to_string()).on_hover_text(row["members"].to_string());
+                            ui.label(row["profile"].as_str().unwrap_or_default());
+                            ui.label(row["material"].as_str().unwrap_or_default());
+                            for key in ["lengthMm","angle1","angle2","clock1","clock2","quantity","massKg"] {
+                                ui.label(row[key].as_f64().map(|v| v.to_string()).unwrap_or_else(|| "—".into()));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            });
+        }
         self.sync_columns(state);
         let component_rows = assembly_components::snapshot(state, updates);
         let mut occurrences = occurrences_from(state, &component_rows);

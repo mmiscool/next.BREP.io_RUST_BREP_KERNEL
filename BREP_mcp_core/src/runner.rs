@@ -839,6 +839,29 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Remove the per-step files a script's earlier run left in `out_dir`: every
+/// file whose name is a step number, a dash and the rest (`0012-get.json`,
+/// `0004-screenshot.png`, `0004-shot.diff.png`). The run writes its own again;
+/// one left over from a longer run, or from before a step moved, would read as
+/// a step of this run (the output-contracts stage reported 32 stale step files
+/// as `unmatched_artifact`). The store, the PLM fixture's folder, `result.json`
+/// (the shard planner reads it before the run) and whatever a script saved
+/// under its own name stay. Returns how many files went.
+pub fn clear_step_files(out_dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(out_dir) else { return 0 };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let digits = name.bytes().take_while(u8::is_ascii_digit).count();
+        let step_file = digits > 0 && name.as_bytes().get(digits) == Some(&b'-') && digits + 1 < name.len();
+        if step_file && entry.file_type().is_ok_and(|kind| kind.is_file()) && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// [`prepare_store`], with the store held under `tmpfs` (see [`store_tmpfs`])
 /// when one is given: the guard puts it back on disk when dropped. The test
 /// command passes the tmpfs only while [`tmpfs_has_room`].

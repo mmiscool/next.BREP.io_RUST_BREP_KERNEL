@@ -1720,6 +1720,74 @@ fn cutter_overshoot_in_air_on() -> bool {
     crate::switch!("BREP_CUTTER_OVERSHOOT_IN_AIR", true)
 }
 
+/// `BREP_FILLET_RING_PAST_END_PLANE` (default on; `=0` restores the flush ring).
+pub(super) fn ring_past_end_plane_on() -> bool {
+    crate::switch!("BREP_FILLET_RING_PAST_END_PLANE", true)
+}
+
+/// The planes an open arc's ring is cut by past its ends: at each end vertex the one face other
+/// than the edge's two, a plane holding the axis's direction, its normal toward the arc. `None`
+/// unless both ends have one and the padded ring stays under a full turn. With the planes, the
+/// length each end is run on by: the section reaches at most `√2·reach` off the path, and a plane
+/// crossing the path at α takes `cot α` along the path per unit off it, so `reach·(1 + 1.5·cot α)`
+/// at the shallower end carries the whole section through both planes.
+fn ring_past_end_planes(solid: &BrepSolid, edge_id: u64, cross: &EdgeCross, reach: f64) -> Option<([(Vec3, Vec3); 2], f64)> {
+    if !ring_past_end_plane_on() {
+        return None;
+    }
+    let EdgePath::Circular { center, axis, sweep } = &cross.path else {
+        return None;
+    };
+    let edge = solid.edges.iter().find(|e| e.id == edge_id)?;
+    if edge.start_vertex_id == edge.end_vertex_id {
+        return None;
+    }
+    let radial = cross.start.sub(*center);
+    let path_radius = radial.sub(axis.scale(radial.dot(*axis))).length();
+    if !(path_radius > 1e-9) {
+        return None;
+    }
+    let (_, mates) = super::analyze::edge_and_faces(solid, edge_id).ok()?;
+    let [first, second] = mates.as_slice() else {
+        return None;
+    };
+    let middle = edge.curve.evaluate(0.5 * (edge.t0 + edge.t1)).ok()?;
+    // Each plane must cross the arc's path SHARPLY: a plane the arc runs on into
+    // tangentially (a box side past a corner round, a lip's straight run past its
+    // corner arc) holds the round's continuation, not an end wall.
+    let at = |vertex: u64| {
+        let (point, normal) = super::sphere_rim::end_plane(solid, vertex, &[first.id, second.id], *axis, middle)?;
+        let radial = point.sub(*center);
+        let radial = radial.sub(axis.scale(radial.dot(*axis))).normalized().ok()?;
+        let along = axis.cross(radial);
+        let sine = normal.dot(along).abs();
+        (sine >= 0.05).then_some(((point, normal), sine))
+    };
+    let ((start, sine0), (end, sine1)) = (at(edge.start_vertex_id)?, at(edge.end_vertex_id)?);
+    let sine = sine0.min(sine1).min(1.0);
+    let pad = reach * (1.0 + 1.5 * (1.0 - sine * sine).sqrt() / sine);
+    if sweep + 2.0 * pad / path_radius >= std::f64::consts::TAU {
+        return None;
+    }
+    Some(([start, end], pad))
+}
+
+/// `tool` kept on the arc's side of each of `planes`.
+fn clip_ring_to_end_planes(tool: BrepSolid, planes: &[(Vec3, Vec3); 2], cross: &EdgeCross, reach: f64, name: Option<&str>) -> Result<BrepSolid, KernelRefusal> {
+    let EdgePath::Circular { center, axis, .. } = &cross.path else {
+        return Ok(tool);
+    };
+    let span = 8.0 * (cross.start.sub(*center).length() + reach + 1.0);
+    let mut tool = tool;
+    for (point, normal) in planes {
+        let slab = super::sphere_rim::half_space(*point, *normal, *axis, span, name)
+            .ok_or_else(|| KernelRefusal::internal(KernelStage::Fragment, "ring_end_plane", "the end plane's half-space did not build".to_string()))?;
+        let options = BooleanOptions { merge_coplanar_faces: false, ..BooleanOptions::default() };
+        tool = crate::boolean_operation_with_diagnostics(&tool, &slab, BooleanOperation::Intersect, &options)?.value;
+    }
+    Ok(tool)
+}
+
 fn fillet_or_chamfer_exact(
     solid: &BrepSolid,
     edge_id: u64,
@@ -1735,9 +1803,44 @@ fn fillet_or_chamfer_exact(
     } else {
         concave_clip_face(solid, edge_id, radius)
     };
+    if clip.is_some() && brep_geometry::env_read::var_os("BREP_DEBUG_CONCAVE_CLIP").is_some() {
+        eprintln!("concave clip applied: edge {edge_id} radius {radius} face {:?} thread {:?}", clip, std::thread::current().name());
+    }
     let profile = match full_round_profile(&cross, radius, chamfer)? {
         Some(profile) => profile,
         None => cross_section_profile(&cross, radius, chamfer)?,
+    };
+    // A convex edge whose ball rides the concave edge at its short support's
+    // foot (`ridden_rim::convex_on`, asked only from `ridden_rim::build`):
+    // the ridden section or nothing, never the concave clip.
+    let profile = match (clip, super::ridden_rim::convex_ledge(edge_id)) {
+        (None, Some(ledge)) if !chamfer => {
+            let ridden = super::ridden_rim::convex_profile(solid, edge_id, &cross, radius, ledge).ok_or_else(|| {
+                KernelRefusal::unsupported(KernelStage::Classify, "convex_ride", format!("edge {edge_id}: the convex ride's section does not apply"))
+            })?;
+            if brep_geometry::env_read::var_os("BREP_DEBUG_FILLET_RIDE").is_some() {
+                eprintln!("fillet ride: convex edge {edge_id} radius {radius} support {ledge} thread {:?}", std::thread::current().name());
+            }
+            super::ridden_rim::mark_ridden();
+            ridden
+        }
+        _ => profile,
+    };
+    // Where the ball rides the rim the clip would cut at, and the fillet asks
+    // for the ride (`ridden_rim.rs`), the ridden section takes the clip's place.
+    let (profile, clip) = match clip {
+        Some(ledge) if super::ridden_rim::ride_on() => match super::ridden_rim::ridden_profile(solid, edge_id, &cross, radius, ledge) {
+            Some(ridden) => {
+                // `BREP_DEBUG_FILLET_RIDE=1` reports each ridden rim.
+                if brep_geometry::env_read::var_os("BREP_DEBUG_FILLET_RIDE").is_some() {
+                    eprintln!("fillet ride: edge {edge_id} radius {radius} floor {ledge} thread {:?}", std::thread::current().name());
+                }
+                super::ridden_rim::mark_ridden();
+                (ridden, None)
+            }
+            None => (profile, clip),
+        },
+        _ => (profile, clip),
     };
     // Straight edges: try a flush tool first (the workhorse box/prism case,
     // where the end caps land coincident on transverse end faces and the
@@ -1775,9 +1878,20 @@ fn fillet_or_chamfer_exact(
     } else {
         [None, None]
     };
+    // A convex arc whose ends each meet one plane holding the axis's direction
+    // (a crowned bar's end arc meeting the bar's sides) is turned past its ends
+    // and cut by those planes, as the round runs on through them; the flush ring
+    // ends on radial planes and its own end caps stood on the result
+    // (`BREP_FILLET_RING_PAST_END_PLANE`, default on).
+    let ring_planes = if cross.convex && tilted_ends.iter().all(Option::is_none) { ring_past_end_planes(solid, edge_id, &cross, reach) } else { None };
+    let ring_pad = ring_planes.as_ref().map_or(0.0, |(_, pad)| *pad);
+    // `BREP_DEBUG_RING_PAST_END_PLANE=1` reports each ring so turned.
+    if ring_planes.is_some() && brep_geometry::env_read::var_os("BREP_DEBUG_RING_PAST_END_PLANE").is_some() {
+        eprintln!("ring past end plane: edge {edge_id} radius {radius} ends {ends:?}");
+    }
     let tool_ends = ToolEnds {
-        start: ends.start + if tilted_ends[0].is_some() { 2.0 * reach } else { 0.0 },
-        end: ends.end + if tilted_ends[1].is_some() { 2.0 * reach } else { 0.0 },
+        start: ends.start + ring_pad + if tilted_ends[0].is_some() { 2.0 * reach } else { 0.0 },
+        end: ends.end + ring_pad + if tilted_ends[1].is_some() { 2.0 * reach } else { 0.0 },
     };
     // Walk the ladder TWICE.  The first pass assembles each cutter with the
     // exact arrangement only, so a flush tool that hits a terminus degeneracy
@@ -1799,6 +1913,10 @@ fn fillet_or_chamfer_exact(
                 None => tool,
             };
             let tool = clip_fill_to_tilted_ends(solid, tool, &tilted_ends, reach, name)?;
+            let tool = match &ring_planes {
+                Some((planes, _)) => clip_ring_to_end_planes(tool, planes, &cross, reach, name)?,
+                None => tool,
+            };
             let assembled = if exact_only {
                 apply_tool_exact(solid, &tool, cross.convex)
             } else {

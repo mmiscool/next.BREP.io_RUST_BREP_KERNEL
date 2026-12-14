@@ -40,6 +40,18 @@
 use super::*;
 use crate::topology::BrepSolid;
 
+/// `BREP_SPINE_FIRST_STAR_CLOSURE` (default on; `=0` turns it off): the edges
+/// a partial star brings into the spines' stage bring in their own far ends'
+/// partial stars too, and so on. A spine whose round runs on smoothly into a
+/// convex edge that ends at another box corner with one edge left sharp
+/// otherwise built that edge in the spines' stage and the corner's other
+/// round in the last, over the first stage's finished wall end: the last
+/// stage then ran that round onto the wall's section arc (of its own radius)
+/// and refused a full-width rail collapse.
+fn star_closure_on() -> bool {
+    crate::switch!(live "BREP_SPINE_FIRST_STAR_CLOSURE", true)
+}
+
 /// One spine's runout: the spine (an index into the selection), the vertex
 /// where it dies into two concave edges, and the floor face those share.
 struct Runout {
@@ -164,6 +176,41 @@ fn detect(solid: &BrepSolid, selected_ids: &[u64], radius: f64, planar_floors: b
                     with_spines.extend(partial);
                 }
                 End::Other => return None,
+            }
+        }
+    }
+    if star_closure_on() && !runouts.is_empty() {
+        // Each edge a partial star brought in reaches its own far end: a
+        // partial star there (every selected edge convex and open, one edge
+        // left sharp) joins the spines' stage too.
+        let mut frontier = with_spines.clone();
+        while let Some(index) = frontier.pop() {
+            let Some(slot) = open.iter().position(|open_index| *open_index == index) else { continue };
+            if !convex[slot] {
+                continue;
+            }
+            let edge = mates[slot].0;
+            for vertex in [edge.start_vertex_id, edge.end_vertex_id] {
+                let around = edges_at(solid, vertex);
+                let selected_here: Vec<usize> = around
+                    .iter()
+                    .filter_map(|id| open_ids.iter().position(|open_id| open_id == id))
+                    .filter(|other| *other != slot)
+                    .collect();
+                let partial = !selected_here.is_empty()
+                    && selected_here.iter().all(|other| convex[*other])
+                    && around.iter().all(|id| !selected_ids.contains(id) || open_ids.contains(id))
+                    && !around.iter().all(|id| selected_ids.contains(id));
+                if !partial {
+                    continue;
+                }
+                for other in selected_here {
+                    let other_index = open[other];
+                    if !with_spines.contains(&other_index) && !runouts.iter().any(|runout| runout.spine == other_index) {
+                        with_spines.push(other_index);
+                        frontier.push(other_index);
+                    }
+                }
             }
         }
     }

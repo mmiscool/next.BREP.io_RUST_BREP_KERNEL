@@ -23,6 +23,19 @@ pub fn small_ring_enabled() -> bool {
     switch!("BREP_FRAGMENT_SMALL_RING", true)
 }
 
+/// `BREP_FRAGMENT_RING_THIN_TO_SIZE` (default on): a closed chain smaller than
+/// twice the face's junction radius is thinned at a tenth of its own size.
+pub fn ring_thin_to_size_enabled() -> bool {
+    switch!("BREP_FRAGMENT_RING_THIN_TO_SIZE", true)
+}
+
+/// `BREP_FRAGMENT_CHAIN_SPACING` (default on; `=0` restores the original chain): a section chain of eight or
+/// more steps, each shorter than three arrangement tolerances, keeps no interior
+/// point within one tolerance of the point kept before it or of its end.
+pub fn chain_spacing_enabled() -> bool {
+    switch!("BREP_FRAGMENT_CHAIN_SPACING", true)
+}
+
 /// `BREP_BRIDGE_T_JUNCTION_ANCHOR` (default on; `=0` restores): a cut end lying
 /// on the run of another cut chain is a T-junction the arrangement nodes
 /// exactly, not half of a broken cut, so it is no bridge candidate. Without
@@ -63,6 +76,7 @@ pub struct FragmentIndex<'a> {
     pub pieces_by_id: HashMap<u64, &'a ImprintPieceRecord>,
     pub(super) vertex_points: HashMap<u64, Vec3>,
     pub(super) cosurface_pairs: HashSet<(FaceKey, FaceKey)>,
+    opposite_cylinders: HashSet<FaceKey>,
     /// `BREP_FEATURE_SCALE_OPERAND_SLIVERS`: the operand slivers' regions.
     pub(super) operand_sliver_regions: Vec<crate::spatial::Aabb>,
 }
@@ -79,6 +93,7 @@ impl<'a> FragmentIndex<'a> {
         }
         FragmentIndex {
             by_face,
+            opposite_cylinders: HashSet::default(),
             cosurface_pairs: imprint.cosurface_pairs.iter()
                 .flat_map(|&(a,b)| [(a,b),(b,a)]).collect(),
             operand_sliver_regions: imprint
@@ -1434,6 +1449,11 @@ fn fragment_face_arranged(
     } else {
         HashSet::default()
     };
+    // A straight cylinder section can bound a planar strip narrower than the
+    // image band. Preserve its endpoint when it already maps to its 3D vertex.
+    let exact_cut_images = !index.opposite_cylinders.is_empty()
+        && face.surface.is_affine().unwrap_or(false)
+        && !index.cosurface_pairs.iter().any(|(first, _)| *first == face_key);
     let mut add_chain = |mut points: Vec<Vec2>,
                          source: ChainSource,
                          vertex_start_key: String,
@@ -1442,24 +1462,40 @@ fn fragment_face_arranged(
                          vertex_end_point: Vec3,
                          is_boundary: bool|
      -> Result<(), KernelRefusal> {
+        let exact_cut = exact_cut_images && match &source {
+            ChainSource::Cut { piece_id, .. } => pieces_by_id.get(piece_id).is_some_and(|piece| {
+                piece.curve.degree == 1
+                    && piece.curve.control_points.len() == 2
+                    && piece.support_faces.iter().any(|support| index.opposite_cylinders.contains(support))
+            }),
+            ChainSource::Boundary { .. } => false,
+        };
         for (at, key, point3) in [
             (0usize, vertex_start_key, vertex_start_point),
             (points.len() - 1, vertex_end_key, vertex_end_point),
         ] {
             let point = points[at];
+            let at_vertex = |image: Vec2| {
+                face.surface.evaluate(image.x, image.y).is_ok_and(|mapped| {
+                    mapped.sub(point3).length() <= crate::tolerance::DEFAULT_MODEL
+                })
+            };
+            let exact_endpoint = exact_cut && at_vertex(point);
+            let preserves_endpoint = |image| !exact_endpoint || at_vertex(image);
             let bridged = bridge_keys.contains(&key);
             let junction = junction_keys.contains(&key);
             let images = vertex_images.entry(key).or_default();
             let canonical = images
                 .iter()
                 .copied()
-                .find(|image| image.sub(point).length() <= snap_threshold)
+                .find(|image| image.sub(point).length() <= snap_threshold && preserves_endpoint(*image))
                 .or_else(|| {
                     endpoint_images
                         .iter()
                         .find(|(candidate3, candidate)| {
                             candidate3.sub(point3).length() <= image_band_3d
                                 && candidate.sub(point).length() <= image_band
+                                && preserves_endpoint(*candidate)
                         })
                         .map(|candidate| candidate.1)
                 })
@@ -1480,6 +1516,7 @@ fn fragment_face_arranged(
                                     && (boundary_vertex_anchor_off
                                         || (!is_boundary && !junction)
                                         || candidate3.sub(point3).length() <= 1e-5)
+                                    && preserves_endpoint(*candidate)
                             })
                             .map(|(candidate, _)| *candidate)
                     })
@@ -1516,20 +1553,31 @@ fn fragment_face_arranged(
             // the chord, or off its vertex when closed, past ten tolerances),
             // thin it at a tenth of that bulge instead.
             let closed = start.sub(end).length() <= arrangement_tolerance;
-            if kept.len() < if closed { 4 } else { 3 } && small_ring_enabled() {
-                let chord = end.sub(start);
-                let span = chord.length();
-                let bulge = points
-                    .iter()
-                    .map(|point| {
-                        let offset = point.sub(start);
-                        if closed || span <= arrangement_tolerance {
-                            offset.length()
-                        } else {
-                            (offset.x * chord.y - offset.y * chord.x).abs() / span
-                        }
-                    })
-                    .fold(0.0, f64::max);
+            let chord = end.sub(start);
+            let span = chord.length();
+            let bulge = points
+                .iter()
+                .map(|point| {
+                    let offset = point.sub(start);
+                    if closed || span <= arrangement_tolerance {
+                        offset.length()
+                    } else {
+                        (offset.x * chord.y - offset.y * chord.x).abs() / span
+                    }
+                })
+                .fold(0.0, f64::max);
+            // RING THIN TO SIZE (`BREP_FRAGMENT_RING_THIN_TO_SIZE`, default
+            // on): the junction radius is read from the face's chart, so on
+            // a cap cut from a cube 1e4 across (radius 21.2) a section circle
+            // 22.19 across kept only the points of its far side: two chords
+            // across its middle closed it, they crossed the inner circle's
+            // chain, and the face refused ("chain 0 fragmented into an
+            // incomplete run").
+            // A closed chain less than twice the radius across (its bulge is
+            // then its reach from its own vertex) is thinned as a small ring
+            // is, at a tenth of its own size; an open one is left as it was.
+            let undersized = ring_thin_to_size_enabled() && closed && bulge < 2.0 * junction_radius;
+            if (kept.len() < if closed { 4 } else { 3 } || undersized) && small_ring_enabled() {
                 // On a lens's face the arcs bound a strip eight resolutions
                 // wide, at least one of them bulging by four.
                 if bulge > arrangement_tolerance * if lens_face { 4.0 } else { 10.0 } {
@@ -1537,6 +1585,36 @@ fn fragment_face_arranged(
                 }
             }
             points = kept;
+            // CHAIN SPACING (`BREP_FRAGMENT_CHAIN_SPACING`, default on): the
+            // arrangement merges nodes within its tolerance, so a run of
+            // points closer than that is not a polyline to it. A ball a hair
+            // off a rod's axis meets the rod in a loop that the ball's seam
+            // crosses twice 1.4e-4 apart, at its tip: the piece between the
+            // crossings is sampled 1.3e-6 to 2.9e-6 apart on the rod's face (tolerance
+            // 1.4e-6), the arrangement folded the tip's two sides together,
+            // and the loop bounded no region; the face was kept whole and the
+            // intersection refused with a non-integral genus. Only a section chain of
+            // eight or more steps every one of which is shorter than three
+            // tolerances is touched (a run of short steps inside a longer
+            // chain, where a section grazes or turns, is left as it is); its
+            // interior points within one tolerance of the point kept before
+            // them, or of its end, go.
+            let crowded = || {
+                points.len() > 8
+                    && points.windows(2).all(|pair| pair[1].sub(pair[0]).length() < 3.0 * arrangement_tolerance)
+            };
+            if chain_spacing_enabled() && !is_boundary && points.len() > 2 && crowded() {
+                let end = points[points.len() - 1];
+                let reach = arrangement_tolerance;
+                let mut spaced = vec![points[0]];
+                for &point in &points[1..points.len() - 1] {
+                    if point.sub(spaced[spaced.len() - 1]).length() > reach && point.sub(end).length() > reach {
+                        spaced.push(point);
+                    }
+                }
+                spaced.push(end);
+                points = spaced;
+            }
         }
         let chain_index = chains.len();
         let chain_segments = points
@@ -3766,11 +3844,39 @@ pub fn fragment_solid_against(
     imprint: &ImprintResultRecord,
     other: Option<(crate::Aabb, f64)>,
 ) -> Result<Vec<FaceFragmentRecord>, KernelRefusal> {
+    fragment_against(solid, operand, imprint, other, None)
+}
+
+pub(crate) fn fragment_boolean_operand(
+    solid: &BrepSolid,
+    operand: u8,
+    imprint: &ImprintResultRecord,
+    other: Option<(crate::Aabb, f64)>,
+    opposite: &BrepSolid,
+) -> Result<Vec<FaceFragmentRecord>, KernelRefusal> {
+    fragment_against(solid, operand, imprint, other, Some(opposite))
+}
+
+fn fragment_against(
+    solid: &BrepSolid,
+    operand: u8,
+    imprint: &ImprintResultRecord,
+    other: Option<(crate::Aabb, f64)>,
+    opposite: Option<&BrepSolid>,
+) -> Result<Vec<FaceFragmentRecord>, KernelRefusal> {
+    let mut index = FragmentIndex::build(imprint);
+    if let Some(opposite) = opposite.filter(|_| crate::switch!("BREP_FRAGMENT_EXACT_CUT_IMAGE", true)) {
+        index.opposite_cylinders = opposite.shells.iter().flat_map(|shell| &shell.faces)
+            .filter(|face| matches!(face.surface.analytic(),
+                Some(crate::AnalyticSurface::RuledRevolution { rho0, rho1, .. }) if *rho0 > 0.0 && rho0 == rho1))
+            .map(|face| FaceKey { operand: 1 - operand, face_id: face.id })
+            .collect();
+    }
     let mut profile = FragmentProfile::new();
     if profile.enabled {
         crate::classification::containment_profile_begin();
     }
-    let result = fragment_solid_profiled(solid, operand, imprint, other, &mut profile);
+    let result = fragment_solid_indexed(solid, operand, &index, other, &mut profile);
     profile.report(operand);
     if profile.enabled {
         crate::classification::containment_profile_report("fragment");
@@ -3786,6 +3892,16 @@ pub fn fragment_solid_profiled(
     profile: &mut FragmentProfile,
 ) -> Result<Vec<FaceFragmentRecord>, KernelRefusal> {
     let index = FragmentIndex::build(imprint);
+    fragment_solid_indexed(solid, operand, &index, other, profile)
+}
+
+fn fragment_solid_indexed(
+    solid: &BrepSolid,
+    operand: u8,
+    index: &FragmentIndex,
+    other: Option<(crate::Aabb, f64)>,
+    profile: &mut FragmentProfile,
+) -> Result<Vec<FaceFragmentRecord>, KernelRefusal> {
     let mut fragments = Vec::new();
     for face in solid.shells.iter().flat_map(|shell| shell.faces.iter()) {
         let far = other.is_some_and(|(bounds, band)| face_separated(face, bounds, band));
@@ -3801,7 +3917,7 @@ pub fn fragment_solid_profiled(
             }
         }
         let before = (profile.arranged_faces, profile.region_faces);
-        fragments.extend(fragment_face_indexed(solid, operand, face, &index, profile)?);
+        fragments.extend(fragment_face_indexed(solid, operand, face, index, profile)?);
         if far {
             profile.far_arranged += profile.arranged_faces - before.0;
             profile.far_regions += profile.region_faces - before.1;

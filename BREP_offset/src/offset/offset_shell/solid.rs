@@ -409,7 +409,9 @@ fn round_offset_joins(
         Ok(sharp.solid.clone())
     } else {
         let _no_relief = crate::blend::relief::Relieving::enter();
-        fillet_edges(&sharp.solid, &midpoints, None, distance.abs(), false, None)
+        // The joins round as they did before the ridden rim was the fillet's
+        // default: an offset is not a fillet the user chose a rim for.
+        crate::fillet::with_clipped_rims(|| fillet_edges(&sharp.solid, &midpoints, None, distance.abs(), false, None))
     };
     let solid = rounded
         .and_then(|rounded| {

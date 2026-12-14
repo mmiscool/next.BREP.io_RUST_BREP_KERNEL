@@ -704,6 +704,19 @@ impl EngineState {
         // store is installed and mirrored into the document exactly once, on the
         // run that moved it, and never kept in the snapshot afterwards.
         self.assembly_sync = assembly.map(|mut sync| {
+            // Layout edits can split a repeated member or change its placement.
+            // Save and the next rebuild must use the definition actually placed.
+            if self.history.features().iter().any(|f| f["type"]=="FRAME_LAYOUT") {
+                for c in &mut sync.components {
+                    if self.history.index_of(&c.id).is_some_and(|i|
+                        self.history.features()[i]["inputParams"]["frameLayout"].is_string()) {
+                        let pose = brep_kernel::transform_to_pose_params(&c.affine());
+                        self.history.fold_param_no_undo(&c.id,"partName",serde_json::json!(c.part_name));
+                        self.history.fold_param_no_undo(&c.id,"transform",pose.clone());
+                        c.authored_transform = pose;
+                    }
+                }
+            }
             if let Some(library) = sync.parts_library.take() {
                 // CLEAR, then install. `install_parts_library` keeps a resident
                 // entry whose identity (source key + signature + document hash)
@@ -831,6 +844,11 @@ impl EngineState {
         // and so is the record of what was asked: a surviving handle is in
         // flight, answered or not in the registry, and every other is gone.
         self.scene.prune_exact_solids();
+        for name in self.tool_bodies() {
+            if let Some(display) = self.scene.solid_mut(&name) {
+                display.opacity = Some(0.28);
+            }
+        }
         let live: std::collections::HashSet<u32> =
             self.scene.solids().iter().map(|solid| solid.source_handle).collect();
         self.topology_asked.retain(|handle| live.contains(handle));
@@ -844,6 +862,18 @@ impl EngineState {
         // ...and every path chain, so a sketch whose geometry closes NO region (an
         // open chain — the reported single line) still has something to draw.
         self.sketch_paths = report.paths.clone();
+        self.member_cuts = report.member_cuts.clone();
+        self.weld_records = report.weld_records.clone();
+        self.weld_path_limits = report.weld_path_limits.clone();
+        self.groove_fills = if report.feature_errors.is_empty() && report.unresolved.is_empty() {
+            report.groove_fills.clone()
+        } else { Vec::new() };
+        self.fillet_runs = if report.feature_errors.is_empty() && report.unresolved.is_empty() {
+            report.fillet_runs.clone()
+        } else { Vec::new() };
+        self.fillet_joints = if report.feature_errors.is_empty() && report.unresolved.is_empty() {
+            report.fillet_joints.clone()
+        } else { Vec::new() };
         // A wire whose set length holds a spline lies on the SOLVED shape the
         // harness tail published (`WireHarness:{spline}:Wire`): the spline draws
         // that, so moving an end visibly re-solves the route, bundles or not.
@@ -1380,7 +1410,17 @@ impl EngineState {
     /// [`Self::edit_document_json`] for a caller that holds the document as a
     /// value: nothing is printed or parsed again (at 500 parts the library's
     /// text round trips were most of an Update Components commit).
-    pub fn edit_document(&mut self, mut value: serde_json::Value) -> Result<String, String> {
+    pub fn edit_document(&mut self, value: serde_json::Value) -> Result<String, String> {
+        self.edit_document_at(value, false)
+    }
+
+    /// Commit a staged insertion and run through the new last feature. The
+    /// previous rollback position stays in the undo snapshot.
+    pub fn edit_document_through_end(&mut self, value: serde_json::Value) -> Result<String, String> {
+        self.edit_document_at(value, true)
+    }
+
+    fn edit_document_at(&mut self, mut value: serde_json::Value, through_end: bool) -> Result<String, String> {
         use serde::Deserialize;
         let library = value.get("partsLibrary").map(brep_kernel::PartsLibraryMap::deserialize)
             .transpose().map_err(|e| format!("parts library: {e}"))?;
@@ -1392,6 +1432,9 @@ impl EngineState {
         // same undo step (refused while one waits for approval).
         let retargeted = self.is_instructions() && self.instructions_fold_retarget(&mut value)?;
         self.history.adopt_document_value_checkpointed(value)?;
+        if through_end {
+            self.history.set_rollback(self.history.len().saturating_sub(1));
+        }
         if retargeted {
             self.instructions_views_pending = true;
         }
@@ -1943,6 +1986,18 @@ impl EngineState {
 
 
 
+/// A tolerance as a person writes it: `2e-6`, `2.5e-6`, never `2.000e-6`.
+fn short_number(value: f64) -> String {
+    let text = format!("{value:.2e}");
+    match text.split_once('e') {
+        Some((mantissa, exponent)) => {
+            let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+            format!("{mantissa}e{exponent}")
+        }
+        None => text,
+    }
+}
+
 /// The run report's `featureRefusals` object, added only when a feature failed
 /// with a TYPED refusal: feature id → the kernel's refusal as it serializes
 /// (`class` and its payload, `stage`, `message` — the text `featureErrors`
@@ -2068,6 +2123,15 @@ fn with_auto_targets(
 /// volume bound, which every code states in mm³, carries a unit here; the
 /// kernel's `message` has the full text with units, faces and edges.
 pub fn approximation_summary(approximation: &brep_kernel::Approximation) -> String {
+    // A fillet wall that met its fit tolerance: the tolerance it met and how
+    // far it stands from the exact rolling ball, both from the record.
+    if let ("blend.wall_model", Some(tolerance)) = (approximation.code.as_str(), approximation.fit_tolerance) {
+        return format!(
+            "within the fit tolerance ({}), measured {:.3e} against the exact rolling ball",
+            short_number(tolerance),
+            approximation.measured
+        );
+    }
     let ratio = if approximation.bar > 0.0 {
         format!(" ({:.1}x)", approximation.measured / approximation.bar)
     } else {

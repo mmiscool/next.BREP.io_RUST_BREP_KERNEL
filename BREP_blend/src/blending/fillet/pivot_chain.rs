@@ -1,4 +1,4 @@
-//! A constant round of closed tangent chains of straight and circular edges
+//! A constant round of tangent chains of straight and circular edges
 //! where some circular edge's ball centre lies on its own axis (the round as
 //! tight as the corner it turns: a pocket's floor round of the pocket's corner
 //! radius). There the ball pivots about one point and its wall is a sphere
@@ -58,11 +58,15 @@ pub(super) fn pivot_chain(solid: &BrepSolid, edge_points: &[Vec3], edge_names: O
         }
         crosses.push(cross);
     }
-    if !pivots || !crosses.iter().all(|c| c.convex == crosses[0].convex) {
+    // An exact pivot on an open chain already has a stationary-ball
+    // solution. Only a radius strictly past the turn needs the limit.
+    let try_limit = !pivots && crosses[0].convex && switch!("BREP_FILLET_PIVOT_LIMIT", true)
+        && crosses.iter().any(|c| matches!(&c.path, EdgePath::Circular { center, .. } if center.sub(c.start).length() < radius));
+    if (!pivots && !try_limit) || !crosses.iter().all(|c| c.convex == crosses[0].convex) {
         return None;
     }
-    // Closed tangent chains: every end vertex shared by exactly two selected
-    // edges, their directions there one line.
+    // A join has two selected edges with collinear directions. Keep
+    // unpaired ends for the square-ended pivot check below.
     let mut ends: Vec<(Vec3, Vec3)> = Vec::new();
     for &id in &ids {
         let edge = solid.edges.iter().find(|e| e.id == id)?;
@@ -76,13 +80,86 @@ pub(super) fn pivot_chain(solid: &BrepSolid, edge_points: &[Vec3], edge_names: O
     // The selection's own size (not its distance from the origin).
     let (lo, hi) = ends.iter().fold(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(lo, hi), (p, _)| ([lo[0].min(p.x), lo[1].min(p.y), lo[2].min(p.z)], [hi[0].max(p.x), hi[1].max(p.y), hi[2].max(p.z)]));
     let scale = (hi[0] - lo[0]).hypot(hi[1] - lo[1]).hypot(hi[2] - lo[2]).max(radius);
+    let mut free = Vec::new();
     for (i, (p, d)) in ends.iter().enumerate() {
         let partners: Vec<usize> = (0..ends.len()).filter(|&j| j / 2 != i / 2 && ends[j].0.sub(*p).length() <= 1e-9 * scale).collect();
+        if partners.is_empty() && try_limit {
+            free.push(i);
+            continue;
+        }
         if partners.len() != 1 || d.cross(ends[partners[0]].1).length() > 1e-5 {
             return None;
         }
     }
-    Some(build(solid, &ids, &crosses, radius, edge_names, name))
+    if pivots && free.is_empty() {
+        return Some(build(solid, &ids, &crosses, radius, edge_names, name));
+    }
+    let limit = pivot_limit(solid, &ids, &crosses, &free, radius)?;
+    let built = build(solid, &ids, &crosses, limit, edge_names, name);
+    if crate::debug_flag!("BREP_DEBUG_PIVOT_LIMIT") {
+        eprintln!("pivot limit: {radius} to {limit}, {} ends, built {}", free.len(), built.is_ok());
+    }
+    built.ok().map(Ok)
+}
+
+/// A convex rim on one plane. In a square section the planar setback
+/// equals the ball radius. When it just overruns the common radius of
+/// the turns, use the limiting sphere instead of locally shrinking the
+/// round to make the march regular. Smaller balls have a path of
+/// their own and must keep the requested radius.
+fn pivot_limit(solid: &BrepSolid, ids: &[u64], crosses: &[EdgeCross], free: &[usize], radius: f64) -> Option<f64> {
+    if !(free.is_empty() || free.len() == 2) {
+        return None;
+    }
+    let mut plane = None;
+    let mut limit: Option<f64> = None;
+    let band = 10.0 * crate::KernelTolerances::default().model;
+    for (&id, cross) in ids.iter().zip(crosses) {
+        if cross.into_first.dot(cross.into_second).abs() > 1e-9 {
+            return None;
+        }
+        if let EdgePath::Circular { center, .. } = &cross.path {
+            let inward = center.sub(cross.start);
+            let r = inward.length();
+            // Bound the change of setback in model units. Allow only
+            // roundoff in fitting the same circle at different turns.
+            let fit = (1e-10 * r).min(1e-10);
+            if radius - r <= fit || radius - r > band + fit || limit.is_some_and(|other| (other - r).abs() > fit) {
+                return None;
+            }
+            let (_, faces) = super::analyze::edge_and_faces(solid, id).ok()?;
+            let (face, _) = faces.iter().zip([cross.into_first, cross.into_second])
+                .find(|(_, dir)| inward.sub(dir.scale(r)).length() <= fit)?;
+            if !matches!(face.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. })) {
+                return None;
+            }
+            if plane.is_some_and(|id| id != face.id) {
+                return None;
+            }
+            plane = Some(face.id);
+            limit = Some(r);
+        }
+    }
+    let plane = plane?;
+    for (i, &id) in ids.iter().enumerate() {
+        let (edge, faces) = super::analyze::edge_and_faces(solid, id).ok()?;
+        if !faces.iter().any(|face| face.id == plane) {
+            return None;
+        }
+        for &end in free.iter().filter(|&&end| end / 2 == i) {
+            // A flush cutter is exact only if the run finishes on a
+            // plane perpendicular to its direction.
+            let cross = &crosses[i];
+            let EdgePath::Straight { direction, .. } = &cross.path else { return None };
+            let vertex = if end % 2 == 0 { edge.start_vertex_id } else { edge.end_vertex_id };
+            let mates = [faces[0].id, faces[1].id];
+            let (_, normal) = super::sphere_rim::end_plane(solid, vertex, &mates, cross.into_first, cross.start)?;
+            if normal.cross(*direction).length() > 1e-9 {
+                return None;
+            }
+        }
+    }
+    limit
 }
 
 /// The fractions along each edge its contacts are checked at.

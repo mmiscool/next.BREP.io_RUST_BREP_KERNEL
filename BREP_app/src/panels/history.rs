@@ -166,6 +166,49 @@ fn feature_fulfilment_message(report: &serde_json::Value, id: &str) -> Option<St
 /// structured report only: a missing `summary` on some future producer falls
 /// back to the message, never to a guess from wording.
 fn feature_approximations(report: &serde_json::Value, id: &str) -> Vec<(String, String)> {
+    feature_approximation_rows(report, id).into_iter().map(|row| (row.summary, row.text)).collect()
+}
+
+/// How an approximation reads: a `blend.wall_model` wall met its fit tolerance
+/// and only names how far it stands from the exact rolling ball, so it reads
+/// NEUTRAL; a `blend.wall_acceptance` wall shipped from a rung that never met
+/// its acceptance bar, so it reads as a WARNING; every other code keeps the
+/// approximation's blue. Decided by the typed code, never by wording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ApproximationTone {
+    Neutral,
+    Info,
+    Warning,
+}
+
+impl ApproximationTone {
+    fn of(code: &str) -> Self {
+        match code {
+            "blend.wall_model" => Self::Neutral,
+            "blend.wall_acceptance" => Self::Warning,
+            _ => Self::Info,
+        }
+    }
+
+    fn color(self, colors: &crate::ui_kit::chrome_parts::StatusColors) -> egui::Color32 {
+        match self {
+            Self::Neutral => colors.neutral,
+            Self::Info => colors.info,
+            Self::Warning => colors.note,
+        }
+    }
+}
+
+/// One approximation as the panel shows it: the tree leaf's summary, the
+/// form section's code and full text, and its tone.
+#[derive(Clone, Debug, PartialEq)]
+struct ApproximationRow {
+    summary: String,
+    text: String,
+    tone: ApproximationTone,
+}
+
+fn feature_approximation_rows(report: &serde_json::Value, id: &str) -> Vec<ApproximationRow> {
     report
         .get("featureApproximations")
         .and_then(|m| m.get(id))
@@ -181,7 +224,7 @@ fn feature_approximations(report: &serde_json::Value, id: &str) -> Vec<(String, 
                         .unwrap_or(message)
                         .to_string();
                     let code = entry.get("code").and_then(Value::as_str).unwrap_or("?");
-                    (summary, format!("{code}: {message}"))
+                    ApproximationRow { summary, text: format!("{code}: {message}"), tone: ApproximationTone::of(code) }
                 })
                 .collect()
         })
@@ -548,7 +591,10 @@ impl HistoryPanel {
         let partial = feature_fulfilment_message(report, id);
         let note = feature_note_message(report, id);
         let suppressed_by = feature_suppressed_message(report, id).map(|why| format!("Makes nothing: {why}"));
-        let approximations = feature_approximations(report, id);
+        let approximation_rows = feature_approximation_rows(report, id);
+        // The banner reads in its most serious approximation's tone.
+        let approximation_color = approximation_rows.iter().map(|row| row.tone).max().map(|tone| tone.color(&status(ui)));
+        let approximations: Vec<(String, String)> = approximation_rows.into_iter().map(|row| (row.summary, row.text)).collect();
         let approximation_summaries = approximations
             .iter()
             .map(|(summary, _)| summary.as_str())
@@ -569,7 +615,7 @@ impl HistoryPanel {
             .or_else(|| note.as_deref().map(|message| FormBanner::note(message, status(ui).note)))
             .or_else(|| {
                 (!approximation_summaries.is_empty())
-                    .then_some(FormBanner::note(approximation_summaries.as_str(), status(ui).info))
+                    .then_some(FormBanner::note(approximation_summaries.as_str(), approximation_color.unwrap_or(status(ui).info)))
             });
         let outputs: Vec<String> = report
             .get("featureOutputs")
@@ -904,7 +950,14 @@ impl HistoryPanel {
             // one-colour font character (see `tree::node`). `feature_plain_name`
             // is `feature_long_name` without the glyph it would prepend.
             let glyph = features::feature_icon(&ty).map(String::from);
-            let label = format!("{id}  {}", crate::plugins::feature_label(state, &ty));
+            let label = if ty == "LINK" {
+                let params = &state.history.features()[i]["inputParams"];
+                let status = if params["associative"] == false { "COPY" }
+                    else if params["freeze"] == true { "FROZEN" } else { "CACHED" };
+                format!("{id}  Linked {} · {status}", params["kind"].as_str().unwrap_or("BODY").to_lowercase())
+            } else {
+                format!("{id}  {}", crate::plugins::feature_label(state, &ty))
+            };
 
             // Features AFTER the rollback point have NOT been executed: dim the
             // WHOLE row — header, timing, edit + delete buttons and the connector
@@ -1054,14 +1107,16 @@ impl HistoryPanel {
                     }
                     // --- approximation node: the feature SUCCEEDED with the
                     // answer asked for, to a stated bound (an imported shell
-                    // that does not quite close). One blue leaf per
-                    // approximation, beside a partial's or a repair's — a
-                    // third thing, not a weaker error — so an approximate body
-                    // is visible while scanning the tree.
-                    for (summary, _) in feature_approximations(report, &id) {
+                    // that does not quite close). One leaf per approximation,
+                    // beside a partial's or a repair's — a third thing, not a
+                    // weaker error — so an approximate body is visible while
+                    // scanning the tree. Blue, except a fillet wall that met
+                    // its fit tolerance (neutral) and one that shipped short
+                    // of its acceptance bar (warning): `ApproximationTone`.
+                    for row in feature_approximation_rows(report, &id) {
                         let g = tree::child_guides(&[], is_last_feature);
-                        let color = status(ui).info;
-                        tree::message_leaf(ui, &g, true, &summary, color);
+                        let color = row.tone.color(&status(ui));
+                        tree::message_leaf(ui, &g, true, &row.summary, color);
                     }
                 }
             });

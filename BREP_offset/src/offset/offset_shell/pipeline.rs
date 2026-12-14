@@ -2466,6 +2466,14 @@ fn offset_shell_impl(
     } else {
         Vec::new()
     };
+    // `BREP_OFFSET_SHARED_RIM_TANGENCY`: carrier pairs pass a tangency on a rim
+    // both trims carry. Two fitted offset carriers carry their shared rim only
+    // to their fits: measured 3.0e-5 to 3.7e-5 apart round a rolled corner on a
+    // cylinder (scale 15), so the band is 1e-5 of the model, never below the
+    // rim cuts' band. The imprint also asks that both trims' edges coincide
+    // along the rim and that the carriers be tangent there.
+    let shared_rim_band = super::tangent_rim_cuts::shared_rim_tangency_on()
+        .then(|| (scale * 1e-5).max((2e-5f64.max(scale * 1e-7)).max(tolerance * 100.0)));
     let pair_admitted = |first: usize, second: usize| -> bool {
             let first_source = source_by_id[&carriers[first].source_face_id];
             let second_source = source_by_id[&carriers[second].source_face_id];
@@ -2583,6 +2591,7 @@ fn offset_shell_impl(
                 march_starts: false,
                 two_radius_junctions: false,
                 tangent_curve_imprint: false,
+                shared_rim_tangency_band: shared_rim_band,
             },
             !shielded_cusps.is_empty(),
         ) {
@@ -2648,6 +2657,7 @@ fn offset_shell_impl(
                     march_starts: false,
                     two_radius_junctions: false,
                     tangent_curve_imprint: false,
+                    shared_rim_tangency_band: shared_rim_band,
                 },
                 !shielded_cusps.is_empty(),
             ) {
@@ -2732,6 +2742,7 @@ fn offset_shell_impl(
                         march_starts: false,
                         two_radius_junctions: false,
                         tangent_curve_imprint: false,
+                        shared_rim_tangency_band: None,
                     },
                 ) {
                     Ok(pair) => pair,
@@ -3268,7 +3279,7 @@ fn offset_shell_impl(
                         // the skin band but genuinely thicker than 2|d| keeps
                         // its sliver cavity's named refusal below; taking the
                         // thin construction there would fill a real cavity.
-                        Some((face, separation)) if separation <= distance.abs() + tolerance * 10.0 => {
+                        Some((face, separation, _)) if separation <= distance.abs() + tolerance * 10.0 => {
                             // A coincidence the fragment's other interior
                             // points do not share is a tangent TOUCH: the
                             // cavity pinches to a line there, and dropping the
@@ -3693,7 +3704,7 @@ fn offset_shell_impl(
                         offset_skin_tolerance,
                     )?;
                     let coincidence = match coincidence {
-                        Some((other, separation))
+                        Some((other, separation, _))
                             if coincide_debris_on()
                                 && fragment_is_band_debris(fragment, offset_skin_tolerance)? =>
                         {
@@ -3706,7 +3717,16 @@ fn offset_shell_impl(
                             drop_debris = true;
                             None
                         }
-                        reading => reading,
+                        // Faces square to each other, not opposite, beside a
+                        // fragment wider than the band: skin, not a sheet.
+                        Some((_, _, cosine))
+                            if coincide_opposed_on()
+                                && cosine >= -CROSSING_OPPOSITION
+                                && !fragment_is_band_debris(fragment, offset_skin_tolerance)? =>
+                        {
+                            None
+                        }
+                        reading => reading.map(|(other, separation, _)| (other, separation)),
                     };
                     if let Some((other, separation)) = coincidence {
                         return Err(KernelRefusal::unsupported(KernelStage::Select, "offset_shell_coincident_offsets", format!(

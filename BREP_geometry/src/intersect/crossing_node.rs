@@ -136,7 +136,17 @@ fn find_nodes(
             if nodes.iter().any(|node| node.point.sub(witness).length() <= node.radius) {
                 continue;
             }
-            let Some(contact) = classify_tangent_contact_at(first, second, witness, tolerance)? else {
+            let contact = match classify_tangent_contact_at(first, second, witness, tolerance)? {
+                Some(contact) => Some(contact),
+                // `BREP_SSI_NODE_NEAR_MISS`: a refinement a hair past the tolerance
+                None if crate::node_near_miss::enabled() => {
+                    let widened = classify_tangent_contact_at(first, second, witness, tolerance * crate::node_near_miss::NEAR_MISS_BAND)?;
+                    crate::node_near_miss::count_fire(widened.as_ref().is_some_and(|contact| contact.saddle && !contact.is_extended()), witness);
+                    widened
+                }
+                None => None,
+            };
+            let Some(contact) = contact else {
                 continue;
             };
             if !contact.saddle || contact.is_extended() || contact.curvature_scale <= 0.0 {

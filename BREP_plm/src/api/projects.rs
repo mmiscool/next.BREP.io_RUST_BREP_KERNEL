@@ -330,6 +330,7 @@ pub async fn admin_overview(State(db): State<Shared>, headers: HeaderMap) -> Res
             let status = manager.status(&id)?;
             let (name, members) = names.get(&id).cloned().unwrap_or_default();
             let recent = project_workspaces::MEMBER_RECENT.as_secs();
+            let history = crate::project_store::run_history_size(db.root(), &id);
             Some(json!({
                 "project": id,
                 "name": name,
@@ -339,6 +340,9 @@ pub async fn admin_overview(State(db): State<Shared>, headers: HeaderMap) -> Res
                 "memory_bytes": status.memory_bytes,
                 "connected": status.members.iter().filter(|m| m.seconds_ago <= recent).map(|m| m.username.clone()).collect::<Vec<_>>(),
                 "members_seen": status.members,
+                "kept_alive_by_goal": status.kept_alive_by_goal,
+                "run_history": { "runs": history.0, "bytes": history.1 },
+                "canvas_agents_bytes": crate::project_store::canvas_agents_size(db.root(), &id),
             }))
         })
         .collect();

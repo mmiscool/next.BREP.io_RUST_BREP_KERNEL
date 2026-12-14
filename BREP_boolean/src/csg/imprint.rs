@@ -269,6 +269,26 @@ pub struct ImprintOptions {
     /// `tangent_curve_lane`. Appended at the end of the struct (2026-10-11).
     #[serde(default = "default_tangent_curve_imprint")]
     pub tangent_curve_imprint: bool,
+    /// When set, a tangency witness on the pair's section that lies within
+    /// this band of a boundary edge of BOTH faces' trims, where those two edges
+    /// coincide, is not a tangency of the pair: it is the G1 rim the two faces
+    /// already share, which has no section to find. The search goes on past it,
+    /// and a tangency in the open interior of both trims still refuses the pair
+    /// as before. In a pair that passed such a witness, a marched run's
+    /// stretch along the rim, the two faces tangent there, is cut out of the
+    /// run; the section up to where it meets the rim is kept. A pair with no
+    /// such witness is imprinted exactly as without the field.
+    ///
+    /// `None` (the default, and every deserialised value without the field)
+    /// is the behaviour before the field existed. Only `offset_shell` sets it,
+    /// for its offset carrier pairs, under `BREP_OFFSET_SHARED_RIM_TANGENCY`:
+    /// two offset carriers of G1-joined faces (a rolled corner patch and the
+    /// round it is tangent to) carry their shared rim in both trims, and a
+    /// patch fitted closely enough reads tangent along it (rank ratio 1.5e-8),
+    /// which dropped the whole pair. Appended at the end of the struct
+    /// (2026-12-12).
+    #[serde(default)]
+    pub shared_rim_tangency_band: Option<f64>,
 }
 
 pub fn default_tolerance() -> f64 {
@@ -382,6 +402,7 @@ impl Default for ImprintOptions {
             exact_iso_pcurves: false,
             march_starts: false,
             two_radius_junctions: false,
+            shared_rim_tangency_band: None,
         }
     }
 }
@@ -664,6 +685,8 @@ pub use ruled_torus::{circular_revolution_profile, construct_ruled_torus};
 pub mod support;
 #[path = "imprint/builder.rs"]
 pub mod builder;
+#[path = "imprint/tiny_analytic_ring.rs"]
+mod tiny_analytic_ring;
 #[path = "imprint/junctions.rs"]
 mod junctions;
 #[path = "imprint/self_touch.rs"]
@@ -672,6 +695,16 @@ pub mod self_touch;
 pub mod sections;
 #[path = "imprint/tangent_contact.rs"]
 mod tangent_contact;
+
+/// `BREP_IMPRINT_SADDLE_NEAR_MISS`, read by the sector classifier too (see
+/// `tangent_contact::saddle_near_miss_on`).
+pub(crate) fn saddle_near_miss_on() -> bool {
+    tangent_contact::saddle_near_miss_on()
+}
+#[path = "imprint/second_start.rs"]
+mod second_start;
+#[path = "imprint/cubic_fallback.rs"]
+mod cubic_fallback;
 #[path = "imprint/driver.rs"]
 pub mod driver;
 

@@ -425,6 +425,9 @@ pub struct Status {
     /// page asks its host every few seconds while it is open, so a member
     /// seen within [`MEMBER_RECENT`] has it open now.
     pub members: Vec<MemberSeen>,
+    /// Nobody has used the room for its idle time, and a standing goal keeps
+    /// it running: whose, and how far it has gone.
+    pub kept_alive_by_goal: Option<GoalKeepAlive>,
 }
 
 /// One user's last request through the proxy to a room.
@@ -454,6 +457,39 @@ struct Hosted {
     clients: usize,
     /// Each PLM user's last request through the proxy.
     members: HashMap<String, Instant>,
+    /// The goal keeping the room alive past its idle time, as the room last
+    /// answered ([`Manager::tick`]); `None` while people use it.
+    kept_by_goal: Option<GoalKeepAlive>,
+}
+
+/// A standing goal keeping a room alive with nobody in it, as the room
+/// reports it: whose brief set it, the goal, and its counters. A goal does
+/// so only within its own limits; the room decides, the manager asks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GoalKeepAlive {
+    /// The room name of the person whose brief set the goal.
+    pub author: String,
+    pub goal: String,
+    pub turn: u32,
+    pub max_turns: u32,
+    pub used_secs: u64,
+    pub time_limit_secs: u64,
+}
+
+/// Ask the room on `port` whether a goal keeps it alive (`GET
+/// /goal-keep-alive` with its manager secret). No answer, or one that cannot
+/// be read, is no: the room stops as an idle room does.
+fn ask_goal_keep_alive(port: u16, manager: &str) -> Option<GoalKeepAlive> {
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).redirects(0).build();
+    let text = agent
+        .get(&format!("http://127.0.0.1:{port}/goal-keep-alive"))
+        .set("Authorization", &format!("Bearer {manager}"))
+        .call()
+        .ok()?
+        .into_string()
+        .ok()?;
+    let answer: serde_json::Value = serde_json::from_str(&text).ok()?;
+    serde_json::from_value(answer.get("keep_alive")?.clone()).ok()
 }
 
 #[derive(Default)]
@@ -526,6 +562,7 @@ impl Manager {
                 seen.sort_by(|a, b| a.seconds_ago.cmp(&b.seconds_ago).then_with(|| a.username.cmp(&b.username)));
                 seen
             },
+            kept_alive_by_goal: h.kept_by_goal.clone(),
         })
     }
 
@@ -725,6 +762,7 @@ impl Manager {
             last_used: Instant::now(),
             clients: 0,
             members: HashMap::new(),
+            kept_by_goal: None,
         })
     }
 
@@ -746,6 +784,22 @@ impl Manager {
     pub fn tick(&self, limits: &Limits) -> Vec<(String, String)> {
         let mut ending = Vec::new();
         let mut out = Vec::new();
+        // Rooms nobody has used for the idle time: each is asked, without the
+        // lock, whether a goal keeps it alive.
+        let idle: Vec<(String, u16, String)> = {
+            let mut inner = self.lock();
+            let mut idle = Vec::new();
+            for (id, h) in inner.hosted.iter_mut() {
+                if h.clients == 0 && h.last_used.elapsed() > limits.idle {
+                    idle.push((id.clone(), h.upstream.port, h.upstream.manager.clone()));
+                } else {
+                    h.kept_by_goal = None;
+                }
+            }
+            idle
+        };
+        let kept: HashMap<String, Option<GoalKeepAlive>> =
+            idle.into_iter().map(|(id, port, manager)| (id, ask_goal_keep_alive(port, &manager))).collect();
         {
             let mut inner = self.lock();
             let mut why: Vec<(String, String)> = Vec::new();
@@ -762,7 +816,15 @@ impl Manager {
                         limits.memory_bytes as f64 / (1u64 << 30) as f64
                     )));
                 } else if h.clients == 0 && h.last_used.elapsed() > limits.idle {
-                    why.push((id.clone(), format!("Nobody used the workspace for {} minutes, so it was stopped.", limits.idle.as_secs() / 60)));
+                    // Asked above; a room that went idle since is asked next tick.
+                    match kept.get(id) {
+                        Some(Some(goal)) => h.kept_by_goal = Some(goal.clone()),
+                        Some(None) => {
+                            h.kept_by_goal = None;
+                            why.push((id.clone(), format!("Nobody used the workspace for {} minutes, so it was stopped.", limits.idle.as_secs() / 60)));
+                        }
+                        None => {}
+                    }
                 }
             }
             for (id, reason) in why {

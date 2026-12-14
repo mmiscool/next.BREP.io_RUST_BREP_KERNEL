@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:brep="https://brep.io/icons"
+     viewBox="0 0 24 24" width="24" height="24" brep:glyph-name="icon_assembly_reference_sets" brep:unicode="E120">
+  <path d="M2 16l10 5 10-5M2 11l10 5 10-5" stroke="#3688b9" stroke-width="2.1" fill="none"/>
+  <path d="M2 6.5 12 2l10 4.5-10 5Z" fill="#88c9e2" stroke="#234f72" stroke-width="1.5"/>
+</svg>

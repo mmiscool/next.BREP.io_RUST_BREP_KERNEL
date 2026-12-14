@@ -70,3 +70,48 @@ pub fn zero_area_faces(solid: &BrepSolid, weld: f64) -> Vec<ZeroAreaFace> {
     }
     found
 }
+
+/// [`zero_area_faces`] read through a pole: also every face whose only loop is
+/// two such edges and one or more DEGENERATE coedges (a ball's pole, a point
+/// edge), each degenerate edge used by that face alone. The degenerate coedges
+/// span nothing, so the face bounds no more region than the two edges do; a
+/// STEP file, which carries no point edge, reads the face back as two edges and
+/// no area.
+///
+/// Cause: a ball whose seam meridian runs a micrometre beside a cutting plane
+/// through its pole. The union with the box leaves the strip of the ball
+/// between the seam and the cut circle as a face of its own, bounded by the
+/// pole's point edge, the seam and the cut arc, about 2e-6 wide. Faces already
+/// returned by [`zero_area_faces`] are not repeated.
+pub fn zero_area_faces_through_poles(solid: &BrepSolid, weld: f64) -> Vec<ZeroAreaFace> {
+    let edges: HashMap<u64, &EdgeRecord> = solid.edges.iter().map(|edge| (edge.id, edge)).collect();
+    let mut uses: HashMap<u64, usize> = HashMap::new();
+    for coedge in solid.shells.iter().flat_map(|shell| &shell.faces).flat_map(|face| &face.loops).flat_map(|lp| &lp.coedges) {
+        *uses.entry(coedge.edge_id).or_default() += 1;
+    }
+    let mut found = Vec::new();
+    for (shell_index, shell) in solid.shells.iter().enumerate() {
+        for face in &shell.faces {
+            let [lp] = face.loops.as_slice() else { continue };
+            let Some(records) = lp.coedges.iter().map(|coedge| edges.get(&coedge.edge_id).copied()).collect::<Option<Vec<_>>>() else { continue };
+            let (points, lines): (Vec<&EdgeRecord>, Vec<&EdgeRecord>) = records.into_iter().partition(|edge| edge.degenerate);
+            if points.is_empty() || points.iter().any(|edge| uses.get(&edge.id) != Some(&1)) {
+                continue;
+            }
+            let [kept, along] = lines.as_slice() else { continue };
+            if kept.id == along.id {
+                continue;
+            }
+            let mut ends = [kept.start_vertex_id, kept.end_vertex_id, along.start_vertex_id, along.end_vertex_id];
+            ends[..2].sort_unstable();
+            ends[2..].sort_unstable();
+            if ends[..2] != ends[2..] {
+                continue;
+            }
+            if let Some(same_direction) = edge_runs_along(along, kept, weld) {
+                found.push(ZeroAreaFace { shell_index, face_id: face.id, kept_edge: kept.id, along_edge: along.id, same_direction });
+            }
+        }
+    }
+    found
+}

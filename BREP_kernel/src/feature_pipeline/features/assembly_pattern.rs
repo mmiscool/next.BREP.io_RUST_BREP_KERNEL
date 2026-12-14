@@ -113,6 +113,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
             .ok_or_else(|| format!("part '{}' is not in the parts library", record.part_name))?;
         let restored = restore_solids(&entry.snapshot)
             .map_err(|error| format!("part '{}': snapshot did not decode: {error}", record.part_name))?;
+        let tools = crate::feature_pipeline::links::tools(&entry.document);
         for (offset, matrix) in matrices.iter().enumerate() {
             let n = offset as i64 + 2;
             if suppressed.contains(&n) {
@@ -120,7 +121,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
             }
             let delta = AffineTransform::new(*matrix)?;
             let pose = crate::feature_pipeline::component::compose(&delta, &record.transform)?;
-            let members = restored.solids.iter().map(|s| (s.name.clone(), s.solid.clone())).collect();
+            let members = restored.solids.iter().filter(|s| !tools.contains(&s.name)).map(|s| (s.name.clone(), s.solid.clone())).collect();
             let id = instance_id(&ctx.id, seed, n);
             let (mut instance, added) =
                 create_component(&id, &record.part_name, false, record.source.clone(), pose, members)?;
@@ -390,13 +391,14 @@ fn build_driven(ctx: &FeatureContext, seeds: &[String], holes: bool, mut result:
             .ok_or_else(|| format!("part '{}' is not in the parts library", record.part_name))?;
         let restored = restore_solids(&entry.snapshot)
             .map_err(|error| format!("part '{}': snapshot did not decode: {error}", record.part_name))?;
+        let tools = crate::feature_pipeline::links::tools(&entry.document);
         for (&key, local_delta) in &places {
             if key == reference_key || suppressed.contains(&key) {
                 continue;
             }
             let delta = compose(&compose(&driver.transform, local_delta)?, &driver_inverse)?;
             let pose = compose(&delta, &record.transform)?;
-            let members = restored.solids.iter().map(|s| (s.name.clone(), s.solid.clone())).collect();
+            let members = restored.solids.iter().filter(|s| !tools.contains(&s.name)).map(|s| (s.name.clone(), s.solid.clone())).collect();
             let id = instance_id(&ctx.id, seed, key);
             let (mut instance, added) =
                 create_component(&id, &record.part_name, false, record.source.clone(), pose, members)?;

@@ -23,6 +23,13 @@
 
 use std::cell::Cell;
 
+#[path = "chamfer_knots.rs"]
+mod chamfer_knots;
+#[path = "chamfer_parallel.rs"]
+mod chamfer_parallel;
+#[path = "chamfer_line.rs"]
+pub(super) mod chamfer_line;
+
 pub use super::stations::{edge_uv_on_face, BlendMate, Station};
 use crate::topology::{BrepSolid, EdgeRecord, FaceRecord};
 use crate::{KernelRefusal, KernelStage, NurbsCurve, NurbsSurface, OrRefuse, Vec3};
@@ -337,6 +344,40 @@ impl Marcher<'_> {
     fn station(&self, t: f64, previous: Option<[[f64; 2]; 2]>) -> Result<Station, KernelRefusal> {
         let Section { spine, tangent } = section(self.edge, t)?;
         let surfaces = [&self.mates[0].face.surface, &self.mates[1].face.surface];
+        // Past an open edge's vertex the edge's curve is only extrapolated,
+        // and the chamfer's chords are measured from it: a ball's rim arc ran
+        // 6.6e-4 off its circle 3% of its length past the vertex, and the
+        // chamfer's rail on the hole wall, which reaches the side wall from
+        // spine points past the vertex, bent 4.4e-3 off its cone there.  The
+        // spine is the carriers' own intersection in the section plane
+        // (`BREP_SETBACK_SPINE_ON_CARRIERS`, default on; `=0` restores it); where that solve
+        // does not converge the extrapolated point stands, as before.
+        let (spine, tangent) = if setback_spine_on_carriers_on()
+            && self.edge.start_vertex_id != self.edge.end_vertex_id
+            && self.on_edge_parameter(t) != t
+        {
+            let seeds = [
+                edge_uv_on_face(self.mates[0].coedge, self.edge, self.on_edge_parameter(t))?,
+                edge_uv_on_face(self.mates[1].coedge, self.edge, self.on_edge_parameter(t))?,
+            ];
+            let met = if matches!(active(), Some(SetbackLaw::Distances { .. }))
+                && crate::switch!("BREP_CHAMFER_TANGENT_CHORD", true)
+                && chamfer_line::exact(self.edge.id)
+            {
+                None
+            } else {
+                carriers_meet(surfaces, seeds, spine, tangent, self.tolerance)
+            };
+            // `BREP_DEBUG_SETBACK_SPINE=1` reports each station the carriers move.
+            if let Some((point, _)) = met.filter(|(point, _)| point.sub(spine).length() > self.tolerance) {
+                if brep_geometry::env_read::var_os("BREP_DEBUG_SETBACK_SPINE").is_some() {
+                    eprintln!("setback spine on carriers: edge {} t {t} moved {:.3e}", self.edge.id, point.sub(spine).length());
+                }
+            }
+            met.unwrap_or((spine, tangent))
+        } else {
+            (spine, tangent)
+        };
         // The into-directions at the spine are needed for the first seeds and
         // for the angle law's ray at every station.
         let need_into = previous.is_none() || self.distances.iter().any(Option::is_none);
@@ -626,7 +667,15 @@ pub(super) fn march_closed(
     let mut count = 32usize;
     let mut misses = Vec::new();
     loop {
-        let mut stations = marcher.uniform(from, span, count)?;
+        let ordinary = marcher.uniform(from, span, count);
+        let recovered = if exact_revolution && matches!(law, SetbackLaw::Distances { .. })
+            && crate::switch!("BREP_CHAMFER_PARALLEL_CONTACT", true)
+        {
+            chamfer_parallel::recover(&marcher, from, span, count, ordinary.as_deref().ok())
+        } else {
+            None
+        };
+        let mut stations = recovered.map_or(ordinary, Ok)?;
         let ts: Vec<f64> = (0..=count).map(|index| from + span * index as f64 / count as f64).collect();
         let miss = if exact_revolution {
             crate::blend::record_count("count.setback.exact_revolution", 1);
@@ -745,6 +794,11 @@ pub(super) fn march_open(
         if miss <= bar {
             return Ok((stations, vertex_indices));
         }
+        if count >= 4096 && crate::switch!("BREP_CHAMFER_KNOT_RAILS", true) {
+            if let Some((refined, ends)) = chamfer_knots::refine(&marcher, &ts, &stations, vertex_indices, bar) {
+                return Ok((refined, ends));
+            }
+        }
         if count >= 4096 {
             return Err(KernelRefusal::non_convergence(
                 KernelStage::Refine,
@@ -836,6 +890,106 @@ pub fn chain_sides(pairs: &[[u64; 2]]) -> Result<SidesGuard, KernelRefusal> {
 /// The side law in force for the chain stations on this thread, if any.
 pub fn sides() -> Option<SideLaw> {
     SIDES.with(Cell::get)
+}
+
+/// `BREP_SETBACK_SPINE_ON_CARRIERS` (default on; `=0` restores the extrapolated spine): see [`Marcher::station`].
+pub(crate) fn setback_spine_on_carriers_on() -> bool {
+    crate::switch!("BREP_SETBACK_SPINE_ON_CARRIERS", true)
+}
+
+/// `BREP_CHAIN_SPINE_ON_CARRIERS` (default on; `=0` restores the extrapolated
+/// spine past an open chain's free ends): see [`chain_section_on_carriers`].
+pub(crate) fn chain_spine_on_carriers_on() -> bool {
+    crate::switch!("BREP_CHAIN_SPINE_ON_CARRIERS", true)
+}
+
+/// A chain march's section past a FREE open end under a side law: the
+/// chamfer's chords are measured from the spine, and past the end vertex the
+/// edge's curve is only extrapolated, so a rail point measured from it leaves
+/// its line (a chamfer's rail on a vertical wall stood 5.6e-6 off its height
+/// one overshoot station out, and the next chamfer's rail missed the vertex
+/// it ends on there by 2.3e-5).  As [`Marcher::station`] does for a rim, the
+/// spine moves onto the carriers' own intersection in the section plane
+/// (`BREP_CHAIN_SPINE_ON_CARRIERS`); where that solve does not converge the
+/// extrapolated section stands.  The caller asks only past a free end;
+/// within the edge's range, on a closed edge, and with no side law in force
+/// the section is returned unchanged.  `BREP_DEBUG_SETBACK_SPINE=1` reports
+/// each move.
+pub(super) fn chain_section_on_carriers(
+    edge: &EdgeRecord,
+    mates: [&BlendMate<'_>; 2],
+    t: f64,
+    section: (Vec3, Vec3),
+    scale: f64,
+) -> Result<(Vec3, Vec3), KernelRefusal> {
+    if sides().is_none() || edge.start_vertex_id == edge.end_vertex_id || !chain_spine_on_carriers_on() {
+        return Ok(section);
+    }
+    let (low, high) = (edge.t0.min(edge.t1), edge.t0.max(edge.t1));
+    if t >= low && t <= high {
+        return Ok(section);
+    }
+    let on_edge = t.clamp(low, high);
+    let seeds = [edge_uv_on_face(mates[0].coedge, edge, on_edge)?, edge_uv_on_face(mates[1].coedge, edge, on_edge)?];
+    let surfaces = [&mates[0].face.surface, &mates[1].face.surface];
+    let met = carriers_meet(surfaces, seeds, section.0, section.1, 1e-13 * scale.max(1.0));
+    if brep_geometry::env_read::var_os("BREP_DEBUG_SETBACK_SPINE").is_some() {
+        match met {
+            Some((point, _)) => eprintln!("chain spine on carriers: edge {} t {t} moved {:.3e}", edge.id, point.sub(section.0).length()),
+            None => eprintln!("chain spine on carriers: edge {} t {t} did not converge", edge.id),
+        }
+    }
+    Ok(met.unwrap_or(section))
+}
+
+/// The point where the two carriers meet in the plane through `spine` square
+/// to `tangent`, from each carrier's foot of `spine` (seeded at `seeds`), and
+/// the unit tangent of their intersection there, turned as `tangent` is:
+/// Newton on (u1, v1, u2, v2) for S1 = S2 and (S1 − spine)·tangent = 0.
+/// `None` where it does not converge or the carriers meet tangentially.
+fn carriers_meet(surfaces: [&NurbsSurface; 2], seeds: [[f64; 2]; 2], spine: Vec3, tangent: Vec3, tolerance: f64) -> Option<(Vec3, Vec3)> {
+    let mut a = foot(surfaces[0], seeds[0], spine, tolerance).ok()?;
+    let mut b = foot(surfaces[1], seeds[1], spine, tolerance).ok()?;
+    for _ in 0..NEWTON_ITERATIONS {
+        let (p, pu, pv) = frame(surfaces[0], a).ok()?;
+        let (q, qu, qv) = frame(surfaces[1], b).ok()?;
+        let gap = p.sub(q);
+        let off = p.sub(spine).dot(tangent);
+        if gap.length().max(off.abs()) <= tolerance {
+            let along = pu.cross(pv).cross(qu.cross(qv)).normalized().ok()?;
+            let along = if along.dot(tangent) >= 0.0 { along } else { along.scale(-1.0) };
+            return Some((p, along));
+        }
+        // rows: x, y, z of S1 − S2, then the plane; columns: du1, dv1, du2, dv2
+        let mut m = [
+            [pu.x, pv.x, -qu.x, -qv.x, -gap.x],
+            [pu.y, pv.y, -qu.y, -qv.y, -gap.y],
+            [pu.z, pv.z, -qu.z, -qv.z, -gap.z],
+            [pu.dot(tangent), pv.dot(tangent), 0.0, 0.0, -off],
+        ];
+        for col in 0..4 {
+            let pivot = (col..4).max_by(|&i, &j| m[i][col].abs().total_cmp(&m[j][col].abs()))?;
+            m.swap(col, pivot);
+            if !(m[col][col].abs() > 1e-300) {
+                return None;
+            }
+            for row in 0..4 {
+                if row != col {
+                    let f = m[row][col] / m[col][col];
+                    for k in col..5 {
+                        m[row][k] -= f * m[col][k];
+                    }
+                }
+            }
+        }
+        let step: Vec<f64> = (0..4).map(|i| m[i][4] / m[i][i]).collect();
+        if step.iter().any(|x| !x.is_finite()) {
+            return None;
+        }
+        a = [a[0] + step[0], a[1] + step[1]];
+        b = [b[0] + step[2], b[1] + step[3]];
+    }
+    None
 }
 
 /// The surface parameters of the point of `surface` nearest `target`, by

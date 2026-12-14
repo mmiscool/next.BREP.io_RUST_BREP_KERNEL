@@ -13,6 +13,7 @@
 //! The types and the built-in post sources are always available; running a
 //! post needs the `post-runtime` feature (Boa).
 
+pub mod weld;
 use crate::program::Program;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

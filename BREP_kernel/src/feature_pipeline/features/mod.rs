@@ -25,6 +25,8 @@ pub mod helix;
 pub mod spline;
 pub mod waypoint;
 pub mod weld;
+pub mod member;
+pub mod frame_plate;
 pub mod face_profile;
 pub mod plane;
 pub mod sketch;

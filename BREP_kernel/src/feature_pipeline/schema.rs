@@ -70,6 +70,8 @@ fn feature_schemas_as_declared() -> serde_json::Value {
             super::features::sketch3d::schema(),
             super::features::spline::schema(),
             super::features::waypoint::schema(),
+            super::features::member::schema(),
+            super::features::frame_plate::schema(),
             super::features::weld::schema(),
             super::features::weld::groove::schema(),
             super::features::weld::tack_schema(),
@@ -168,6 +170,7 @@ pub fn feature_schemas_json() -> String {
 pub fn feature_hidden_params(feature_type: &str, values: &serde_json::Value) -> Vec<String> {
     let keys: Vec<&'static str> = match feature_type {
         "H" => super::features::hole::hidden_params(values),
+        "F" => super::features::fillet::hidden_params(values),
         "B" => super::features::boolean::hidden_params(values),
         "SPF" => super::features::split_face::hidden_params(values),
         "EMB" => super::features::emboss::hidden_params(values),
@@ -176,6 +179,8 @@ pub fn feature_hidden_params(feature_type: &str, values: &serde_json::Value) -> 
         "PATTERN" => super::features::pattern::hidden_params(values),
         "APAT" | "PATTERN COMPONENT" => super::features::assembly_pattern::hidden_params(values),
         "SM.CLOSED_CORNER" => super::features::sheet_metal_closed_corner::hidden_params(values),
+        "FRAME" => super::features::member::hidden_params(values),
+        "FRAME.PLATE" => super::features::frame_plate::hidden_params(values),
         "WELD" => super::features::weld::hidden_params(values),
         "WELD.GROOVE" => super::features::weld::groove::hidden_params(values),
         "WELD.TACK" => super::features::weld::tack_hidden_params(values),

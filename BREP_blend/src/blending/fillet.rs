@@ -52,6 +52,23 @@ pub mod analyze;
 mod arc_carrier;
 #[path = "fillet/g2_prism.rs"]
 mod g2_prism;
+#[path = "fillet/section_rollover.rs"]
+mod section_rollover;
+#[path = "fillet/extended_eave_rim.rs"]
+mod extended_eave_rim;
+#[path = "fillet/sphere_rim.rs"]
+mod sphere_rim;
+#[path = "fillet/torus_chart.rs"]
+mod torus_chart;
+#[path = "fillet/cone_sphere_chart.rs"]
+mod cone_sphere_chart;
+#[path = "fillet/conic_sphere_chart.rs"]
+mod conic_sphere_chart;
+#[path = "fillet/ridden_rim.rs"]
+mod ridden_rim;
+#[path = "fillet/partial_ride.rs"]
+mod partial_ride;
+pub use ridden_rim::{with_clipped_rims, with_ridden_rims};
 #[path = "fillet/faces.rs"]
 mod faces;
 pub use faces::fillet_faces;
@@ -77,6 +94,10 @@ pub use linear_asym::chamfer_edges_asymmetric_linear;
 mod chamfer_star;
 #[path = "fillet/edges.rs"]
 pub mod edges;
+#[path = "fillet/convex_core.rs"]
+mod convex_core;
+#[path = "fillet/drafted_prism.rs"]
+mod drafted_prism;
 #[path = "fillet/setback_g2.rs"]
 mod setback_g2;
 pub use setback_g2::fillet_edges_setback_g2;
@@ -84,6 +105,8 @@ pub use setback_g2::fillet_edges_setback_g2;
 mod planar_clip;
 #[path = "fillet/tool.rs"]
 pub mod tool;
+#[path = "fillet/wedge_void.rs"]
+mod wedge_void;
 #[path = "fillet/pivot_chain.rs"]
 mod pivot_chain;
 #[path = "fillet/outline_extend.rs"]
@@ -92,6 +115,8 @@ mod outline_extend;
 mod vanishing;
 #[path = "fillet/g1_support.rs"]
 mod g1_support;
+#[path = "fillet/flush_point.rs"]
+mod flush_point;
 #[path = "fillet/revolved_support.rs"]
 mod revolved_support;
 #[path = "fillet/spanned_sliver.rs"]
@@ -124,6 +149,9 @@ use analyze::{
     check_support_extent, check_support_extent_clipping, concave_clip_face, concave_clip_outline, EdgeCross,
     EdgePath,
 };
+/// The dihedral scan, read by the fillet feature to skip a picked face's
+/// smooth boundary edges.
+pub use analyze::{scan_dihedral, DIHEDRAL_SCAN_STATIONS};
 use edges::heal_edge_vertex_gaps;
 use tool::{
     apply_tool, chamfer_angle_second_distance, chamfer_cross_section_offsets, fillet_or_chamfer,

@@ -60,6 +60,7 @@ pub mod numeric;
 pub mod stock;
 pub mod stock_sim;
 pub mod verify;
+pub mod weld;
 // Lane C2: drop cutter and parallel finishing.
 pub mod drop;
 #[path = "strategy/parallel.rs"]

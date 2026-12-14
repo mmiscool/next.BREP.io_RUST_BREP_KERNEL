@@ -77,6 +77,8 @@ pub static FEATURE_APPLICABILITY: &[(&str, fn(&SelectionProbe) -> bool)] = &[
     ("S3D", super::features::sketch3d::context_applicable),
     ("SP", super::features::spline::context_applicable),
     ("WP", super::features::waypoint::context_applicable),
+    ("FRAME", super::features::weld::ribbon_only),
+    ("FRAME.PLATE", super::features::weld::ribbon_only),
     ("WELD", super::features::weld::context_applicable),
     ("WELD.GROOVE", super::features::weld::groove::context_applicable),
     ("WELD.SPOT", super::features::weld::lap::spot_context_applicable),

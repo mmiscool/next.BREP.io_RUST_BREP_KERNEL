@@ -222,6 +222,30 @@ pub struct Added {
     pub id: String,
 }
 
+#[derive(Deserialize,schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WeldReviewArgs {
+    setup: String,
+    path: crate::document::cam::WeldPath,
+}
+
+fn cam_weld_review(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
+    let a: WeldReviewArgs = parse_args(args)?;
+    let state = ctx.app.docs.engine();
+    let doc = cam::cam_document(state)?;
+    let (review,_) = cam::review_weld(state,&doc,&a.setup,&a.path)?;
+    let mut result = review.summary();
+    result["text"] = Value::String(review.text()?);
+    Ok(Outcome::Done(result))
+}
+
+fn weld_review_schema() -> Value {
+    json!({"type":"object","properties":{"text":{"type":"string"},"events":{"type":"integer"},"arc":{"type":"boolean"},
+        "sourceFingerprint":{"type":"string"},"runIds":{"type":"array","items":{"type":"string"}},
+        "tipMm":{"type":"number"},"depositedMm":{"type":"number"},"airMm":{"type":"number"}},
+        "required":["text","events","arc"],"additionalProperties":false})
+}
+
 fn cam_state(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let _: NoArgs = parse_args(args)?;
     ctx.app.cam.refresh_geometry(ctx.app.docs.engine());
@@ -525,6 +549,7 @@ fn cam_scrub_result_schema() -> Value {
 
 pub static COMMANDS: &[CommandSpec] = &[
     app_command!("cam", "cam_autoprogram", "Preview automatic programming from a setup, including additional fixed-axis setups for certified side features and named refusals for unreachable features. Document tools are preferred; builtin fallback tools are labelled. Select or untick setups (selectSetup) and features, then create setups, carried-stock links, tools and ordered operations in one undo step. State reports busy/stale; model edits re-recognise bound features at generation, or refuse missing features by name.", crate::panels::cam_autoprogram::CommandArgs, crate::panels::cam_autoprogram::command, Mutate, MUTATE_NOWAIT, super::cam_autoprogram_output_schema::result),
+    app_command!("cam", "cam_weld_review", "Offline review of fitted fillet chains, intermittent stretches and flush groove layers with optional weave, in setup coordinates. Angles in degrees, distances in mm and speed in mm/s. Returns non-executable text with unverified clearance and reach.", WeldReviewArgs, cam_weld_review, Read, READ, weld_review_schema),
     app_command!("cam", "cam_state", "The document's CAM block in the shared model's form: every setup (with the ids of its operations), the tools, the operations (each naming its setup, tool and a `kind`-tagged strategy), the NC programs and the id counter; `strategies` lists the strategy kinds; plus the CAM pane's selected row, its last notice, and `error` when the block cannot be read (then every edit is refused); `generation` (busy, the operation in flight, the queue, progress, every result's summary) and `statuses` (per operation: idle / queued / running / ok / stale / error with its motion count or reason) describe the background generation, which never writes the document.", NoArgs, cam_state, Read, READ, super::cam_state_output_schema::state),
     app_command!("cam", "cam_add_setup", "Add a setup (the toolbar's New setup) and select it. Returns its id. The work coordinate system, stock and heights are edited in the setup dialog once it lands.", NamedArgs, cam_add_setup, Mutate, MUTATE, schema_of::<Added>),
     app_command!("cam", "cam_add_tool", "Add a tool to the document's library (the toolbar's New tool) with the next free tool number, and select it. Returns its id.", NamedArgs, cam_add_tool, Mutate, MUTATE, schema_of::<Added>),

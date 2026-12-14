@@ -528,8 +528,10 @@ impl EngineState {
         tops.extend(self.pattern_instance_ids());
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
         let namespace = self.component_namespace();
+        let tools = self.tool_bodies();
         for top in &tops {
-            let members = self.component_members(top);
+            let mut members = self.component_members(top);
+            members.retain(|name| !tools.contains(name));
             if members.is_empty() {
                 // No geometry (not built yet, rolled back): still a
                 // participant, so it reads as unchecked, never as clear.

@@ -3582,6 +3582,68 @@ pub fn screw_profile_brep(profile: &[NurbsCurve], axis_origin: Vec3, axis_direct
     Ok(body)
 }
 
+pub(crate) struct LevelScrew {
+    pub solid: BrepSolid,
+    pub stations: usize,
+    pub unit_error: f64,
+    pub volume: f64,
+}
+
+/// Carry a simple section square to a straight screw axis. Each height is
+/// visited once. The transverse spline is the same linear map on the entire
+/// section, so keeping it close to a rotation also keeps the section simple.
+pub(crate) fn sweep_level_screw(
+    profile: &[NurbsCurve],
+    origin: Vec3,
+    direction: Vec3,
+    length: f64,
+    angle: f64,
+    reach: f64,
+    wall_budget: f64,
+) -> Option<LevelScrew> {
+    let turns = angle.abs() / TAU;
+    if turns > 1e4 || !(reach > 0.0 && wall_budget > 0.0) {
+        return None;
+    }
+    let rows = (turns / TURNS_PER_ROW).ceil() as usize;
+    let span = angle.abs() / rows as f64;
+    let rise = length / angle;
+    let axis = ScrewAxis {
+        origin,
+        ez: direction.scale(angle.signum()),
+        scale: reach,
+        order: LEAN_CARRY_ORDER,
+        meridian: None,
+    };
+    let order = if lean_walls_on() { axis.order } else { 2 };
+    // The endpoint Hermite remainder for a unit radius is bounded by
+    // (step/2)^(2m+2)/(2m+2)!. The next derivative of a rotation has unit
+    // norm, including after projection onto the direction of the error.
+    let derivative = 2 * order + 2;
+    let factorial = (1..=derivative).fold(1.0, |product, k| product * k as f64);
+    let max_step = 2.0 * (factorial * wall_budget / reach).powf(1.0 / derivative as f64);
+    let segments = (span / max_step.min(TAU / LEAN_CARRY_PER_TURN)).ceil().max(8.0) as usize;
+    if segments > 1024 {
+        return None;
+    }
+    let unit_error = (0.5 * span / segments as f64).powi(derivative as i32) / factorial;
+    let mut sections = Vec::with_capacity(segments + 1);
+    for station in 0..=segments {
+        let turn = span * station as f64 / segments as f64;
+        let lift = axis.ez.scale(rise * turn);
+        let section = profile.iter()
+            .map(|curve| transform_curve(curve, |point| rotate(point, origin, axis.ez, turn).add(lift)))
+            .collect::<Result<Vec<_>, _>>().ok()?;
+        sections.push(section);
+    }
+    let mut row = crate::loft_topology::loft_profile_brep_unscanned(&sections).ok()?;
+    carry_along_screw(&mut row, &axis, rise, span, segments).ok()?;
+    row.mass_properties_cache = Default::default();
+    let volume = crate::mass_properties::solid_signed_volume(&row).ok()?.abs() * rows as f64;
+    let solid = stack_screw_rows(&row, &axis, rise, span, segments, rows).ok()?;
+    Some(LevelScrew { solid, stations: rows * segments + 1, unit_error, volume })
+}
+
 /// Whether the edge from `from` to `to` of a screw loft is carried along the screw (and then
 /// whether it runs with it), or lies in a cap (`None`). A level section's carried edges rise the
 /// whole height and its caps none; a meridian profile's caps can rise the whole height too, so

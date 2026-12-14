@@ -1234,7 +1234,10 @@ fn shells_enclose_volume(solid: &BrepSolid) -> Result<Vec<Option<bool>>, String>
         if piece_count[*index] == 1 {
             inward[*index] = Some(volume < 0.0);
         }
-        if !(volume.abs() > tolerance) {
+        if !(volume.abs() > tolerance)
+            && !(volume < 0.0 && crate::step_import::cusp_void_volume_floor(solid, piece, None)
+                .is_some_and(|floor| volume.abs() > floor))
+        {
             return Err(format!(
                 "export_step: shell {index} of {} has a piece of {} face(s) that encloses no volume ({volume:.3e}, \
                  tolerance {tolerance:.3e}); written out it would be read back wrong",

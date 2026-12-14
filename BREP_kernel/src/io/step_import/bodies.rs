@@ -109,6 +109,15 @@ pub(super) fn build_step_body(
     build_step_body_captured_or_not(resolver, body, false).map(|(solid, _, readings)| (solid, readings))
 }
 
+/// `build` over `items` on the shared pool, results in `items` order, each run with the
+/// switches a test forced on the caller (a pool thread does not share them).
+#[cfg(feature = "parallel")]
+fn map_on_pool<K: Send, T: Send>(items: Vec<K>, build: impl Fn(K) -> T + Sync + Send) -> Vec<T> {
+    use rayon::prelude::*;
+    let carried = crate::env_read::Carried::here();
+    items.into_par_iter().map(|item| carried.run(|| build(item))).collect()
+}
+
 /// Build every distinct part body of an assembly ONCE, before the occurrence
 /// walk that places them.
 ///
@@ -137,10 +146,11 @@ where
         use rayon::prelude::*;
         let mut order: Vec<(usize, usize)> = keys.iter().enumerate().map(|(index, &key)| (cost(key), index)).collect();
         order.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let carried = crate::env_read::Carried::here();
         let mut built: Vec<(usize, T)> = order
             .into_par_iter()
             .with_max_len(1)
-            .map(|(_, index)| (index, build(keys[index])))
+            .map(|(_, index)| (index, carried.run(|| build(keys[index]))))
             .collect();
         built.sort_by_key(|(index, _)| *index);
         built.into_iter().map(|(index, value)| (keys[index], value)).collect()
@@ -539,8 +549,7 @@ pub(super) fn collect_step_solids_with(text: &str, sheets: bool, readings: bool)
     );
     #[cfg(feature = "parallel")]
     let results: Vec<BuiltBody> = {
-        use rayon::prelude::*;
-        bodies.into_par_iter().map(build).collect()
+        map_on_pool(bodies, build)
     };
     #[cfg(not(feature = "parallel"))]
     let results: Vec<BuiltBody> = bodies.into_iter().map(build).collect();

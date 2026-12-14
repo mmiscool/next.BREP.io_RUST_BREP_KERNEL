@@ -44,6 +44,9 @@ mod assembly_pmi;
 mod mapped;
 mod builder;
 pub(crate) use builder::brep_with_voids_volume_tolerance;
+mod cusp_void;
+mod void_ring_contact;
+pub(crate) use cusp_void::cusp_void_volume_floor;
 mod geometry;
 mod styles;
 mod pmi;
@@ -164,6 +167,23 @@ impl std::fmt::Display for StepBodyError {
 /// as a whole (see [`import_step_bodies`]).
 pub fn import_step(text: &str) -> Result<Vec<BrepSolid>, String> {
     Ok(import_step_with_appearance(text)?.0)
+}
+
+/// Read the file's placed solid occurrences as a single regularized set.
+/// Independent components keep their own shells. Overlapping components are
+/// united by the same operation used for other solid sets.
+pub fn import_step_solid_set(text: &str) -> Result<BrepSolid, StepBodyError> {
+    let mut solids = import_step_bodies(text)?.solids;
+    match solids.as_slice() {
+        [] => Err(StepBodyError::Text("step_import: the file holds no solid".into())),
+        [_] => Ok(solids.remove(0)),
+        _ if solids.iter().all(|solid| solid.kind.is_solid()) => {
+            crate::boolean_operation_nary(&solids, crate::BooleanOperation::Union).map_err(Into::into)
+        }
+        _ => Err(KernelRefusal::unsupported(
+            crate::KernelStage::Collect, "step_solid_set", "step_import: multiple sheets have no solid union",
+        ).into()),
+    }
 }
 
 /// [`import_step_with_appearance`] with the error TYPED: the lane the IMPORT3D
@@ -506,7 +526,10 @@ pub(crate) fn import_step_report_with_sheets(text: &str) -> Result<StepImportRep
 /// face set read as a sheet, joined and sewn by [`crate::solid_from_sheets`].
 /// Refuses a file with nothing to sew, a body that did not reconstruct, and
 /// sheets that leave an edge open (saying how many) or do not close a valid
-/// solid.
+/// solid. Faces that still leave an edge open after sewing at the caller's
+/// tolerance do not bound a solid at that tolerance: a fault of the input, so
+/// that refusal is classed invalid input here; [`crate::solid_from_sheets`]
+/// keeps its own class for its other callers.
 pub fn sew_step(text: &str, tolerance: f64) -> Result<crate::BrepSolid, crate::KernelRefusal> {
     use crate::{KernelRefusal, KernelStage};
     if !(tolerance.is_finite() && tolerance > 0.0) {
@@ -523,7 +546,12 @@ pub fn sew_step(text: &str, tolerance: f64) -> Result<crate::BrepSolid, crate::K
     if report.solids.is_empty() {
         return Err(KernelRefusal::input(KernelStage::Collect, "sew_step_empty", "sew_step: the file holds no faces".to_string()));
     }
-    crate::solid_from_sheets(&report.solids, tolerance)
+    crate::solid_from_sheets(&report.solids, tolerance).map_err(|refusal| match &refusal.class {
+        crate::RefusalClass::UnsupportedGeometry { what } if what == "sheets_open" => {
+            KernelRefusal::input(refusal.stage, "sew_step_open", format!("sew_step: {}", refusal.message))
+        }
+        _ => refusal,
+    })
 }
 
 /// [`import_step_report`] (with `sheets` as [`import_step_report_with_sheets`])

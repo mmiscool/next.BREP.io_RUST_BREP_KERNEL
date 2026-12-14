@@ -359,8 +359,8 @@ impl<'a> SolidBuilder<'a> {
         // the band has an ABSOLUTE floor (4e-3), so a scale-proportional
         // screen misses exactly the vendor near-misses on large (BIM-sized)
         // parts.
-        let band =
-            0.5 * crate::KernelTolerances::for_scale(scale, 1e-7).pcurve_consistency;
+        let tolerances = crate::KernelTolerances::for_scale(scale, 1e-7);
+        let band = 0.5 * tolerances.pcurve_consistency;
         // In-band curves keep their exact representation; wildly off curves (a
         // mismatched carrier) are left alone too — forcing those onto the
         // surface would corrupt geometry that a later stage may still refuse
@@ -382,6 +382,8 @@ impl<'a> SolidBuilder<'a> {
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(2e-3);
         const SAMPLES: usize = 32;
+        let preserve_master = switch!("BREP_STEP_CURVE_3D_MASTER", false);
+        let mut master_edges = HashSet::default();
         let mut replaced = 0usize;
         for face in faces {
             let surface = &face.surface;
@@ -393,7 +395,7 @@ impl<'a> SolidBuilder<'a> {
                 let mut screened = Vec::new();
                 for (index, (edge_id, _)) in specs.iter().enumerate() {
                     let edge = self.edge_record(*edge_id);
-                    if edge.degenerate {
+                    if edge.degenerate || (preserve_master && master_edges.contains(edge_id)) {
                         continue;
                     }
                     let mut screen_worst = 0.0f64;
@@ -435,6 +437,12 @@ impl<'a> SolidBuilder<'a> {
                         parameters.push(t);
                     }
                     if worst <= band || worst > upper_rel * scale {
+                        continue;
+                    }
+                    if preserve_master
+                        && self.corroborated_3d_master(&edge, faces, tolerances.export_knit)
+                    {
+                        master_edges.insert(edge_id);
                         continue;
                     }
                     // A LINE normal to a plane projects to a point. If that
@@ -495,6 +503,9 @@ impl<'a> SolidBuilder<'a> {
         }
         if brep_geometry::env_read::var("BREP_DEBUG_STEP_LOOP").is_ok() {
             eprintln!("RECONCILE replaced {replaced} edge curves (band {band:.6})");
+        }
+        if preserve_master && debug_flag!(live "BREP_DEBUG_STEP_RECONCILED_TRIMS") {
+            eprintln!("step.reconciled_trims retained_master_edges={}", master_edges.len());
         }
         Ok(())
     }

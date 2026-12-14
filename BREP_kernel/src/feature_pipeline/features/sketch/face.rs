@@ -99,25 +99,88 @@ pub(super) fn resolve(ctx: &FeatureContext, request: &Value) -> Result<Resolved,
 /// arcs and splines, drawn as polylines in the editor).
 const EDGE_SAMPLES: usize = 48;
 
-/// `p` moved by whole periods of `map`'s chart to the copy nearest `previous`,
-/// so a boundary walked across the chart's cut stays one continuous line.
-fn nearest_copy(map: &FaceMap, previous: [f64; 2], p: [f64; 2]) -> [f64; 2] {
+/// `p` moved by `turns` whole periods of `map`'s chart.
+fn moved(map: &FaceMap, p: [f64; 2], turns: f64) -> [f64; 2] {
+    if turns == 0.0 {
+        return p;
+    }
     match map.period() {
-        Some(brep_geometry::ChartPeriod::Translate(period)) if period > 0.0 => {
-            [p[0] + period * ((previous[0] - p[0]) / period).round(), p[1]]
-        }
-        Some(brep_geometry::ChartPeriod::Rotate { center, angle }) if angle > 0.0 => {
-            let polar = |q: [f64; 2]| (q[1] - center[1]).atan2(q[0] - center[0]);
-            let turns = ((polar(previous) - polar(p)) / angle).round();
-            if turns == 0.0 {
-                return p;
-            }
+        Some(brep_geometry::ChartPeriod::Translate(period)) => [p[0] + turns * period, p[1]],
+        Some(brep_geometry::ChartPeriod::Rotate { center, angle }) => {
             let (sin, cos) = (turns * angle).sin_cos();
             let (dx, dy) = (p[0] - center[0], p[1] - center[1]);
             [center[0] + cos * dx - sin * dy, center[1] + sin * dx + cos * dy]
         }
-        _ => p,
+        None => p,
     }
+}
+
+/// The whole periods that take `p` to the copy of the chart nearest `target`.
+fn turns_toward(map: &FaceMap, p: [f64; 2], target: [f64; 2]) -> f64 {
+    match map.period() {
+        Some(brep_geometry::ChartPeriod::Translate(period)) if period > 0.0 => ((target[0] - p[0]) / period).round(),
+        Some(brep_geometry::ChartPeriod::Rotate { center, angle }) if angle > 0.0 => {
+            let polar = |q: [f64; 2]| (q[1] - center[1]).atan2(q[0] - center[0]);
+            ((polar(target) - polar(p)) / angle).round()
+        }
+        _ => 0.0,
+    }
+}
+
+/// `p` moved by whole periods of `map`'s chart to the copy nearest `previous`,
+/// so a boundary walked across the chart's cut stays one continuous line.
+fn nearest_copy(map: &FaceMap, previous: [f64; 2], p: [f64; 2]) -> [f64; 2] {
+    moved(map, p, turns_toward(map, p, previous))
+}
+
+/// Samples per model edge read into the chart: enough to unwrap it (each step
+/// far shorter than a period) and to pick the copy a point of it lands on.
+const LINK_SAMPLES: usize = 64;
+
+/// `curve` read into `map`'s chart: `LINK_SAMPLES + 1` points along its
+/// parameter, unwrapped so it is one continuous line across the chart's cut,
+/// then moved as one by whole periods so their middle sits nearest `near`
+/// (the copy a link's saved points were drawn on), or nearest the chart
+/// origin.
+pub(super) fn chart_samples(map: &FaceMap, curve: &NurbsCurve, near: Option<[f64; 2]>) -> Result<Vec<[f64; 2]>, String> {
+    let [a, b] = curve.domain()?;
+    let mut samples: Vec<[f64; 2]> = Vec::with_capacity(LINK_SAMPLES + 1);
+    for k in 0..=LINK_SAMPLES {
+        let mut p = map.to_chart(curve.evaluate(a + (b - a) * k as f64 / LINK_SAMPLES as f64)?)?;
+        if let Some(&previous) = samples.last() {
+            p = nearest_copy(map, previous, p);
+        }
+        samples.push(p);
+    }
+    let count = samples.len() as f64;
+    let middle = samples.iter().fold([0.0, 0.0], |m, p| [m[0] + p[0] / count, m[1] + p[1] / count]);
+    let turns = turns_toward(map, middle, near.unwrap_or([0.0, 0.0]));
+    Ok(samples.into_iter().map(|p| moved(map, p, turns)).collect())
+}
+
+/// The chart point of `curve` at `f ∈ [0, 1]` of its parameter, exact, on
+/// the copy of the chart its [`chart_samples`] lie on.
+pub(super) fn chart_at(map: &FaceMap, curve: &NurbsCurve, samples: &[[f64; 2]], f: f64) -> Result<[f64; 2], String> {
+    let [a, b] = curve.domain()?;
+    let guide = samples[((f.clamp(0.0, 1.0) * (samples.len() - 1) as f64).round() as usize).min(samples.len() - 1)];
+    Ok(nearest_copy(map, guide, map.to_chart(curve.evaluate(a + (b - a) * f)?)?))
+}
+
+/// Whether `curve` lies on `map`'s carrier: each of its chart samples maps
+/// back onto the point it was read from, within `1e-5` of the face's scale
+/// (an edge Split Face cut, the face's own rim, a hole's edge). An edge off
+/// the carrier (the top of a raised letter, another body's edge) does not.
+pub(super) fn on_carrier(map: &FaceMap, curve: &NurbsCurve) -> Result<bool, String> {
+    let [a, b] = curve.domain()?;
+    let tolerance = 1e-5 * map.scale().max(1.0);
+    for k in 0..=32 {
+        let p = curve.evaluate(a + (b - a) * k as f64 / 32.0)?;
+        let [x, y] = map.to_chart(p)?;
+        if map.to_face(x, y)?.sub(p).length() > tolerance {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The face's boundary in `map`'s chart, for the editor ([`crate::feature_pipeline::FaceChart`]).

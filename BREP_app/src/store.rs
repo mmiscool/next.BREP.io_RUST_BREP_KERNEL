@@ -1644,6 +1644,9 @@ mod native_model {
 
 
 
+
+
+
         fn enqueue(path: PathBuf, op: Op, tag: Tag) {
             let mut state = lock();
             state.next_seq += 1;
@@ -1708,7 +1711,10 @@ mod native_model {
 
         /// The files directly in `dir` with a pending write: each path with
         /// its size when it is a write, `None` when it is a removal. What a
-        /// folder listing merges over what the disk shows.
+        /// folder listing merges over what the disk shows. Take this snapshot
+        /// BEFORE reading the directory or its cache. A write finishing during
+        /// that read is then in the snapshot, on disk, or both. The overlay
+        /// resolves each path once, with pending changes taking precedence.
         pub(crate) fn pending_in(dir: &Path) -> Vec<(PathBuf, Option<u64>)> {
             lock()
                 .pending
@@ -2281,8 +2287,11 @@ mod native_model {
         /// `entries` (a listing of `dir` from the disk) with the writes still
         /// on their way over it: a file being saved or exported is listed (at
         /// its new size), one being removed is not.
-        fn with_pending(dir: &Path, extensions: &[&str], mut entries: Vec<BrowserEntry>) -> Vec<BrowserEntry> {
-            let pending = write_behind::pending_in(dir);
+        fn with_pending(
+            pending: Vec<(PathBuf, Option<u64>)>,
+            extensions: &[&str],
+            mut entries: Vec<BrowserEntry>,
+        ) -> Vec<BrowserEntry> {
             if pending.is_empty() {
                 return entries;
             }
@@ -2438,9 +2447,10 @@ mod native_model {
         // over it: a document just saved is listed before its file lands, and
         // one just removed is not.
         fn list(&self) -> Vec<String> {
+            let pending = write_behind::pending_in(&self.dir);
             let mut names = self.disk_names();
             let mut changed = false;
-            for (path, size) in write_behind::pending_in(&self.dir) {
+            for (path, size) in pending {
                 let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 if crate::document_class::DocumentClass::of_name(&file).is_none() {
                     continue;
@@ -2567,6 +2577,7 @@ mod native_model {
 
         fn browser_entries(&self, extensions: &[&str]) -> Vec<BrowserEntry> {
             let dir = self.browser_dir.borrow().clone();
+            let pending = write_behind::pending_in(&dir);
             let dir_modified = std::fs::metadata(&dir).and_then(|meta| meta.modified()).ok();
             let generation = self.mutations.get();
             if let Some(listing) = self.listing.borrow().as_ref() {
@@ -2577,7 +2588,7 @@ mod native_model {
                     && listing.generation == generation
                     && listing.taken.elapsed() < LISTING_TTL
                 {
-                    return Self::with_pending(&dir, extensions, listing.entries.clone());
+                    return Self::with_pending(pending, extensions, listing.entries.clone());
                 }
             }
             let mut entries: Vec<BrowserEntry> = std::fs::read_dir(&dir)
@@ -2622,7 +2633,7 @@ mod native_model {
                 taken: std::time::Instant::now(),
                 entries: entries.clone(),
             });
-            Self::with_pending(&dir, extensions, entries)
+            Self::with_pending(pending, extensions, entries)
         }
 
         fn browser_enter(&self, identity: &str) -> Result<(), String> {
@@ -2756,6 +2767,7 @@ mod native_model {
         }
 
         fn list_external_files(&self, extensions: &[&str]) -> Vec<String> {
+            let pending = write_behind::pending_in(&self.dir);
             let wanted: Vec<String> = extensions
                 .iter()
                 .map(|extension| extension.trim_start_matches('.').to_ascii_lowercase())
@@ -2779,7 +2791,7 @@ mod native_model {
                 })
                 .collect();
             // An export still on its way is listed; a file being removed is not.
-            for (path, size) in write_behind::pending_in(&self.dir) {
+            for (path, size) in pending {
                 let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
                 if size.is_none() {

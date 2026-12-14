@@ -76,6 +76,35 @@ struct Stripe<'a> {
     end_radius: [f64; 2],
 }
 
+/// A straight root can end at a convex rim on one support and a smooth
+/// seam on the other. The end face continues down the seam and cuts back
+/// the constant-radius wall. A sliver with two sharp boundaries still
+/// needs its taper, even if a free end would cross both boundaries.
+fn cutback_at_root(solid: &BrepSolid, stripe: &Stripe<'_>, vertex: u64, at_start: bool) -> Option<EndSurgery> {
+    if !stripe.rows.exact_extrusion || stripe.law.constant().is_none()
+        || !crate::switch!("BREP_BLEND_TANGENT_CUTBACK", true)
+    {
+        return None;
+    }
+    let faces = [stripe.first.face, stripe.second.face];
+    let cusp = faces.iter().position(|face| super::taper_runout::cusped_at(solid, stripe.edge, face, vertex))?;
+    let boundary = |side: usize| boundary_edge_at_vertex(solid, faces[side], vertex, stripe.edge.id).ok();
+    let rim = crate::fillet::scan_dihedral(solid, boundary(cusp)?).ok()?;
+    let seam = crate::fillet::scan_dihedral(solid, boundary(1 - cusp)?).ok()?;
+    let flat = std::f64::consts::PI;
+    let tol = crate::KernelTolerances::default().angular;
+    if rim.samples != crate::fillet::DIHEDRAL_SCAN_STATIONS || rim.max_angle >= flat - tol
+        || seam.samples != crate::fillet::DIHEDRAL_SCAN_STATIONS
+        || seam.min_angle < flat - tol || seam.max_angle > flat + tol
+    {
+        return None;
+    }
+    let (end, in_range) = resolve_free_end(
+        solid, stripe.edge.id, &stripe.first, &stripe.second, &stripe.rows, vertex, at_start,
+    ).ok()?;
+    (in_range && end.split.is_none()).then_some(end)
+}
+
 /// One rung of a stripe's ladder: its rows, parameters, stations, the exact
 /// dense centres (a fillet's wall verdict), and its vertex-window reading.
 struct StripeRung {
@@ -89,6 +118,11 @@ struct StripeRung {
     reading: OpenRungReading,
     rail_reader: Option<std::cell::RefCell<super::edge::RailWindowReader>>,
 }
+
+/// A stripe ladder's result: whether it accepted, the rung it ships, its pole
+/// check rows, why its request stopped, its request rungs, whether it took
+/// the exact extrusion lane, and whether its edge is stationary at a vertex.
+type LadderOutcome = (bool, StripeRung, Vec<(usize, bool, Option<f64>, Option<String>)>, Option<crate::BudgetReason>, usize, bool, bool);
 
 /// A stripe's measurement: the shipped rung's parameters, stations and dense
 /// centres (for the shipped-window reading), whether its ladder ACCEPTED it on
@@ -927,8 +961,26 @@ pub fn blend_star_network_with_corner_policy(
     corner_name: &dyn Fn(&[usize]) -> Option<String>,
     wrap_concave: bool,
 ) -> Result<BrepSolid, KernelRefusal> {
+    blend_star_network_with_touching_ring(solid, edge_ids, radius, chamfer, edge_names, corner_name, wrap_concave, None)
+}
+
+/// Original pad vertices identified with lip vertices in an exact-touch scratch body.
+pub(super) struct TouchingRingSeams {
+    pub(super) original_pad_vertices: rustc_hash::FxHashMap<u64, Vec3>,
+}
+
+pub(super) fn blend_star_network_with_touching_ring(
+    solid: &BrepSolid,
+    edge_ids: &[u64],
+    radius: f64,
+    chamfer: bool,
+    edge_names: &[Option<String>],
+    corner_name: &dyn Fn(&[usize]) -> Option<String>,
+    wrap_concave: bool,
+    touching_ring: Option<&TouchingRingSeams>,
+) -> Result<BrepSolid, KernelRefusal> {
     let laws = vec![super::StripeRadius::Constant(radius); edge_ids.len()];
-    blend_star_network_laws(solid, edge_ids, &laws, chamfer, edge_names, corner_name, wrap_concave)
+    blend_star_network_laws_in_context(solid, edge_ids, &laws, chamfer, edge_names, corner_name, wrap_concave, touching_ring)
 }
 
 /// A stripe is marched at its law, with the law's domain laid between the
@@ -945,6 +997,19 @@ pub fn blend_star_network_laws(
     edge_names: &[Option<String>],
     corner_name: &dyn Fn(&[usize]) -> Option<String>,
     wrap_concave: bool,
+) -> Result<BrepSolid, KernelRefusal> {
+    blend_star_network_laws_in_context(solid, edge_ids, laws, chamfer, edge_names, corner_name, wrap_concave, None)
+}
+
+fn blend_star_network_laws_in_context(
+    solid: &BrepSolid,
+    edge_ids: &[u64],
+    laws: &[super::StripeRadius],
+    chamfer: bool,
+    edge_names: &[Option<String>],
+    corner_name: &dyn Fn(&[usize]) -> Option<String>,
+    wrap_concave: bool,
+    touching_ring: Option<&TouchingRingSeams>,
 ) -> Result<BrepSolid, KernelRefusal> {
     // The mitre corner style ([`with_mitre_sharp_corners`]) rolls no ball
     // round a sharp edge, whatever lane asked for this network.
@@ -969,7 +1034,7 @@ pub fn blend_star_network_laws(
     if outer_shallow {
         SHALLOW_REACH.with(|requests| requests.borrow_mut().clear());
     }
-    let mut result = blend_star_network_building(solid, edge_ids, laws, chamfer, edge_names, corner_name, wrap_concave);
+    let mut result = blend_star_network_building(solid, edge_ids, laws, chamfer, edge_names, corner_name, wrap_concave, touching_ring);
     // A shallow miter whose connector ran past its follower's marched rows
     // asked for those rows to reach further (`request_shallow_reach`): the
     // network is built once more with them; a retry that also refuses keeps
@@ -978,7 +1043,7 @@ pub fn blend_star_network_laws(
         if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
             eprintln!("shallow miter: retrying the network with reach {:?}", SHALLOW_REACH.with(|requests| requests.borrow().clone()));
         }
-        let retried = super::miter::with_shallow_reach(|| blend_star_network_building(solid, edge_ids, laws, chamfer, edge_names, corner_name, wrap_concave));
+        let retried = super::miter::with_shallow_reach(|| blend_star_network_building(solid, edge_ids, laws, chamfer, edge_names, corner_name, wrap_concave, touching_ring));
         if retried.is_ok() {
             result = retried;
         }
@@ -1013,7 +1078,7 @@ pub fn blend_star_network_laws(
                 let retried = FLOOR_REMARCH.with(|flag| {
                     let previous = flag.replace(true);
                     let retried = super::edge::with_overshoot_reach(reach.clone(), || {
-                        blend_star_network_building(solid, edge_ids, laws, chamfer, edge_names, corner_name, wrap_concave)
+                        blend_star_network_building(solid, edge_ids, laws, chamfer, edge_names, corner_name, wrap_concave, touching_ring)
                     });
                     flag.set(previous);
                     retried
@@ -1046,7 +1111,7 @@ pub fn blend_star_network_laws(
             super::blend_notes_truncate(mark);
             take_back_reports();
             let retried = super::edge::with_overshoot_reach(requests, || {
-                blend_star_network_building(solid, edge_ids, laws, chamfer, edge_names, corner_name, wrap_concave)
+                blend_star_network_building(solid, edge_ids, laws, chamfer, edge_names, corner_name, wrap_concave, touching_ring)
             });
             result = match retried {
                 Ok(body) => Ok(body),
@@ -1054,7 +1119,7 @@ pub fn blend_star_network_laws(
                     super::blend_notes_truncate(mark);
                     take_back_reports();
                     super::edge::with_overshoot_reach(Default::default(), || {
-                        blend_star_network_building(solid, edge_ids, laws, chamfer, edge_names, corner_name, wrap_concave)
+                        blend_star_network_building(solid, edge_ids, laws, chamfer, edge_names, corner_name, wrap_concave, touching_ring)
                     })
                 }
             };
@@ -1115,6 +1180,7 @@ fn blend_star_network_building(
     edge_names: &[Option<String>],
     corner_name: &dyn Fn(&[usize]) -> Option<String>,
     wrap_concave: bool,
+    touching_ring: Option<&TouchingRingSeams>,
 ) -> Result<BrepSolid, KernelRefusal> {
     if edge_ids.is_empty() {
         return Err(KernelRefusal::input(KernelStage::Collect, "empty_selection", "blend network: no edges selected"));
@@ -1289,7 +1355,7 @@ fn blend_star_network_building(
                     (*edge, mate_at_radius(first, end), mate_at_radius(second, end))
                 };
                 let (join_a, join_b) = (at_end(a), at_end(b));
-                match flush_join(solid, &join_a, &join_b, *vertex_id, point, scale) {
+                match flush_join(solid, &join_a, &join_b, *vertex_id, point, scale, touching_ring) {
                     Ok(join) => {
                         if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
                             match &join {
@@ -1804,7 +1870,25 @@ fn blend_star_network_building(
                         && super::stations::stationary_ball::still_centre(edge, first, second)
                             .is_some_and(|centre| centre.sub(join.center).length() <= 1e-9 * (1.0 + scale))
                 };
-                ends[slot] = if still() { Ok(before) } else { section_parameter_through(edge, join.center, ends[slot], scale) }
+                // Down the crease of two equal rounds the stations are the
+                // ball at each crease point (`homothetic_crease`), not the
+                // ball in the edge's normal plane: the join's ball is the
+                // station at the crease point it is the image of.
+                let crease_point = || {
+                    let radius = laws[index].constant()?;
+                    let crease = super::homothetic_crease::HomotheticCrease::of(edge, first, second, &|_| radius, scale)?;
+                    let point = crease.crease_point_of(join.center)?;
+                    let t = section_parameter_through(edge, point, ends[slot], scale).ok()?;
+                    let on = edge.curve.evaluate_extended(t).ok()?;
+                    (on.sub(point).length() <= 1e-7 * (1.0 + scale)).then_some(t)
+                };
+                ends[slot] = if still() {
+                    Ok(before)
+                } else if let Some(t) = crease_point() {
+                    Ok(t)
+                } else {
+                    section_parameter_through(edge, join.center, ends[slot], scale)
+                }
                     .map_err(|error| {
                         format!(
                             "blend network: edge {}'s section through the flush join's ball at \
@@ -2034,6 +2118,33 @@ fn blend_star_network_building(
                 && (!wall_check || reading.worst_wall().is_some_and(|wall| wall <= wall_bar))
         };
         let meets_model = |reading: &OpenRungReading| reading.worst_wall().is_some_and(|wall| wall <= model);
+        // `BREP_BLEND_NETWORK_BOUNDARY_STATIONS`: the ladder runs as it always
+        // has; a stripe it ships short of the model (unaccepted, unread, or
+        // accepted short of `model`) is laddered again with stations where a
+        // mate's contact crosses its patch boundary, and that stripe ships
+        // only when it reads better and its rails no worse. A stripe that
+        // meets the model keeps its plain march: with the stations on every
+        // network march a lip ring's consumed strip was refused
+        // (`loop_nesting`), and a rib-hub junction's corner edges stood off
+        // their faces by up to 4.9e-5, where the stripes' plain ladders all
+        // met the model.
+        let boundary_retry = !chamfer && super::edge::support::network_boundary_stations_on();
+        let notes_mark = super::blend_notes_mark();
+        let mut plain_ladder: Option<(LadderOutcome, Vec<String>)> = None;
+        let (ladder_accepted, rung, pole_check, unmet, request_rungs, exact_lane, stationary_end) = 'attempts: loop {
+        let stationed = plain_ladder.is_some();
+        // A stationed ladder that refuses leaves the plain stripe standing.
+        macro_rules! refuse_or_plain {
+            ($error:expr) => {{
+                let error = $error;
+                if let Some((outcome, notes)) = plain_ladder.take() {
+                    super::blend_notes_truncate(notes_mark);
+                    notes.into_iter().for_each(super::record_blend_note);
+                    break 'attempts outcome;
+                }
+                return Err(error);
+            }};
+        }
         let mut chosen: Option<(FittedRows, Vec<f64>, StationRefinement, Vec<Station>, [usize; 2], OpenDenseCentres)>;
         let mut last_error: Option<KernelRefusal> = None;
         let mut station_count = super::stations::STATIONS;
@@ -2145,12 +2256,13 @@ fn blend_star_network_building(
                 Ok((stations, vertex_indices, StationRefinement::default(),
                     OpenDenseCentres { station_ts, ..OpenDenseCentres::default() }))
             } else {
-                march_open_stations_core(
+                let march = || march_open_stations_core(
                     edge, first, second, &radius_at, overshoot, ends, station_count, poles, bounded_ends,
                     if probes_off { None } else { super::station_refinement_on().then_some(rail_bar) },
                     if wall_check && !probes_off { OPEN_WALL_CENTRES } else { 0 },
                     !probes_off,
-                )
+                );
+                if stationed { super::edge::support::with_network_boundary_stations(march) } else { march() }
             };
             let march_ms = march_timing.stop();
             rung_timing.stop();
@@ -2201,6 +2313,54 @@ fn blend_star_network_building(
                     }
                     boundary_breaks.sort_unstable();
                     boundary_breaks.dedup();
+                    // A station beside a vertex station whose two contacts both lie within the
+                    // rows-loop bar of that vertex station's carries nothing but the station
+                    // solve's own noise, and the noise need not run the right way: where the
+                    // ball stalls into its end (a crease whose section planes barely move the
+                    // ball as the edge reaches a tangent upright) such stations step past the
+                    // end and back, and the rows fitted through them loop. They are dropped;
+                    // the vertex station stays.
+                    if certified_rows.is_none() && revolution.is_none() && super::fold::stalled_end_stations_on() {
+                        let bar = 1.0e-7 * (1.0 + scale);
+                        let [low, high] = [vertex_indices[0].min(vertex_indices[1]), vertex_indices[0].max(vertex_indices[1])];
+                        let near = |index: usize, end: usize| {
+                            stations[index].p1.sub(stations[end].p1).length() <= bar
+                                && stations[index].p2.sub(stations[end].p2).length() <= bar
+                        };
+                        let mut stalled: Vec<usize> = Vec::new();
+                        let mut index = low + 1;
+                        while index < high && near(index, low) {
+                            stalled.push(index);
+                            index += 1;
+                        }
+                        let mut index = high.saturating_sub(1);
+                        while index > low && near(index, high) && !stalled.contains(&index) {
+                            stalled.push(index);
+                            index -= 1;
+                        }
+                        stalled.sort_unstable();
+                        for &dropped in stalled.iter().rev() {
+                            stations.remove(dropped);
+                            for vertex in vertex_indices.iter_mut() {
+                                if *vertex > dropped {
+                                    *vertex -= 1;
+                                }
+                            }
+                            boundary_breaks.retain(|index| *index != dropped);
+                            for break_index in boundary_breaks.iter_mut() {
+                                if *break_index > dropped {
+                                    *break_index -= 1;
+                                }
+                            }
+                        }
+                        if !stalled.is_empty() {
+                            parameters = station_parameters(&stations);
+                            super::record_count("count.march.stalled_end_stations", stalled.len() as u64);
+                            if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
+                                eprintln!("open march: edge {}'s {} station(s) stalled within {bar:.1e} of a vertex station; dropped", edge.id, stalled.len());
+                            }
+                        }
+                    }
                     let fit_timing = super::BlendTimer::start("timing.rows_fit_ms");
                     let fitted = if let Some(rows) = certified_rows.take() {
                         super::fold::check_rows_loop(&rows, &stations, &parameters, Some(vertex_indices), radius,
@@ -2326,7 +2486,7 @@ fn blend_star_network_building(
                         // A fold of the rows is terminal, as the march's own
                         // fold verdict is on the open lane: the ladder's next
                         // rung fits the same looping wall.
-                        Err(error) if super::fold::is_wall_fold(&error) => return Err(error),
+                        Err(error) if super::fold::is_wall_fold(&error) => refuse_or_plain!(error),
                         Err(error) => {
                             if !(deferred && reaching_error) {
                                 last_error = Some(error);
@@ -2358,7 +2518,7 @@ fn blend_star_network_building(
                 station_count *= 2;
                 continue;
             }
-            return Err(last_error.unwrap_or_else(|| {
+            refuse_or_plain!(last_error.unwrap_or_else(|| {
                 KernelRefusal::internal(
                     KernelStage::Refine,
                     "network_march",
@@ -2468,7 +2628,14 @@ fn blend_star_network_building(
                             edge.id
                         );
                     }
-                } else {
+                } else if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
+                    // A diagnostic line, never a feature note: this reading is the
+                    // vertex window's last rung, and the user's record of a wall
+                    // that ships is step 7's typed report on the windows that
+                    // actually ship (`blend.wall_acceptance` when they fail
+                    // acceptance, `blend.wall_model` when short of the request).
+                    // A note here also outlived the rounds a composition or the
+                    // consumed-edge trim discarded.
                     // A refinement that converged left no mid-span miss to name.
                     let worst = if refinement.worst_miss > 0.0 {
                         format!(
@@ -2478,16 +2645,16 @@ fn blend_star_network_building(
                     } else {
                         String::new()
                     };
-                    super::record_blend_note(format!(
-                        "blend: edge {}'s rails stand {:.2e} off their carriers after {} stations \
+                    eprintln!(
+                        "open march: edge {}'s rails stand {:.2e} off their carriers after {} stations \
                          (bar {rail_bar:.1e}; local refinement {:?}, {} stations inserted{worst}); the \
-                         wall ships as marched",
+                         ladder is spent unaccepted and step 7 reads the shipped windows",
                         edge.id,
                         rung.reading.rails,
                         rung.parameters.len(),
                         refinement.exit,
                         refinement.inserted,
-                    ));
+                    );
                 }
                 unaccepted = Some(rung);
                 break;
@@ -2516,8 +2683,58 @@ fn blend_star_network_building(
             (Some(rung), _) => (true, rung),
             (None, Some(rung)) => (false, rung),
             (None, None) => {
-                return Err(KernelRefusal::internal(KernelStage::Refine, "network_ladder", "blend network: the stripe ladder ended without a rung"));
+                refuse_or_plain!(KernelRefusal::internal(KernelStage::Refine, "network_ladder", "blend network: the stripe ladder ended without a rung"));
             }
+        };
+        let outcome: LadderOutcome = (ladder_accepted, rung, pole_check, unmet, request_rungs, exact_lane, stationary_end);
+        let short = |outcome: &LadderOutcome| !outcome.0 || outcome.3.is_some();
+        match plain_ladder.take() {
+            None if boundary_retry && short(&outcome) => {
+                super::record_count("count.march.network_boundary_retried", 1);
+                let notes = super::take_blend_notes_since(notes_mark);
+                plain_ladder = Some((outcome, notes));
+                continue 'attempts;
+            }
+            None => break 'attempts outcome,
+            Some((plain, notes)) => {
+                // Unaccepted, then unread: a stationed stripe in a better
+                // class ships (accepted, its rails are within the rail bar;
+                // an unread plain wall's vertex-window rails say nothing of
+                // its shipped edges: 2.2e-8 there on a sphere-cylinder rim
+                // stripe whose shipped edge stood 1.66e-7 off its face). In
+                // the same class it ships when its worst wall (where the wall
+                // is judged) is no worse, its rails no worse, and one of them
+                // better; a tie keeps the plain stripe (a ladder that met no
+                // patch boundary marched the same rows).
+                let finite = |value: f64| if value.is_nan() { f64::INFINITY } else { value };
+                let reads = |outcome: &LadderOutcome| {
+                    let reading = &outcome.1.reading;
+                    let wall = if wall_check { reading.worst_wall().unwrap_or(f64::INFINITY) } else { 0.0 };
+                    (!outcome.0, reading.first_unread.is_some() || !reading.rails_read(), finite(wall), finite(reading.rails))
+                };
+                let (stationed_reads, plain_reads) = (reads(&outcome), reads(&plain));
+                let class = |reads: &(bool, bool, f64, f64)| (reads.0, reads.1);
+                let no_worse = class(&stationed_reads) < class(&plain_reads)
+                    || (class(&stationed_reads) == class(&plain_reads)
+                        && (stationed_reads.2, stationed_reads.3) != (plain_reads.2, plain_reads.3)
+                        && stationed_reads.2 <= plain_reads.2
+                        && stationed_reads.3 <= plain_reads.3);
+                if brep_geometry::env_read::var("BREP_DEBUG_BOUNDARY_STATIONS").is_ok() {
+                    eprintln!(
+                        "network boundary stations: edge {}: plain ladder {plain_reads:?}, stationed {stationed_reads:?}: {}",
+                        edge.id,
+                        if no_worse { "stationed ships" } else { "plain ships" }
+                    );
+                }
+                if no_worse {
+                    super::record_count("count.march.network_boundary_shipped", 1);
+                    break 'attempts outcome;
+                }
+                super::blend_notes_truncate(notes_mark);
+                notes.into_iter().for_each(super::record_blend_note);
+                break 'attempts plain;
+            }
+        }
         };
         if !pole_check.is_empty() {
             report_pole_check(edge.id, &pole_check, ladder_accepted.then_some(rung.reading.station_count), rung.reading.station_count, rung.reading.rails, rail_bar, wall_bar);
@@ -4413,6 +4630,13 @@ fn blend_star_network_building(
             // (`fillet::tests::face_ring_fillet_builds_the_full_ring`).
             let concave = (stripe.first.rho > 0.0) == stripe.first.face.same_sense;
             if concave && super::relief::relief_enabled() {
+                if !chamfer {
+                    if let Some(end) = cutback_at_root(solid, stripe, vertex, at_start) {
+                        crossings.note(end.escalated);
+                        end_plans[index][slot] = Some(EndPlan::Free(end));
+                        continue;
+                    }
+                }
                 if let Some(plan) = super::taper_runout::plan_taper_end(
                     solid,
                     &mut result,
@@ -4754,10 +4978,36 @@ fn blend_star_network_building(
         // the ball against the 1e-7 request, accepted at the fit bar). It
         // clears that note, at a price: the benchy's networks 9.0 s to 13.3 s
         // (24 to 29 runs), so it is not promoted.
+        // `BREP_BLEND_REMARCH_FREE_RUN_ON` (default on): a wall whose VERTEX
+        // window met the model on the ladder, and which ships past its vertex
+        // only at free ends, asks too. The note is then wholly the run-on to
+        // a free end's crossing, in the overshoot the ladder never refines
+        // (round 35's continuation round on the shelled box: 6.3e-8 on the
+        // vertex window, edges 2.9e-7 off at the free end's crossing), and
+        // only that end's stations are asked for, not a miter's run to its
+        // seam (the cost `BREP_BLEND_REMARCH_NOTED_WALLS` pays).
+        let free_run_on = || {
+            let model = crate::KernelTolerances::for_solid(solid, 1e-7).model;
+            let parameters = &stripe.measure.parameters;
+            let [a, b] = stripe.measure.vertex_indices;
+            if a >= parameters.len() || b >= parameters.len() {
+                return false;
+            }
+            let (low, high) = (parameters[a].min(parameters[b]), parameters[a].max(parameters[b]));
+            let past = |plan: &EndPlan| {
+                [plan.cr_parameter(), plan.cs_parameter()].into_iter().any(|p| p < low - 1e-12 || p > high + 1e-12)
+            };
+            let ends = [&start_plan, &finish_plan];
+            stripe.measure.ladder_accepted
+                && stripe.measure.unmet.is_none()
+                && stripe.measure.ladder_reading.worst_wall().is_some_and(|wall| wall <= model)
+                && ends.iter().any(|plan| past(plan))
+                && ends.iter().all(|plan| !past(plan) || matches!(plan, EndPlan::Free(_)))
+        };
         let unaccepted = report.as_ref().is_some_and(|(budget, ..)| match budget.reason {
             crate::BudgetReason::Unaccepted => true,
             crate::BudgetReason::Unread => false,
-            _ => remarch_noted_walls_on(),
+            _ => remarch_noted_walls_on() || (remarch_free_run_on_on() && free_run_on()),
         });
         if unaccepted && super::edge::refine_overshoot_on() && (!super::edge::overshoot_reach_active() || FLOOR_REMARCH.with(|flag| flag.get())) {
             let parameters = &stripe.measure.parameters;
@@ -5678,6 +5928,8 @@ fn blend_star_network_building(
                 residual: report.measured,
                 detail: Some(report.detail),
                 budget: report.reason,
+                // The bar `shipped_wall_report` accepted the wall at.
+                fit_tolerance: crate::KernelTolerances::for_solid(solid, 1e-7).intersection_fit,
             });
         } else {
             super::record_blend_note(format!(
@@ -7125,6 +7377,30 @@ fn face_normal_near(face: &FaceRecord, point: Vec3) -> Option<Vec3> {
 
 /// Whether a re-entrant corner the exact horn torus cannot close is closed by
 /// the ball's envelope: on unless `BREP_BLEND_CANAL_CORNER=0`/`off`.
+/// `BREP_BLEND_CANAL_FIT_MODEL` (default on since 0.39.0; `=0` restores the
+/// fit-bar ladder): the canal corner's patch is
+/// refined past the fit bar toward the model tolerance (stations 128 and 256
+/// after 16, 32 and 64). Off, the first rung within the fit bar ships: the
+/// wrapped corner of a sphere-cylinder union (its bottom rim filleted with
+/// wrap on) shipped at
+/// r 3.0 a 64-station patch 1.645e-6 off the ball envelope and at r 2.0 a
+/// 32-station patch 1.181e-6 off, and the edges it meets stood that far off
+/// it; on, 7.4e-9 at 256 stations and 7.7e-8 at 64, every edge within 1e-7.
+pub(in crate::blend) fn canal_fit_model_on() -> bool {
+    switch!(live "BREP_BLEND_CANAL_FIT_MODEL", true)
+}
+
+/// `BREP_BLEND_CANAL_CREASE_KEEPS_FIT_RUNG` (default off since 2026-12-12;
+/// `=1` restores the fallback): with the canal fit to the model on, a canal
+/// corner with a crease keeps the first rung within the fit bar. Refined to 64
+/// stations, a wrapped box corner's patch left an offset shell around it open
+/// (the offset carriers' imprint refused the pair on a tangent contact along
+/// their shared rim). `BREP_OFFSET_SHARED_RIM_TANGENCY` (default on) closes
+/// that shell, so a creased canal is refined to the model like any other.
+pub(in crate::blend) fn canal_crease_keeps_fit_rung_on() -> bool {
+    switch!(live "BREP_BLEND_CANAL_CREASE_KEEPS_FIT_RUNG", false)
+}
+
 pub(in crate::blend) fn canal_corner_on() -> bool {
     switch!(live "BREP_BLEND_CANAL_CORNER", true)
 }
@@ -7512,7 +7788,20 @@ fn canal_corner_patch(
         let middle = centre.add(from.add(to).normalized().or_refuse(KernelStage::Refine, "canal_middle")?.scale(radius / half.cos()));
         Ok([crate::Vec4::from_point(p, 1.0), crate::Vec4::from_point(middle, half.cos()), crate::Vec4::from_point(cap, 1.0)])
     };
-    for count in [16usize, 32, 64] {
+    // `BREP_BLEND_CANAL_FIT_MODEL` (default on since 0.39.0): the patch is refined past
+    // the fit bar toward the model tolerance, two more rungs (128 and 256
+    // stations); the first rung within the model is taken, else the closest
+    // rung within the fit bar. Off, the first rung within the fit bar ships:
+    // the wrapped sphere-cylinder corner at r 3.0 left its 64-station patch
+    // 1.645e-6 off the envelope, and the edges it meets stood as far off it.
+    let to_model = canal_fit_model_on();
+    let target = if to_model { crate::KernelTolerances::for_solid(solid, 1e-7).model.max(1e-300) } else { bar };
+    let ladder: &[usize] = if to_model { &[16, 32, 64, 128, 256] } else { &[16, 32, 64] };
+    let mut chosen: Option<(crate::NurbsSurface, Vec<NurbsCurve>, f64, f64)> = None;
+    // The rung today's ladder ships (the first within the fit bar): a canal
+    // with a crease keeps it (below).
+    let mut first_within_bar: Option<(crate::NurbsSurface, Vec<NurbsCurve>, f64)> = None;
+    for &count in ladder {
         let parameters: Vec<f64> = (0..=count).map(|k| k as f64 / count as f64).collect();
         let mut columns: [Vec<crate::Vec4>; 3] = std::array::from_fn(|_| Vec::with_capacity(count + 1));
         let mut guess = poles[0];
@@ -7549,9 +7838,24 @@ fn canal_corner_patch(
             }
         }
         if brep_geometry::env_read::var("BREP_DEBUG_NETWORK").is_ok() {
-            eprintln!("canal corner: {count} stations, {worst:.3e} off the envelope (bar {bar:.3e})");
+            eprintln!("canal corner: {count} stations, {worst:.3e} off the envelope (bar {bar:.3e}, target {target:.3e})");
         }
-        if worst <= bar {
+        if to_model && worst <= bar && first_within_bar.is_none() {
+            first_within_bar = Some((surface.clone(), fitted.clone(), highest.get()));
+        }
+        if worst <= bar && chosen.as_ref().is_none_or(|kept| worst < kept.2) {
+            chosen = Some((surface, fitted, worst, highest.get()));
+        }
+        if worst <= target {
+            break;
+        }
+        if to_model && worst <= bar && brep_geometry::env_read::var_os("BREP_DEBUG_CANAL_FIT").is_some() {
+            eprintln!("canal fit to the model: {count} stations {worst:.3e} off the envelope, within the fit bar, refined on");
+        }
+    }
+    if let Some((surface, fitted, _, height)) = chosen {
+        highest.set(height);
+        {
             let mut creases = Vec::new();
             for (stop, stripe) in stripes.iter().enumerate() {
                 let Some(stripe) = stripe else { continue };
@@ -7564,6 +7868,18 @@ fn canal_corner_patch(
                     creases.push(found);
                 }
             }
+            // A canal with a crease keeps today's rung: its trim along the
+            // crease is fitted to the fit bar only (1.06e-6 on a wrapped box
+            // corner under an offset shell), so a patch refined to the model
+            // does not bring the trimmed corner's edges to it, and the finer
+            // patch is one the offset shell around that corner did not close.
+            let (surface, fitted) = match (creases.is_empty(), first_within_bar.take()) {
+                (false, Some((surface, fitted, height))) if canal_crease_keeps_fit_rung_on() => {
+                    highest.set(height);
+                    (surface, fitted)
+                }
+                _ => (surface, fitted),
+            };
             // A canal that does not fold keeps the footprint bound: past it
             // the corner keeps its existing closure (a flat cap, say). With
             // `BREP_BLEND_CURVED_CAP_REENTRANT` on, a fillet's canal that the
@@ -8386,6 +8702,7 @@ fn flush_join(
     vertex_id: u64,
     vertex_point: Vec3,
     scale: f64,
+    touching_ring: Option<&TouchingRingSeams>,
 ) -> Result<Option<FlushJoin>, KernelRefusal> {
     let shared: Vec<&BlendMate> = [&a.1, &a.2]
         .into_iter()
@@ -8420,11 +8737,11 @@ fn flush_join(
     // seam" means. A seam with a crease would put b's ball elsewhere, and
     // there is no flush join.
     let bar = corner_station_bar(scale, a.1.rho.abs());
-    let across = |mate: &BlendMate, seam_point: Vec3, center: Vec3| -> Result<(), KernelRefusal> {
+    let across = |mate: &BlendMate, seam_point: Vec3, center: Vec3, tolerance: f64| -> Result<(), KernelRefusal> {
         let on = crate::project_point_to_surface(&mate.face.surface, seam_point).or_refuse(KernelStage::Refine, "project_point_to_surface")?;
         let seated = blend_offset(&mate.face.surface).at(on.u, on.v, mate.rho).or_refuse(KernelStage::Refine, "at")?.point;
         let apart = seated.sub(center).length();
-        if on.distance > bar || apart > bar {
+        if on.distance > tolerance || apart > tolerance {
             return Err(KernelRefusal::unsupported(KernelStage::Refine, "flush_join", format!(
                 "blend network: the side faces at the smooth vertex {vertex_id} are not tangent \
                  across their seam — the two blends seat balls {apart:.3e} apart on it \
@@ -8461,7 +8778,7 @@ fn flush_join(
             vertex_point,
             scale,
         )?;
-        across(side_b, ball.seam_point, ball.center)?;
+        across(side_b, ball.seam_point, ball.center, bar)?;
         return Ok(Some(FlushJoin {
             center: ball.center,
             contacts: [
@@ -8524,15 +8841,35 @@ fn flush_join(
             seam_first.id, a.2.face.id, on_second.distance, seam_second.id
         )));
     }
-    if !(fraction > 1e-9 && fraction < 1.0 - 1e-9) {
-        return Err(KernelRefusal::unsupported(KernelStage::Refine, "flush_join_seam", format!(
+    let interior = fraction > 1e-9 && fraction < 1.0 - 1e-9;
+    let (second_parameter, second_point, second_bar) = if interior {
+        (on_second.u, on_second.point, bar)
+    } else {
+        let refusal = || KernelRefusal::unsupported(KernelStage::Refine, "flush_join_seam", format!(
             "blend network: the flush join's ball at the smooth vertex {vertex_id} touches seam \
              edge {} at fraction {fraction:.6}, off the edge itself",
             seam_second.id
-        )));
+        ));
+        let certified = touching_ring
+            .and_then(|ring| ring.original_pad_vertices.get(&vertex_id))
+            .ok_or_else(&refusal)?;
+        let endpoint = if seam_second.start_vertex_id == vertex_id { seam_second.t0 } else { seam_second.t1 };
+        let point = seam_second.curve.evaluate(endpoint).or_refuse(KernelStage::Refine, "evaluate")?;
+        // Use the seam ball's solve tolerance, capped at the model tolerance.
+        let tolerance = (1e-11 * (1.0 + scale)).min(crate::KernelTolerances::for_solid(solid, 1e-7).model);
+        if ![point.sub(*certified), point.sub(ball.shared_point), point.sub(on_second.point)]
+            .iter().all(|delta| delta.length() <= tolerance)
+        {
+            return Err(refusal());
+        }
+        across(&a.2, point, ball.center, tolerance)?;
+        (endpoint, point, tolerance)
+    };
+    across(b_first, ball.seam_point, ball.center, bar)?;
+    across(b_second, second_point, ball.center, second_bar)?;
+    if !interior {
+        super::record_count("count.network.consumed_ring.touching_seam_endpoint", 1);
     }
-    across(b_first, ball.seam_point, ball.center)?;
-    across(b_second, on_second.point, ball.center)?;
     Ok(Some(FlushJoin {
         center: ball.center,
         contacts: [
@@ -8543,8 +8880,8 @@ fn flush_join(
             },
             FlushContact {
                 faces: vec![a.2.face.id, b_second.face.id],
-                point: on_second.point,
-                seam: Some((seam_second.id, on_second.u)),
+                point: second_point,
+                seam: Some((seam_second.id, second_parameter)),
             },
         ],
     }))
@@ -9889,6 +10226,13 @@ pub fn eased_fraction(fraction: f64, eased: [bool; 2]) -> f64 {
 /// re-march, as an unaccepted one does.
 fn remarch_noted_walls_on() -> bool {
     switch!(live "BREP_BLEND_REMARCH_NOTED_WALLS", false)
+}
+
+/// `BREP_BLEND_REMARCH_FREE_RUN_ON` (default on; `=0` for the old
+/// behaviour): a network wall whose vertex window met the model, and that
+/// ships past its vertex only at free ends, asks for the overshoot re-march.
+fn remarch_free_run_on_on() -> bool {
+    switch!(live "BREP_BLEND_REMARCH_FREE_RUN_ON", true)
 }
 
 /// `BREP_BLEND_POLE_INTERVAL_CENTRES=check`: one line per stripe whose

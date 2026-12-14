@@ -1176,7 +1176,14 @@ pub fn resolve_blend_selection(ctx: &FeatureContext) -> Result<BlendSelection, S
 /// The fillet feature reads this only after the plain selection has refused,
 /// as a one-time fallback.
 pub fn open_tangent_chain_extension(solid: &BrepSolid, selected: &[u64]) -> Result<Vec<(u64, Vec3, String)>, String> {
-    walk_tangent_chains(solid, selected, selected, false)
+    walk_tangent_chains(solid, selected, selected, TangentWalk::OpenExtension)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TangentWalk {
+    OpenExtension,
+    Fillet,
+    Chamfer,
 }
 
 /// The fillet's "Follow tangent" option: every unselected edge on the G1
@@ -1193,13 +1200,15 @@ pub fn open_tangent_chain_extension(solid: &BrepSolid, selected: &[u64]) -> Resu
 /// (no tangent continuation), at an ambiguous one (more than one tangent
 /// continuation), at an edge already taken (a selected edge, or the seed
 /// again when the chain closes). A closed single-edge loop (a circle rim)
-/// is its own whole chain and adds nothing.
+/// is its own whole chain and adds nothing. With
+/// `BREP_FILLET_STOP_AT_CONVEXITY_CHANGE`, a collinear continuation of
+/// opposite convexity also ends the walk.
 pub fn tangent_chain_expansion(
     solid: &BrepSolid,
     seeds: &[u64],
     selected: &[u64],
 ) -> Result<Vec<(u64, Vec3, String)>, String> {
-    walk_tangent_chains(solid, seeds, selected, true)
+    walk_tangent_chains(solid, seeds, selected, TangentWalk::Fillet)
 }
 
 /// The one continuation a tangent walk takes from a vertex: among the
@@ -1212,12 +1221,63 @@ pub(super) fn single_tangent_continuation(candidates: &[(u64, Vec3)], onward: Ve
     tangent.next().is_none().then_some(first.0)
 }
 
-fn walk_tangent_chains(
+/// At a saddle, a straight line can run from a ridge into a valley.
+/// Only a definite change of sense stops the walk. A flat, mixed or
+/// unreadable dihedral leaves the usual tangent rule in charge.
+fn line_changes_convexity(
+    solid: &BrepSolid,
+    vertex: u64,
+    from: &crate::topology::EdgeRecord,
+    to: &crate::topology::EdgeRecord,
+) -> bool {
+    let tol = crate::KernelTolerances::default();
+    let line = |edge: &crate::topology::EdgeRecord| {
+        let (a, b) = edge.curve.straight_segment(tol.model)?;
+        b.sub(a).normalized().ok()
+    };
+    let (Some(a), Some(b)) = (line(from), line(to)) else { return false };
+    if a.cross(b).length() > tol.angular {
+        return false;
+    }
+    let convex = |edge_id| {
+        let angle = brep_blend::fillet::scan_dihedral(solid, edge_id).ok()?;
+        if angle.samples != brep_blend::fillet::DIHEDRAL_SCAN_STATIONS {
+            return None;
+        }
+        let flat = std::f64::consts::PI;
+        if angle.max_angle < flat - tol.angular {
+            Some(true)
+        } else if angle.min_angle > flat + tol.angular {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    if !matches!((convex(from.id), convex(to.id)), (Some(x), Some(y)) if x != y) {
+        return false;
+    }
+    // The scan samples the interiors. If the supports actually meet flush
+    // at the joint the round can narrow to zero and carry on through it.
+    let Some(joint) = solid.vertices.iter().find(|v| v.id == vertex) else { return false };
+    let sharp = |id| {
+        use brep_blend::fillet::analyze::{edge_and_faces, face_plane_normal};
+        let (_, faces) = edge_and_faces(solid, id).ok()?;
+        let [first, second] = faces[..] else { return None };
+        let (_, n) = face_plane_normal(first, joint.point).ok()?;
+        let (_, m) = face_plane_normal(second, joint.point).ok()?;
+        Some(n.cross(m).length() > tol.angular)
+    };
+    sharp(from.id) == Some(true) && sharp(to.id) == Some(true)
+}
+
+pub(crate) fn walk_tangent_chains(
     solid: &BrepSolid,
     seeds: &[u64],
     selected: &[u64],
-    follow: bool,
+    walk: TangentWalk,
 ) -> Result<Vec<(u64, Vec3, String)>, String> {
+    let follow = walk != TangentWalk::OpenExtension;
+    let stop_at_flip = walk == TangentWalk::Fillet && crate::switch!("BREP_FILLET_STOP_AT_CONVEXITY_CHANGE", true);
     let tangent_at = |edge: &crate::topology::EdgeRecord, vertex: u64| -> Result<Vec3, String> {
         // The tangent pointing AWAY from `vertex`, into the edge.
         let at_start = edge.start_vertex_id == vertex;
@@ -1283,6 +1343,12 @@ fn walk_tangent_chains(
                 let Some(next_id) = single_tangent_continuation(&candidates, onward) else { break };
                 let Some(next) = solid.edges.iter().find(|edge| edge.id == next_id) else { break };
                 if !follow && current.id == seed && !changes_carrier(seed, next.id) && !mere_split(vertex) {
+                    break;
+                }
+                if stop_at_flip && !taken.contains(&next.id) && line_changes_convexity(solid, vertex, current, next) {
+                    if crate::debug_flag!("BREP_DEBUG_FILLET_CHAIN_STOP") {
+                        eprintln!("fillet chain stop at vertex {vertex}, edge {} to {}, seeds {seeds:?}", current.id, next.id);
+                    }
                     break;
                 }
                 if !taken.insert(next.id) {
@@ -1879,7 +1945,7 @@ fn path_endpoints(curve: &NurbsCurve) -> Result<(Vec3, Vec3), String> {
 
 /// Order `segments` head-to-tail (see [`resolve_path_chain`]). Segments that join
 /// nothing are reported by name.
-fn chain_path_segments(segments: Vec<PathSegment>) -> Result<Vec<PathSegment>, String> {
+pub(crate) fn chain_path_segments(segments: Vec<PathSegment>) -> Result<Vec<PathSegment>, String> {
     if segments.len() < 2 {
         return Ok(segments);
     }

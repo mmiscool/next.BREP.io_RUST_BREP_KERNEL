@@ -1,6 +1,23 @@
 use crate::{KernelRefusal, KernelStage, OrRefuse};
 use super::*;
 
+/// `BREP_OFFSET_SHARED_RIM_TANGENCY` (default on since 2026-12-12; `=0` restores): the carrier
+/// imprints of an offset shell pass a tangency that lies on a rim both
+/// carriers' trims carry (`ImprintOptions::shared_rim_tangency_band`), instead
+/// of the imprint refusing the whole pair.
+///
+/// Cause (canal corner fitted on 64 stations, and every rolled
+/// corner on a curved shared face): the corner patch's offset and the offset of
+/// the round it is tangent to share that rim, G1. Fitted closely, the two read
+/// tangent along it (rank ratio 1.5e-8) and the imprint refused the pair as an
+/// EXTENDED contact, dropping its other sections, so the shell was left with
+/// one-use edges round the corner. At 32 stations the same contact was read
+/// elsewhere and the imprint went on. A tangency in the open interior of both
+/// trims still refuses the pair.
+pub(super) fn shared_rim_tangency_on() -> bool {
+    switch!("BREP_OFFSET_SHARED_RIM_TANGENCY", true)
+}
+
 /// `BREP_OFFSET_TANGENT_RIM_CUTS` (default on; `=0` restores): a carrier whose
 /// trim was rebuilt over its whole domain is cut along the rims it shares
 /// TANGENTIALLY with retained neighbours (`imprint_tangent_rim_cuts`).

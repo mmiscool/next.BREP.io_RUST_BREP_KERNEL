@@ -63,10 +63,21 @@ fn inside(point: [f64; 2], polygon: &[[f64; 2]]) -> bool {
     crossings % 2 == 1
 }
 
+/// `BREP_PROFILE_HOLE_TOUCHING` (default off; `=1` builds it): a hole that touches the outer loop at isolated
+/// points without crossing it (suite `constructions/curved-profile-touching-itself`: a square with a round hole
+/// touching its side) is taken, not refused as outside; the solid touches itself along a line (extruded) or round
+/// a circle (revolved), and the hole is cut from the outer loop's solid by a boolean.
+fn hole_touching_enabled() -> bool {
+    crate::switch!("BREP_PROFILE_HOLE_TOUCHING", false)
+}
+
 /// Check the loops (each closed, end to start, within `tolerance`), find their common plane (Newell's normal of
-/// the outer loop) and refuse a profile out of it or a hole not inside the outer loop. Returns the plane and
-/// each loop's signed area about its normal (outer first).
-fn profile_plane(outer: &[NurbsCurve], holes: &[Vec<NurbsCurve>]) -> Result<(Plane, Vec<f64>), KernelRefusal> {
+/// the outer loop) and refuse a profile out of it or a hole not inside the outer loop. Returns the plane, each
+/// loop's signed area about its normal (outer first), and for each hole whether it touches the outer loop (only
+/// with [`hole_touching_enabled`]: its closest approach to the outer loop, refined from the nearest sample,
+/// within ten tolerances; every sample inside the outer loop or within ten tolerances of it, not all and none
+/// two in a row that near).
+fn profile_plane(outer: &[NurbsCurve], holes: &[Vec<NurbsCurve>]) -> Result<(Plane, Vec<f64>, Vec<bool>), KernelRefusal> {
     if outer.is_empty() || holes.iter().any(|h| h.is_empty()) {
         return Err(refuse("profile_empty", "A profile loop needs at least one curve.".into()));
     }
@@ -105,12 +116,61 @@ fn profile_plane(outer: &[NurbsCurve], holes: &[Vec<NurbsCurve>]) -> Result<(Pla
     }
     let flat: Vec<Vec<[f64; 2]>> = samples.iter().map(|points| points.iter().map(|p| plane.coords(*p)).collect()).collect();
     let areas: Vec<f64> = flat.iter().map(|points| signed_area(points)).collect();
-    for (index, points) in flat.iter().enumerate().skip(1) {
-        if !points.iter().all(|p| inside(*p, &flat[0])) {
-            return Err(refuse("hole_outside", format!("Hole {} is not inside the outer loop.", index - 1)));
+    let mut touching = vec![false; holes.len()];
+    if !hole_touching_enabled() {
+        for (index, points) in flat.iter().enumerate().skip(1) {
+            if !points.iter().all(|p| inside(*p, &flat[0])) {
+                return Err(refuse("hole_outside", format!("Hole {} is not inside the outer loop.", index - 1)));
+            }
         }
+        return Ok((plane, areas, touching));
     }
-    Ok((plane, areas))
+    // With the switch: a sample is on the outer loop by its distance to the loop's curves, whatever the
+    // ray cast makes of a point on the boundary; the closest approach is refined between samples.
+    let reach = 10.0 * tolerance;
+    let nearest_on = |curves: &[NurbsCurve], point: Vec3| -> Result<(f64, Vec3), KernelRefusal> {
+        let mut best = (f64::INFINITY, point);
+        for curve in curves {
+            let projection = crate::project_point_to_curve(curve, point).map_err(|e| refuse("profile_curve", e))?;
+            if projection.distance < best.0 {
+                best = (projection.distance, projection.point);
+            }
+        }
+        Ok(best)
+    };
+    for (index, points) in flat.iter().enumerate().skip(1) {
+        let outside = || refuse("hole_outside", format!("Hole {} is not inside the outer loop.", index - 1));
+        let mut on = Vec::with_capacity(points.len());
+        let mut closest = (f64::INFINITY, samples[index][0]);
+        for (p, point) in points.iter().zip(&samples[index]) {
+            let (distance, _) = nearest_on(outer, *point)?;
+            if !inside(*p, &flat[0]) && distance > reach {
+                return Err(outside());
+            }
+            on.push(distance <= reach);
+            if distance < closest.0 {
+                closest = (distance, *point);
+            }
+        }
+        // Alternate projections from the nearest sample: the hole's closest approach to the outer loop.
+        let mut gap = closest.0;
+        let mut point = closest.1;
+        for _ in 0..8 {
+            let (_, foot) = nearest_on(outer, point)?;
+            let (_, back) = nearest_on(&holes[index - 1], foot)?;
+            gap = gap.min(back.sub(foot).length());
+            point = back;
+        }
+        if gap > reach {
+            continue;
+        }
+        let isolated = (0..on.len()).all(|i| !(on[i] && on[(i + 1) % on.len()]));
+        if !isolated || on.iter().all(|&o| o) {
+            return Err(outside());
+        }
+        touching[index - 1] = true;
+    }
+    Ok((plane, areas, touching))
 }
 
 fn translated(curve: &NurbsCurve, by: Vec3) -> Result<NurbsCurve, KernelRefusal> {
@@ -151,7 +211,17 @@ fn finish(shell: ShellBuilder, genus: usize, what: &str) -> Result<BrepSolid, Ke
 pub fn extrude_profile_with_holes(outer: &[NurbsCurve], holes: &[Vec<NurbsCurve>], direction: Vec3, distance: f64) -> Result<BrepSolid, KernelRefusal> {
     use crate::sweep_topology::{curve_to_plane_parameters, make_plane, parameter_line};
     let travel = direction.normalized().map_err(|_| refuse("direction", "The extrusion direction must be nonzero.".into()))?.scale(distance);
-    let (mut plane, mut areas) = profile_plane(outer, holes)?;
+    let (mut plane, mut areas, touching) = profile_plane(outer, holes)?;
+    if touching.iter().any(|&t| t) {
+        // A hole touching the outer loop: the rest built directly, each touching hole cut from it.
+        let apart: Vec<Vec<NurbsCurve>> = holes.iter().zip(&touching).filter(|(_, &t)| !t).map(|(h, _)| h.clone()).collect();
+        let mut solid = extrude_profile_with_holes(outer, &apart, direction, distance)?;
+        for (hole, _) in holes.iter().zip(&touching).filter(|(_, &t)| t) {
+            let cutter = extrude_profile_with_holes(hole, &[], direction, distance)?;
+            solid = crate::boolean_operation_nary(&[solid, cutter], crate::BooleanOperation::Subtract)?;
+        }
+        return Ok(solid);
+    }
     let along = travel.dot(plane.n);
     if !(distance.is_finite() && along.abs() > 1e-9 * travel.length().max(1e-300)) {
         return Err(refuse("direction", "The extrusion must leave the profile's plane (a nonzero distance, not along the plane).".into()));
@@ -231,7 +301,7 @@ pub fn extrude_profile_with_holes(outer: &[NurbsCurve], holes: &[Vec<NurbsCurve>
 /// solid; a part turn opens the holes through the end caps. Holes must lie off the axis and inside the outer
 /// loop. Every face is the profile curve revolved or a cap plane: exact.
 pub fn revolve_profile_with_holes(outer: &[NurbsCurve], holes: &[Vec<NurbsCurve>], axis_point: Vec3, axis_direction: Vec3, angle: f64) -> Result<BrepSolid, KernelRefusal> {
-    let (plane, _) = profile_plane(outer, holes)?;
+    let (plane, _, _) = profile_plane(outer, holes)?;
     let axis = axis_direction.normalized().map_err(|_| refuse("axis", "The revolve axis must be nonzero.".into()))?;
     if axis.dot(plane.n).abs() > 1e-9 || axis_point.sub(plane.origin).dot(plane.n).abs() > 1e-6 * (1.0 + axis_point.length()) {
         return Err(refuse("axis", "The revolve axis must lie in the profile's plane.".into()));

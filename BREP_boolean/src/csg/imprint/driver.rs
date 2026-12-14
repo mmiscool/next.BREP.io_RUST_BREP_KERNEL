@@ -394,6 +394,9 @@ fn sliver_end_fraction() -> f64 {
 }
 
 fn section_fit_degree() -> usize {
+    if let Some(degree) = super::cubic_fallback::degree_override() {
+        return degree;
+    }
     static DEGREE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *DEGREE.get_or_init(|| {
         brep_geometry::env_read::var("BREP_SECTION_FIT_DEGREE")
@@ -2098,6 +2101,21 @@ fn build_imprints_with_carrier_seeds(
             // intersect" extended to tangential contacts — Golovanov §6.2;
             // where surfaces CROSS through a tangency, off-line samples
             // have non-parallel normals and the pair still marches).
+            // SECOND START at the tangential-only skip (`BREP_SSI_SECOND_START`, default on): a
+            // pair whose every sample reads tangential may still overlap by a hair inside both
+            // trims (a rod lying on a ring). It is asked only where the supplemental detector below
+            // finds no transverse curve and the pair would be skipped: where the overlap is proven
+            // deeper than a few tolerances and seeded, the pair takes the march, which keeps these
+            // branches when it finds nothing itself. A transverse curve keeps its tangency check, so
+            // a tangent node that cannot be refined is refused as it is with the switch off (a
+            // torus cut by a slab tangent to its tube built the whole slab from a second start
+            // asked first). A contact within the tolerance is never proven, so every skip that
+            // stands today still stands.
+            let mut early_second_start = None;
+            // A tangency witness this pair passed as a rim both trims carry
+            // (`ImprintOptions::shared_rim_tangency_band`): only such a pair
+            // has its marched runs' on-rim stretches cut out below.
+            let mut shared_rim_passed = false;
             if pair_classification.relation == SurfacePairRelation::NearTangent
                 && pair_classification.tangential_only
             {
@@ -2157,7 +2175,28 @@ fn build_imprints_with_carrier_seeds(
                         clipped.push(run);
                     }
                 }
-                if dropped_length <= options.tolerance * 100.0 {
+                if dropped_length <= options.tolerance * 100.0 && super::second_start::second_start_enabled() {
+                    let found = super::second_start::second_start(
+                        first,
+                        second,
+                        first_march,
+                        second_march,
+                        &SurfaceIntersectionOptions {
+                            tolerance: options.tolerance,
+                            maximum_step: march_maximum_step(&pair_classification, options.maximum_ssi_step, builder.scale),
+                            span_budget: march_span_budget,
+                            ..Default::default()
+                        },
+                        builder.scale,
+                    )?;
+                    if debug_pairs {
+                        eprintln!("pair {}x{}: SECOND START at the tangential skip -> {} branches", first.face.id, second.face.id, found.len());
+                    }
+                    if !found.is_empty() {
+                        early_second_start = Some(found);
+                    }
+                }
+                if dropped_length <= options.tolerance * 100.0 && early_second_start.is_none() {
                     if debug_pairs {
                         eprintln!(
                             "pair {}x{}: tangential-only contact, march skipped",
@@ -2207,9 +2246,29 @@ fn build_imprints_with_carrier_seeds(
                 // tangency". Only the latter is the checkerboard case.
                 let mut tangency_inside_trims = false;
                 let mut tangency_witness = Vec3::default();
-                'clipped: for run in &clipped {
+                // A pair the second start took at the skip has no transverse curve to check.
+                let transverse = if early_second_start.is_some() { &[][..] } else { &clipped[..] };
+                'clipped: for run in transverse {
                     for (index, &point) in run.iter().enumerate() {
                         if pair_normals_parallel_at(first, second, point)? {
+                            if let Some(band) = options.shared_rim_tangency_band {
+                                if on_shared_trim_edge(&face_edge_lists[&first.key()], &face_edge_lists[&second.key()], point, band)? {
+                                    if debug_pairs {
+                                        eprintln!(
+                                            "pair {}x{}: tangency at ({:.6},{:.6},{:.6}) lies on a rim both trims carry, passed",
+                                            first.face.id, second.face.id, point.x, point.y, point.z
+                                        );
+                                    }
+                                    shared_rim_passed = true;
+                                    continue;
+                                }
+                                if debug_pairs {
+                                    eprintln!(
+                                        "pair {}x{}: tangency at ({:.6},{:.6},{:.6}) not on a rim both trims carry (band {band:.1e})",
+                                        first.face.id, second.face.id, point.x, point.y, point.z
+                                    );
+                                }
+                            }
                             tangency_inside_trims = true;
                             tangency_witness = point;
                             if debug_pairs {
@@ -2277,6 +2336,27 @@ fn build_imprints_with_carrier_seeds(
                             if debug_pairs {
                                 eprintln!(
                                     "pair {}x{}: tangency witness refines off the carrier, marched as a section",
+                                    first.face.id, second.face.id
+                                );
+                            }
+                        }
+                        // The witness's refinement settled where the normals
+                        // agree but the carriers stand apart, on a saddle of
+                        // their height difference: two branches pass the
+                        // point, no node, so the section is an ordinary curve
+                        // (`BREP_IMPRINT_SADDLE_NEAR_MISS`).
+                        None if super::tangent_contact::saddle_near_miss_on()
+                            && super::tangent_contact::tangency_near_misses_a_saddle(
+                                &first.face.surface,
+                                &second.face.surface,
+                                tangency_witness,
+                                options.tolerance,
+                            )?
+                            && every_other_tangency_admitted(first, second, &clipped, options.tolerance)? =>
+                        {
+                            if debug_pairs {
+                                eprintln!(
+                                    "pair {}x{}: tangency witness is a near miss at a saddle, marched as a section",
                                     first.face.id, second.face.id
                                 );
                             }
@@ -2632,6 +2712,29 @@ fn build_imprints_with_carrier_seeds(
                 if !swapped.is_empty() {
                     branches = swapped;
                     march_swap_rescues += 1;
+                }
+            }
+            // SECOND START (`BREP_SSI_SECOND_START`, default on; =0 restores the march alone): the march found nothing,
+            // in either order; where the two faces provably overlap inside both trims by more
+            // than a few tolerances (a hair the start gate cannot see), march again from a seed
+            // on the section. Only a pair that found nothing is asked, so no section that marches
+            // today changes; see `second_start`.
+            if branches.is_empty() && super::second_start::second_start_enabled() {
+                branches = if let Some(found) = early_second_start.take() { found } else { super::second_start::second_start(
+                    first,
+                    second,
+                    first_march,
+                    second_march,
+                    &SurfaceIntersectionOptions {
+                        tolerance: options.tolerance,
+                        maximum_step: march_maximum_step(&pair_classification, options.maximum_ssi_step, builder.scale),
+                        span_budget: march_span_budget,
+                        ..Default::default()
+                    },
+                    builder.scale,
+                )? };
+                if debug_pairs {
+                    eprintln!("pair {}x{}: SECOND START -> {} branches", first.face.id, second.face.id, branches.len());
                 }
             }
             // NEAR-TANGENT CLIP-ORDER RESCUE (hatch BREP_MARCH_SWAP_CLIP_RESCUE=0).
@@ -3149,6 +3252,37 @@ fn build_imprints_with_carrier_seeds(
                 if let Some(started) = clip_started {
                     profile.clip += started.elapsed();
                 }
+                // A stretch of a run lying along a rim both trims carry, where
+                // the two carriers are tangent, is that rim and no section
+                // (`ImprintOptions::shared_rim_tangency_band`): cut it out,
+                // keeping the section up to where it meets the rim. Only for a
+                // pair that passed a tangency witness on such a rim (one the
+                // imprint would otherwise refuse); every other pair keeps its
+                // runs as they are.
+                let runs = match options.shared_rim_tangency_band {
+                    Some(band) if shared_rim_passed => {
+                        let mut kept = Vec::new();
+                        for run in runs {
+                            let mut on_rim = Vec::with_capacity(run.len());
+                            for &point in &run {
+                                on_rim.push(
+                                    on_shared_trim_edge(&face_edge_lists[&first.key()], &face_edge_lists[&second.key()], point, band)?
+                                        && pair_normals_parallel_at(first, second, point)?,
+                                );
+                            }
+                            let pieces = split_off_shared_rim(&run, &on_rim);
+                            if debug_pairs && on_rim.iter().any(|&flag| flag) {
+                                eprintln!(
+                                    "pair {}x{}: {} of {} run points lie on a rim both trims carry, cut out; {} piece(s) kept",
+                                    first.face.id, second.face.id, on_rim.iter().filter(|&&flag| flag).count(), run.len(), pieces.len()
+                                );
+                            }
+                            kept.extend(pieces);
+                        }
+                        kept
+                    }
+                    _ => runs,
+                };
                 for run in runs {
                     if debug_pairs {
                         eprintln!(
@@ -3296,7 +3430,9 @@ fn build_imprints_with_carrier_seeds(
                             // `refine_section_against_carriers`).
                             let representatives = brep_geometry::env_read::var("BREP_SECTION_REPRESENTATIVES").as_deref() != Ok("0");
                             let mut receipt = RefineReceipt::default();
-                            let (refined, worst, unrefined, rounds, exit) = refine_section_against_carriers_with(
+                            // `BREP_SECTION_CUBIC_FALLBACK`: the run as marched, kept only with the switch on
+                            let marched = super::cubic_fallback::enabled().then(|| section.clone());
+                            let (mut refined, mut worst, unrefined, rounds, mut exit) = refine_section_against_carriers_with(
                                 &mut section,
                                 fit,
                                 &first.face.surface,
@@ -3308,6 +3444,35 @@ fn build_imprints_with_carrier_seeds(
                                 representatives,
                                 &mut receipt,
                             ).or_refuse(KernelStage::Intersect, "csg.imprint.driver.midspan")?;
+                            if let Some(mut cubic_run) = marched.filter(|_| super::cubic_fallback::wants_cubic(matches!(exit, MidspanExit::NoProgress), worst, fit_tolerance)) {
+                                let cubic = super::cubic_fallback::with_cubic(|| {
+                                    let maximum_points = cubic_run.len().min(MAX_FIT_STATIONS);
+                                    let standing = fit_polyline_of_degree(&cubic_run, fit_tolerance, maximum_points, options.local_fit, section_fit_degree())?;
+                                    let (cubic_fit, cubic_worst, _, _, cubic_exit) = refine_section_against_carriers_with(
+                                        &mut cubic_run, standing, &first.face.surface, &second.face.surface, fit_tolerance, options.tolerance,
+                                        options.local_fit, gate * fit_tolerance, representatives, &mut RefineReceipt::default(),
+                                    )?;
+                                    Ok::<_, String>(((cubic_fit, cubic_worst), cubic_exit))
+                                });
+                                let kept = super::cubic_fallback::better(worst, &cubic.as_ref().map(|(pair, _)| pair.clone()).map_err(|e| e.clone()));
+                                super::cubic_fallback::count_fire(kept);
+                                if debug_pairs {
+                                    eprintln!(
+                                        "pair {}x{}: cubic fallback after quintic NoProgress {:.3e}: {} ({})",
+                                        first.face.id, second.face.id, worst,
+                                        cubic.as_ref().map_or_else(|e| format!("error {e}"), |((_, w), x)| format!("{x:?} {w:.3e}")),
+                                        if kept { "kept" } else { "quintic stands" }
+                                    );
+                                }
+                                if kept {
+                                    if let Ok(((cubic_fit, cubic_worst), cubic_exit)) = cubic {
+                                        refined = cubic_fit;
+                                        worst = cubic_worst;
+                                        exit = cubic_exit;
+                                        section = cubic_run;
+                                    }
+                                }
+                            }
                             let _ = &receipt;
                             // `BREP_SECTION_REFINE_CENSUS=<file>`: one line per section,
                             // appended, so a corpus replay (whose children's stderr is
@@ -5008,7 +5173,11 @@ fn every_other_tangency_admitted(
         |point| {
             Ok(match classify_tangent_contact(&first.face.surface, &second.face.surface, point, tolerance)? {
                 Some(contact) => contact.is_isolated_node(),
-                None => super::tangent_contact::tangency_runs_off_carrier(&first.face.surface, &second.face.surface, point, tolerance)?,
+                None => {
+                    super::tangent_contact::tangency_runs_off_carrier(&first.face.surface, &second.face.surface, point, tolerance)?
+                        || (super::tangent_contact::saddle_near_miss_on()
+                            && super::tangent_contact::tangency_near_misses_a_saddle(&first.face.surface, &second.face.surface, point, tolerance)?)
+                }
             })
         },
     )
@@ -5043,6 +5212,77 @@ pub(super) fn later_parallel_stretch_starts_all(
     Ok(true)
 }
 
+/// The stretches of `run` off the shared rim (`on_rim` false), each carrying
+/// the rim point it meets at either end, so the kept section lands on the rim.
+/// A stretch of fewer than two points is dropped.
+fn split_off_shared_rim(run: &[Vec3], on_rim: &[bool]) -> Vec<Vec<Vec3>> {
+    let mut pieces = Vec::new();
+    let mut current: Vec<Vec3> = Vec::new();
+    for (index, (&point, &rim)) in run.iter().zip(on_rim).enumerate() {
+        if rim {
+            if !current.is_empty() {
+                current.push(point);
+                pieces.push(std::mem::take(&mut current));
+            }
+        } else {
+            if current.is_empty() && index > 0 && on_rim[index - 1] {
+                current.push(run[index - 1]);
+            }
+            current.push(point);
+        }
+    }
+    if !current.is_empty() {
+        pieces.push(current);
+    }
+    pieces.retain(|piece| piece.len() >= 2);
+    pieces
+}
+
+/// `point` lies within `band` of an edge of each face's trim, and the two
+/// edges coincide there (the nearest point of the first and the two points
+/// past it on one side, 1% of the edge apart, lie within `band` of the
+/// second): a rim both faces already carry ([`ImprintOptions::shared_rim_tangency_band`]).
+fn on_shared_trim_edge(
+    first_edges: &[&EdgeRecord],
+    second_edges: &[&EdgeRecord],
+    point: Vec3,
+    band: f64,
+) -> Result<bool, KernelRefusal> {
+    let foot_on = |edge: &EdgeRecord, at: Vec3| -> Result<Option<f64>, KernelRefusal> {
+        if edge.degenerate {
+            return Ok(None);
+        }
+        let projection = project_point_to_curve(&edge.curve, at).or_refuse(KernelStage::Intersect, "project_point_to_curve")?;
+        let (low, high) = (edge.t0.min(edge.t1), edge.t0.max(edge.t1));
+        let span = (high - low).abs().max(f64::MIN_POSITIVE);
+        let slack = 1e-9 * span;
+        Ok((projection.u >= low - slack && projection.u <= high + slack && projection.distance <= band)
+            .then_some(projection.u.clamp(low, high)))
+    };
+    for first in first_edges {
+        let Some(parameter) = foot_on(first, point)? else { continue };
+        let (low, high) = (first.t0.min(first.t1), first.t0.max(first.t1));
+        let step = 0.01 * (high - low);
+        for second in second_edges {
+            if foot_on(second, point)?.is_none() {
+                continue;
+            }
+            // The shared stretch may END at the witness (where the rim meets
+            // the trim's next edge), so either side of it is enough.
+            let mut within = [false; 5];
+            for (slot, offset) in [-2.0, -1.0, 0.0, 1.0, 2.0].into_iter().enumerate() {
+                let sample = first.curve.evaluate((parameter + offset * step).clamp(low, high)).or_refuse(KernelStage::Intersect, "evaluate")?;
+                let projection = project_point_to_curve(&second.curve, sample).or_refuse(KernelStage::Intersect, "project_point_to_curve")?;
+                within[slot] = projection.distance <= band;
+            }
+            if within[..3].iter().all(|&hit| hit) || within[2..].iter().all(|&hit| hit) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn pair_normals_parallel_at(
     first: TaggedFace<'_>,
     second: TaggedFace<'_>,
@@ -5061,6 +5301,7 @@ fn pair_normals_parallel_at(
     }
     Ok(normals[0].cross(normals[1]).length() <= crate::TRANSVERSE_SEED_CROSS)
 }
+
 
 
 

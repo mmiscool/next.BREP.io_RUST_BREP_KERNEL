@@ -153,5 +153,11 @@ pub fn symbol(annotation: &PmiAnnotation, context: &PmiContext<'_>) -> Result<Op
     // One side's count, as the weld lays it from its seam's length.
     let seam = context.scene.paths.get(&format!("{id}:Seam")).map_or(0.0, |curves| crate::feature_pipeline::pmi::weld_symbol::path_length(curves));
     let segments = crate::feature_pipeline::pmi::weld_symbol::segments(&feature.feature_type, &feature.input_params, seam, &evaluate);
-    crate::feature_pipeline::pmi::weld_symbol::WeldSymbol::from_params(&annotation.params, &feature.feature_type, &feature.input_params, &evaluate, segments)
+    let mut params = annotation.params.clone();
+    if params["standard"] == "DOCUMENT" {
+        let standard = context.state.weld_standard.as_deref().unwrap_or("AWS");
+        if !matches!(standard,"AWS"|"ISO") { return Err("invalid document weld standard".into()); }
+        params["standard"] = standard.into();
+    }
+    crate::feature_pipeline::pmi::weld_symbol::WeldSymbol::from_params(&params, &feature.feature_type, &feature.input_params, &evaluate, segments)
 }

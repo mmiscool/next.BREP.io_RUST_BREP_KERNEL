@@ -152,6 +152,124 @@ pub(super) fn intersect_sphere_cylinder_tangent(first: &NurbsSurface, second: &N
     Some(curves)
 }
 
+/// `BREP_SPHERE_CYLINDER_NEAR_SECTION` reads a nearly coincident ball and
+/// cylinder in closed form by default. `=0` keeps the general intersection.
+fn sphere_cylinder_near_section_enabled() -> bool {
+    crate::switch!("BREP_SPHERE_CYLINDER_NEAR_SECTION", true)
+}
+
+/// A ball of radius 5 in a rod of radius 5 with its centre 1e-3 off the axis
+/// runs within a hair of the rod wall along half its length. The march could
+/// return an open curve in some orders and placements, leaving one-use edges.
+///
+/// With `O`, `R`, `d`, `r`, `a` and `u`, `w` as for Viviani's curve, a
+/// cylinder point `O + (a + r cos θ) u + (r sin θ) w + h d` is on the ball
+/// when `h² = A − B cos θ`, `A = R² − a² − r²`, `B = 2ar`. For
+/// `−1 < κ = A/B < 1` that is one closed curve about `θ = π`, at most
+/// `H = √(A + B)` from the plane through `O` square to `d`. With `θ = π + φ`,
+/// `h = H sin ψ` and `cos φ = 1 − (1 + κ) cos² ψ`, i.e.
+/// `φ = 2 asin(k cos ψ)`, `k = √((1 + κ)/2)`, the curve is
+///
+/// `P(ψ) = O + (a − r cos φ) u − (r sin φ) w + (H sin ψ) d`,
+///
+/// analytic in `ψ` for `0 < k < 1`: it is fitted by a cubic through stations
+/// even in `ψ`, doubled until every span's quarter points are within a tenth of the
+/// band of the closed form, and kept only when it lies on both carriers.
+///
+/// Read only where the march cannot be trusted: the ball and the cylinder
+/// within 1e-3 of the radius of coinciding (`a + |R − r| ≤ 1e-3 r`), not
+/// coaxial, one closed curve, the ball a whole analytic sphere and the
+/// cylinder a whole analytic one whose height covers the curve. Anything else
+/// is left to the paths it took before (`None`).
+pub(super) fn intersect_sphere_cylinder_near(first: &NurbsSurface, second: &NurbsSurface, tolerance: f64) -> Option<Vec<NurbsCurve>> {
+    if !sphere_cylinder_near_section_enabled() {
+        return None;
+    }
+    let debug = crate::env_read::var_os("BREP_DEBUG_SPHERE_CYLINDER_NEAR").is_some();
+    let (ball, wall) = match (first.analytic()?, second.analytic()?) {
+        (AnalyticSurface::Sphere { .. }, AnalyticSurface::RuledRevolution { .. }) => (first, second),
+        (AnalyticSurface::RuledRevolution { .. }, AnalyticSurface::Sphere { .. }) => (second, first),
+        _ => return None,
+    };
+    let Some(AnalyticSurface::Sphere { frame: ball_frame, radius: big }) = ball.analytic() else { return None };
+    let Some(AnalyticSurface::RuledRevolution { frame: wall_frame, rho0, rho1, height }) = wall.analytic() else { return None };
+    let (big, r, height) = (*big, *rho0, *height);
+    if !(big > 0.0 && r > 0.0 && height > 0.0) || (rho1 - rho0).abs() > 1e-12 * r.max(1.0) {
+        return None;
+    }
+    let centre = ball_frame.origin;
+    let d = wall_frame.axis;
+    let offset = wall_frame.origin.sub(centre);
+    let foot = centre.add(offset.sub(d.scale(offset.dot(d))));
+    let towards = foot.sub(centre);
+    let a = towards.length();
+    let band = tolerance.max(1e-9 * big.max(1.0));
+    if !(a > band) || a + (big - r).abs() > 1e-3 * r {
+        if debug {
+            eprintln!("sphere-cylinder near: not near: a {a:e} R {big} r {r}");
+        }
+        return None;
+    }
+    let (area, b) = (big * big - a * a - r * r, 2.0 * a * r);
+    let kappa = area / b;
+    if !(kappa > -1.0 + 1e-12 && kappa < 1.0 - 1e-6) {
+        return None;
+    }
+    let reach = (area + b).sqrt();
+    let at = foot.sub(wall_frame.origin).dot(d);
+    if at - reach < band || at + reach > height - band {
+        if debug {
+            eprintln!("sphere-cylinder near: the cylinder does not cover the curve: at {at} reach {reach} height {height}");
+        }
+        return None;
+    }
+    let u = towards.scale(1.0 / a);
+    let w = d.cross(u);
+    let k = (0.5 * (1.0 + kappa)).sqrt();
+    let point = |psi: f64| -> Vec3 {
+        let phi = 2.0 * (k * psi.cos()).asin();
+        centre.add(u.scale(a - r * phi.cos())).sub(w.scale(r * phi.sin())).add(d.scale(reach * psi.sin()))
+    };
+    // From the top of the loop (ψ = π/2), clear of the two ends of its run.
+    let start = std::f64::consts::FRAC_PI_2;
+    let tau = std::f64::consts::TAU;
+    let mut stations = 64usize;
+    let curve = loop {
+        let parameters: Vec<f64> = (0..=stations).map(|i| i as f64 / stations as f64).collect();
+        let points: Vec<Vec3> = parameters.iter().map(|&t| point(start + tau * t)).collect();
+        let curve = crate::interpolate_curve(&points, 3, &parameters).ok()?;
+        let mut worst = 0.0f64;
+        for i in 0..stations {
+            for quarter in [0.25, 0.5, 0.75] {
+                let t = (i as f64 + quarter) / stations as f64;
+                worst = worst.max(curve.evaluate(t).ok()?.sub(point(start + tau * t)).length());
+            }
+        }
+        if worst <= 0.1 * band {
+            break curve;
+        }
+        if stations >= 8192 {
+            return None;
+        }
+        stations *= 2;
+    };
+    let [t0, t1] = curve.domain().ok()?;
+    for i in 0..=4 * stations {
+        let p = curve.evaluate(t0 + (t1 - t0) * i as f64 / (4 * stations) as f64).ok()?;
+        let q = p.sub(wall_frame.origin);
+        if (p.sub(centre).length() - big).abs() > band || (q.sub(d.scale(q.dot(d))).length() - r).abs() > band {
+            if debug {
+                eprintln!("sphere-cylinder near: the fit leaves its carriers at {p:?}");
+            }
+            return None;
+        }
+    }
+    if debug {
+        eprintln!("sphere-cylinder near: one loop, {stations} stations, a {a:e} reach {reach}");
+    }
+    Some(vec![curve])
+}
+
 /// The 5 x 5 system `matrix · x = rhs` for four right-hand sides, by Gaussian
 /// elimination with partial pivoting.
 fn solve5(mut matrix: [[f64; 5]; 5], rhs: &[[f64; 4]]) -> Option<Vec<[f64; 4]>> {

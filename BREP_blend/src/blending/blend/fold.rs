@@ -290,10 +290,51 @@ fn section_normal(contacts: [Vec3; 2], centre: Vec3) -> Option<Vec3> {
         .ok()
 }
 
+/// `BREP_BLEND_STALLED_END_STATIONS` (default on; `=0` restores them): stations beside a vertex
+/// station, both contacts within the rows-loop bar of it, are dropped before the open rows fit.
+pub(super) fn stalled_end_stations_on() -> bool {
+    crate::switch!("BREP_BLEND_STALLED_END_STATIONS", true)
+}
+
+/// `BREP_FOLD_DEAD_SECTION` (default on; `=0` restores): a tapered wall's fold is not read at a
+/// station where the section's two contacts meet.
+fn fold_dead_section_on() -> bool {
+    crate::switch!("BREP_FOLD_DEAD_SECTION", true)
+}
+
+/// The sine of the angle between a section's two contact rays under which the section counts as
+/// dead: its contacts meet (an arc of the ball shorter than a millionth of a radian). The rays
+/// must point the same way: two opposite rays (a full round's half turn) are a wide section.
+const DEAD_SECTION_SINE: f64 = 1e-6;
+
+/// Whether the section through `centre` and its two contacts has (all but) closed up.
+fn section_is_dead(contacts: [Vec3; 2], centre: Vec3) -> bool {
+    let (a, b) = (contacts[0].sub(centre), contacts[1].sub(centre));
+    let lengths = a.length() * b.length();
+    if !(lengths > 0.0) {
+        return true;
+    }
+    a.dot(b) > 0.0 && a.cross(b).length() <= DEAD_SECTION_SINE * lengths
+}
+
 /// Measure the TAPERED fold factor at one edge parameter: the section turn
 /// `k_s = m' / (c' · m)` from the probe's section normals and ball centres,
 /// then the same maximisation over the arc the constant case does.
 fn sample_section(radius: f64, t: f64, probe: &Probe, difference: Difference) -> Option<FoldSample> {
+    // A section whose contacts meet (the wall dies out where its faces touch) has no plane: its
+    // normal is the cross product of two all but parallel rays, so its turn reads the solve's
+    // noise, thousands of times the ball's, at the one station where the wall is nothing.
+    if fold_dead_section_on() {
+        let used: &[([Vec3; 2], Vec3)] = match difference {
+            Difference::Central => &[(probe.contacts, probe.centre), probe.before, probe.after],
+            Difference::Forward => &[(probe.contacts, probe.centre), probe.after],
+            Difference::Backward => &[(probe.contacts, probe.centre), probe.before],
+        };
+        if used.iter().any(|(contacts, centre)| section_is_dead(*contacts, *centre)) {
+            fold_trace(format_args!("  fold probe at t {t:.9}: the section's contacts meet — station unmeasured"));
+            return None;
+        }
+    }
     let m = section_normal(probe.contacts, probe.centre)?;
     let oriented = |contacts: [Vec3; 2], centre: Vec3| -> Option<Vec3> {
         let normal = section_normal(contacts, centre)?;

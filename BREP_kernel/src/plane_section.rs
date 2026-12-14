@@ -9,6 +9,11 @@
 //! an edge curve, so it lies on the plane and on the boundary to the accuracy
 //! the boolean built those edges to.
 
+#[path = "plane_section_curves.rs"]
+mod face_curves;
+#[path = "plane_section_level.rs"]
+mod level;
+
 use crate::{face_area, shell_vector_areas, solid_piece_by_plane, BrepSolid, FaceRecord, KernelRefusal, KernelStage, NurbsCurve, Vec3};
 
 /// `BREP_SECTION_SUB_BAND_AREA` (default on, `=0` restores the refusal): a
@@ -16,6 +21,48 @@ use crate::{face_area, shell_vector_areas, solid_piece_by_plane, BrepSolid, Face
 /// [`sub_band_area`] instead of refused.
 fn sub_band_area_enabled() -> bool {
     crate::switch!("BREP_SECTION_SUB_BAND_AREA", true)
+}
+
+/// `BREP_SECTION_PLANE_IN_A_FACE` (default off; `=1` enables): a plane that
+/// touches the solid from outside, every control point on one side of it or on
+/// it, and holds one or more of the solid's planar faces cuts the solid in
+/// those faces ([`faces_on_a_touching_plane`]) instead of missing it.
+///
+/// Cause: a plane lying in the top or bottom face of a box placed by a turned
+/// frame. Whether the face's control points read a hair below the plane or a
+/// hair above it is round-off; above, every control point read on one side and
+/// the cut was taken as a miss, with no curve, where the face's outline is the
+/// answer the same plane gets when the round-off falls the other way.
+fn plane_in_a_face_enabled() -> bool {
+    crate::switch!("BREP_SECTION_PLANE_IN_A_FACE", false)
+}
+
+/// The indices of `solid`'s planar faces lying in the plane through `origin`
+/// square to `unit`, when the solid lies wholly on one side of that plane
+/// (control-point heights `low ..= high`, read against `unit`) to within
+/// `1e-9` of its size; `None` when it does not, or when no face lies in it.
+fn faces_on_a_touching_plane(solid: &BrepSolid, origin: Vec3, unit: Vec3, low: f64, high: f64) -> Option<Vec<usize>> {
+    let extent = solid.vertices.iter().fold(0.0f64, |extent, vertex| {
+        extent.max(vertex.point.x.abs()).max(vertex.point.y.abs()).max(vertex.point.z.abs())
+    });
+    let tolerance = 1e-9 * (1.0 + extent);
+    if !(low >= -tolerance || high <= tolerance) {
+        return None;
+    }
+    let faces: Vec<usize> = solid
+        .shells
+        .iter()
+        .flat_map(|shell| &shell.faces)
+        .enumerate()
+        .filter(|(_, face)| {
+            face.surface.is_affine().unwrap_or(false)
+                && face.surface.control_points.iter().flatten().all(|control| {
+                    control.point().is_ok_and(|point| point.sub(origin).dot(unit).abs() <= tolerance)
+                })
+        })
+        .map(|(index, _)| index)
+        .collect();
+    (!faces.is_empty()).then_some(faces)
 }
 
 /// What [`caps`] found.
@@ -28,6 +75,10 @@ enum Cut {
     /// than the boolean's weld band, so neither piece carries a face on the
     /// plane; the cut's area, read by [`sub_band_area`].
     SubBand(f64),
+    /// The split could not cap the cut (it left no face on the plane, or it
+    /// failed at every cover); the cut's area, read from the faces' own
+    /// plane-section curves ([`face_curves`]).
+    Curves(f64),
 }
 
 /// The covers [`caps`] cuts with, tightest first: a box just over the solid
@@ -59,6 +110,19 @@ fn caps(solid: &BrepSolid, origin: Vec3, normal: Vec3) -> Result<Cut, KernelRefu
         low = low.min(height);
         high = high.max(height);
     }
+    let cut = cut_by(solid, origin, unit, low, high)?;
+    if matches!(cut, Cut::Miss) && plane_in_a_face_enabled() {
+        if let Some(faces) = faces_on_a_touching_plane(solid, origin, unit, low, high) {
+            return Ok(Cut::Caps(solid.clone(), faces));
+        }
+    }
+    Ok(cut)
+}
+
+/// [`caps`] past the plane's control-point heights `low ..= high`, without the
+/// touching-plane reading.
+fn cut_by(solid: &BrepSolid, origin: Vec3, unit: Vec3, low: f64, high: f64) -> Result<Cut, KernelRefusal> {
+    let refuse = |message: String| KernelRefusal::internal(KernelStage::Fragment, "section_split", format!("section: {message}"));
     if !(low < 0.0 && high > 0.0) {
         return Ok(Cut::Miss);
     }
@@ -76,6 +140,13 @@ fn caps(solid: &BrepSolid, origin: Vec3, normal: Vec3) -> Result<Cut, KernelRefu
         }
     }
     let Some((piece, piece_above)) = found else {
+        // Every cover's split failed: the faces' own curves, as a fallback after that failure
+        // only (`BREP_SECTION_FACE_CURVES`, default on; =0 restores the refusal).
+        if face_curves::face_curves_enabled() {
+            if let Some(area) = face_curves::face_curve_area(solid, origin, unit) {
+                return Ok(Cut::Curves(area));
+            }
+        }
         return Err(refuse(declined.join("; ")));
     };
     // The control points straddle the plane, but the solid itself may not.
@@ -117,9 +188,21 @@ fn caps(solid: &BrepSolid, origin: Vec3, normal: Vec3) -> Result<Cut, KernelRefu
                             return Ok(Cut::SubBand(area));
                         }
                     }
+                    // The faces' own plane-section curves, where the pieces' residuals do not read
+                    // the area above their noise (`BREP_SECTION_FACE_CURVES`, default on; =0 restores the refusal).
+                    if face_curves::face_curves_enabled() {
+                        if let Some(area) = face_curves::face_curve_area(solid, origin, unit) {
+                            return Ok(Cut::Curves(area));
+                        }
+                    }
                     return Err(refuse("the solid lies on both sides of the plane but the cut left no face on it".into()));
                 }
                 Err(message) => other_declined.push(message),
+            }
+        }
+        if face_curves::face_curves_enabled() {
+            if let Some(area) = face_curves::face_curve_area(solid, origin, unit) {
+                return Ok(Cut::Curves(area));
             }
         }
         return Err(refuse(format!(
@@ -272,6 +355,13 @@ pub fn solid_section(
     let (below, faces) = match caps(solid, origin, normal)? {
         Cut::Miss => return Ok(Vec::new()),
         Cut::Caps(below, faces) => (below, faces),
+        Cut::Curves(area) => {
+            return Err(KernelRefusal::internal(
+                KernelStage::Fragment,
+                "section_split",
+                format!("section: the split could not cap the cut (its area {area:.3e} is read from the faces' curves), so no face on the plane holds its curves"),
+            ))
+        }
         Cut::SubBand(area) => {
             return Err(KernelRefusal::internal(
                 KernelStage::Fragment,
@@ -305,10 +395,15 @@ pub fn solid_section(
 /// `normal`: the area of the faces the split leaves on that plane. Zero when
 /// the plane misses the solid.
 pub fn solid_section_area(solid: &BrepSolid, origin: Vec3, normal: Vec3) -> Result<f64, KernelRefusal> {
+    if crate::switch!("BREP_SWEEP_STRAIGHT_TWIST", true) {
+        if let Some(area) = normal.normalized().ok().and_then(|unit| level::circular_level_area(solid, origin, unit)) {
+            return Ok(area);
+        }
+    }
     let (below, faces) = match caps(solid, origin, normal)? {
         Cut::Miss => return Ok(0.0),
         Cut::Caps(below, faces) => (below, faces),
-        Cut::SubBand(area) => return Ok(area),
+        Cut::SubBand(area) | Cut::Curves(area) => return Ok(area),
     };
     let all: Vec<&FaceRecord> = below.shells.iter().flat_map(|shell| &shell.faces).collect();
     let mut area = 0.0;

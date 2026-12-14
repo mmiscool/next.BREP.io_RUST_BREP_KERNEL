@@ -644,10 +644,7 @@ impl<'a> Resolver<'a> {
 
     /// One `PCURVE(name, basis_surface, DEFINITIONAL_REPRESENTATION)`.
     fn read_pcurve(&self, id: usize, angle_scale: Option<f64>) -> Option<SuppliedPcurve> {
-        let entity = self.get(id).ok()?;
-        let args = entity.find("PCURVE")?;
-        let basis_ref = args.get(1)?.as_ref_id().ok()?;
-        let representation_ref = args.get(2)?.as_ref_id().ok()?;
+        let (basis_ref, representation_ref) = self.pcurve_refs(id)?;
         let surface = self.step_surface(basis_ref)?;
         // An angular parameterization with no readable plane-angle unit has no
         // range heuristic that could recover it. Decline rather than guess.
@@ -655,15 +652,7 @@ impl<'a> Resolver<'a> {
             (true, None) => return None,
             (_, scale) => scale.unwrap_or(1.0),
         };
-        let representation = self.get(representation_ref).ok()?;
-        let items = representation
-            .find("DEFINITIONAL_REPRESENTATION")
-            .or_else(|| representation.find("REPRESENTATION"))?
-            .get(1)?
-            .as_list()
-            .ok()?;
-        let curve_ref = items.first()?.as_ref_id().ok()?;
-        let raw = self.read_curve2d(curve_ref)?;
+        let raw = self.read_pcurve_representation(representation_ref)?;
         let (u_scale, v_scale) = surface.parameter_scales(self.length_scale, angle_scale);
         let curve = raw.scaled(u_scale, v_scale).ok()?;
         // One metric for the whole trim, taken at its own mean v: a supplied
@@ -679,6 +668,105 @@ impl<'a> Resolver<'a> {
             metric_curve,
             metric,
         })
+    }
+
+    pub(super) fn pcurve_refs(&self, id: usize) -> Option<(usize, usize)> {
+        let args = self.get(id).ok()?.find("PCURVE")?;
+        Some((args.get(1)?.as_ref_id().ok()?, args.get(2)?.as_ref_id().ok()?))
+    }
+
+    fn read_pcurve_representation(&self, representation_ref: usize) -> Option<Curve2d> {
+        let representation = self.get(representation_ref).ok()?;
+        let items = representation
+            .find("DEFINITIONAL_REPRESENTATION")
+            .or_else(|| representation.find("REPRESENTATION"))?
+            .get(1)?
+            .as_list()
+            .ok()?;
+        self.read_curve2d(items.first()?.as_ref_id().ok()?)
+    }
+
+    /// Compare the pcurve's image at the parameters of the 3D edge declared
+    /// master. The basis itself supplies the STEP coordinates for analytic
+    /// surfaces. For explicitly knotted splines the reader's carrier can
+    /// witness the geometry directly wherever those coordinates are in range.
+    pub(super) fn master_trim_agrees(
+        &self,
+        surface_ref: usize,
+        representation_ref: usize,
+        carrier: &NurbsSurface,
+        edge: &EdgeRecord,
+        tolerance: f64,
+    ) -> Option<bool> {
+        let entity = self.get(surface_ref).ok()?;
+        let curve = self.read_pcurve_representation(representation_ref)?;
+        let analytic = self.step_surface(surface_ref);
+        let domain = if analytic.is_none() {
+            if !entity.has("B_SPLINE_SURFACE_WITH_KNOTS") {
+                return None;
+            }
+            Some((carrier.domain_u().ok()?, carrier.domain_v().ok()?))
+        } else {
+            None
+        };
+        let curve = match &analytic {
+            Some(surface) => {
+                let angle = if surface.needs_angle_unit() { self.angle_scale()? } else { 1.0 };
+                let (u, v) = surface.parameter_scales(self.length_scale, angle);
+                curve.scaled(u, v).ok()?
+            }
+            None => curve,
+        };
+        let images = |parameter| {
+            let [u, v] = curve.evaluate(parameter).ok()?;
+            if !u.is_finite() || !v.is_finite() {
+                return None;
+            }
+            if let Some(surface) = &analytic {
+                let point = surface.evaluate(u, v);
+                Some((point, point))
+            } else {
+                let ([u0, u1], [v0, v1]) = domain?;
+                // A spline trim can overshoot a chart boundary between knots.
+                // Read both the continuation the file supplies and the point
+                // available on the bounded carrier the reader will trim.
+                Some((
+                    carrier.evaluate_extended(u, v).ok()?,
+                    carrier.evaluate(u.clamp(u0, u1), v.clamp(v0, v1)).ok()?,
+                ))
+            }
+        };
+        let agrees_at = |t, reversed: bool| {
+            let parameter = if reversed { edge.t1 - (t - edge.t0) } else { t };
+            let Some((point, (authored, bounded))) = edge.curve.evaluate(t).ok().zip(images(parameter)) else {
+                return false;
+            };
+            point.sub(authored).length() <= tolerance && point.sub(bounded).length() <= tolerance
+        };
+        let agrees = |reversed| {
+            let sample = |t| agrees_at(t, reversed);
+            let span_agrees = |knots: &[f64], reversed_knots| {
+                knots.windows(2).all(|pair| {
+                    let (a, b) = if reversed_knots {
+                        (edge.t1 - (pair[1] - edge.t0), edge.t1 - (pair[0] - edge.t0))
+                    } else {
+                        (pair[0], pair[1])
+                    };
+                    let a = a.max(edge.t0);
+                    let b = b.min(edge.t1);
+                    b <= a || [a, (a + b) * 0.5, b].into_iter().all(sample)
+                })
+            };
+            const SAMPLES: usize = 64;
+            (0..=SAMPLES)
+                .all(|i| sample(edge.t0 + (edge.t1 - edge.t0) * (i as f64 / SAMPLES as f64)))
+                && span_agrees(&edge.curve.knots, false)
+                && match &curve {
+                    Curve2d::Line { .. } => true,
+                    Curve2d::Bounded(trim) => span_agrees(&trim.knots, reversed),
+                }
+        };
+        Some(agrees(false) || agrees(true))
     }
 
     /// A STEP elementary surface in ISO 10303-42's own parameterization, with

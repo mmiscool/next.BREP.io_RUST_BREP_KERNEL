@@ -217,6 +217,7 @@ pub struct BrepApp {
     /// button, it lists the constraint types the kernel's inference lane can
     /// read out of the components' current placement, with what a scan found
     /// for each, and creates the whole accepted set as one undo step.
+    links: crate::panels::links::Window,
     auto_constraints: crate::panels::auto_constraints::AutoConstraintsWindow,
     /// step.parts online model library browser (Assembly workbench): a ctx-level
     /// window (opened by the library toolbar button) that searches the public
@@ -1046,6 +1047,7 @@ impl BrepApp {
             interference: crate::panels::interference::InterferenceWindow::new(),
             draft_analysis: crate::panels::draft_analysis::DraftAnalysisWindow::new(),
             ui_gallery: crate::ui_kit::gallery::Gallery::from_launch(),
+            links: Default::default(),
             auto_constraints: crate::panels::auto_constraints::AutoConstraintsWindow::new(),
             step_parts: crate::panels::step_parts::StepPartsPanel::new(),
             selection: SelectionPanel::new(),
@@ -1757,6 +1759,7 @@ impl BrepApp {
         // them), so these would silently retarget rather than go blank.
         self.info_windows = InfoWindows::new();
         self.interference = crate::panels::interference::InterferenceWindow::new();
+        self.links = Default::default();
         self.auto_constraints = crate::panels::auto_constraints::AutoConstraintsWindow::new();
         // The outdated-parts cache keys on `(applied_generation, save_generation)`,
         // and two documents' generations are unrelated — a switch can land on the
@@ -2184,6 +2187,9 @@ impl BrepApp {
             }
             // Assembly's Auto Constraints: open the inference window and scan
             // the current placement NOW, so it opens showing real counts.
+            mode @ ("assembly.links" | "assembly.link_geometry" | "assembly.create_linked_part" | "assembly.create_members" | "assembly.cutout" | "assembly.reference_sets") => {
+                self.links.open(mode, self.docs.engine_mut());
+            }
             "assembly.auto_constrain" => {
                 self.auto_constraints.open_and_scan(self.docs.engine_mut());
             }
@@ -2229,6 +2235,10 @@ impl BrepApp {
             }
             crate::workbench::cam::NEW_OPERATION_BUTTON_ID => {
                 self.cam.request(crate::panels::cam::CamRequest::NewOperation);
+                self.show_pane(PaneKind::Cam);
+            }
+            crate::workbench::cam::WELD_PATH_ID => {
+                self.cam.request(crate::panels::cam::CamRequest::WeldPath);
                 self.show_pane(PaneKind::Cam);
             }
             crate::workbench::cam::GENERATE_BUTTON_ID => {
@@ -3715,6 +3725,7 @@ impl eframe::App for BrepApp {
 
         // --- auto-constraints window: the inference scan + its Create button.
         self.auto_constraints.show(&ctx, self.docs.engine_mut());
+        self.links.show(&ctx, &mut self.docs);
         self.step_parts
             .show(&ctx, self.docs.engine_mut(), self.model_store.as_ref());
 

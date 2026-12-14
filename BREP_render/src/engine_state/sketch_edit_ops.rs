@@ -834,17 +834,26 @@ impl EngineState {
                 }
             };
         }
-        if self.sketch_edit.as_ref().is_some_and(|edit| edit.face_chart) {
-            self.push_notice_as(
-                NoticeSeverity::Info,
-                "Linking model edges into a sketch on a curved face is not available yet".to_string(),
-            );
-            return false;
-        }
         // Fetch the world polyline (+ owning solid) from the backdrop scene first —
         // an immutable borrow that must end before mutating the sketch edit.
         let Some(world_poly) = self.scene.edge_polyline_world(edge_name) else {
             return false;
+        };
+        // A sketch on a curved face reads the edge into the face's chart; an
+        // edge off the face's surface is refused, saying why.
+        let face_uv = match self.sketch_edit.as_ref().filter(|edit| edit.face_chart) {
+            None => None,
+            Some(edit) => match edit.face_view.as_deref().map(|view| view.chart_polyline(&world_poly, linked_middle(edit, edge_name))) {
+                Some(Ok(uv)) => Some(uv),
+                Some(Err(message)) => {
+                    self.push_notice_as(NoticeSeverity::Info, message);
+                    return false;
+                }
+                None => {
+                    self.push_notice_as(NoticeSeverity::Info, "The face's chart is not ready yet: finish the sketch and open it again to link edges".to_string());
+                    return false;
+                }
+            },
         };
         let solid_name = self
             .scene
@@ -857,14 +866,17 @@ impl EngineState {
         // A scene edge IS under the cursor → this may mutate the doc; snapshot for undo
         // before it does (S6a). Popped below when the link changes nothing.
         edit.record_undo();
-        let changed = crate::sketch::external_ref::link_or_update(
-            &mut edit.session.doc,
-            &mut edit.external_refs,
-            edge_name,
-            &solid_name,
-            &world_poly,
-            &edit.session.plane,
-        );
+        let changed = match &face_uv {
+            Some(uv) => crate::sketch::external_ref::link_or_update_uv(&mut edit.session.doc, &mut edit.external_refs, edge_name, &solid_name, uv),
+            None => crate::sketch::external_ref::link_or_update(
+                &mut edit.session.doc,
+                &mut edit.external_refs,
+                edge_name,
+                &solid_name,
+                &world_poly,
+                &edit.session.plane,
+            ),
+        };
         if !changed {
             edit.undo_stack.pop();
             return false;
@@ -896,10 +908,6 @@ impl EngineState {
     /// refreshes when anything changed. Returns whether it did. No undo
     /// snapshot (it is part of entering, not a user edit).
     pub(super) fn sketch_sync_external_refs(&mut self, listed: &[String], links_listed: bool) -> bool {
-        // A face-chart sketch projects nothing onto its touching plane.
-        if self.sketch_edit.as_ref().is_some_and(|edit| edit.face_chart) {
-            return false;
-        }
         // Gather the current world polylines without holding a borrow across the
         // mutation.
         let Some(edit) = self.sketch_edit.as_ref() else {
@@ -947,6 +955,16 @@ impl EngineState {
         }
         for (edge_name, solid_name, world_poly) in &jobs {
             if released.iter().any(|r| &r.edge_name == edge_name) {
+                continue;
+            }
+            if edit.face_chart {
+                // In the face's chart, on the copy the link's points are on. An
+                // edge off the face's surface is left as it is: the kernel
+                // reports it unresolved.
+                let Some(Ok(uv)) = edit.face_view.as_deref().map(|view| view.chart_polyline(world_poly, linked_middle(edit, edge_name))) else {
+                    continue;
+                };
+                changed |= crate::sketch::external_ref::link_or_update_uv(&mut edit.session.doc, &mut edit.external_refs, edge_name, solid_name, &uv);
                 continue;
             }
             changed |= crate::sketch::external_ref::link_or_update(
@@ -1218,4 +1236,17 @@ impl EngineState {
         self.dirty = true;
         true
     }
+}
+
+/// The middle of the points an existing link of `edge_name` holds in the
+/// active sketch, in its `(u, v)`: where a re-read of the edge into a face's
+/// chart should land (the copy across the seam the link was drawn on).
+fn linked_middle(edit: &super::sketch_mode::SketchEdit, edge_name: &str) -> Option<(f64, f64)> {
+    let link = edit.external_refs.iter().find(|r| r.edge_name == edge_name)?;
+    let points: Vec<(f64, f64)> = link.point_ids.iter().filter_map(|id| edit.session.doc.points.iter().find(|p| &p.id == id)).map(|p| (p.x, p.y)).collect();
+    if points.is_empty() {
+        return None;
+    }
+    let count = points.len() as f64;
+    Some(points.iter().fold((0.0, 0.0), |m, p| (m.0 + p.0 / count, m.1 + p.1 / count)))
 }

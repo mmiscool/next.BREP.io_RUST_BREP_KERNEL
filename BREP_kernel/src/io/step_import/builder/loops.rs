@@ -851,6 +851,126 @@ impl<'a> SolidBuilder<'a> {
             }
         }
 
+        // A run of coedges riding the seam that starts or ends at a POLE has no
+        // continuity to choose its copy of the seam: at the pole every u meets
+        // the cursor. A ball with a post whose wall lies in the seam's plane
+        // (suite post-on-a-ball) has the wall's arc from the pole to the post
+        // on the seam, used once, followed by the seam pair down to the other
+        // pole; the importer put the arc on u = 1 where the face has it on
+        // u = 0, the pair followed it the wrong way round, and the loop closed
+        // with a whole-period jump at a vertex that is no pole: the trim then
+        // bounds the complement and a ball ∪ post read back as the post alone.
+        // Mirror such a run onto the other copy of the seam when that removes
+        // whole-period jumps at joints that are no pole. A loop with no such
+        // jump is left as it is.
+        if switch!("BREP_STEP_POLE_SEAM_RUN", false) && joint.is_none() && closed_u && !closed_v && placed.len() >= 3 && u_span > 1e-12 {
+            let n = placed.len();
+            let edge_tol = 1e-6 * u_span;
+            let jump_tol = 1e-3 * u_span;
+            // A pole row: v on a domain end and the row collapsed to a point.
+            let mut pole_rows: Vec<f64> = Vec::new();
+            for v in [v0, v1] {
+                let row = surface.iso_curve_v(v)?;
+                let first = row.control_points[0].point()?;
+                let mut size = 0.0_f64;
+                for control in &row.control_points {
+                    size = size.max(control.point()?.sub(first).length());
+                }
+                let mut extent = 0.0_f64;
+                for control in surface.control_points.iter().flatten() {
+                    extent = extent.max(control.point()?.sub(first).length());
+                }
+                if size <= 1e-9 * (1.0 + extent) {
+                    pole_rows.push(v);
+                }
+            }
+            let v_tol = 1e-9 * v_span.abs().max(1e-12);
+            let at_pole = |a: (f64, f64), b: (f64, f64)| pole_rows.iter().any(|&v| (a.1 - v).abs() <= v_tol && (b.1 - v).abs() <= v_tol);
+            // The joint entering coedge `i`: a whole-period jump in u at no pole.
+            let bad_joint = |placed: &[Placed], i: usize| -> bool {
+                let (from, to) = (placed[(i + n - 1) % n].end, placed[i].start);
+                let k = ((to.0 - from.0) / u_span).round();
+                k != 0.0 && ((to.0 - from.0) - k * u_span).abs() <= jump_tol && !at_pole(from, to)
+            };
+            let bad = |placed: &[Placed]| (0..n).filter(|&i| bad_joint(placed, i)).count();
+            // Which copy of the seam a coedge rides: Some(true) on u0, Some(false)
+            // on u1; a degenerate (pole) coedge rides along with its run.
+            let mut rides: Vec<Option<bool>> = Vec::with_capacity(n);
+            for item in &placed {
+                let edge = self.edge_record(item.edge_id);
+                let (u_lo, u_hi, _, _) = pcurve_extent(&item.pcurve)?;
+                rides.push(if edge.degenerate || u_hi - u_lo > edge_tol {
+                    None
+                } else if (u_lo - u0).abs() <= edge_tol {
+                    Some(true)
+                } else if (u_hi - u1).abs() <= edge_tol {
+                    Some(false)
+                } else {
+                    None
+                });
+            }
+            let mut count = bad(&placed);
+            if count > 0 && rides.iter().any(|r| r.is_none()) {
+                // Maximal cyclic runs of seam riders, each entered or left at a pole.
+                let mut start = (0..n).find(|&i| rides[i].is_none()).unwrap_or(0);
+                let mut runs: Vec<Vec<usize>> = Vec::new();
+                for _ in 0..n {
+                    start = (start + 1) % n;
+                    if rides[start].is_some() && rides[(start + n - 1) % n].is_none() {
+                        let mut run = Vec::new();
+                        let mut i = start;
+                        while rides[i].is_some() && run.len() < n {
+                            run.push(i);
+                            i = (i + 1) % n;
+                        }
+                        runs.push(run);
+                    }
+                }
+                for run in runs {
+                    let (first, last) = (run[0], run[run.len() - 1]);
+                    let enters_at_pole = at_pole(placed[(first + n - 1) % n].end, placed[first].start);
+                    let leaves_at_pole = at_pole(placed[last].end, placed[(last + 1) % n].start);
+                    // Both coedges of a seam pair move together, or the pair would
+                    // land on one copy.
+                    let whole_pairs = run.iter().all(|&i| {
+                        let id = placed[i].edge_id;
+                        occurrence.get(&id).copied().unwrap_or(0) < 2
+                            || (0..n).filter(|&j| placed[j].edge_id == id).all(|j| run.contains(&j))
+                    });
+                    if !(enters_at_pole || leaves_at_pole) || !whole_pairs {
+                        continue;
+                    }
+                    let mut moved: Vec<(usize, NurbsCurve, (f64, f64), (f64, f64))> = Vec::new();
+                    for &i in &run {
+                        let du = if rides[i] == Some(true) { u_span } else { -u_span };
+                        let shifted = shift_pcurve(&placed[i].pcurve, du, 0.0)?;
+                        let dom = shifted.domain()?;
+                        let (s, e) = (shifted.evaluate(dom[0])?, shifted.evaluate(dom[1])?);
+                        moved.push((i, shifted, (s.x, s.y), (e.x, e.y)));
+                    }
+                    let mut kept = Vec::new();
+                    for (i, pcurve, start, end) in moved {
+                        kept.push((i, std::mem::replace(&mut placed[i].pcurve, pcurve), placed[i].start, placed[i].end));
+                        placed[i].start = start;
+                        placed[i].end = end;
+                    }
+                    let after = bad(&placed);
+                    if after < count {
+                        count = after;
+                        for &i in &run {
+                            rides[i] = rides[i].map(|lo| !lo);
+                        }
+                    } else {
+                        for (i, pcurve, start, end) in kept {
+                            placed[i].pcurve = pcurve;
+                            placed[i].start = start;
+                            placed[i].end = end;
+                        }
+                    }
+                }
+            }
+        }
+
         // An explicit collapsed EDGE_CURVE/VERTEX_LOOP must span the two
         // neighboring seam endpoints in UV. Leaving it at one arbitrary pole
         // representative disconnects the parameter wire after seam placement.

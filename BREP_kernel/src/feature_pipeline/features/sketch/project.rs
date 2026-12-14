@@ -47,6 +47,35 @@ pub(super) fn projected_reference_paths(
     Ok(paths)
 }
 
+/// The `projectedEdges` of a sketch on a curved face: an edge lying on the
+/// face's carrier (its own rim, a hole's edge, an edge Split Face cut, any edge
+/// on the same cylinder, cone or extrusion) is published as itself, the
+/// reference path `{sketchId}:REF:{edge name}`, which is already on the face;
+/// its chart image is what the linked points follow. An edge off the carrier
+/// cannot be drawn in the chart and is reported `unresolved`, like a missing
+/// one; the editor refuses to link it and says why.
+pub(super) fn face_reference_paths(
+    ctx: &FeatureContext,
+    map: &brep_geometry::FaceMap,
+    unresolved: &mut Vec<String>,
+) -> Result<Vec<(String, Vec<NurbsCurve>)>, String> {
+    let names = common::reference_names(ctx.param("projectedEdges"));
+    let mut paths = Vec::with_capacity(names.len());
+    for name in names {
+        let Some(edge) = ctx.scene.resolve_edge(&name) else {
+            unresolved.push(name);
+            continue;
+        };
+        let curve = common::edge_curve(edge).map_err(|error| format!("sketch: projected {error}"))?;
+        if !super::face::on_carrier(map, &curve)? {
+            unresolved.push(name);
+            continue;
+        }
+        paths.push((format!("{}:REF:{name}", ctx.id), vec![curve]));
+    }
+    Ok(paths)
+}
+
 /// Project one curve onto the plane `(origin, n̂)`: every control point
 /// `p → p − ((p−origin)·n̂)·n̂`, weights/knots/degree kept. Orthographic
 /// projection is an AFFINE map, so the control-point image is exact for
@@ -93,6 +122,7 @@ pub(super) fn follow_linked_edges(
     sketch: &mut Value,
     frame: &Frame,
     projected: &[(String, Vec<NurbsCurve>)],
+    face: Option<&brep_geometry::FaceMap>,
 ) -> Result<(), String> {
     let Some(refs) = ctx.persistent.get("externalRefs").and_then(Value::as_array) else {
         return Ok(());
@@ -120,12 +150,26 @@ pub(super) fn follow_linked_edges(
             continue;
         }
         let stored: Vec<[f64; 2]> = stored.into_iter().flatten().collect();
-        let uv = |t: f64| -> Result<[f64; 2], String> {
-            let p = curve.evaluate(t)?.sub(frame.origin);
-            Ok([p.dot(frame.x_axis), p.dot(frame.y_axis)])
+        // On a face, the edge read into the chart on the copy its saved points
+        // were drawn on (a link made across the seam stays where it was).
+        let samples = match face {
+            Some(map) => {
+                let count = stored.len() as f64;
+                let middle = stored.iter().fold([0.0, 0.0], |m, p| [m[0] + p[0] / count, m[1] + p[1] / count]);
+                Some(super::face::chart_samples(map, curve, Some(middle))?)
+            }
+            None => None,
         };
         let [t0, t1] = curve.domain()?;
-        let at = |f: f64| uv(t0 + (t1 - t0) * f);
+        let at = |f: f64| -> Result<[f64; 2], String> {
+            match (face, &samples) {
+                (Some(map), Some(samples)) => super::face::chart_at(map, curve, samples, f),
+                _ => {
+                    let p = curve.evaluate(t0 + (t1 - t0) * f)?.sub(frame.origin);
+                    Ok([p.dot(frame.x_axis), p.dot(frame.y_axis)])
+                }
+            }
+        };
         let Some(target) = link_target(kind, &stored, &at)? else { continue };
         let extent = target.iter().chain(stored.iter()).fold(0.0_f64, |m, p| m.max(p[0].abs()).max(p[1].abs()));
         let tolerance = 1e-6 * extent.max(1.0);

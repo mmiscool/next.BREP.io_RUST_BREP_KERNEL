@@ -866,6 +866,29 @@ impl EngineState {
         let Some(table) = &sheet.bom_table else {
             return;
         };
+        use crate::sheets::TableSource;
+        if table.source != TableSource::Parts {
+            let (data,keys,headers) = if table.source == TableSource::Cuts {
+                (self.cut_list()["cuts"].take(),
+                    vec!["item","profile","material","lengthMm","angle1","angle2","clock1","clock2","quantity","massKg"],
+                    vec!["Item","Profile","Material","Length mm","End 1°","End 2°","Clock 1°","Clock 2°","Qty","kg"])
+            } else {
+                (self.weld_list()["welds"].take(),
+                    vec!["id","name","status","size","run","seamLength","depositedLength","bodies","volume","preparedSolids"],
+                    vec!["Weld","Kind","Status","Size","Run","Seam mm","Deposited mm","Bodies","Volume mm³","Prepared"])
+            };
+            let mut all = vec![headers.into_iter().map(str::to_owned).collect::<Vec<_>>()];
+            for row in data.as_array().into_iter().flatten() {
+                all.push(keys.iter().map(|k| match &row[*k] {
+                    Value::Null => String::new(),
+                    Value::String(text) => text.clone(),
+                    Value::Array(items) => items.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
+                    v => v.as_f64().map(|n| crate::formatting::compact_decimal(n,4)).unwrap_or_default(),
+                }).collect());
+            }
+            Self::draw_schedule(table,drawing,&all);
+            return;
+        }
         let mut rows: std::collections::BTreeMap<Vec<String>, usize> =
             std::collections::BTreeMap::new();
         let occurrences = self.occurrence_attributes_all();
@@ -930,32 +953,6 @@ impl EngineState {
             cells.push(format!("wire:{}", wire.connection_id));
             rows.insert(cells, 1);
         }
-        let frame = drawing
-            .frame
-            .get_or_insert_with(|| crate::sheets::frame::FrameDrawing {
-                lines: Vec::new(),
-                texts: Vec::new(),
-                revision_table: None,
-            });
-        let [x, y] = table.position;
-        let width = table.column_width_mm;
-        let height = 7.;
-        let count = rows.len() + 1;
-        for row in 0..=count {
-            frame.lines.push(vec![
-                [x, y + row as f64 * height],
-                [
-                    x + table.columns.len() as f64 * width,
-                    y + row as f64 * height,
-                ],
-            ]);
-        }
-        for col in 0..=table.columns.len() {
-            frame.lines.push(vec![
-                [x + col as f64 * width, y],
-                [x + col as f64 * width, y + count as f64 * height],
-            ]);
-        }
         let headers: Vec<String> = table
             .columns
             .iter()
@@ -977,6 +974,36 @@ impl EngineState {
                 }
             }
             all.push(cells);
+        }
+        Self::draw_schedule(table,drawing,&all);
+    }
+
+    fn draw_schedule(table:&crate::sheets::BomTable,drawing:&mut SheetDrawing,all:&[Vec<String>]) {
+        let frame = drawing
+            .frame
+            .get_or_insert_with(|| crate::sheets::frame::FrameDrawing {
+                lines: Vec::new(),
+                texts: Vec::new(),
+                revision_table: None,
+            });
+        let [x, y] = table.position;
+        let width = table.column_width_mm;
+        let height = 7.;
+        let count = all.len();
+        for row in 0..=count {
+            frame.lines.push(vec![
+                [x, y + row as f64 * height],
+                [
+                    x + all[0].len() as f64 * width,
+                    y + row as f64 * height,
+                ],
+            ]);
+        }
+        for col in 0..=all[0].len() {
+            frame.lines.push(vec![
+                [x + col as f64 * width, y],
+                [x + col as f64 * width, y + count as f64 * height],
+            ]);
         }
         for (row, cells) in all.iter().enumerate() {
             for (col, cell) in cells.iter().enumerate() {

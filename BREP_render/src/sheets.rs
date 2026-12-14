@@ -150,10 +150,26 @@ pub struct Sheet {
     pub bom_table: Option<BomTable>,
 }
 
-/// A live assembly parts list placed in paper millimetres.
+/// The source of a live drawing table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="camelCase")]
+pub enum TableSource {
+    #[default]
+    Parts,
+    Cuts,
+    Welds,
+}
+
+impl TableSource {
+    fn is_parts(&self) -> bool { *self == Self::Parts }
+}
+
+/// A live assembly parts list or fabrication schedule placed in paper millimetres.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BomTable {
+    #[serde(default,skip_serializing_if="TableSource::is_parts")]
+    pub source: TableSource,
     pub position: [f64; 2],
     pub column_width_mm: f64,
     pub columns: Vec<String>,
@@ -161,6 +177,7 @@ pub struct BomTable {
 impl Default for BomTable {
     fn default() -> Self {
         Self {
+            source: TableSource::Parts,
             position: [20., 20.],
             column_width_mm: 32.,
             columns: vec![

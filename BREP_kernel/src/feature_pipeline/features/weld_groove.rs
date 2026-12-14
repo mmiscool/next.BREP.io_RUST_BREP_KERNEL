@@ -150,6 +150,67 @@ struct Joint {
     steps: [[f64; 2]; 2],
 }
 
+/// Trapezoid of a verified fill. Each row is [height, left, right] in
+/// the local (across, opening) plane. Bands meet at the actual flank breaks.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct GrooveBand {
+    pub bottom: [f64;3],
+    pub top: [f64;3],
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct GrooveFill {
+    pub id:String,
+    pub faces:[String;2],
+    pub solids:[String;2],
+    pub origin:Vec3,
+    pub across:Vec3,
+    pub opening:Vec3,
+    pub direction:Vec3,
+    pub length:f64,
+    pub bands:Vec<GrooveBand>,
+}
+
+impl Joint {
+    fn fill(&self,name:&str,region:&Region,split:bool,capped:bool) -> Result<GrooveFill,&'static str> {
+        if split { return Err("A double or split groove needs a pass plan for each opening"); }
+        if capped { return Err("Reinforcement needs a separate cap or root pass"); }
+        let mut edges = Vec::new();
+        let mut levels = Vec::new();
+        for edge in &region.outline {
+            let Flat::Line(a,b) = *edge else { return Err("Curved groove flanks need a curved fill section") };
+            levels.push(a[1]);
+            if a[1]!=b[1] { edges.push(if a[1]<b[1] {(a,b)} else {(b,a)}); }
+        }
+        levels.sort_by(f64::total_cmp);
+        levels.dedup();
+        let mut bands = Vec::new();
+        for heights in levels.windows(2) {
+            let (y0,y1) = (heights[0],heights[1]);
+            let mut sides = Vec::new();
+            for &(a,b) in &edges {
+                if a[1]<=y0 && b[1]>=y1 {
+                    let x = |y| a[0]+(y-a[1])*(b[0]-a[0])/(b[1]-a[1]);
+                    sides.push([x(y0),x(y1)]);
+                }
+            }
+            if sides.len()!=2 { return Err("A groove layer must span one continuous fill"); }
+            sides.sort_by(|a,b|(a[0]+a[1]).total_cmp(&(b[0]+b[1])));
+            let (left,right) = (sides[0],sides[1]);
+            if left[0]>right[0] || left[1]>=right[1] || left[0]<left[1] || right[0]>right[1] {
+                return Err("The groove must open continuously toward the approach face");
+            }
+            bands.push(GrooveBand {bottom:[y0,left[0],right[0]],top:[y1,left[1],right[1]]});
+        }
+        if bands.is_empty() || bands.windows(2).any(|p|p[0].top.iter().zip(p[1].bottom).any(|(a,b)|(a-b).abs()>1e-8)) {
+            return Err("The groove has a step or no supported fill");
+        }
+        Ok(GrooveFill { id:name.into(),faces:self.faces.each_ref().map(|f|f.name.clone()),
+            solids:self.faces.each_ref().map(|f|f.solid.clone()),origin:self.origin,across:self.u,
+            opening:self.w,direction:self.d,length:self.length,bands })
+    }
+}
+
 struct JointFace {
     name: String,
     solid: String,
@@ -384,6 +445,11 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
                     return Err(format!("{reason}: {}", unbacked()));
                 }
             }
+            // Export only after the actual sweep has passed clearance and backing.
+            match joint.fill(&name,region,double || regions.len()!=1,cap>0. || root_bead>0.) {
+                Ok(fill) => result.groove_fill=Some(fill),
+                Err(why) => result.weld_path_limit=Some(why.into()),
+            }
             beads.push((name, bead));
         }
     }
@@ -397,6 +463,9 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
             });
             result.removed.push(name);
         }
+    }
+    if !beads.is_empty() {
+        result.deposited_length = Some(joint.length*beads.len() as f64);
     }
     for (name, bead) in beads {
         result.added.push(common::register_added(bead, &name));

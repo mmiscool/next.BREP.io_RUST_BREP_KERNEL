@@ -1,5 +1,17 @@
 use super::*;
 
+#[path = "chamfer_retry.rs"]
+mod chamfer_retry;
+
+#[path = "arc_law.rs"]
+mod arc_law;
+
+#[path = "crease_law.rs"]
+mod crease_law;
+
+#[path = "arc_end.rs"]
+mod arc_end;
+
 /// Constant-radius rolling-ball fillet of one edge (Golovanov §4.9 march,
 /// §6.9 surgery; the cutter only where the march refuses).
 pub fn fillet_edge(
@@ -188,7 +200,80 @@ pub fn chamfer_edge_asymmetric(
         Err(refusal) => return Err(refusal),
     };
     let profile = chamfer_cross_section_offsets(&cross, d1, d2)?;
+    let law = |faces| crate::blend::setback::SetbackLaw::Distances { faces, distances: [d1, d2] };
+    if let Some(built) = chamfer_onto_oblique_end_face(solid, edge_id, &cross, &profile, law, name, "chamfer_edge_asymmetric") {
+        return Ok(built);
+    }
     apply_chamfer_offsets_profile(solid, &cross, &profile, name, edge_id)
+}
+
+/// `BREP_CHAMFER_END_ON_END_FACE` (default on; `=0` restores the flush cutter): a lone straight
+/// chamfer between planes whose edge ends on a face not square to it is cut there by that face.
+pub(super) fn chamfer_end_on_end_face_on() -> bool {
+    crate::switch!("BREP_CHAMFER_END_ON_END_FACE", true)
+}
+
+/// Whether an end of the straight edge `edge_id` (unit `direction`) meets a face other than the
+/// edge's own two that is not a plane square to the edge. The flush cutter ends in the planes
+/// square to the edge at its vertices, so there its end is the right one only where every face
+/// meeting the end is such a plane.
+fn ends_on_an_oblique_face(solid: &BrepSolid, edge_id: u64, direction: Vec3) -> bool {
+    let Some(edge) = solid.edges.iter().find(|edge| edge.id == edge_id) else { return false };
+    if edge.start_vertex_id == edge.end_vertex_id {
+        return false;
+    }
+    let faces: Vec<&FaceRecord> = solid.shells.iter().flat_map(|shell| &shell.faces).collect();
+    let borders = |face: &FaceRecord, id: u64| face.loops.iter().flat_map(|lp| &lp.coedges).any(|coedge| coedge.edge_id == id);
+    let at_vertex = |face: &FaceRecord, vertex: u64| {
+        face.loops.iter().flat_map(|lp| &lp.coedges).any(|coedge| {
+            solid
+                .edges
+                .iter()
+                .find(|other| other.id == coedge.edge_id)
+                .is_some_and(|other| other.start_vertex_id == vertex || other.end_vertex_id == vertex)
+        })
+    };
+    let square = |face: &FaceRecord| match face.surface.analytic() {
+        Some(crate::AnalyticSurface::Plane { u_dir, v_dir, .. }) => {
+            u_dir.cross(*v_dir).normalized().is_ok_and(|normal| normal.dot(direction).abs() >= 1.0 - 1e-9)
+        }
+        _ => false,
+    };
+    [edge.start_vertex_id, edge.end_vertex_id].into_iter().any(|vertex| {
+        faces.iter().any(|face| !borders(face, edge_id) && at_vertex(face, vertex) && !square(face))
+    })
+}
+
+/// A lone straight chamfer between two planes whose edge ends on a face not square to it (a post
+/// standing on a sloping or spline top, a pit sunk into one): the chamfer runs on to that face and
+/// is cut by it, that face's surface continued. The flush cutter ends in the plane square to the
+/// edge at the end vertex instead, which leaves a sliver standing proud of the sloping face over a
+/// post (or a fill standing proud of it in a pit), and the through cut declines where the material
+/// runs on past the end (the slab under the post). The setback law's march trims the stripe on
+/// the end face itself. `None` (the flush cutter answers, as before) when the switch is off, the
+/// edge is not straight, both its ends are square, or the march does not build.
+fn chamfer_onto_oblique_end_face(
+    solid: &BrepSolid,
+    edge_id: u64,
+    cross: &EdgeCross,
+    profile: &[NurbsCurve],
+    law: impl FnOnce([u64; 2]) -> crate::blend::setback::SetbackLaw,
+    name: Option<&str>,
+    entry: &str,
+) -> Option<BrepSolid> {
+    if !chamfer_end_on_end_face_on() {
+        return None;
+    }
+    let EdgePath::Straight { direction, .. } = &cross.path else { return None };
+    if !ends_on_an_oblique_face(solid, edge_id, *direction) {
+        return None;
+    }
+    // The through cut keeps the ends it already answers (a chamfer meeting an earlier one).
+    if let Some(result) = super::tool::chamfer_through_end_faces(solid, edge_id, cross, profile, name) {
+        return Some(settle_cutter_scaffold(result));
+    }
+    let faces = setback_faces(solid, edge_id).ok()?;
+    chamfer_by_setback_law(solid, edge_id, law(faces), name, entry, false).ok()
 }
 
 /// Conic-section blend of one edge: the rolling ball's two contacts joined by
@@ -607,7 +692,21 @@ pub fn fillet_edges_conic_setback(
     let mut result = solid.clone();
     for (index, point) in edge_points.iter().enumerate() {
         let edge_id = resolve_edge_by_point(&result, *point)?;
-        let radius = conic_radius_for_setback(&result, edge_id, setback)?;
+        let radius = match conic_radius_for_setback(&result, edge_id, setback) {
+            Ok(radius) => radius,
+            // The conic on a circle where a ball meets a face of revolution
+            // about an axis through its centre (`sphere_rim.rs`, default on).
+            Err(refusal) => match super::sphere_rim::sphere_rim_on()
+                .then(|| super::sphere_rim::build_shape(&result, edge_id, super::sphere_rim::Shape::Conic { setback, rho }, per_edge_name(edge_names, name, index)))
+                .flatten()
+            {
+                Some(built) => {
+                    result = built;
+                    continue;
+                }
+                None => return Err(refusal),
+            },
+        };
         result = fillet_edge_conic(&result, edge_id, radius, rho, per_edge_name(edge_names, name, index))?;
     }
     Ok(result)
@@ -750,6 +849,10 @@ pub fn chamfer_edge_angle(
     };
     let d2 = chamfer_angle_second_distance(&cross, d1, angle_rad)?;
     let profile = chamfer_cross_section_offsets(&cross, d1, d2)?;
+    let law = |[first, _]: [u64; 2]| crate::blend::setback::SetbackLaw::Angle { first, distance: d1, angle: angle_rad };
+    if let Some(built) = chamfer_onto_oblique_end_face(solid, edge_id, &cross, &profile, law, name, "chamfer_edge_angle") {
+        return Ok(built);
+    }
     apply_chamfer_offsets_profile(solid, &cross, &profile, name, edge_id)
 }
 
@@ -1028,6 +1131,50 @@ pub fn fillet_edges(
         Some((points, names)) => (&points[..], names.as_deref()),
         None => (edge_points, edge_names),
     };
+    // A lone round whose ball loses a support over part of the edge, into a
+    // hole through it and back (`partial_ride.rs`, `BREP_FILLET_PARTIAL_RIDE`,
+    // default on): the ball rides the hole's rim there; anything it declines
+    // goes on as before. Asked before the periodic re-seam, whose stop (a seam
+    // vertex inside a corner's reach) would otherwise end the round first.
+    if outer && !chamfer && edge_points.len() == 1 && super::partial_ride::switch_on() {
+        if let Ok(edge_id) = resolve_edge_by_point(solid, edge_points[0]) {
+            if let Some(found) = super::partial_ride::note(solid, edge_id, radius) {
+                if let Some(built) = super::partial_ride::build(solid, edge_id, radius, &found) {
+                    return Ok(built);
+                }
+            }
+        }
+    }
+    // A convex edge whose ball rides the concave edge at its short support's
+    // foot (`ridden_rim::convex_on`, `BREP_FILLET_CONVEX_RIDE`, default off):
+    // asked before the periodic re-seam, whose stop would end a turned boss's
+    // round first; anything it declines goes on as before.
+    if outer && !chamfer && edge_points.len() == 1 && super::ridden_rim::convex_on() && super::ridden_rim::ride_on() {
+        if let Ok(edge_id) = resolve_edge_by_point(solid, edge_points[0]) {
+            if let Some(built) = super::ridden_rim::build_convex(solid, edge_id, radius, name) {
+                return Ok(built);
+            }
+        }
+    }
+    let retry_spherical_chart = |error: &KernelRefusal| {
+        let cone = super::cone_sphere_chart::enabled();
+        let conic = super::conic_sphere_chart::enabled();
+        if !(cone || conic) || !outer || chamfer || edge_points.len() != 2 {
+            return None;
+        }
+        let build = |trial: &BrepSolid| fillet_edges_plain(trial, edge_points, edge_names, radius, false, name, outer);
+        if cone && error.stage == KernelStage::Refine
+            && matches!(&error.class, RefusalClass::NonConvergence { what } if what == "tangency_newton")
+        {
+            super::cone_sphere_chart::retry(solid, edge_points, build)
+        } else if conic && error.stage == KernelStage::Sew
+            && matches!(&error.class, RefusalClass::Internal { what } if what == "shell_not_closed")
+        {
+            super::conic_sphere_chart::retry(solid, edge_points, build)
+        } else {
+            None
+        }
+    };
     // The periodic re-seam asked first (`periodic_reseam.rs`,
     // `BREP_FILLET_PERIODIC_RESEAM_FIRST`, default off): a seam vertex inside a
     // corner's reach is moved before the plain round, which runs only if the
@@ -1042,14 +1189,101 @@ pub fn fillet_edges(
         // `BREP_FILLET_RESEAM_STOP`); when that refuses, the plain round runs
         // in full as before.
         if let Some(stop) = super::periodic_reseam::stop_mode(solid, edge_points, radius) {
-            return super::periodic_reseam::round_with_stop(stop, solid, edge_points, edge_names, radius, name, || {
+            let stopped = super::periodic_reseam::round_with_stop(stop, solid, edge_points, edge_names, radius, name, || {
                 fillet_edges_plain(solid, edge_points, edge_names, radius, chamfer, name, outer)
             });
+            // A ball's rim the stopped round refuses: its seam vertex is the
+            // ball's, inside the round's reach (`sphere_rim.rs`, default on).
+            if stopped.is_err() && super::sphere_rim::sphere_rim_on() {
+                if let Some(built) = super::sphere_rim::build_picks(solid, edge_points, radius, name) {
+                    return Ok(built);
+                }
+            }
+            // The stop route has its final ordinary answer here. The
+            // regular ladder's terminal chart retries are also available.
+            if let Some(built) = stopped.as_ref().err().and_then(&retry_spherical_chart) {
+                return Ok(built);
+            }
+            return stopped;
         }
     } else if !outer && crate::blend::network::seam_ball_stopped() {
         return Err(super::periodic_reseam::stopped_refusal());
     }
-    fillet_edges_plain(solid, edge_points, edge_names, radius, chamfer, name, outer)
+    // A concave round whose ball must ride its floor's rim, when the fillet
+    // asks for the ride (`ridden_rim.rs`): asked first, since the plain round
+    // would build the clip (or refuse); anything it declines goes on as before.
+    if outer && !chamfer && edge_points.len() == 1 && super::ridden_rim::ride_on() {
+        if let Ok(edge_id) = resolve_edge_by_point(solid, edge_points[0]) {
+            if let Some(built) = super::ridden_rim::build(solid, edge_id, radius, name) {
+                return Ok(built);
+            }
+        }
+    }
+    let plain = fillet_edges_plain(solid, edge_points, edge_names, radius, chamfer, name, outer);
+    // A prism's lateral edge whose ball rolls over a tangent chain the plain
+    // round refuses (`section_rollover.rs`, `BREP_FILLET_SECTION_ROLLOVER`,
+    // default on): built in the section where it is of that kind, the
+    // refusal kept where it is not.
+    if plain.is_err() && outer && !chamfer && edge_points.len() == 1 && super::section_rollover::section_rollover_on() {
+        if let Ok(edge_id) = resolve_edge_by_point(solid, edge_points[0]) {
+            if let Some(built) = super::section_rollover::build(solid, edge_id, radius, name) {
+                return Ok(built);
+            }
+        }
+    }
+    // A circle where a ball meets a plane, cylinder or cone about an axis
+    // through its centre, which the plain round refuses (`sphere_rim.rs`,
+    // `BREP_FILLET_SPHERE_RIM`, default on): the coaxial torus, cut by the
+    // planes an open arc ends on.
+    if plain.is_err() && outer && !chamfer && !edge_points.is_empty() && super::sphere_rim::sphere_rim_on() {
+        if let Some(built) = super::sphere_rim::build_picks(solid, edge_points, radius, name) {
+            return Ok(built);
+        }
+    }
+    if switch!("BREP_FILLET_EAVE_SUPPORT", false) && plain.is_err() && outer && !chamfer && edge_points.len() == 1 {
+        if let Some(built) = super::g1_support::eave::retry(solid, edge_points[0], radius, |trial| {
+            fillet_edges_plain(trial, edge_points, edge_names, radius, false, name, outer)
+        }) {
+            return Ok(built);
+        }
+    }
+    if super::torus_chart::enabled()
+        && outer
+        && !chamfer
+        && edge_points.len() == 1
+        && plain.as_ref().is_err_and(|error| matches!(
+            &error.class, RefusalClass::UnsupportedGeometry { what } if what == "loop_nesting"
+        ))
+    {
+        if let Some(built) = super::torus_chart::retry(solid, edge_points[0], |trial| {
+            fillet_edges_plain(trial, edge_points, edge_names, radius, false, name, outer)
+        }) {
+            return Ok(built);
+        }
+    }
+    if let Some(built) = plain.as_ref().err().and_then(retry_spherical_chart) {
+        return Ok(built);
+    }
+    if switch!("BREP_FILLET_FLUSH_POINT", false) && outer && !chamfer && edge_points.len() == 1
+        && matches!(&plain, Err(e) if matches!(&e.class, RefusalClass::IllPosed { what } if what == "mixed_concavity"))
+    {
+        if let Some(built) = super::flush_point::build(solid, edge_points[0], radius, name) {
+            return Ok(built);
+        }
+    }
+    if switch!("BREP_FILLET_TANGENT_GROOVE", false) && plain.is_err() && outer && !chamfer && edge_points.len() == 1 {
+        if let Some(built) = super::section_rollover::tangent_groove::retry(solid, edge_points[0], radius, name) {
+            return Ok(built);
+        }
+    }
+    if switch!("BREP_FILLET_EXTENDED_EAVE_RIM", false) && outer && !chamfer && edge_points.len() == 1
+        && plain.as_ref().is_err_and(super::analyze::is_rollover_only)
+    {
+        if let Some(built) = super::extended_eave_rim::retry(solid, edge_points[0], radius, name) {
+            return Ok(built);
+        }
+    }
+    plain
 }
 
 /// [`fillet_edges`] past the picks and the re-seam asked first: the round on
@@ -1063,6 +1297,34 @@ fn fillet_edges_plain(
     name: Option<&str>,
     outer: bool,
 ) -> Result<BrepSolid, KernelRefusal> {
+    // A pick on the sphere's seam may already have expanded to both
+    // halves of a foot in a nested call. The wrap scope guards re-entry.
+    if !chamfer && edge_points.len() >= 2 && switch!("BREP_FILLET_POST_FEET", true) {
+        if let Some(body) = super::sphere_rim::post_feet(solid, edge_points, edge_names, &[radius], name, outer, || {
+            fillet_edges_plain(solid, edge_points, edge_names, radius, chamfer, name, outer).ok()
+        }) {
+            return Ok(body);
+        }
+    }
+    // A pole inside the reach of several post feet can fold a contact
+    // in parameter space. Retry the wrapped selection on the same sphere.
+    if switch!("BREP_FILLET_POST_CHART", false) && outer && !chamfer && edge_points.len() >= 2 {
+        if let Some(body) = super::sphere_rim::post_chart::retry(solid, edge_points, edge_names, radius, name, |scratch, points, names| {
+            fillet_edges_plain(scratch, points, names, radius, false, name, outer).ok()
+        }) {
+            return Ok(body);
+        }
+    }
+    if switch!("BREP_FILLET_ARC_END", false) && outer && !chamfer && edge_points.len() == 1 {
+        if let Some(body) = arc_end::build(solid, edge_points[0], radius, per_edge_name(edge_names, name, 0)) {
+            return Ok(body);
+        }
+    }
+    if outer && !chamfer && switch!("BREP_FILLET_CUBIC_RIM", true) {
+        if let Some(body) = super::revolved_support::round_across_parallel(solid, edge_points, edge_names, radius, name) {
+            return Ok(body);
+        }
+    }
     // Two G1 extrusion supports at a flush join of the selection are one
     // support (`g1_support.rs`, `BREP_FILLET_G1_SUPPORT_MERGE`), but only for
     // a selection that REFUSES on the body as it came: the merge fuses the two
@@ -1224,6 +1486,13 @@ pub(super) fn fillet_edges_on_supports(
     name: Option<&str>,
     outer: bool,
 ) -> Result<BrepSolid, KernelRefusal> {
+    // A cavity or bore completely inside the wedge must disappear
+    // with it. Let the exact cutter classify all of the faces.
+    if outer && !chamfer && edge_points.len() == 1 && switch!("BREP_FILLET_WEDGE_VOID", true) {
+        if let Some(built) = super::wedge_void::round(solid, edge_points[0], radius, per_edge_name(edge_names, name, 0)) {
+            return Ok(built);
+        }
+    }
     // Closed tangent chains whose round is as tight as a corner they turn:
     // per-edge exact cutters (`pivot_chain.rs`, `BREP_FILLET_PIVOT_CHAIN`).
     if let Some(built) = super::pivot_chain::pivot_chain(solid, edge_points, edge_names, radius, chamfer, name) {
@@ -2103,20 +2372,26 @@ fn fillet_edges_reported_inner(
                 }
             }
         }
-        // A selection whose corner setbacks consume a whole edge — the exact
-        // degenerate radius, every face shrunk to a point — has no strip for
-        // the network to build and nothing the cutter or the subset search
-        // can rescue (the search answered the r = 10 cube with nine walls and
-        // a 5174 volume against the sphere's 4189).  Terminal, by name, here.
+        // The fitted network cannot build a strip shorter than its corner
+        // tolerance. Before giving that refusal, try an exact parallel body
+        // where every edge is picked and the inset planes still bound a
+        // positive core.
         let corner_analysis = crate::blend::BlendTimer::start("timing.corner_analysis_ms");
-        check_degenerate_corner_setbacks(
+        if let Err(refusal) = check_degenerate_corner_setbacks(
             solid,
             &selected_ids,
             edge_points,
             edge_names,
             radius,
             name,
-        )?;
+        ) {
+            let corner_name = |adjacent: &[usize]| corner_face_name(edge_names, name, adjacent);
+            if let Some(built) = super::convex_core::recover(solid, &selected_ids, edge_names, radius, name, corner_name) {
+                let requested = edge_points.len();
+                return Ok((built, BlendSelection { requested, applied: (0..requested).collect(), rejected: Vec::new(), reason: None }));
+            }
+            return Err(refusal);
+        }
         corner_analysis.stop();
     }
 
@@ -2173,6 +2448,11 @@ fn fillet_edges_reported_inner(
                 walls_missing(solid, &result, edge_points, &(0..n).collect::<Vec<_>>(), radius, chamfer, entry)?;
             if missing.is_empty() {
                 return Ok((result, complete((0..n).collect())));
+            }
+            if super::drafted_prism::enabled() && !chamfer {
+                if let Some(staged) = super::drafted_prism::recover(solid, &selected_ids, edge_points, edge_names, radius, name) {
+                    return Ok((staged, complete((0..n).collect())));
+                }
             }
             let applied: Vec<usize> = (0..n).filter(|index| !missing.contains(index)).collect();
             return Ok((
@@ -4045,7 +4325,44 @@ fn fillet_edges_group_with_corner_policy(
     // Every scan below, and the volume, takes a face's sense as given.
     super::analyze::check_face_senses(&result, solid, entry)?;
     // A re-trimmed face's loops against each other (a rail past a hole).
-    super::analyze::check_loop_nesting(&result, solid, entry)?;
+    if let Err(refusal) = super::analyze::check_loop_nesting(&result, solid, entry) {
+        if !chamfer && edge_points.len() > 1 && switch!("BREP_FILLET_TOUCHING_CONSUMED_RING", false)
+            && brep_geometry::env_read::var("BREP_NO_NETWORK").is_err()
+            && matches!(&refusal.class, crate::RefusalClass::UnsupportedGeometry { what } if what == "loop_nesting")
+        {
+            // Where both round contacts meet, the planar strip is gone.
+            // Use the touching-ring construction only when its march proves
+            // that coincidence and the new body passes the group checks.
+            let notes = crate::blend::blend_notes_mark();
+            let approximations = crate::blend::blend_approximations_mark();
+            let retry = || {
+                let ids = edge_points.iter().map(|&point| resolve_edge_by_point(solid, point)).collect::<Result<Vec<_>, _>>().ok()?;
+                let names: Vec<_> = (0..ids.len()).map(|i| per_edge_name(edge_names, name, i).map(str::to_owned)).collect();
+                let corner_name = |adjacent: &[usize]| corner_face_name(edge_names, name, adjacent);
+                let mut built = crate::blend::blend_touching_ring(solid, &ids, radius, &names, &corner_name, wrap_concave).ok()??;
+                super::analyze::drop_flush_end_faces(&mut built, solid);
+                heal_edge_vertex_gaps(&mut built, radius).ok()?;
+                crate::blend::fit_planar_charts_to_trims(solid, &mut built).ok()?;
+                if !built.validate_memoised().is_empty() {
+                    return None;
+                }
+                check_blend_interference(solid, &built, &ids, entry).ok()?;
+                check_loop_self_crossings(&built, entry).ok()?;
+                check_blend_wall_loops(&built, entry).ok()?;
+                super::analyze::check_closure(&built, solid, entry).ok()?;
+                super::analyze::check_face_senses(&built, solid, entry).ok()?;
+                super::analyze::check_loop_nesting(&built, solid, entry).ok()?;
+                crate::soundness::census::profile_operation(&built, &[solid], None, entry);
+                crate::accept_sound(built, entry).ok()
+            };
+            if let Some(built) = retry() {
+                return Ok(built);
+            }
+            crate::blend::blend_notes_truncate(notes);
+            crate::blend::blend_approximations_truncate(approximations);
+        }
+        return Err(refusal);
+    }
     let soundness = crate::blend::BlendTimer::start("timing.soundness_ms");
     // The BODY's own soundness, beside the loop's. A blend wall is a FITTED
     // surface and a fit can carry two parameters of one wall to one point in
@@ -6707,8 +7024,22 @@ pub fn fillet_edges_radii(
             super::chamfer_extent::check_ball_extent(solid, edge_id, &|_| d, ENTRY)?;
         }
     }
+    if !chamfer && edge_points.len() == 2 && switch!("BREP_FILLET_POST_FEET", true) {
+        if let Some(body) = super::sphere_rim::post_feet(solid, edge_points, edge_names, sizes, name, true, || None) {
+            return Ok(body);
+        }
+    }
     let per_edge_stops: Vec<Vec<(f64, f64)>> = sizes.iter().map(|&r| vec![(0.0, r), (1.0, r)]).collect();
-    fillet_edges_variable_impl(solid, edge_points, edge_names, &per_edge_stops, chamfer, name, ENTRY, true)
+    let rounded = fillet_edges_variable_impl(solid, edge_points, edge_names, &per_edge_stops, chamfer, name, ENTRY, true);
+    // One circle where a ball meets a face of revolution about an axis
+    // through its centre, which the round refuses (`sphere_rim.rs`, default
+    // off), as `fillet_edges` takes it.
+    if rounded.is_err() && !chamfer && sizes.iter().all(|r| *r == sizes[0]) && super::sphere_rim::sphere_rim_on() {
+        if let Some(built) = super::sphere_rim::build_picks(solid, edge_points, sizes[0], per_edge_name(edge_names, name, 0)) {
+            return Ok(built);
+        }
+    }
+    rounded
 }
 
 /// The natural per-vertex user model: radius `vertex_radii[i]` at chain
@@ -6781,6 +7112,16 @@ fn fillet_variable_law_on_chain(
             format!("{entry}: on a closed ring the law must end at the radius it starts with ({first} at the start, {last} at the end)"),
         ));
     }
+    if switch!("BREP_FILLET_ARC_LAW", false) && !chamfer && !ring && chain.len() == 1 {
+        if let Some(body) = arc_law::build(solid, edge_points[0], edge_names, &chain[0], law, name, entry) {
+            return Ok(body);
+        }
+    }
+    if switch!("BREP_FILLET_CREASE_LAW", false) && !chamfer && !ring && edge_points.len() == 1 && chain.len() == 1 {
+        if let Some(body) = crease_law::build(solid, edge_points[0], edge_names, &chain[0], law, name, entry) {
+            return Ok(body);
+        }
+    }
     let chain_length: f64 = chain.iter().map(|link| link.length).sum();
     let scale = law.total_length() / chain_length;
     let mut per_edge_stops: Vec<Vec<(f64, f64)>> = vec![Vec::new(); edge_points.len()];
@@ -6814,6 +7155,24 @@ pub fn chamfer_edges_asymmetric(
     // One blend operation: the reports of an earlier one, never consumed, are
     // dropped as it starts (nested calls keep this operation's).
     let _operation = crate::blend::BlendOperation::enter();
+    chamfer_edges_asymmetric_once(solid, edge_points, edge_names, d1, d2, name).or_else(|first| {
+        if let Some(retries) = chamfer_retry::Retries::enabled() {
+            if let Some(body) = retries.build(solid, edge_points, edge_names, [d1, d2], name, &first) {
+                return Ok(body);
+            }
+        }
+        Err(first)
+    })
+}
+
+fn chamfer_edges_asymmetric_once(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    d1: f64,
+    d2: f64,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
     if edge_points.is_empty() {
         return Err(KernelRefusal::input(
             KernelStage::Collect,
@@ -6851,7 +7210,20 @@ pub fn chamfer_edges_asymmetric(
                 continue;
             }
         }
-        result = chamfer_edge_asymmetric(&result, edge_id, d1, d2, edge_name)?;
+        result = match chamfer_edge_asymmetric(&result, edge_id, d1, d2, edge_name) {
+            Ok(built) => built,
+            // The chamfer of a circle where a ball meets a face of revolution
+            // about an axis through its centre (`sphere_rim.rs`, default on).
+            Err(refusal) => {
+                let faces = setback_faces(&result, edge_id).ok();
+                match faces.filter(|_| super::sphere_rim::sphere_rim_on()).and_then(|faces| {
+                    super::sphere_rim::build_shape(&result, edge_id, super::sphere_rim::Shape::Chamfer { faces, distances: [d1, d2] }, edge_name)
+                }) {
+                    Some(built) => built,
+                    None => return Err(refusal),
+                }
+            }
+        };
         done[index] = true;
     }
     refuse_invalid_result(&result, "chamfer_edges_asymmetric")?;

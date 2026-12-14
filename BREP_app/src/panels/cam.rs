@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, HashMap};
 /// guarantees by surfacing the pane in the same arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CamRequest {
+    WeldPath,
     NewSetup,
     NewTool,
     NewOperation,
@@ -556,6 +557,7 @@ pub fn cam_state_json(state: &EngineState, panel: &CamPanel) -> String {
         // What each operation's strategy still needs before it generates.
         "problems": doc.operations.iter().filter_map(|op| cam_operation::strategy_problem(op).map(|p| (op.id.as_str().to_string(), json!(p)))).collect::<serde_json::Map<String, Value>>(),
         "ncPrograms": doc.nc_programs,
+        "weldPaths": doc.weld_paths,
         "multiAxisSources": doc.multi_axis_sources,
         "idCounter": doc.id_counter,
         "strategies": strategy_kinds(),
@@ -623,7 +625,14 @@ pub struct CamShellRequests {
 pub const IMPORT_TOOLS_TAG: &str = "cam-tools";
 
 /// The pane's transient UI state.
+#[path="cam_weld.rs"]
+mod weld;
+pub use weld::review_weld;
+
 pub struct CamPanel {
+    weld_setup: Option<String>,
+    weld_overlay: Option<Value>,
+    weld_station: usize,
     pub autoprogram: crate::panels::cam_autoprogram::AutoProgramPanel,
     hits: HashMap<String, egui::Rect>,
     /// The selected row's id (a setup, operation, tool or program).
@@ -692,6 +701,7 @@ const SECTION_MACHINES: &str = "cam:section:machines";
 impl CamPanel {
     pub fn new() -> Self {
         Self {
+            weld_setup: None, weld_overlay: None, weld_station: 0,
             autoprogram: Default::default(),
             hits: HashMap::new(),
             selected: None,
@@ -868,7 +878,18 @@ impl CamPanel {
             Ok(doc) => doc,
             Err(why) => return self.refuse(state, why),
         };
+        self.weld_setup = None;
+        self.weld_overlay = None;
         let outcome = match request {
+            CamRequest::WeldPath => {
+                let Some(id) = self.target_setup(&doc) else {
+                    return self.refuse(state,"Create or select a CAM setup first".into());
+                };
+                self.autoprogram.open = false;
+                self.open = None;
+                self.weld_setup = Some(id);
+                return;
+            }
             CamRequest::NewSetup => add_setup(state, None),
             CamRequest::NewTool => add_tool(state, None),
             CamRequest::NewOperation => match (self.target_setup(&doc), self.target_tool(&doc)) {
@@ -988,6 +1009,18 @@ impl CamPanel {
         }
         ui.add_space(2.0);
 
+        if let Some(id) = self.weld_setup.clone() {
+            if let Some(next) = request {
+                self.perform(next,state);
+                return;
+            }
+            if doc.setup(&id).is_some() && !self.autoprogram.open {
+                self.show_weld(ui,state,&doc,&id);
+                return;
+            }
+            self.weld_setup = None;
+            self.weld_overlay = None;
+        }
         if self.autoprogram.open {
             self.autoprogram.show(ui, state, &mut self.hits);
             if let Some(request) = request {
@@ -1736,14 +1769,15 @@ impl CamPanel {
                 cam_setup::overlay_group(&frame, geometry.stock)
             })
             .unwrap_or_else(|| json!({ "name": "cam-setup" }));
-        let key = (group.to_string(), state.cam.results_stamp, self.selected.clone(), self.scrub.map(f64::to_bits), self.hidden_stamp);
+        let weld = self.weld_overlay.clone().unwrap_or_else(|| json!({"name":"cam-weld"}));
+        let key = (format!("{group}{weld}"), state.cam.results_stamp, self.selected.clone(), self.scrub.map(f64::to_bits), self.hidden_stamp);
         if self.overlay_key.as_ref() == Some(&key) {
             return;
         }
         self.overlay_key = Some(key);
         // Every generated toolpath, the selected operation's at full strength
         // with the scrub marker; a result that is gone takes its group away.
-        let mut groups = vec![group];
+        let mut groups = vec![group,weld];
         let mut live: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for (op, result) in &state.cam.results {
             if self.hidden_toolpaths.contains(op) {

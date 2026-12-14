@@ -39,6 +39,7 @@ pub use component::{component_namespace, component_namespace_with_library, Compo
 // A family seed's table and its pure functions (rewrite, effective row,
 // fingerprints), shared by the CAD app and the PLM server. See family.rs.
 pub mod family;
+pub mod links;
 // The per-document parts library (assemblies): unique part payloads the ACOMP
 // instance feature references by name; kernel-resident, request-seeded,
 // GC'd at the end of every history run. See parts_library.rs.
@@ -64,6 +65,7 @@ pub mod part_pins;
 /// A part's mount frame: how it sits on its footprint, applied to every
 /// instance (see `part_mount.rs`).
 pub mod part_mount;
+pub mod frame_corner;
 // Rename a feature and every name built from its id, in one document edit.
 pub mod rename;
 pub mod pmi;
@@ -78,6 +80,9 @@ pub(crate) mod features;
 pub(crate) mod early_cutoff;
 pub use early_cutoff::{take_observation_report, ObservationReport};
 pub use features::common::{first_reference_name, reference_names};
+pub use features::weld::{FilletJoint, FilletRun, FilletSide, JointRun};
+pub use features::weld::groove::{GrooveBand, GrooveFill};
+pub use features::member::MemberCut;
 pub use features::weld::is_weld_type;
 pub use features::gear::is_gear_type;
 /// The NURBS Solid's cage resolver, which the engine's cage editor reads its
@@ -194,6 +199,9 @@ pub struct HistoryRequest {
     /// part of the saved model.
     #[serde(default, rename = "deferStaleParts", skip_serializing_if = "std::ops::Not::not")]
     pub defer_stale_parts: bool,
+    /// Keep associative caches until the user explicitly requests an update.
+    #[serde(default, rename = "delayLinkUpdate", skip_serializing_if = "std::ops::Not::not")]
+    pub delay_link_update: bool,
     /// Stop AFTER executing the feature with this id (the editor's "stop at the
     /// expanded feature"). The features past the stop stay in the request so the
     /// incremental cache RETAINS their entries — expanding/collapsing a panel
@@ -484,6 +492,22 @@ pub struct FeatureResult {
     /// Internal placement metadata; never changes published path segment names.
     #[serde(skip)]
     pub weld_source_seam: Option<String>,
+    #[serde(skip)]
+    pub member_cut: Option<MemberCut>,
+    /// Sum of authored root stretches that actually produced bead solids.
+    #[serde(skip)]
+    pub deposited_length: Option<f64>,
+    #[serde(skip)]
+    pub fillet_joint: Option<FilletJoint>,
+    /// Complete verified run set in side and interval order. Empty on any fallback.
+    #[serde(skip)]
+    pub fillet_runs: Vec<FilletRun>,
+    /// Accepted cross section from a groove fill. Never reconstructed from its box.
+    #[serde(skip)]
+    pub groove_fill: Option<GrooveFill>,
+    /// Unsupported CAM geometry does not invalidate an otherwise sound bead.
+    #[serde(skip)]
+    pub weld_path_limit: Option<String>,
     /// The solids whose faces a fitted weld bead was fitted to. Internal: the
     /// post-solve pass rebuilds the weld when they no longer move together.
     #[serde(skip)]
@@ -560,6 +584,12 @@ impl FeatureResult {
             path_segment_names: Vec::new(),
             path_labels: Vec::new(),
             weld_source_seam: None,
+            member_cut: None,
+            deposited_length: None,
+            fillet_joint: None,
+            fillet_runs: Vec::new(),
+            groove_fill: None,
+            weld_path_limit: None,
             weld_joint_solids: Vec::new(),
             path_segment_axes: Vec::new(),
             points: Vec::new(),
@@ -1971,6 +2001,8 @@ pub(crate) fn execute_feature_with_later(
         // --- Assemblies: one placed parts-library instance. Keep these
         //     literals in sync with `parts_library::is_acomp_type` (the
         //     fingerprint-mix + GC hooks key on the same strings). ---
+        "LINK" => links::execute(&ctx),
+        "FRAME_LAYOUT" => links::members::execute(&ctx),
         "ACOMP" | "ASSEMBLY COMPONENT" => features::assembly_component::execute(&ctx),
         // Pattern Component: instances of placed components that follow a seed.
         "APAT" | "PATTERN COMPONENT" => features::assembly_pattern::execute(&ctx),
@@ -1984,6 +2016,8 @@ pub(crate) fn execute_feature_with_later(
         "S3D" | "SKETCH3D" | "3D SKETCH" => features::sketch3d::execute(&ctx),
         // --- Non-solid construction geometry: editor-drawn pass-throughs ---
         "SP" | "SPLINE" => features::spline::execute(&ctx),
+        "FRAME" => features::member::execute(&ctx),
+        "FRAME.PLATE" => features::frame_plate::execute(&ctx),
         "WELD" => features::weld::execute(&ctx),
         "WELD.GROOVE" => features::weld::groove::execute(&ctx),
         "GEAR.SPUR" => features::gear::spur::execute(&ctx),
@@ -2718,6 +2752,14 @@ pub fn execute_history_observed(
     request: &HistoryRequest,
     observe: &mut dyn FnMut(HistoryProgress<'_>) -> bool,
 ) -> HistoryResult {
+    history_pass(request, observe, None)
+}
+
+fn history_pass(
+    request: &HistoryRequest,
+    observe: &mut dyn FnMut(HistoryProgress<'_>) -> bool,
+    solved: Option<links::Report>,
+) -> HistoryResult {
     let _plugin_scope = extension::enter(&request.plugins);
     // The Split Face and Emboss features whose pieces a later boolean keeps
     // apart: those saved with the `keepPieces` marker (face_merge.rs).
@@ -2732,6 +2774,17 @@ pub fn execute_history_observed(
     // load; resident-wins rules keep a stale block from undoing kernel-side
     // heals/refreshes — see parts_library.rs).
     parts_library::ingest(&request.parts_library);
+    let prepared = if solved.is_none() { links::members::prepare(request) } else { Ok(None) };
+    let request = prepared.as_ref().ok().and_then(Option::as_ref).unwrap_or(request);
+    if matches!(&prepared, Ok(Some(_))) { parts_library::ingest(&request.parts_library); }
+    let second_pass = solved.is_some();
+    let links = match solved {
+        Some(report) => Ok(Some(report)),
+        None => match &prepared {
+            Err(message) => Err(message.clone()),
+            Ok(_) => links::refresh(request, &env, None),
+        },
+    };
 
     // Entries whose feature was DELETED from the history die now. Their
     // consumers go dirty via the consumed-set equality check (the vanished names
@@ -2814,6 +2867,10 @@ pub fn execute_history_observed(
     }
     for (index, descriptor) in request.features.iter().enumerate() {
         let id = extract_id(&descriptor.input_params);
+        if let Err(error) = &links {
+            results.push(FeatureResult::error(&id, &descriptor.feature_type, error));
+            break;
+        }
         // Editor stop-point: BEFORE this feature — the rest of the request is
         // parse-only (their cache entries were already retained above).
         if request.stop_before_id.as_deref() == Some(id.as_str()) {
@@ -2898,7 +2955,7 @@ pub fn execute_history_observed(
         }
         // A fitted weld reads the faces that meet along its seam, which its
         // descriptor never names: it re-runs when any resident body changes.
-        if features::weld::fits_joint_faces(descriptor) {
+        if matches!(descriptor.feature_type.as_str(),"FRAME"|"FRAME.PLATE") || features::weld::fits_joint_faces(descriptor) {
             consumed.extend(scene.solids.keys().cloned());
         }
         let reseat_references = if matches!(descriptor.feature_type.as_str(), "B" | "BOOLEAN") {
@@ -3252,6 +3309,31 @@ pub fn execute_history_observed(
     // resets any stale session.
     let weld_poses = capture_weld_poses(request, &results, &scene);
     assembly::finish_history_run(request, &mut scene, &env);
+    // A solve can change relative placement. Rebuild the affected library
+    // definitions, then replay through the normal history cache so dependants
+    // (including welds) and the published session use the same handles.
+    if let Ok(Some(mut report)) = links {
+        if results.iter().all(|r| r.error.is_none()) && request.assembly.as_ref().is_some_and(|a| !a.constraints.is_empty()) {
+            match links::refresh(request, &env, Some(&scene)) {
+                Ok(Some(after)) if !after.changed.is_empty() && !second_pass => {
+                    return history_pass(request, observe, Some(after));
+                }
+                Ok(Some(after)) if after.changed.is_empty() => report = after,
+                Ok(None) => {}
+                other => {
+                    let message = other.err().unwrap_or_else(|| "LINK placement did not settle after solve".into());
+                    if let Some(r) = results.last_mut() { *r = FeatureResult::error(&r.id, &r.feature_type, message); }
+                }
+            }
+        }
+        for row in report.rows {
+            if let Some(result) = results.iter_mut().find(|r| row["target"] == r.id) {
+                if row["status"] == "BROKEN" {
+                    result.notes.push(format!("{} BROKEN: using cached body", row["id"]));
+                }
+            }
+        }
+    }
     let moved_welds = pose_weld_outputs(request, &env, &mut results, &mut scene, weld_poses);
     if results.iter().any(|result| features::weld::is_weld_type(&result.feature_type)) {
         assembly::publish_weld_scene(&scene, &moved_welds);

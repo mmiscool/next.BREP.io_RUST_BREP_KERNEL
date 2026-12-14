@@ -21,6 +21,14 @@
 //! * `POST rename?path=&to=&member=`: move a model or file (a model's part keeps its number).
 //! * `GET  updates?model=`: an assembly's placed children with something newer in the PLM.
 //! * `POST update-child?model=&entry=&member=`: one placed child to its newest revision, saved.
+//! * `PUT  run?id=`: the record of one run (the room's run history,
+//!   [`crate::project_store::save_run_record`]); no member: a goal works on
+//!   with nobody in the room.
+//! * `GET  runs`: the project's run records, oldest first.
+//! * `PUT  brief?id=`: keep one shared brief ([`crate::project_store::save_shared_brief`]).
+//! * `GET  briefs`: the project's shared briefs.
+//! * `PUT  agents`: keep the room's canvas agents ([`crate::project_store::save_canvas_agents`]).
+//! * `GET  agents`: the project's canvas agents, or null.
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -167,4 +175,70 @@ pub async fn update_child(State(db): State<Shared>, headers: HeaderMap, Path(id)
     let worker = db.clone();
     let entry = blocking(move || worker.store_update_child(&id, &writer, &query.model, &query.entry)).await?;
     Ok(Json(json!({ "entry": entry })))
+}
+
+/// `PUT /api/projects/<id>/store/run?id=<run>`: keep one run's record.
+pub async fn save_run(State(db): State<Shared>, headers: HeaderMap, Path(id): Path<String>, Query(query): Query<RunQuery>, body: Body) -> Result<Json<serde_json::Value>, Error> {
+    room(&db, &headers, &id)?;
+    let bytes = axum::body::to_bytes(body, project_store::RUN_RECORD_MAX + 1).await.map_err(|_| Error {
+        status: StatusCode::PAYLOAD_TOO_LARGE,
+        message: format!("a run record is at most {} KB", project_store::RUN_RECORD_MAX / 1024),
+    })?;
+    let data = db.root().to_path_buf();
+    blocking(move || project_store::save_run_record(&data, &id, &query.id, &bytes)).await?;
+    Ok(Json(json!({ "saved": true })))
+}
+
+/// `GET /api/projects/<id>/store/runs`: the project's run records.
+pub async fn runs(State(db): State<Shared>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<serde_json::Value>, Error> {
+    room(&db, &headers, &id)?;
+    let data = db.root().to_path_buf();
+    let records = blocking(move || project_store::run_records(&data, &id)).await?;
+    Ok(Json(json!({ "runs": records })))
+}
+
+/// `PUT /api/projects/<id>/store/brief?id=<brief>`: keep one shared brief.
+pub async fn save_brief(State(db): State<Shared>, headers: HeaderMap, Path(id): Path<String>, Query(query): Query<RunQuery>, body: Body) -> Result<Json<serde_json::Value>, Error> {
+    room(&db, &headers, &id)?;
+    let bytes = axum::body::to_bytes(body, project_store::SHARED_BRIEF_MAX + 1).await.map_err(|_| Error {
+        status: StatusCode::PAYLOAD_TOO_LARGE,
+        message: format!("a shared brief is at most {} KB", project_store::SHARED_BRIEF_MAX / 1024),
+    })?;
+    let data = db.root().to_path_buf();
+    blocking(move || project_store::save_shared_brief(&data, &id, &query.id, &bytes)).await?;
+    Ok(Json(json!({ "saved": true })))
+}
+
+/// `GET /api/projects/<id>/store/briefs`: the project's shared briefs.
+pub async fn briefs(State(db): State<Shared>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<serde_json::Value>, Error> {
+    room(&db, &headers, &id)?;
+    let data = db.root().to_path_buf();
+    let briefs = blocking(move || project_store::shared_briefs(&data, &id)).await?;
+    Ok(Json(json!({ "briefs": briefs })))
+}
+
+/// `PUT /api/projects/<id>/store/agents`: keep the room's canvas agents.
+pub async fn save_agents(State(db): State<Shared>, headers: HeaderMap, Path(id): Path<String>, body: Body) -> Result<Json<serde_json::Value>, Error> {
+    room(&db, &headers, &id)?;
+    let bytes = axum::body::to_bytes(body, project_store::CANVAS_AGENTS_MAX + 1).await.map_err(|_| Error {
+        status: StatusCode::PAYLOAD_TOO_LARGE,
+        message: format!("the canvas agents are at most {} MB", project_store::CANVAS_AGENTS_MAX / (1024 * 1024)),
+    })?;
+    let data = db.root().to_path_buf();
+    blocking(move || project_store::save_canvas_agents(&data, &id, &bytes)).await?;
+    Ok(Json(json!({ "saved": true })))
+}
+
+/// `GET /api/projects/<id>/store/agents`: the project's canvas agents, or null.
+pub async fn agents(State(db): State<Shared>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<serde_json::Value>, Error> {
+    room(&db, &headers, &id)?;
+    let data = db.root().to_path_buf();
+    let agents = blocking(move || project_store::canvas_agents(&data, &id)).await?;
+    Ok(Json(json!({ "agents": agents })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RunQuery {
+    #[serde(default)]
+    pub id: String,
 }
