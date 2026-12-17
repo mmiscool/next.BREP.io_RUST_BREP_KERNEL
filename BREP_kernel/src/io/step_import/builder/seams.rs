@@ -10,12 +10,8 @@ impl<'a> SolidBuilder<'a> {
     /// surface: ABC 00002089 has a whole ring torus (a one-face solid, radii
     /// 1.07 .. 2.33 from its centre) refused at validation. Only a vertex at a
     /// corner of the chart is handled (where the two seams cross); anything
-    /// else is left as read. `BREP_STEP_VERTEX_LOOP_TORUS=0` leaves every face
-    /// as read.
+    /// else is left as read.
     pub(super) fn close_vertex_loop_tori(&mut self, faces: &mut [PendingFace]) -> Result<(), String> {
-        if !crate::switch!("BREP_STEP_VERTEX_LOOP_TORUS", true) {
-            return Ok(());
-        }
         let mut replaced: Vec<u64> = Vec::new();
         for face in faces.iter_mut() {
             if face.bounds.len() != 1 || face.bounds[0].0.len() != 1 {
@@ -86,12 +82,8 @@ impl<'a> SolidBuilder<'a> {
     /// `VERTEX_LOOP` says the whole torus), a loop that winds round the hole
     /// or the tube, a loop counter-clockwise about the normal (a patch), and
     /// holes that leave no stretch of either angle free.
-    /// `BREP_STEP_TORUS_OUTSIDE_ITS_LOOPS=0` leaves every face as read.
     pub(super) fn bound_tori_outside_their_loops(&mut self, faces: &mut [PendingFace]) -> Result<(), String> {
         use std::f64::consts::{PI, TAU};
-        if !crate::switch!("BREP_STEP_TORUS_OUTSIDE_ITS_LOOPS", true) {
-            return Ok(());
-        }
         // The middle of the widest stretch of the circle `angles` leave
         // free, and its width.
         fn widest_gap(mut angles: Vec<f64>) -> (f64, f64) {
@@ -382,7 +374,7 @@ impl<'a> SolidBuilder<'a> {
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(2e-3);
         const SAMPLES: usize = 32;
-        let preserve_master = switch!("BREP_STEP_CURVE_3D_MASTER", false);
+        let preserve_master = switch!("BREP_STEP_CURVE_3D_MASTER", true);
         let mut master_edges = HashSet::default();
         let mut replaced = 0usize;
         for face in faces {

@@ -61,6 +61,7 @@ const NODE_WITNESS_CROSS: f64 = 0.25;
 
 /// Is the crossing-node split on (`BREP_SSI_NODE_SPLIT`, default on; `=0`
 /// off)?
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn crossing_node_split_enabled() -> bool {
     crate::switch!("BREP_SSI_NODE_SPLIT", true)
 }

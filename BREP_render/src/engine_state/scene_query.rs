@@ -850,9 +850,8 @@ impl EngineState {
     /// size and run texts (as its weld symbol states them), its seam's length,
     /// and its weld metal: how many bodies, their volume and their mass (each
     /// bead's own density, the default where it has none). For BOM and
-    /// instructions, and the `weld_list` command. Only the weld's own bead
-    /// bodies count (`{id}`, `{id}:Bead{n}`): a prepared groove's cut parts
-    /// are the parts', not weld metal.
+    /// instructions, and the `weld_list` command. The weld owns generated
+    /// beads (`{id}`, `{id}:Bead{n}`) or refers to a single custom filler.
     pub fn weld_list_json(&self) -> String { self.weld_list().to_string() }
 
     pub fn weld_list(&self) -> serde_json::Value {
@@ -861,6 +860,8 @@ impl EngineState {
         let (mut total_volume, mut total_mass) = (0.0_f64, 0.0_f64);
         let mut csv = String::from("Weld,Kind,Status,Size,Run,Seam (mm),Deposited (mm),Bodies,Volume (mm3),Mass,Joint solids,Prepared solids\r\n");
         let env = brep_kernel::Env::build(&self.history.expressions(), &self.history.configurator()).ok();
+        let view = self.weldment_state().view;
+        let custom_fillers = self.custom_weld_fillers();
         for index in 0..self.history_len() {
             let Some(kind) = self.feature_type_at(index) else { continue };
             if !brep_kernel::is_weld_type(&kind) { continue; }
@@ -879,14 +880,38 @@ impl EngineState {
                 Some(symbol) => symbol.size.clone(),
                 None => number(if kind == "WELD.EDGE" { "reinforcement" } else { "size" }).map(|v| v.to_string()).unwrap_or_default(),
             };
-            let mut bodies: Vec<&String> = handles.keys()
-                .filter(|name| **name == id || name.strip_prefix(id.as_str()).is_some_and(|rest| rest.starts_with(":Bead")))
-                .collect();
+            let custom = kind == "WELD.CUSTOM";
+            let filler = custom_fillers.get(id.as_str());
+            let mut bodies: Vec<&String> = if custom {
+                filler.and_then(|(_, body)| *body).and_then(|body| handles.get_key_value(body))
+                    .map(|(name, _)| name).into_iter().collect()
+            } else {
+                handles.keys().filter(|name| super::weld_joints::weld_owns_body(&id, name)).collect()
+            };
             bodies.sort();
+            let mut status = filler.map(|(status, _)| *status)
+                .unwrap_or_else(|| self.weld_display_status(&id, bodies.len(), view));
             let (mut volume, mut mass) = (0.0, 0.0);
             for body in &bodies {
                 let density = self.metadata.density(body);
-                if let Ok(properties) = brep_kernel::mass_properties_handle_native(handles[*body], density) {
+                let handle = handles[*body];
+                if custom {
+                    match brep_kernel::body_kind_handle_native(handle) {
+                        Ok(kind) if kind.is_solid() => {
+                            let measured = brep_kernel::mass_measures_handle_native(handle).ok().map(|properties| {
+                                let volume = properties.volume.abs();
+                                (volume, volume * density)
+                            });
+                            if let Some((net_volume, net_mass)) = measured.filter(|(v, m)| v.is_finite() && m.is_finite()) {
+                                volume = net_volume;
+                                mass = net_mass;
+                            } else {
+                                status = "UNMEASURED_FILLER";
+                            }
+                        }
+                        _ => status = "INVALID_FILLER",
+                    }
+                } else if let Ok(properties) = brep_kernel::mass_properties_handle_native(handle, density) {
                     volume += properties.volume.abs();
                     mass += properties.mass.abs();
                 }
@@ -894,13 +919,6 @@ impl EngineState {
             total_volume += volume;
             total_mass += mass;
             let record = self.weld_records.get(&id);
-            let status = match record {
-                _ if self.run_pending() => "PENDING",
-                None => "UNRESOLVED",
-                Some(r) if r.beads>0 && bodies.is_empty() => "CONSUMED",
-                Some(r) if r.beads>bodies.len() => "PARTIAL",
-                Some(r) => r.status.as_str(),
-            };
             let joints = record.map(|r|r.joints.as_slice()).unwrap_or_default();
             let prepared = record.map(|r|r.prepared.as_slice()).unwrap_or_default();
             // Linear deposition counts every actual stretch, including the far

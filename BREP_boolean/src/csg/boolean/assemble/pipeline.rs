@@ -1,4 +1,5 @@
 use crate::{KernelRefusal, KernelStage, OrRefuse, RefusalClass};
+use crate::coalesce::merge_curve_continuation_edges_owned;
 use super::*;
 use super::builder::{face_name_in_solids, snap_edge_curve_endpoints, source_edge, AssembleIndex};
 use super::edge_conform::{conform_overlapping_one_use_edges, edge_lies_on};
@@ -16,7 +17,7 @@ pub(in crate::boolean) struct AssemblyScope {
     /// whose geometry the acceptance passes read. A face outside this set is
     /// an operand's face carried through unchanged, with every vertex it
     /// stands on shared only with faces carried through the same way.
-    /// Under `touch::changed_ring_on` the ring is narrower: a neighbour
+    /// Given the operands' edges the ring is narrower: a neighbour
     /// joins only through a vertex of a touched face where an edge the
     /// operation made ends. At every other vertex each incident edge is an
     /// operand's own, bit for bit, so a neighbour standing only on such
@@ -571,7 +572,6 @@ fn assemble_fragments_impl(
     // distinct corners of a sliver (printmotor-assembly B517, 0.028 apart).
     // Tried on copies, so any other failing assembly goes on exactly as before.
     if (numerator < 0 || numerator % 2 != 0)
-        && super::refusal_welds::pinch_vertex_fans_enabled()
         && brep_geometry::env_read::var("BREP_CUSP_BEFORE_WELD").as_deref() != Ok("0")
     {
         let mut vertices = assembler.vertices.clone();
@@ -676,7 +676,7 @@ fn assemble_fragments_impl(
             }
         }
     }
-    if (numerator < 0 || numerator % 2 != 0) && super::refusal_welds::pinch_vertex_fans_enabled() {
+    if numerator < 0 || numerator % 2 != 0 {
         // PINCH VERTICES: a shell that touches itself at a point counts that
         // point once per fan (`split_pinched_vertices_by_fan`).
         let split = super::refusal_welds::split_pinched_vertices_by_fan(
@@ -897,10 +897,7 @@ fn assemble_fragments_impl(
             .collect()
     });
     let stage_started = Instant::now();
-    let mut solid = match &touched_vertices {
-        Some(vertices) => crate::coalesce::merge_curve_continuation_edges_at(&solid, tolerance, vertices)?,
-        None => merge_curve_continuation_edges(&solid, tolerance)?,
-    };
+    let mut solid = merge_curve_continuation_edges_owned(solid, tolerance, touched_vertices.as_ref())?;
     if profile {
         profile_line!(
             "assemble.continuation_ms={:.2}",
@@ -1062,7 +1059,7 @@ fn assemble_fragments_impl(
             // the ring can hold a rebuilt edge or a refitted trim. A kept
             // change makes its faces examined from here on.
             let widened = match &scope {
-                Some(scope) if crate::boolean::touch::changed_ring_on() => {
+                Some(scope) => {
                     let mut faces = scope.examined.clone();
                     faces.extend(changed_faces(&solid, &settled, &rebuilt, &[&trims, &inherited]));
                     Some(faces)
@@ -1224,8 +1221,7 @@ fn assemble_fragments_impl(
         && declared_kind == crate::BodyKind::Solid
         && imprint.cosurface_pairs.is_empty()
         && imprint.tangent_sections.is_empty()
-        && sign_check_void_shells_enabled()
-        && (!sign_chords_analytic_only_enabled() || every_face_analytic(&solid));
+        && every_face_analytic(&solid);
     let chords_positive = chords_admitted
         && orientation_by_chords(&solid, &aims, scope.as_ref(), tolerance, profile || sign_chords == crate::env_read::Mode::Check);
     if (chords_positive && sign_chords == crate::env_read::Mode::On) || super::exact_sections() {
@@ -1260,11 +1256,11 @@ fn assemble_fragments_impl(
                     kind: crate::BodyKind::Solid,
                 };
                 let subset_volume = solid_signed_volume_for_sign(&subset, bar).or_refuse(KernelStage::Sew, "solid_signed_volume")?;
-                // VOID SHELLS (`BREP_SIGN_CHECK_VOID_SHELLS`): when every touched
-                // shell bounds a void (a post grown up into a hollow dome's cavity
-                // touches only the cavity), the subset reads negative by design;
-                // the sign that matters is the whole solid's.
-                if subset_volume <= bar && sign_check_void_shells_enabled() {
+                // VOID SHELLS: when every touched shell bounds a void (a post
+                // grown up into a hollow dome's cavity touches only the cavity),
+                // the subset reads negative by design; the sign that matters is
+                // the whole solid's.
+                if subset_volume <= bar {
                     Some(solid_signed_volume_for_sign(&solid, bar).or_refuse(KernelStage::Sew, "solid_signed_volume")?)
                 } else {
                     Some(subset_volume)
@@ -1307,39 +1303,26 @@ fn sign_chords_mode() -> crate::env_read::Mode {
     crate::mode_switch!("BREP_BOOLEAN_SIGN_CHORDS", true)
 }
 
-/// `BREP_SIGN_CHORDS_ANALYTIC_ONLY` (default on; `0`/`off` lets chords read any
-/// result): the chords read a result only when every one of its faces has a
+/// The chords read a result only when every one of its faces has a
 /// recognised analytic carrier (`NurbsSurface::analytic`: planes, revolution
 /// quadrics and tori, and revolutions of a spline generatrix). A chord
 /// meets every face in its path, and against a freeform wall each crossing is
 /// a Newton search over the whole patch: on a screw thread's helicoidal walls
 /// the chords cost 3.2 s where the volume certificate they replace costs a
-/// fraction of that (a fine thread with sharp crests: 4.2 s off, 7.3 s on, release build).
-/// Every result that gained from the chords on the floor rows is all analytic.
-fn sign_chords_analytic_only_enabled() -> bool {
-    switch!("BREP_SIGN_CHORDS_ANALYTIC_ONLY", true)
-}
-
+/// fraction of that.
+///
+/// The gate also admits a face whose carrier is a recognised linear extrusion
+/// (a profile swept straight: a sweep slid along a line). A chord still
+/// crosses such a face by the sampled Newton search a non-analytic face
+/// takes, but over a patch straight along its rulings that search is short;
+/// a screw thread's helicoid, where it costs seconds, is no extrusion and
+/// stays with the volume.
 fn every_face_analytic(solid: &BrepSolid) -> bool {
-    let extrusions = sign_chords_extrusions_enabled();
     solid
         .shells
         .iter()
         .flat_map(|shell| &shell.faces)
-        .all(|face| face.surface.analytic().is_some() || (extrusions && face.surface.linear_extrusion().is_some()))
-}
-
-/// `BREP_SIGN_CHORDS_EXTRUSIONS` (on by default; `=0` keeps the gate to analytic
-/// carriers): the analytic-only gate of the
-/// sign chords ([`sign_chords_analytic_only_enabled`]) also admits a face
-/// whose carrier is a recognised linear extrusion (a profile swept straight:
-/// a sweep slid along a line). A chord still crosses such a face by the
-/// sampled Newton search a non-analytic face takes, but over a patch straight
-/// along its rulings that search is short; a screw thread's helicoid, where
-/// it costs seconds, is no extrusion and stays with the volume. A ring leaning 35 degrees pushed into a block: the
-/// sign check fell from 370 ms to 37 ms, the body the same to the bit.
-fn sign_chords_extrusions_enabled() -> bool {
-    switch!("BREP_SIGN_CHORDS_EXTRUSIONS", true)
+        .all(|face| face.surface.analytic().is_some() || face.surface.linear_extrusion().is_some())
 }
 
 /// Whether chords read the assembled solid as positively oriented at every
@@ -1409,13 +1392,6 @@ fn orientation_by_chords(
     positive
 }
 
-/// `BREP_SIGN_CHECK_VOID_SHELLS` (default on; `=0` restores reading the touched
-/// shells alone): the assembly's sign check reads the whole solid when its
-/// touched shells alone read non-positive, as a set of void shells does.
-fn sign_check_void_shells_enabled() -> bool {
-    switch!("BREP_SIGN_CHECK_VOID_SHELLS", true)
-}
-
 /// `BREP_FRAGMENT_CANONICAL_ORDER` (lane X, fillet-bore-notch): the assembler
 /// builds the fragments in [`crate::fragment::canonical_fragment_order`], so the
 /// `_1`, `_2` names of a split face's pieces and every id do not follow a tie
@@ -1475,7 +1451,7 @@ pub(in crate::boolean) fn assemble_fragments_scoped(
 /// [`assemble_fragments`] whose inherited-trim challenger reads the faces
 /// `touch` names as touched and their ring only (the `examined` set of a
 /// scoped assembly); the weld and every other pass read the whole solid as
-/// [`assemble_fragments`] does. The n-ary arrangement's `BREP_NARY_SCOPED`.
+/// [`assemble_fragments`] does. The n-ary arrangement assembles through it.
 pub(in crate::boolean) fn assemble_fragments_inherited_scoped(
     selected: Vec<FaceFragmentRecord>,
     solids: &HashMap<u8, &BrepSolid>,

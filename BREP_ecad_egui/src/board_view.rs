@@ -3,6 +3,7 @@ use crate::grips::{self, Handle};
 use super::*;
 use crate::actions::{Action, ActionGroup, command, key, sheet_action};
 use brep_ecad_core::autoroute::RouteJob;
+use brep_ecad_core::board::DrcJob;
 use brep_ecad_core::board::{
     Airwire, Board, BoardSync, ClassReason, Connectivity, CopperRef, DEFAULT_CLASS, DesignRules, NetClass, Pad, Placement, Shape, Track,
     Via, ViaKind, ViaPolicy, Violation, ViolationKind, Zone, layer_name, needs_footprint, rectangle,
@@ -570,6 +571,9 @@ fn zone_words(zone: &Zone, report: &ZoneReport, layer_count: u8, pads: &dyn Fn(C
             )
         })
         .collect();
+    if let Some(error) = &report.error {
+        return error.clone();
+    }
     if let Some(why) = &report.empty_because {
         return format!("{head}: nothing filled, because {why}.{unstitched}");
     }
@@ -635,8 +639,13 @@ pub(crate) struct BoardView {
     draft: Option<Draft>,
     diagonal_first: bool,
     job: Option<RouteJob>,
+    /// The design rule check running a step a frame, with the board and the
+    /// pins' nets as it started ([`Editor::poll_design_rule_check`]).
+    drc_job: Option<DrcCheck>,
     pub message: String,
     pub(crate) violations: Option<Vec<Violation>>,
+    /// The findings are of a board that changed while the check ran.
+    drc_stale: bool,
     /// Set when the check ran, for the host to take ([`Editor::take_drc_run`])
     /// and answer with what only it can measure ([`Editor::add_board_findings`]).
     pub(crate) drc_ran: bool,
@@ -682,12 +691,25 @@ pub(crate) struct BoardView {
     /// showing a stale fill. Taken from the first board seen when nothing has
     /// been filled yet ([`Editor::seed_fill_baseline`]).
     filled_from: Option<Board>,
+    /// The copper connectivity and ratsnest of the last frame, kept while
+    /// their inputs are unchanged ([`crate::board_cache`]).
+    copper: crate::board_cache::CopperCache,
+    /// The zones' fills as meshes in board units, kept while each piece is
+    /// unchanged ([`crate::pour_mesh`]).
+    pours: crate::pour_mesh::PourMeshes,
     /// Whether the fill the document was OPENED with already differed from what
     /// a fill of its copper makes — saved stale, a track drawn after the pour —
     /// which a comparison with the board as opened cannot see. Cleared by the
     /// next fill.
     opened_stale: bool,
 }
+/// A design rule check under way, and what it started from.
+struct DrcCheck {
+    before: Board,
+    pins: BTreeMap<(Uuid, String), String>,
+    job: DrcJob,
+}
+
 impl Default for BoardView {
     fn default() -> Self {
         Self {
@@ -708,6 +730,8 @@ impl Default for BoardView {
             draft: None,
             diagonal_first: false,
             job: None,
+            drc_job: None,
+            drc_stale: false,
             message: String::new(),
             violations: None,
             drc_ran: false,
@@ -732,6 +756,8 @@ impl Default for BoardView {
             zone_reports: BTreeMap::new(),
             filled_from: None,
             opened_stale: false,
+            copper: Default::default(),
+            pours: Default::default(),
         }
     }
 }
@@ -854,6 +880,7 @@ fn violation_kind(kind: ViolationKind) -> &'static str {
         ViolationKind::Courtyard => "Courtyard",
         ViolationKind::AnnularRing => "Ring",
         ViolationKind::Hole => "Hole",
+        ViolationKind::HoleToCopper => "Hole to copper",
         ViolationKind::Stitching => "Stitching",
         ViolationKind::Unrouted => "Unrouted",
         ViolationKind::PinSeat => "Seat",
@@ -1290,16 +1317,90 @@ impl Editor {
     /// (the check is of the copper the board would be made with, and that is a
     /// fresh fill), then the board's findings listed. The host adds its own on
     /// the next frame ([`Self::take_drc_run`]).
+    /// Refill the zones and check the board, at once.
     pub fn run_design_rule_check(&mut self) {
-        if !self.document.board.zones.is_empty() {
-            let mut reports = vec![];
-            self.transaction(|d| reports = d.fill_zones());
-            self.note_filled();
-            self.zone_reports_words(&reports);
+        self.board_view.drc_job = Some(self.drc_check());
+        self.finish_design_rule_check();
+    }
+
+    /// The Inspector's button: a small board is checked at once, a big one a
+    /// step a frame behind a progress window with Cancel
+    /// ([`Self::poll_design_rule_check`]).
+    fn start_design_rule_check(&mut self) {
+        let check = self.drc_check();
+        let small = check.job.is_small();
+        self.board_view.drc_job = Some(check);
+        if small {
+            self.finish_design_rule_check();
         }
-        self.board_view.violations = Some(self.document.board_drc());
+    }
+
+    fn drc_check(&self) -> DrcCheck {
+        let netlist = self.document.netlist();
+        DrcCheck {
+            before: self.document.board.clone(),
+            pins: brep_ecad_core::board::pin_nets(&netlist),
+            job: DrcJob::new(self.document.board.clone(), netlist, true),
+        }
+    }
+
+    fn finish_design_rule_check(&mut self) {
+        if let Some(mut check) = self.board_view.drc_job.take() {
+            check.job.run_to_end();
+            self.land_design_rule_check(check);
+        }
+    }
+
+    /// Show what a finished check found. The refill goes in, as one edit, only
+    /// onto the board it was poured for: when the board or its nets changed
+    /// while the check ran, nothing is changed and the findings are marked out
+    /// of date.
+    fn land_design_rule_check(&mut self, check: DrcCheck) {
+        let Some(outcome) = check.job.finish() else { return };
+        let current = self.document.board == check.before
+            && brep_ecad_core::board::pin_nets(&self.document.netlist()) == check.pins;
+        if let (Some(reports), true) = (&outcome.reports, current) {
+            let fills: Vec<_> = outcome.board.zones.iter().map(|z| z.fill.clone()).collect();
+            self.transaction(|d| {
+                for (zone, fill) in d.board.zones.iter_mut().zip(fills) {
+                    zone.fill = fill;
+                }
+            });
+            self.note_filled(reports);
+            self.zone_reports_words(reports);
+        }
+        self.board_view.violations = Some(outcome.violations);
+        self.board_view.drc_stale = !current;
         self.board_view.focused_violation = None;
         self.board_view.drc_ran = true;
+    }
+
+    /// Step a running check once a frame, with its progress and Cancel.
+    fn poll_design_rule_check(&mut self, ctx: &egui::Context) {
+        let Some(mut check) = self.board_view.drc_job.take() else {
+            return;
+        };
+        let progress = check.job.step();
+        ctx.request_repaint();
+        if check.job.is_finished() {
+            self.land_design_rule_check(check);
+            return;
+        }
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::new("drc-progress")).show(ctx, |ui| {
+            ui.set_min_width(320.);
+            ui.heading("Design rule check");
+            ui.add(egui::ProgressBar::new(progress.done as f32 / progress.total.max(1) as f32).show_percentage());
+            ui.label(format!("{} ({} of {})", progress.doing, progress.done + 1, progress.total));
+            if ui.button("Cancel design rule check").clicked() {
+                cancel = true;
+            }
+        });
+        if cancel {
+            self.board_view.message = "Design rule check cancelled; the board was not changed.".into();
+        } else {
+            self.board_view.drc_job = Some(check);
+        }
     }
 
     /// Whether the design rule check ran since the host last asked. The host
@@ -1324,7 +1425,7 @@ impl Editor {
         }
         self.cancel();
         self.view = view;
-        if view == View::Board {
+        if view == View::Board && !self.editing_schematic_page() {
             self.sync_board();
         }
     }
@@ -1595,9 +1696,15 @@ impl Editor {
         // the warning red a refused edit gets.
         self.note = Some(line);
     }
-    /// True while the autorouter is running; the host should avoid replacing documents.
+    /// True while the autorouter or the design rule check is running; the host
+    /// should avoid replacing documents.
     pub fn routing(&self) -> bool {
-        self.board_view.job.is_some()
+        self.board_view.job.is_some() || self.board_view.drc_job.is_some()
+    }
+
+    /// True while the design rule check is running.
+    pub fn checking(&self) -> bool {
+        self.board_view.drc_job.is_some()
     }
     fn set_board_tool(&mut self, tool: BoardTool) {
         if self.board_view.tool != tool {
@@ -1683,6 +1790,7 @@ impl Editor {
     pub(crate) fn reset_board_gestures(&mut self) {
         self.cancel_board();
         self.board_view.job = None;
+        self.board_view.drc_job = None;
         self.board_view.selected = None;
         self.board_view.filled_from = None;
         self.board_view.opened_stale = false;
@@ -1902,14 +2010,15 @@ impl Editor {
         let cutout = BoardCutout::new(corners);
         let id = cutout.id;
         let refill = !self.document.board.zones.is_empty();
+        let mut reports = vec![];
         self.transaction(|d| {
             d.board.cutouts.push(cutout);
             if refill {
-                d.fill_zones();
+                reports = d.fill_zones();
             }
         });
         if refill {
-            self.note_filled();
+            self.note_filled(&reports);
         }
         self.board_view.tool = BoardTool::Select;
         self.board_view.selected = Some(BoardSelection::Cutout(id));
@@ -2017,7 +2126,7 @@ impl Editor {
             BoardSelection::Via(id) => b.vias.iter().find(|v| v.id == id).map(|v| vec![v.at]).unwrap_or_default(),
             BoardSelection::Zone(id) => b.zones.iter().find(|z| z.id == id).map(|z| z.outline.clone()).unwrap_or_default(),
             BoardSelection::Drawing(id) => b.graphics.iter().find(|g| g.id == id).map(|g| grips::graphic_points(&g.graphic.shape)).unwrap_or_default(),
-            BoardSelection::Cutout(id) => b.cutouts.iter().find(|c| c.id == id).map(|c| c.points.clone()).unwrap_or_default(),
+            BoardSelection::Cutout(id) => b.cutouts.iter().find(|c| c.id == id).map(|c| c.points.display_points().into_owned()).unwrap_or_default(),
         }
     }
     /// Apply a box drawn over `area` (screen): left to right takes the items
@@ -2074,8 +2183,10 @@ impl Editor {
                     }
                 }
                 BoardSelection::Cutout(id) => {
-                    if let Some(c) = board.cutouts.iter_mut().find(|c| c.id == id) {
-                        c.points.iter_mut().for_each(|p| *p = p.offset(delta));
+                    if let Some(c) = board.cutouts.iter_mut().find(|c| c.id == id)
+                        && let Ok(points) = c.points.translated(delta)
+                    {
+                        c.points = points;
                     }
                 }
                 _ => {}
@@ -2125,7 +2236,14 @@ impl Editor {
                     }
                 },
                 BoardSelection::Cutout(id) => if let Some(c) = board.cutouts.iter_mut().find(|c| c.id == id) {
-                    c.points.iter_mut().for_each(|p| *p = turn(*p));
+                    match c.points.turned(about) {
+                        Ok(points) => c.points = points,
+                        Err(why) => {
+                            self.document = before;
+                            self.board_view.message = format!("Cutout could not be turned: {why}.");
+                            return;
+                        }
+                    }
                 },
                 _ => {}
             }
@@ -2149,7 +2267,7 @@ impl Editor {
     fn group_cutout_refusal(&self, what: &str) -> Option<String> {
         let board = &self.document.board;
         board.cutouts.iter().enumerate().find_map(|(n, c)| {
-            board.cutout_problem(&c.points, Some(n)).map(|why| format!("Not {what}: cutout {} {why}.", n + 1))
+            board.cutout_profile_problem(&c.points, Some(n)).map(|why| format!("Not {what}: cutout {} {why}.", n + 1))
         })
     }
     /// Refill the zones, inside the same undo step, when a zone or cutout of the group moved.
@@ -2157,7 +2275,7 @@ impl Editor {
         let moved = members.iter().any(|m| matches!(m, BoardSelection::Zone(_) | BoardSelection::Cutout(_)));
         if moved && !self.document.board.zones.is_empty() && before.board != self.document.board {
             let reports = self.document.fill_zones();
-            self.note_filled();
+            self.note_filled(&reports);
             self.zone_reports_words(&reports);
         }
     }
@@ -2203,6 +2321,7 @@ impl Editor {
         let members = self.board_view.members();
         let refill = members.iter().any(|m| matches!(m, BoardSelection::Zone(_) | BoardSelection::Cutout(_)))
             && !self.document.board.zones.is_empty();
+        let mut reports = vec![];
         self.transaction(|d| {
             for m in &members {
                 match *m {
@@ -2216,11 +2335,11 @@ impl Editor {
                 }
             }
             if refill {
-                d.fill_zones();
+                reports = d.fill_zones();
             }
         });
         if refill {
-            self.note_filled();
+            self.note_filled(&reports);
         }
         self.board_view.selected = None;
         self.board_view.also.clear();
@@ -2274,12 +2393,18 @@ impl Editor {
             Some(BoardSelection::Cutout(id)) => {
                 let Some(k) = board.cutouts.iter().position(|c| c.id == id) else { return };
                 let mut points = board.cutouts[k].points.clone();
-                let Some(about) = grips::pivot(&points) else { return };
-                if !grips::turn_points(&mut points, about) {
+                let Some(about) = grips::pivot(&points.display_points()) else { return };
+                let turned = if let Some(polygon) = points.polygon_mut() {
+                    grips::turn_points(polygon, about)
+                } else if let Ok(turned) = points.turned(about) {
+                    points = turned;
+                    true
+                } else { false };
+                if !turned {
                     self.board_view.message = format!("Not turned: cutout {} would leave the drawing area.", k + 1);
                     return;
                 }
-                if let Some(why) = board.cutout_problem(&points, Some(k)) {
+                if let Some(why) = board.cutout_profile_problem(&points, Some(k)) {
                     self.board_view.message = format!("Not turned: cutout {} {why}.", k + 1);
                     return;
                 }
@@ -2288,8 +2413,8 @@ impl Editor {
                 // Copper keeps clear of the cutout where it now is, inside the
                 // same undo step, as after a move.
                 if !self.document.board.zones.is_empty() {
-                    self.document.fill_zones();
-                    self.note_filled();
+                    let reports = self.document.fill_zones();
+                    self.note_filled(&reports);
                 }
                 self.commit(before, None);
             }
@@ -2323,11 +2448,12 @@ impl Editor {
                 self.board_view.selected = None;
             }
             Some(BoardSelection::Zone(id)) => {
+                let mut reports = vec![];
                 self.transaction(|d| {
                     d.board.zones.retain(|z| z.id != id);
-                    d.fill_zones();
+                    reports = d.fill_zones();
                 });
-                self.note_filled();
+                self.note_filled(&reports);
                 self.board_view.selected = None;
             }
             Some(BoardSelection::Part(id)) => {
@@ -2340,14 +2466,15 @@ impl Editor {
             }
             Some(BoardSelection::Cutout(id)) => {
                 let refill = !self.document.board.zones.is_empty();
+                let mut reports = vec![];
                 self.transaction(|d| {
                     d.board.cutouts.retain(|c| c.id != id);
                     if refill {
-                        d.fill_zones();
+                        reports = d.fill_zones();
                     }
                 });
                 if refill {
-                    self.note_filled();
+                    self.note_filled(&reports);
                 }
                 self.board_view.selected = None;
             }
@@ -2388,7 +2515,12 @@ impl Editor {
         }
     }
     /// Remember the board the zones were just filled from.
-    fn note_filled(&mut self) {
+    fn note_filled(&mut self, reports: &[ZoneReport]) {
+        if let Some(error) = reports.iter().find_map(|report| report.error.as_ref()) {
+            self.board_view.opened_stale = true;
+            self.board_view.message = error.clone();
+            return;
+        }
         self.board_view.filled_from = Some(self.document.board.clone());
         self.board_view.opened_stale = false;
     }
@@ -2401,7 +2533,7 @@ impl Editor {
         if self.board_view.filled_from.is_some() || self.document.board.zones.is_empty() {
             return;
         }
-        self.note_filled();
+        self.note_filled(&[]);
         self.board_view.opened_stale = self.document.board.zones_stale(&self.document.netlist());
         if self.board_view.opened_stale {
             // Said where the board's line is read, not only drawn on the canvas.
@@ -2443,8 +2575,11 @@ impl Editor {
     pub(crate) fn fill_zones(&mut self) {
         let mut reports = vec![];
         self.transaction(|d| reports = d.fill_zones());
-        self.note_filled();
+        self.note_filled(&reports);
         let words = self.zone_reports_words(&reports);
+        if reports.iter().any(|report| report.error.is_some()) {
+            return;
+        }
         self.board_view.message = match words.len() {
             0 => "There are no zones to fill.".into(),
             _ => format!("Zones filled. {}", words.join(" ")),
@@ -2503,7 +2638,7 @@ impl Editor {
             d.board.zones.push(zone);
             reports = d.fill_zones();
         });
-        self.note_filled();
+        self.note_filled(&reports);
         let words = self.zone_reports_words(&reports);
         self.board_view.tool = BoardTool::Select;
         self.board_view.selected = Some(BoardSelection::Zone(id));
@@ -3028,10 +3163,11 @@ impl Editor {
         let mut name = self.board_cutout_name(id);
         name[..1].make_ascii_uppercase();
         ui.label(egui::RichText::new(name).color(accent(ui)));
-        let area = zones::ring_area(&cutout.points).abs() / 1e6;
+        let area = cutout.points.area().abs() / 1e6;
+        let element = if cutout.points.is_curved() { "edges" } else { "corners" };
         ui.small(format!(
-            "Milled through the board · {} corners · {area:.2} mm². Copper keeps {:.2} mm from it, as from the outline; drag it to move it.",
-            cutout.points.len(),
+            "Milled through the board · {} {element} · {area:.2} mm². Copper keeps {:.2} mm from it, as from the outline; drag it to move it.",
+            cutout.points.edge_count(),
             mm(self.document.board.rules.edge_clearance)
         ));
         let delete = ui.button("Delete cutout");
@@ -3075,7 +3211,7 @@ impl Editor {
         };
         let count = self.document.board.layer_count;
         ui.label(egui::RichText::new("Zone").color(accent(ui)));
-        let holes: usize = zone.fill.iter().map(|p| p.holes.len()).sum();
+        let holes: usize = zone.fill.iter().map(|p| p.hole_count()).sum();
         // An empty fill is "no fill", not "-0.0 mm² filled in 0 piece(s)".
         let fill = if zone.fill.is_empty() {
             "no fill".to_owned()
@@ -3476,11 +3612,17 @@ impl Editor {
         let run = ui.button("Run design rule check");
         self.board_view.inspector.mark("run_drc", &run);
         if run.clicked() {
-            self.run_design_rule_check();
+            self.start_design_rule_check();
         }
         let Some(violations) = &self.board_view.violations else {
             return;
         };
+        if self.board_view.drc_stale {
+            ui.label(
+                egui::RichText::new("Out of date: the board changed while the check ran. Run it again for current findings.")
+                    .color(ui.visuals().warn_fg_color),
+            );
+        }
         if violations.is_empty() {
             ui.label(egui::RichText::new("No violations.").color(accent(ui)));
             return;
@@ -3567,10 +3709,10 @@ impl Editor {
             self.board_view.inspector.mark("apply_size", &apply);
             if apply.clicked() {
                 let mut resized = self.document.board.clone();
-                resized.outline = rectangle(min, Point::new(min.x + um(w), min.y + um(h)));
+                resized.outline = rectangle(min, Point::new(min.x + um(w), min.y + um(h))).into();
                 // A cutout the smaller board would leave hanging off it says so.
                 let stranded = resized.cutouts.iter().enumerate().find_map(|(n, c)| {
-                    resized.cutout_problem(&c.points, Some(n)).map(|why| format!("Not resized: cutout {} would then be {}.", n + 1, why.trim_start_matches("is ")))
+                    resized.cutout_profile_problem(&c.points, Some(n)).map(|why| format!("Not resized: cutout {} would then be {}.", n + 1, why.trim_start_matches("is ")))
                 });
                 if let Some(words) = stranded {
                     self.board_view.message = words;
@@ -3591,7 +3733,8 @@ impl Editor {
             let (min, max) = board.outline_bounds();
             Point::new(max.x - min.x, max.y - min.y)
         };
-        let fit = ui.button("Fit outline to parts");
+        let fit = ui.add_enabled(!self.document.board.outline.is_curved(), egui::Button::new("Fit outline to parts"))
+            .on_disabled_hover_text("Fitting replaces the profile with a rectangle.");
         self.board_view.inspector.mark("fit_outline", &fit);
         if fit.clicked() {
             let from = size(&self.document.board);
@@ -3636,7 +3779,15 @@ impl Editor {
         ui.horizontal(|ui| {
             ui.label("Copper layers");
             let mut count = self.document.board.layer_count;
-            let choices = [(1u8, "1", "1"), (2, "2", "2"), (4, "4", "4"), (6, "6", "6")];
+            // One layer, or any even count a rigid stack can have.
+            let counts: Vec<(u8, String)> = std::iter::once(1)
+                .chain((2..=brep_ecad_core::board::MAX_COPPER_LAYERS).step_by(2))
+                .map(|count| (count, count.to_string()))
+                .collect();
+            let choices: Vec<_> = counts
+                .iter()
+                .map(|(count, label)| (*count, label.as_str(), label.as_str()))
+                .collect();
             self.board_view.inspector.enum_dropdown(ui, "copper_layers", &choices, &mut count);
             if count != self.document.board.layer_count {
                 let mut draft = self.document.board.clone();
@@ -3744,6 +3895,23 @@ impl Editor {
             self.board_view.inspector.mark("rule:minimum_hole_spacing", &field);
             if field.changed() {
                 rules.min_hole_spacing = um(v);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Hole-to-copper clearance");
+            let mut v = mm(rules.hole_to_copper_clearance);
+            let field = ui
+                .add(
+                    egui::DragValue::new(&mut v)
+                        .speed(0.005)
+                        .range(0.0..=10.0)
+                        .fixed_decimals(3)
+                        .suffix(" mm"),
+                )
+                .on_hover_text("Minimum distance from the edge of a drill to copper of another net.");
+            self.board_view.inspector.mark("rule:hole_to_copper_clearance", &field);
+            if field.changed() {
+                rules.hole_to_copper_clearance = um(v);
             }
         });
         ui.label("Net widths");
@@ -4488,13 +4656,13 @@ impl Editor {
             ("canvas:corner".to_string(), Rect::from_min_size(view.canvas.min + Vec2::splat(4.), Vec2::splat(8.))),
             ("canvas:far".to_string(), Rect::from_min_size(view.canvas.max - Vec2::splat(12.), Vec2::splat(8.))),
         ];
+        // Each part's component by id, looked up once: a search per part was
+        // quadratic in the part count.
+        let references: BTreeMap<Uuid, &str> =
+            self.document.components.iter().rev().map(|c| (c.id, c.reference.as_str())).collect();
         for p in &board.placements {
-            let reference = self
-                .document
-                .components
-                .iter()
-                .find(|c| c.id == p.component)
-                .map_or_else(|| p.component.to_string(), |c| c.reference.clone());
+            let reference =
+                references.get(&p.component).map_or_else(|| p.component.to_string(), |r| (*r).to_owned());
             let (min, max) = p.courtyard();
             out.push((
                 format!("part:{reference}"),
@@ -4627,7 +4795,7 @@ impl Editor {
         // corners' box, else the middle of one of its edges. None where some
         // other item answers at every one of those points.
         for (i, c) in board.cutouts.iter().enumerate() {
-            let corners: Vec<Pos2> = c.points.iter().map(|p| view.screen(*p)).collect();
+            let corners: Vec<Pos2> = c.points.display_points().iter().map(|p| view.screen(*p)).collect();
             let n = corners.len();
             let candidates = std::iter::once(Rect::from_points(&corners).center())
                 .chain((0..n).map(|k| corners[k].lerp(corners[(k + 1) % n], 0.5)));
@@ -4677,7 +4845,7 @@ impl Editor {
                 .map(|g| grips::graphic_handles(&g.graphic.shape))
                 .unwrap_or_default(),
             Some(BoardSelection::Cutout(id)) => {
-                board.cutouts.iter().find(|c| c.id == id).map(|c| grips::ring_handles(&c.points)).unwrap_or_default()
+                board.cutouts.iter().find(|c| c.id == id).and_then(|c| c.points.polygon()).map(grips::ring_handles).unwrap_or_default()
             }
             _ => vec![],
         }
@@ -4829,11 +4997,7 @@ impl Editor {
         // whose courtyards it may cut into: within the pointer tolerance of its
         // edge, or inside it.
         if let Some(c) = board.cutouts.iter().rev().find(|c| {
-            brep_ecad_core::board::polygon_contains(&c.points, q)
-                || (0..c.points.len()).any(|i| {
-                    let (a, b) = (c.points[i], c.points[(i + 1) % c.points.len()]);
-                    Shape::segment(a, b, 0).distance_to_point(q) <= tolerance
-                })
+            c.points.contains(q) || c.points.edge_distance(q) <= tolerance
         }) {
             return Some(BoardSelection::Cutout(c.id));
         }
@@ -4883,19 +5047,20 @@ impl Editor {
             self.board_input(ui, &response, pointer);
         }
         let netlist = self.document.netlist();
-        let conn = self.document.board.connectivity(&netlist);
-        let airwires = self.document.board.ratsnest(&conn);
+        let copper = self.board_view.copper.get(&self.document.board, &netlist);
+        let (conn, airwires) = (&copper.conn, &copper.airwires);
         self.board_view.unrouted = airwires.len();
         // The leg a click would add now, judged for clearance while it is only a
         // preview: the click places this very leg ([`Self::route_click`]).
         let leg = match (&self.board_view.draft, pointer) {
             (Some(draft), Some(p)) => {
                 let (target, anchor) = self.route_target(p);
-                Some(self.draft_leg(&conn, draft, target, anchor.is_some()))
+                Some(self.draft_leg(conn, draft, target, anchor.is_some()))
             }
             _ => None,
         };
-        self.paint_board(&painter, &airwires, pointer, leg.as_ref());
+        self.board_view.pours.refresh(&self.document.board);
+        self.paint_board(&painter, airwires, pointer, leg.as_ref());
         if let (Some((from, _)), Some(to)) = (self.board_view.boxing, pointer) {
             crate::footprint_editor::paint_box(&painter, from, to, ACCENT);
         }
@@ -4971,6 +5136,7 @@ impl Editor {
             );
         }
         self.poll_autoroute(&ctx);
+        self.poll_design_rule_check(&ctx);
     }
     fn board_input(&mut self, ui: &mut egui::Ui, response: &egui::Response, pointer: Option<Pos2>) {
         // A line in the Inspector is news about the last thing done, and it is spent
@@ -5256,10 +5422,10 @@ impl Editor {
                             }
                         }
                         Subject::Cutout(id) => {
-                            if let Some(c) = board.cutouts.iter_mut().find(|c| c.id == id) {
-                                for p in &mut c.points {
-                                    *p = Point::new(p.x + delta.x, p.y + delta.y);
-                                }
+                            if let Some(c) = board.cutouts.iter_mut().find(|c| c.id == id)
+                                && let Ok(points) = c.points.translated(delta)
+                            {
+                                c.points = points;
                             }
                         }
                         // A handle goes to the pointer's grid point; Shift keeps
@@ -5282,8 +5448,8 @@ impl Editor {
                             if let (Some(c), Some(was)) = (
                                 board.cutouts.iter_mut().find(|c| c.id == id),
                                 before.board.cutouts.iter().find(|c| c.id == id),
-                            ) {
-                                grips::drag_ring(&mut c.points, &was.points, h, to, keep);
+                            ) && let (Some(points), Some(old)) = (c.points.polygon_mut(), was.points.polygon()) {
+                                grips::drag_ring(points, old, h, to, keep);
                             }
                         }
                     }
@@ -5353,7 +5519,7 @@ impl Editor {
                     let refused = cutout_moved
                         .then(|| {
                             board.cutouts.iter().enumerate().find_map(|(n, c)| {
-                                board.cutout_problem(&c.points, Some(n)).map(|why| format!("Not moved: cutout {} {why}.", n + 1))
+                                board.cutout_profile_problem(&c.points, Some(n)).map(|why| format!("Not moved: cutout {} {why}.", n + 1))
                             })
                         })
                         .flatten();
@@ -5363,7 +5529,7 @@ impl Editor {
                     } else {
                         if zone_moved || (cutout_moved && !self.document.board.zones.is_empty()) {
                             let reports = self.document.fill_zones();
-                            self.note_filled();
+                            self.note_filled(&reports);
                             let words = self.zone_reports_words(&reports);
                             if let Some(BoardSelection::Zone(id)) = self.board_view.selected
                                 && let Some(k) = self.document.board.zones.iter().position(|z| z.id == id)
@@ -5444,15 +5610,17 @@ impl Editor {
         let board = &self.document.board;
         let count = board.layer_count;
         painter.rect_filled(view.canvas, 0., BACKGROUND);
-        let outline: Vec<Pos2> = board.outline.iter().map(|p| view.screen(*p)).collect();
+        let outline: Vec<Pos2> = board.outline.display_points().iter().map(|p| view.screen(*p)).collect();
         if board.outline_is_rectangle() {
             painter.rect_filled(Rect::from_points(&outline), 0., SUBSTRATE);
+        } else if board.outline.is_curved() {
+            paint_filled(painter, &outline, SUBSTRATE);
         }
         painter.add(egui::Shape::closed_line(outline, Stroke::new(1.5, EDGE)));
         // Each cutout is a hole: the background shows through it. Its edge is
         // drawn over the copper, further down.
         for c in &board.cutouts {
-            let ring: Vec<Pos2> = c.points.iter().map(|p| view.screen(*p)).collect();
+            let ring: Vec<Pos2> = c.points.display_points().iter().map(|p| view.screen(*p)).collect();
             paint_filled(painter, &ring, BACKGROUND);
         }
         let paint_shape = |shape: &Shape, color: Color32| match *shape {
@@ -5513,25 +5681,14 @@ impl Editor {
             };
             // A zone under everything else on its layer: its fill as the layer's
             // colour, see-through, and its outline dashed round it.
-            for zone in board.zones.iter().filter(|z| z.layer == layer) {
+            for (z, zone) in board.zones.iter().enumerate().filter(|(_, z)| z.layer == layer) {
                 // Fainter than the layer's tracks and pads, which are drawn over
                 // it in the layer's full colour, so copper on the zone's net still
                 // reads as tracks and pads and not as more fill.
                 let fill = if layer == active { base.gamma_multiply(0.3) } else { base.gamma_multiply(0.14) };
-                let mut mesh = egui::epaint::Mesh::default();
-                for piece in &zone.fill {
-                    let rings: Vec<&[Point]> = std::iter::once(piece.outer.as_slice())
-                        .chain(piece.holes.iter().map(Vec::as_slice))
-                        .collect();
-                    for tri in zones::fill_triangles(&rings) {
-                        let base_index = mesh.vertices.len() as u32;
-                        for (x, y) in tri {
-                            let at = view.canvas.center() + view.pan + Vec2::new(x as f32, y as f32) * view.zoom;
-                            mesh.colored_vertex(at, fill);
-                        }
-                        mesh.add_triangle(base_index, base_index + 1, base_index + 2);
-                    }
-                }
+                let mesh = view.pours.mesh(z, fill, |x, y| {
+                    view.canvas.center() + view.pan + Vec2::new(x as f32, y as f32) * view.zoom
+                });
                 painter.add(egui::Shape::mesh(mesh));
                 let mut ring: Vec<Pos2> = zone.outline.iter().map(|p| view.screen(*p)).collect();
                 ring.extend(ring.first().copied());
@@ -5674,7 +5831,7 @@ impl Editor {
         // The cutouts' edges, over the copper: Edge.Cuts, the selected one in the
         // accent.
         for c in &board.cutouts {
-            let ring: Vec<Pos2> = c.points.iter().map(|p| view.screen(*p)).collect();
+            let ring: Vec<Pos2> = c.points.display_points().iter().map(|p| view.screen(*p)).collect();
             let chosen = view.is_member(BoardSelection::Cutout(c.id));
             painter.add(egui::Shape::closed_line(ring, Stroke::new(if chosen { 2.5 } else { 1.5 }, if chosen { ACCENT } else { EDGE })));
         }

@@ -336,7 +336,7 @@ pub(super) fn sweep_outline(seam: &Seam, sides: &[Side], trim: &Trim) -> Result<
             let after = trim.ends[1].map_or(0.0, |(_, _, extend)| extend);
             let shift = seam.tangent.scale(-before);
             let profile = sides.iter().map(|side| side.moved(shift).curve()).collect::<Result<Vec<_>, _>>()?;
-            let mut solid = crate::extrude_profile_brep(&profile, seam.tangent, seam.length + before + after)
+            let mut solid = crate::extrude_profile_brep_per_curve(&profile, seam.tangent, seam.length + before + after)
                 .map_err(|error| error.to_string())?;
             for (end, cut) in trim.ends.iter().enumerate() {
                 let Some((point, normal, _)) = cut else { continue };
@@ -428,7 +428,7 @@ fn solid_bounds_contain(solid: &crate::BrepSolid, points: &[Vec3], tolerance: f6
 /// A bead built by a weld feature (every face a bead face) offers no joint
 /// faces to another weld; a body a bead was merged into still does. Every
 /// body, beads included, is an obstacle to the bead.
-fn is_weld_bead(solid: &crate::BrepSolid) -> bool {
+pub(super) fn is_weld_bead(solid: &crate::BrepSolid) -> bool {
     solid.shells.iter().flat_map(|shell| &shell.faces)
         .all(|face| face.name.as_deref().is_some_and(|name| name.contains(":BeadFace")))
 }
@@ -1630,7 +1630,7 @@ fn empty(refusal: &crate::KernelRefusal) -> bool {
 /// The volume two bodies share; a touching-only pair shares none.
 pub(super) fn common_volume(a: &crate::BrepSolid, b: &crate::BrepSolid) -> Result<f64, NoFit> {
     match boolean(a, b, crate::BooleanOperation::Intersect) {
-        Ok(common) => crate::solid_mass_properties(&common).map(|m| m.volume.abs())
+        Ok(common) => brep_topology::solid_mass_properties(&common).map(|m| m.volume.abs())
             .map_err(|error| format!("could not measure the common part: {error}")),
         Err(refusal) if empty(&refusal) => Ok(0.0),
         Err(refusal) => Err(format!("could not check the bead against the base metal: {refusal}")),
@@ -1692,7 +1692,7 @@ pub(super) fn backed(slab: &crate::BrepSolid, body: &crate::BrepSolid) -> Result
     match boolean(slab, body, crate::BooleanOperation::Subtract) {
         Err(refusal) if empty(&refusal) => Ok(Ok(())),
         Ok(rest) => {
-            let left = crate::solid_mass_properties(&rest).map(|m| m.volume.abs()).unwrap_or(f64::INFINITY);
+            let left = brep_topology::solid_mass_properties(&rest).map(|m| m.volume.abs()).unwrap_or(f64::INFINITY);
             Ok(if left > LEFTOVER_VOLUME { Err(format!("{left} of the support slab lies outside the part")) } else { Ok(()) })
         }
         Err(refusal) => Ok(Err(format!("could not check the support: {refusal}"))),
@@ -1726,7 +1726,7 @@ pub(super) fn supported(seam: &Seam, joint: &Fit, legs: [f64; 2], trim: &Trim) -
         match boolean(&slab, &body, crate::BooleanOperation::Subtract) {
             Err(refusal) if empty(&refusal) => {}
             Ok(rest) => {
-                let left = crate::solid_mass_properties(&rest).map(|m| m.volume.abs()).unwrap_or(f64::INFINITY);
+                let left = brep_topology::solid_mass_properties(&rest).map(|m| m.volume.abs()).unwrap_or(f64::INFINITY);
                 if left > LEFTOVER_VOLUME {
                     return Ok(Err(format!("leg {size} is not supported along its whole length by joint face {}", face.name)));
                 }

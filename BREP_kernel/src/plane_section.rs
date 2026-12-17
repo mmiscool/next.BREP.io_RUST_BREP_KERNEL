@@ -9,21 +9,22 @@
 //! an edge curve, so it lies on the plane and on the boundary to the accuracy
 //! the boolean built those edges to.
 
+#[path = "plane_section_annulus.rs"]
+mod annulus;
+#[path = "plane_section_crescent.rs"]
+mod crescent;
 #[path = "plane_section_curves.rs"]
 mod face_curves;
+#[path = "plane_section_lens.rs"]
+mod lens;
 #[path = "plane_section_level.rs"]
 mod level;
+#[path = "plane_section_torus_rod.rs"]
+mod torus_rod;
 
 use crate::{face_area, shell_vector_areas, solid_piece_by_plane, BrepSolid, FaceRecord, KernelRefusal, KernelStage, NurbsCurve, Vec3};
 
-/// `BREP_SECTION_SUB_BAND_AREA` (default on, `=0` restores the refusal): a
-/// cut whose regions are thinner than the boolean's weld band is measured by
-/// [`sub_band_area`] instead of refused.
-fn sub_band_area_enabled() -> bool {
-    crate::switch!("BREP_SECTION_SUB_BAND_AREA", true)
-}
-
-/// `BREP_SECTION_PLANE_IN_A_FACE` (default off; `=1` enables): a plane that
+/// `BREP_SECTION_PLANE_IN_A_FACE` (default on; `=0` off): a plane that
 /// touches the solid from outside, every control point on one side of it or on
 /// it, and holds one or more of the solid's planar faces cuts the solid in
 /// those faces ([`faces_on_a_touching_plane`]) instead of missing it.
@@ -34,7 +35,7 @@ fn sub_band_area_enabled() -> bool {
 /// the cut was taken as a miss, with no curve, where the face's outline is the
 /// answer the same plane gets when the round-off falls the other way.
 fn plane_in_a_face_enabled() -> bool {
-    crate::switch!("BREP_SECTION_PLANE_IN_A_FACE", false)
+    crate::switch!("BREP_SECTION_PLANE_IN_A_FACE", true)
 }
 
 /// The indices of `solid`'s planar faces lying in the plane through `origin`
@@ -183,10 +184,10 @@ fn cut_by(solid: &BrepSolid, origin: Vec3, unit: Vec3, low: f64, high: f64) -> R
                     if lumps_part(solid, &piece, &other_piece, origin, unit, other, tolerance) {
                         return Ok(Cut::Miss);
                     }
-                    if sub_band_area_enabled() {
-                        if let Some(area) = sub_band_area(solid, &piece, &other_piece, unit, piece_above) {
-                            return Ok(Cut::SubBand(area));
-                        }
+                    // A cut whose regions are thinner than the boolean's weld band is measured
+                    // by [`sub_band_area`] instead of refused.
+                    if let Some(area) = sub_band_area(solid, &piece, &other_piece, unit, piece_above) {
+                        return Ok(Cut::SubBand(area));
                     }
                     // The faces' own plane-section curves, where the pieces' residuals do not read
                     // the area above their noise (`BREP_SECTION_FACE_CURVES`, default on; =0 restores the refusal).
@@ -284,7 +285,7 @@ fn lumps_part(solid: &BrepSolid, first: &BrepSolid, second: &BrepSolid, origin: 
     if !(side(first, !second_above) && side(second, second_above)) {
         return false;
     }
-    match (crate::solid_mass_properties(solid), crate::solid_mass_properties(first), crate::solid_mass_properties(second)) {
+    match (brep_topology::solid_mass_properties(solid), brep_topology::solid_mass_properties(first), brep_topology::solid_mass_properties(second)) {
         // A lost or turned lump moves the sum by a whole lump; the mass
         // integrals of swept faces carry a few parts in 1e9.
         (Ok(whole), Ok(a), Ok(b)) => (a.volume + b.volume - whole.volume).abs() <= 1e-6 * whole.volume.abs().max(f64::MIN_POSITIVE),
@@ -400,17 +401,111 @@ pub fn solid_section_area(solid: &BrepSolid, origin: Vec3, normal: Vec3) -> Resu
             return Ok(area);
         }
     }
+    let annulus_mode = crate::mode_switch!("BREP_SECTION_ANNULUS_AREA", false);
+    if annulus_mode != crate::env_read::Mode::Off {
+        if let Some(section) = normal.normalized().ok().and_then(|unit| annulus::section(solid, origin, unit)) {
+            match annulus_mode {
+                crate::env_read::Mode::On => {
+                    if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                        eprintln!("section.annulus accepted");
+                    }
+                    return Ok(section.area);
+                }
+                crate::env_read::Mode::Check => {
+                    let independent = section.independent_area();
+                    let bound = 1e-10_f64.max(1e-7 * section.area.abs());
+                    let agreement = independent.is_some_and(|area| (area - section.area).abs() <= bound);
+                    eprintln!("section.annulus check area={} independent={independent:?} agrees={agreement}", section.area);
+                }
+                crate::env_read::Mode::Off => {}
+            }
+        }
+    }
+    if crate::switch!("BREP_SECTION_CRESCENT_FIRST", true) && face_curves::face_curves_enabled() {
+        if let Some(area) = crescent::area(solid, origin, normal) {
+            if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                eprintln!("section.crescent_first accepted");
+            }
+            return Ok(area);
+        }
+    }
     let (below, faces) = match caps(solid, origin, normal)? {
         Cut::Miss => return Ok(0.0),
         Cut::Caps(below, faces) => (below, faces),
         Cut::SubBand(area) | Cut::Curves(area) => return Ok(area),
     };
-    let all: Vec<&FaceRecord> = below.shells.iter().flat_map(|shell| &shell.faces).collect();
+    let torus_rod_mode = crate::mode_switch!("BREP_SECTION_COAXIAL_TORUS_ROD_AREA", false);
+    if torus_rod_mode != crate::env_read::Mode::Off {
+        if let [first, second] = faces.as_slice() {
+            if let Some(section) = torus_rod::section(solid, origin, normal, &below, &[*first, *second]) {
+                match torus_rod_mode {
+                    crate::env_read::Mode::On => {
+                        if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                            eprintln!("section.torus_rod accepted");
+                        }
+                        return Ok(section.area);
+                    }
+                    crate::env_read::Mode::Check => {
+                        let independent = section.independent_area();
+                        let bound = 1e-10_f64.max(1e-7 * section.area);
+                        let agrees = independent.is_some_and(|area| (area - section.area).abs() <= bound);
+                        eprintln!("section.torus_rod check area={} independent={independent:?} agrees={agrees}", section.area);
+                    }
+                    crate::env_read::Mode::Off => {}
+                }
+            }
+        }
+    }
+    if crate::switch!("BREP_SECTION_DISTINCT_PIERCES", false) {
+        use brep_boolean::split::{repair_section_area_cap, SectionAreaCapRepair};
+        let repaired = match repair_section_area_cap(solid, origin, normal, &below, &faces) {
+            Some(SectionAreaCapRepair::Caps(piece, caps)) => area_of_caps(&piece, &caps).ok().map(|area| (area, "caps")),
+            Some(SectionAreaCapRepair::ReadFaceCurves) if face_curves::face_curves_enabled() => {
+                normal.normalized().ok().and_then(|unit| face_curves::face_curve_area(solid, origin, unit))
+                    .map(|area| (area, "curves"))
+            }
+            _ => None,
+        };
+        if let Some((area, route)) = repaired.filter(|(area, _)| area.is_finite() && *area > 0.0) {
+            if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                eprintln!("section.distinct_pierces accepted {route}");
+            }
+            return Ok(area);
+        }
+    }
+    let lens_mode = crate::mode_switch!("BREP_SECTION_CYLINDER_LENS_AREA", false);
+    if lens_mode != crate::env_read::Mode::Off {
+        if let [cap] = faces.as_slice() {
+            if let Some(section) = lens::section(solid, origin, normal, &below, *cap) {
+                match lens_mode {
+                    crate::env_read::Mode::On => {
+                        if crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES") {
+                            eprintln!("section.ellipse_lens accepted");
+                        }
+                        return Ok(section.area);
+                    }
+                    crate::env_read::Mode::Check => {
+                        let independent = section.independent_area();
+                        let bound = 1e-10_f64.max(1e-7 * section.area);
+                        let agrees = independent.is_some_and(|area| (area - section.area).abs() <= bound);
+                        eprintln!("section.ellipse_lens check area={} independent={independent:?} agrees={agrees}", section.area);
+                    }
+                    crate::env_read::Mode::Off => {}
+                }
+            }
+        }
+    }
+    area_of_caps(&below, &faces)
+}
+
+fn area_of_caps(solid: &BrepSolid, faces: &[usize]) -> Result<f64, KernelRefusal> {
+    let all: Vec<&FaceRecord> = solid.shells.iter().flat_map(|shell| &shell.faces).collect();
     let mut area = 0.0;
-    for index in faces {
+    for &index in faces {
         area += face_area(all[index])
             .map_err(|message| KernelRefusal::internal(KernelStage::Collect, "section_area", format!("section area: {message}")))?;
     }
     Ok(area)
 }
+
 

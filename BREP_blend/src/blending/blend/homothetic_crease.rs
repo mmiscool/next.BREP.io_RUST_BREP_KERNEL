@@ -43,7 +43,7 @@ pub(in crate::blend) struct HomotheticCrease {
 }
 
 /// The axis point, unit axis and radius of a cylindrical carrier.
-fn cylinder_of(surface: &NurbsSurface) -> Option<(Vec3, Vec3, f64)> {
+pub(crate) fn cylinder_of(surface: &NurbsSurface) -> Option<(Vec3, Vec3, f64)> {
     match surface.analytic()? {
         AnalyticSurface::RuledRevolution { frame, rho0, rho1, .. } => {
             ((rho0 - rho1).abs() <= 1e-12 * rho0.abs().max(1.0)).then_some((frame.origin, frame.axis.normalized().ok()?, *rho0))

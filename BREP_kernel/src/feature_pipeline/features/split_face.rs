@@ -603,8 +603,8 @@ pub fn split_face(solid: &BrepSolid, face_id: u64, geometries: &[Geometry], feat
     if !issues.is_empty() {
         return Err(format!("split face: the split solid does not validate: {}", issues.join("; ")));
     }
-    let before = crate::solid_mass_properties(solid)?;
-    let after = crate::solid_mass_properties(&out)?;
+    let before = brep_topology::solid_mass_properties(solid)?;
+    let after = brep_topology::solid_mass_properties(&out)?;
     let drift = ((after.volume - before.volume) / before.volume.abs().max(f64::MIN_POSITIVE)).abs();
     if drift > 1e-12 {
         return Err(format!("split face: the split changed the volume by {drift:.3e} (relative); refused"));
@@ -672,7 +672,7 @@ fn move_end(curve: &mut NurbsCurve, at_end: bool, target: Vec3) -> Result<(), St
         return Ok(());
     }
     let index = if at_end { curve.control_points.len() - 1 } else { 0 };
-    let point = &mut curve.control_points[index];
+    let point = &mut curve.control_points_mut()[index];
     point.x += delta.x * point.w;
     point.y += delta.y * point.w;
     point.z += delta.z * point.w;

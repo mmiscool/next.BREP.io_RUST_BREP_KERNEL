@@ -77,7 +77,18 @@ pub fn solid_display(solid: &BrepSolid, tolerance: f64) -> Result<SolidDisplay, 
         return Err(KernelRefusal::input(KernelStage::Collect, "display_tolerance", "solid_display: the tolerance must be positive and finite"));
     }
     let failed = |message: String| KernelRefusal::internal(KernelStage::Refine, "display_tessellation", format!("solid_display: {message}"));
-    let mesh = crate::tessellate_brep_watertight(solid, tolerance).map_err(failed)?;
+    let brep_topology::watertight_tessellation::ViewportTessellation { mesh, viewport, ordinary_edges } =
+        brep_topology::watertight_tessellation::tessellate_with_revolution_viewport(solid, tolerance).map_err(failed)?;
+    let (mesh, polylines) = match viewport {
+        Some(candidate) => (candidate.mesh, candidate.edges),
+        None => {
+            let edges = match ordinary_edges {
+                Some(edges) => edges,
+                None => crate::sample_edge_polylines(solid, tolerance).map_err(failed)?,
+            };
+            (mesh, edges)
+        }
+    };
     // The mesh's face ids number the faces in shell order.
     let faces: Vec<&crate::FaceRecord> = solid.shells.iter().flat_map(|shell| &shell.faces).collect();
     let point = |i: u32| {
@@ -206,7 +217,7 @@ pub fn solid_display(solid: &BrepSolid, tolerance: f64) -> Result<SolidDisplay, 
             uses.entry(coedge.edge_id).or_default().push(slot as u32);
         }
     }
-    for (edge_id, points) in crate::sample_edge_polylines(solid, tolerance).map_err(failed)? {
+    for (edge_id, points) in polylines {
         let used = uses.remove(&edge_id).unwrap_or_default();
         if used.len() >= 2 && used.iter().all(|&f| f == used[0]) {
             out.seams.push(points);

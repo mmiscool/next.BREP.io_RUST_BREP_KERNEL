@@ -355,6 +355,12 @@ fn lift_loop_cycle(
     lifted
 }
 
+pub(in crate::watertight_tessellation) struct SpiralAnnulus {
+    pub polygon: Vec<FaceVertex>,
+    /// Both copies of the artificial cut, ordered from ribbon to rim.
+    pub paired_cut: [[usize; 2]; 2],
+}
+
 /// A thread RUNOUT face whose region is an ANNULUS around the wrap: a
 /// constant-level full-wrap RIM plus a MULTI-VALUED helical ribbon loop — the
 /// thread flank spiralling many turns down the wall, turning around, and
@@ -392,10 +398,10 @@ pub(in crate::watertight_tessellation) fn close_periodic_spiral_annulus(
     domains: [f64; 4],
     closed_u: bool,
     closed_v: bool,
-) -> Result<Option<Vec<FaceVertex>>, String> {
+) -> Result<Option<SpiralAnnulus>, String> {
     // Why a candidate was turned away (BREP_DEBUG_TESS_BAND): these guards are
     // the difference between meshing a thread runout and spraying it.
-    let reject = |reason: &str| -> Result<Option<Vec<FaceVertex>>, String> {
+    let reject = |reason: &str| -> Result<Option<SpiralAnnulus>, String> {
         if brep_geometry::env_read::var("BREP_DEBUG_TESS_BAND").is_ok() {
             eprintln!("face {}: not a spiral annulus ({reason})", face.id);
         }
@@ -518,8 +524,10 @@ pub(in crate::watertight_tessellation) fn close_periodic_spiral_annulus(
     let rim_raw = coord(&rim[rim_index_start]).0;
     let rim_start = rim_raw + ((landing - rim_raw) / period).round() * period;
     let rim_lifted = lift_loop_cycle(rim, rim_index_start, p_is_u, period, rim_start);
+    let rim_first = ribbon_lifted.len();
     let mut polygon = ribbon_lifted;
     polygon.extend(rim_lifted);
+    let mut paired_cut = [[rim_first - 1, rim_first], [0, polygon.len() - 1]];
     if polygon.len() < 3 {
         return Ok(None);
     }
@@ -546,6 +554,7 @@ pub(in crate::watertight_tessellation) fn close_periodic_spiral_annulus(
     }
     if signed_area(&polygon) < 0.0 {
         polygon.reverse();
+        paired_cut = paired_cut.map(|edge| edge.map(|index| polygon.len() - 1 - index));
     }
-    Ok(Some(polygon))
+    Ok(Some(SpiralAnnulus { polygon, paired_cut }))
 }

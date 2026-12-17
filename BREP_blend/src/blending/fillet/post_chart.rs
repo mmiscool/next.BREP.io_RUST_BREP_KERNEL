@@ -43,7 +43,7 @@ fn reproject(solid: &BrepSolid, target: &FaceRecord, coedge: &mut CoedgeRecord, 
 /// The chart rectangle has its own seam and two degenerate pole edges.
 /// Give those records fresh ids, retaining the original face and all the
 /// three-dimensional edges shared with the post.
-fn replace_chart(
+pub(in crate::fillet) fn replace_chart(
     solid: &BrepSolid,
     sphere: &FaceRecord,
     mut chart: BrepSolid,
@@ -91,7 +91,7 @@ fn replace_chart(
 /// Remove just the poles and the two opposite uses of the meridian.
 /// The surviving coedges must form one closed hole in their original
 /// order, including where a wall runs along the old meridian.
-fn footprint(solid: &BrepSolid, sphere: &FaceRecord) -> Option<(LoopRecord, [u64; 3])> {
+pub(in crate::fillet) fn footprint(solid: &BrepSolid, sphere: &FaceRecord) -> Option<(LoopRecord, [u64; 3])> {
     let mut poles = Vec::new();
     let mut seams = Vec::new();
     let mut walls = Vec::new();

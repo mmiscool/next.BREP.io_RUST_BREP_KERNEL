@@ -1,5 +1,4 @@
-//! `BREP_OFFSET_CORNER_TUBES` (default on; `=0` restores): the rounded
-//! GROWTH by `d` of a body with a concave rounded corner of radius `r < d`, a
+//! The rounded growth by `d` of a body with a concave rounded corner of radius `r < d`, a
 //! cylindrical face between two planes it is tangent to, square to the planes
 //! at its ends.
 //!
@@ -26,12 +25,6 @@
 //! at the arcs' ends) declines, and the body is built as before.
 use super::*;
 use crate::{extrude_profile_brep, make_arc, make_line, revolve_profile_brep_seamed, solid_mass_properties, BooleanOperation, BooleanOptions, KernelRefusal, KernelStage, NurbsCurve, OrRefuse};
-
-/// The switch, default on (`=0` restores).
-fn corner_tubes_on() -> bool {
-    switch!("BREP_OFFSET_CORNER_TUBES", true)
-}
-
 
 /// One concave rounded corner: the arc's axis through `origin` (at the face's
 /// low end) along `axis`, the face from height 0 to `height`, the radial unit
@@ -65,7 +58,7 @@ impl Corner {
 
 /// The growth, or `None` where the body has no such corner or a step declines.
 pub(super) fn corner_tubes_growth(source: &BrepSolid, distance: f64) -> Option<OffsetShellResultRecord> {
-    if !corner_tubes_on() || !(distance > 0.0) {
+    if !(distance > 0.0) {
         return None;
     }
     match corner_tubes_impl(source, distance) {

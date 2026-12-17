@@ -2032,6 +2032,7 @@ impl<'a> Behavior<PaneKind> for DockBehavior<'a> {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let document = self.docs.active().name().map(str::to_string);
+                        let document_id = self.docs.active().id();
                         // While a Work part is edited in place the BOM is still
                         // the ASSEMBLY's product structure, with the work line
                         // marked; double click another line to switch to it.
@@ -2046,6 +2047,7 @@ impl<'a> Behavior<PaneKind> for DockBehavior<'a> {
                             self.model_store,
                             self.update_components,
                             document.as_deref(),
+                            document_id,
                         );
                         if outcome.focus.is_some() {
                             // The BOM's Edit action: roll to the owning feature

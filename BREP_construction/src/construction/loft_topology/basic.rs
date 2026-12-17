@@ -215,6 +215,17 @@ pub fn loft_profile_brep(input_sections: &[Vec<NurbsCurve>]) -> Result<BrepSolid
     loft_profile_brep_core(input_sections, None, &[], true)
 }
 
+/// Opt-in loft with one side face when every join in its closed profile is
+/// curvature-continuous and the existing side patches can be joined exactly.
+/// `BREP_LOFT_SWEEP_SMOOTH_SIDE` defaults on (`=0` off). Callers that name per-segment
+/// walls should continue to use [`loft_profile_brep`].
+pub fn loft_profile_brep_with_smooth_side(
+    input_sections: &[Vec<NurbsCurve>],
+) -> Result<BrepSolid, KernelRefusal> {
+    let body = loft_profile_brep(input_sections)?;
+    Ok(super::smooth_side::apply(body, super::smooth_side::mode()))
+}
+
 /// [`loft_profile_brep`] without the self-intersection scan at its exit, for a
 /// caller whose body is sound by construction (a planar region carried along a
 /// screw, every level a turned copy of it); the incidence checks still run.

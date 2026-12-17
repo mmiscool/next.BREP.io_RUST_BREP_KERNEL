@@ -1,7 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:brep="https://brep.io/icons"
      viewBox="0 0 24 24" width="24" height="24" brep:glyph-name="icon_create_linked_part" brep:unicode="E124">
-  <path d="M2 6 10 2l8 4v9l-8 4-8-4Z" fill="#89c5df" stroke="#245578" stroke-width="1.5"/>
-  <path d="M2 6l8 4 8-4M10 10v9" fill="none" stroke="#245578" stroke-width="1.5"/>
-  <circle cx="17.5" cy="17" r="6" fill="#238764"/>
-  <path d="M17.5 13v8M13.5 17h8" fill="none" stroke="#fff" stroke-width="2"/>
+  <!-- The violet instance goes into a new part document. -->
+  <g stroke-width="1.2" stroke-linejoin="round">
+    <path d="M3 1H14L20 7V22H3Z" fill="#a8d4f7" stroke="#1c5384"/>
+    <path d="M14 1V7H20Z" fill="#3d86c4" stroke="#1c5384"/>
+    <path d="M1 11 8 7 14 11V19L7 23 1 19Z" fill="#8b6fd4" stroke="#3d2a6b"/>
+    <path d="M1 11 8 7 14 11 7 15Z" fill="#c9b6f0" stroke="#3d2a6b"/>
+    <path d="M7 15V23" style="fill:none" stroke="#3d2a6b"/>
+    <path d="M17 11H20V14.5H23.3V17.5H20V21H17V17.5H13.5V14.5H17Z" fill="#a5e8c4" stroke="#125236"/>
+  </g>
 </svg>

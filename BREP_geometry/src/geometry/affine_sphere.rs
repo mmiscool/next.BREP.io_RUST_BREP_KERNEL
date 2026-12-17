@@ -31,6 +31,7 @@ const RECOGNITION_TOLERANCE: f64 = 1e-9;
 
 /// `BREP_AFFINE_SPHERE=0` reads every ellipsoid as a general patch again
 /// (the reading before the 2026-11-02 promotion). Read once per process.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn affine_sphere_enabled() -> bool {
     crate::switch!("BREP_AFFINE_SPHERE", true)
 }

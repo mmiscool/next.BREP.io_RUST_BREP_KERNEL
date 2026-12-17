@@ -49,7 +49,7 @@ struct CoedgeFit {
     ask: Result<crate::PcurveFit, String>,
     /// The floor refit, made exactly when the loop's trigger fires.
     floor: Option<Result<crate::PcurveFit, String>>,
-    /// `BREP_STEP_PREFIT_READINGS`: the trim readings of the fit the loop
+    /// The trim readings of the fit the loop
     /// keeps when no seam stitch or refine changes it (the floor refit when
     /// its residual is the smaller, else the ask fit), with that fit.
     reading: Option<(crate::PcurveFit, Result<super::loops::TrimRead, String>)>,
@@ -58,7 +58,7 @@ struct CoedgeFit {
 struct FaceFits {
     surface: NurbsSurface,
     coedges: Vec<CoedgeFit>,
-    /// `BREP_STEP_ALIAS_VERDICTS`: the face's loops whose aliasing scan read
+    /// The face's loops whose aliasing scan read
     /// no aliasing (`builder/alias_verdicts.rs`).
     unaliased: Vec<super::alias_verdicts::Unaliased>,
 }
@@ -67,11 +67,11 @@ struct Job {
     surface: NurbsSurface,
     tolerance: f64,
     coedges: Vec<(u64, bool, NurbsCurve, f64, f64)>,
-    /// The loop reads its trims (`BREP_STEP_PREFIT_READINGS` on and a
-    /// resolver or capture that takes them), so the helper reads them too.
+    /// The loop reads its trims (a resolver or capture that takes them), so
+    /// the helper reads them too.
     readings: bool,
-    /// The face's loops as the aliasing scan reads them, when the switch was
-    /// on on the loop's thread; empty otherwise.
+    /// The face's loops as the aliasing scan reads them; empty under the
+    /// joint pass's trace.
     loops: Vec<Vec<super::alias_verdicts::ScanCoedge>>,
 }
 
@@ -84,7 +84,7 @@ pub(super) struct Prefits {
 }
 
 impl Prefits {
-    /// Whether the helpers read aliasing verdicts (`BREP_STEP_ALIAS_VERDICTS`).
+    /// Whether the helpers read aliasing verdicts.
     pub(super) fn verdicts(&self) -> bool {
         self.verdicts && !self.check
     }
@@ -143,10 +143,10 @@ impl<'a> SolidBuilder<'a> {
         if crate::pcurve::foot_memo_open() {
             return Ok(None);
         }
-        // `BREP_STEP_ALIAS_VERDICTS`, read here on the loop's thread; never
-        // under the joint pass's trace, which runs every scan live.
-        let verdicts = super::alias_verdicts::alias_verdicts_enabled() && brep_geometry::env_read::var("BREP_DEBUG_PCURVE").is_err();
-        let readings = prefit_readings_enabled() && (self.resolver.trim_readings || self.readings.is_some());
+        // Aliasing verdicts, never under the joint pass's trace, which runs
+        // every scan live.
+        let verdicts = brep_geometry::env_read::var("BREP_DEBUG_PCURVE").is_err();
+        let readings = self.resolver.trim_readings || self.readings.is_some();
         let mut jobs = Vec::with_capacity(pending.len());
         for face in pending {
             let mut coedges = Vec::new();
@@ -349,8 +349,11 @@ pub(super) fn fit_range(
     computed
 }
 
-/// `BREP_STEP_PREFIT_READINGS` (default on; `=0` reads every trim on the
-/// loop's thread): a prefit helper also reads the trim it fitted
+/// [`super::loops::read_trim`] of `fit` as the trim of `edge` in sense
+/// `forward` on `surface`: from the face's offered readings when a helper read
+/// this fit for these inputs (every bit the same), else read here.
+///
+/// A prefit helper also reads the trim it fitted
 /// ([`super::loops::read_trim`]), so the loop's report block takes the reading
 /// instead of making it. With the fits moved onto helpers, these reads were
 /// the largest part of a 496-face SolidWorks part's face loop left on one
@@ -359,13 +362,6 @@ pub(super) fn fit_range(
 /// keeps, compared bit for bit, so it is the reading the loop would make;
 /// under `BREP_STEP_PREFIT=check` the loop reads every trim itself and counts
 /// any difference (`reading_disagree`).
-fn prefit_readings_enabled() -> bool {
-    crate::switch!("BREP_STEP_PREFIT_READINGS", true)
-}
-
-/// [`super::loops::read_trim`] of `fit` as the trim of `edge` in sense
-/// `forward` on `surface`: from the face's offered readings when a helper read
-/// this fit for these inputs (every bit the same), else read here.
 pub(super) fn read_trim_range(
     surface: &NurbsSurface,
     edge: &EdgeRecord,

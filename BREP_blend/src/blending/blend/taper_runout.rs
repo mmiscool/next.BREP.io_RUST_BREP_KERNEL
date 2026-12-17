@@ -111,7 +111,12 @@ const TAPER_RUNOUT_DEFAULT: bool = true;
 
 /// `BREP_BLEND_TAPER_RUNOUT=1`/`on` (the default) builds the tapered cusp
 /// runout; `=0`/`off` leaves the end to the network's free end and the cutter.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn taper_runout_on() -> bool {
+    taper_runout_switch()
+}
+
+pub(crate) fn taper_runout_switch() -> bool {
     switch!(live "BREP_BLEND_TAPER_RUNOUT", TAPER_RUNOUT_DEFAULT)
 }
 
@@ -647,7 +652,7 @@ pub(in crate::blend) fn plan_taper_end(
     vertex: u64,
     pending: &mut Vec<PendingTaper>,
 ) -> Result<Option<CapEnd>, KernelRefusal> {
-    if !taper_runout_on() || chamfer {
+    if !taper_runout_switch() || chamfer {
         return Ok(None);
     }
     let Some(radius) = constant_radius.filter(|radius| radius.is_finite() && *radius > 0.0) else {

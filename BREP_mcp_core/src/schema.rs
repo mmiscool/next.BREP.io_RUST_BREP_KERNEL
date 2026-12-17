@@ -212,15 +212,26 @@ fn param_schema(name: &str, spec: &Value) -> Option<Value> {
                 })
                 .unwrap_or_default();
             let multiple = spec.get("multiple").and_then(Value::as_bool).unwrap_or(false);
+            let accept_single = spec.get("acceptSingle").and_then(Value::as_bool) == Some(true);
             // The field's own `label — hint` leads, as for every other kind;
             // the reference note follows rather than replacing them.
-            let accepts = format!("a reference name; accepts: {filter}");
+            let accepts = if multiple && accept_single {
+                format!("a reference name or an array of names; accepts: {filter}")
+            } else {
+                format!("a reference name; accepts: {filter}")
+            };
             let note = if description.is_empty() {
                 accepts
             } else {
                 format!("{description} — {accepts}")
             };
-            if multiple {
+            if multiple && accept_single {
+                json!({
+                    "anyOf": [{"type":["string","null"]}, {"type":"array","items":{"type":"string"}}],
+                    "x-selectionFilter": spec.get("selectionFilter").cloned().unwrap_or(json!([])),
+                    "description": note
+                })
+            } else if multiple {
                 json!({ "type": "array", "items": { "type": "string" }, "x-selectionFilter": spec.get("selectionFilter").cloned().unwrap_or(json!([])), "description": note })
             } else {
                 json!({ "type": ["string", "null"], "x-selectionFilter": spec.get("selectionFilter").cloned().unwrap_or(json!([])), "description": note })

@@ -100,23 +100,22 @@ fn offset_solid_joined(
     distance: f64,
     corners: OffsetCorners,
 ) -> Result<OffsetShellResultRecord, KernelRefusal> {
-    // A torus grown exactly to its hole is the horn torus (`BREP_OFFSET_HORN_TORUS`).
+    // A torus grown exactly to its hole is the horn torus.
     if corners == OffsetCorners::Rounded {
         if let Some(grown) = super::convex_erosion::horn_torus_growth(source, distance) {
             return Ok(grown);
         }
     }
     // A right prism over a smooth convex profile grows by its parts, the
-    // rims' tubes fitted about the profile (`BREP_OFFSET_PRISM_GROWTH`).
+    // rims' tubes fitted about the profile.
     if corners == OffsetCorners::Rounded && distance > 0.0 {
         if let Some(grown) = super::prism_growth::prism_growth(source, distance) {
             return Ok(grown);
         }
     }
     // A solid of revolution grows by its half-section's growth revolved,
-    // exact, ahead of the pipeline and the blend that rounds its rims
-    // (`BREP_OFFSET_REVOLVED_FIRST`).
-    if corners == OffsetCorners::Rounded && distance > 0.0 && revolved_first_on() {
+    // exact, ahead of the pipeline and the blend that rounds its rims.
+    if corners == OffsetCorners::Rounded && distance > 0.0 {
         if let Some(grown) = super::revolved_parallel::revolved_parallel(source, distance) {
             return Ok(grown);
         }
@@ -124,29 +123,11 @@ fn offset_solid_joined(
     // A convex body of planes, cylinders and spheres whose sharp edges are
     // closed loops grows exactly by its moved faces and the pipe about each
     // source edge (`pipe_parallel`), ahead of the pipeline whose blend marches
-    // those same rounds (`BREP_OFFSET_PIPE_FIRST`).
-    let pipe_mode = pipe_first_mode();
-    let pipe_first = (corners == OffsetCorners::Rounded && distance > 0.0 && pipe_mode != crate::env_read::Mode::Off)
-        .then(|| super::pipe_parallel::pipe_parallel(source, distance))
-        .flatten();
-    if pipe_mode == crate::env_read::Mode::On {
-        if let Some(grown) = pipe_first {
+    // those same rounds.
+    if corners == OffsetCorners::Rounded && distance > 0.0 {
+        if let Some(grown) = super::pipe_parallel::pipe_parallel(source, distance) {
             return Ok(grown);
         }
-    }
-    let checked = |result: Result<OffsetShellResultRecord, KernelRefusal>| {
-        if let (Some(pipe), Ok(built)) = (&pipe_first, &result) {
-            let volume = |solid: &BrepSolid| crate::solid_mass_properties(solid).map(|m| m.volume).ok();
-            let (a, b) = (volume(&pipe.solid), volume(&built.solid));
-            let agrees = matches!((a, b), (Some(a), Some(b)) if (a - b).abs() <= 1e-6 * a.abs().max(b.abs()));
-            if !agrees {
-                eprintln!("offset.pipe_first DISAGREES: pipe volume {a:?}, pipeline volume {b:?}");
-            }
-        }
-        result
-    };
-    if pipe_first.is_some() {
-        return checked(offset_solid_joined_rest(source, distance, corners));
     }
     offset_solid_joined_rest(source, distance, corners)
 }
@@ -158,7 +139,7 @@ fn offset_solid_joined_rest(
     corners: OffsetCorners,
 ) -> Result<OffsetShellResultRecord, KernelRefusal> {
     // A concave rounded corner the growth passes: the sharp-cornered body's
-    // growth with the tubes about the corners' arcs (`BREP_OFFSET_CORNER_TUBES`).
+    // growth with the tubes about the corners' arcs.
     if corners == OffsetCorners::Rounded && distance > 0.0 {
         if let Some(grown) = super::corner_tubes::corner_tubes_growth(source, distance) {
             return Ok(grown);
@@ -171,9 +152,8 @@ fn offset_solid_joined_rest(
     }
     // A right prism over a polygon whose shrink drops an edge or splits the
     // body: the planar erosion extruded, exact and without a boolean
-    // (`BREP_OFFSET_PRISM_EROSION`); a solid of revolution over a polygon
-    // section likewise, its section eroded and revolved
-    // (`BREP_OFFSET_REVOLVED_EROSION`).
+    // A solid of revolution over a polygon
+    // section likewise has its section eroded and revolved.
     if corners == OffsetCorners::Rounded && distance < 0.0 {
         if let Some(eroded) = super::prism_erosion::prism_erosion(source, distance, true) {
             return Ok(eroded);
@@ -209,12 +189,12 @@ fn offset_solid_joined_rest(
                         return Ok(eroded);
                     }
                     // Curved sides the polygon eroder does not read
-                    // (`BREP_OFFSET_REVOLVED_CURVED_EROSION`).
+                    //.
                     if let Some(eroded) = super::revolved_curved_erosion::revolved_curved_erosion(source, distance) {
                         return Ok(eroded);
                     }
                     // A convex body of planes and spheres: its faces' regions
-                    // shrunk and met (`BREP_OFFSET_CONVEX_EROSION`).
+                    // shrunk and met.
                     if let Some(eroded) = super::convex_erosion::convex_erosion(source, distance) {
                         return Ok(eroded);
                     }
@@ -245,8 +225,8 @@ fn offset_solid_joined_rest(
         OffsetCorners::Rounded => match round_offset_joins(sharp, distance, Some(source)) {
             Ok(rounded) => Ok(rounded),
             // A shrink whose rounds the blend cannot build: the exact erosion
-            // lanes the pipeline's refusal is offered (`BREP_OFFSET_SHRINK_AFTER_ROUND`).
-            Err(error) if distance < 0.0 && shrink_after_round_on() => super::prism_erosion::prism_erosion(source, distance, false)
+            // lanes the pipeline’s refusal is offered.
+            Err(error) if distance < 0.0 => super::prism_erosion::prism_erosion(source, distance, false)
                 .or_else(|| super::revolved_erosion::revolved_erosion(source, distance, false))
                 .or_else(|| super::revolved_curved_erosion::revolved_curved_erosion(source, distance))
                 .or_else(|| super::convex_erosion::convex_erosion(source, distance))
@@ -269,38 +249,6 @@ fn offset_solid_joined_rest(
     }
 }
 
-/// `BREP_OFFSET_SHRINK_AFTER_ROUND` (default on; `=0` restores): a rounded
-/// SHRINK whose sharp body assembled but whose concave rounds the blend could
-/// not build is offered the exact erosion lanes a pipeline refusal is.
-///
-/// Cause (brep-bench offset/plus-shaped-plate-shrunk, a plus 4 thick shrunk by
-/// 1): the sharp body is right, but each arm is left exactly 2d wide and the
-/// rounds of its inside corners refuse ("faces are tangent along the edge";
-/// "dihedral angle too degenerate"), while the prism's erosion is its
-/// outline's erosion extruded between the caps moved in.
-fn shrink_after_round_on() -> bool {
-    switch!("BREP_OFFSET_SHRINK_AFTER_ROUND", true)
-}
-
-
-/// `BREP_OFFSET_PIPE_FIRST` (default on; `=0` restores; `check` builds both and
-/// compares their volumes): the pipe-parallel lane answers a rounded growth
-/// before the pipeline, not only after its refusal.
-fn pipe_first_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_OFFSET_PIPE_FIRST", true)
-}
-
-/// `BREP_OFFSET_REVOLVED_FIRST` (default on; `=0` restores): the revolved-parallel lane
-/// answers a rounded growth before the pipeline, not only after its refusal.
-fn revolved_first_on() -> bool {
-    switch!("BREP_OFFSET_REVOLVED_FIRST", true)
-}
-
-
-/// `BREP_OFFSET_GROW_BY_PIECES` (default on; `=0` restores): [`grown_by_pieces`].
-fn grow_by_pieces_enabled() -> bool {
-    switch!("BREP_OFFSET_GROW_BY_PIECES", true)
-}
 
 
 /// The ROUNDED growth of a body whose own offset body the pipeline could not
@@ -329,9 +277,7 @@ fn grow_by_pieces_enabled() -> bool {
 /// A decline is `Ok(None)`; the one refusal that comes through is a shrink
 /// whose grown complement covers the whole body, which is the answer itself.
 fn grown_by_pieces(source: &BrepSolid, distance: f64) -> Result<Option<OffsetShellResultRecord>, KernelRefusal> {
-    if !grow_by_pieces_enabled() {
-        return Ok(None);
-    }
+
     match grown_by_pieces_impl(source, distance) {
         Ok(result) => Ok(result),
         Err(error) if matches!(&error.class, crate::RefusalClass::IllPosed { what } if what == "offset_solid_shrinks_to_nothing") => Err(error),
@@ -706,23 +652,11 @@ pub fn direct_refusal_takes_the_boolean_lane(refusal: &KernelRefusal) -> bool {
         }
         RefusalClass::NonIntegralGenus { .. } => {
             refusal.message.starts_with("offset_shell")
-                || (bare_genus_takes_the_boolean_lane() && refusal.message.starts_with("boolean assembly:"))
+                || refusal.message.starts_with("boolean assembly:")
         }
         RefusalClass::DegenerateArrangement { .. } => refusal.message.starts_with("offset_shell"),
         _ => false,
     }
-}
-
-/// `BREP_OFFSET_BARE_GENUS_BOOLEAN_LANE` (default on; `=0` restores): the
-/// direct pipeline's assembly refusing a non-integral genus takes the boolean
-/// lane even with no shell cause put in front of it. Which sentence a refusal
-/// carries says nothing about whether the lane can answer:
-/// `inbox_20261017_negative_shell` only reached the lane through the note of
-/// an omission, and the omission was a misread fillet's true skin; reading
-/// that skin correctly (`BREP_OFFSET_TANGENT_EDGE_EUCLID`) left the same
-/// failed assembly with no note, and the shell was refused.
-fn bare_genus_takes_the_boolean_lane() -> bool {
-    crate::switch!("BREP_OFFSET_BARE_GENUS_BOOLEAN_LANE", true)
 }
 
 /// The cut planes: every planar face's plane parallel to a THIN PAIR, two
@@ -877,7 +811,7 @@ fn shrunk_by_pieces(source: &BrepSolid, amount: f64) -> Result<Option<OffsetShel
             Err(error) => os_debug!("shrink by pieces: {} plane(s) declined: {error}", planes.len()),
         }
     }
-    if answer.is_none() && shrink_by_subtraction_enabled() {
+    if answer.is_none() {
         for (planes, grown) in sets.iter().zip(grown_sets) {
             match grown.and_then(|grown| subtracted_one_by_one(source, grown)) {
                 Ok(Some(solid)) => {
@@ -943,20 +877,6 @@ fn grown_pieces(solid: &BrepSolid, planes: &[(Vec3, Vec3)], amount: f64) -> Resu
     Ok(Some(grown))
 }
 
-/// `BREP_OFFSET_SHRINK_BY_SUBTRACTION` (default on; `=0` restores): where the union of a
-/// shrink's grown complement pieces cannot be assembled, the pieces are
-/// subtracted from the body one at a time instead.
-///
-/// Cause (the dumbbell plate shrunk by 1.5, brep-bench
-/// shell/dumbbell-neck-filled): the grown pieces' concave rounds about the
-/// neck mouths cross at y = 5, and their n-ary union failed ("boolean assembly
-/// produced invalid topology (S=3 genus=2)", one-use edges ~3e-5 long near
-/// (8.882, 5, 1.5)) for every plane set. `S − (A ∪ B) = (S − A) − B`.
-fn shrink_by_subtraction_enabled() -> bool {
-    switch!("BREP_OFFSET_SHRINK_BY_SUBTRACTION", true)
-}
-
-
 /// `source` less each of the grown pieces `grown` in turn (`None` when there
 /// are none, as [`grown_pieces`] gives none for a set leaving one piece, or
 /// when the result does not validate).
@@ -973,12 +893,6 @@ fn subtracted_one_by_one(source: &BrepSolid, grown: Option<Vec<BrepSolid>>) -> R
     Ok(body.validate().is_empty().then_some(body))
 }
 
-/// `BREP_OFFSET_REFLEX_BY_PIECES` (default on; `=0` restores): [`grown_across_reflex_edges`].
-fn reflex_by_pieces_enabled() -> bool {
-    switch!("BREP_OFFSET_REFLEX_BY_PIECES", true)
-}
-
-
 /// The ROUNDED growth of a body with CONCAVE (reflex) edges between planar
 /// faces, as the union of its pieces' growths, the pieces cut at those
 /// faces' planes; `None` (and the ordinary sharp body + rounds) where the body
@@ -992,9 +906,7 @@ fn reflex_by_pieces_enabled() -> bool {
 /// boxes; each grows to a rounded box exactly, and their union carries the
 /// crease as the two rounds' own intersection.
 fn grown_across_reflex_edges(source: &BrepSolid, distance: f64) -> Option<OffsetShellResultRecord> {
-    if !reflex_by_pieces_enabled() {
-        return None;
-    }
+
     match reflex_growth(source, distance, REFLEX_DEPTH) {
         Ok(Some(solid)) => {
             let face_images = solid
@@ -1014,28 +926,8 @@ fn grown_across_reflex_edges(source: &BrepSolid, distance: f64) -> Option<Offset
 }
 
 /// How many times [`reflex_growth`] cuts a piece that still has reflex
-/// edges again (`BREP_OFFSET_REFLEX_RECURSE`).
+/// edges again.
 const REFLEX_DEPTH: usize = 6;
-
-/// `BREP_OFFSET_REFLEX_RECURSE` (default on; `=0` restores): a piece of
-/// [`grown_across_reflex_edges`] that still has a reflex edge between planar
-/// faces is grown by the lane again, cut at its own reflex planes, instead of
-/// by `fillet_edges`, which blends the crease where that edge meets two
-/// rounded rims.
-///
-/// Cause (a plate with a square hole grown by 1, brep-bench
-/// offset/plate-with-a-square-hole-grown, read volume +0.0823 and area
-/// −0.1215 against the closed form; plus-shaped, U-shaped, star and
-/// square-pocketed plates likewise): the lane took the first single plane
-/// that split the body, x = 3, and the U-shaped piece beyond it kept two
-/// reflex edges, whose four ends the fillet rounded as a rolling ball does
-/// (it opens the sharp body, and the opening keeps a spindle torus about each
-/// reflex edge where the parallel body has a crease: (1 − π/4)(5/3 − π/2)d³
-/// = 0.020574 too much volume at each end).
-fn reflex_recurse_enabled() -> bool {
-    switch!("BREP_OFFSET_REFLEX_RECURSE", true)
-}
-
 
 /// The planes of the planar faces beside each reflex (concave) edge of
 /// `source`, each plane once.
@@ -1077,16 +969,15 @@ fn reflex_planes(source: &BrepSolid) -> Result<Vec<(Vec3, Vec3)>, KernelRefusal>
 
 /// The rounded growth of `source` as the union of its pieces' growths, cut at
 /// the planes of [`reflex_planes`]; `None` when it has none or no set of them
-/// builds. With `BREP_OFFSET_REFLEX_RECURSE` a piece that still has reflex
+/// builds. A piece that still has reflex
 /// planes is grown the same way, at most [`REFLEX_DEPTH`] levels deep and
-/// [`REFLEX_BUDGET`] plane sets in all; where that finds nothing the lane's
-/// single cuts answer as they do without the switch.
+/// [`REFLEX_BUDGET`] plane sets in all. If recursion finds nothing, try single cuts.
 fn reflex_growth(source: &BrepSolid, distance: f64, depth: usize) -> Result<Option<BrepSolid>, KernelRefusal> {
     let planes = reflex_planes(source)?;
     if planes.is_empty() {
         return Ok(None);
     }
-    if reflex_recurse_enabled() {
+    {
         let mut budget = REFLEX_BUDGET;
         if let Some(solid) = reflex_growth_whole(source, &planes, distance, depth, &mut budget)? {
             return Ok(Some(solid));
@@ -1110,7 +1001,7 @@ fn reflex_growth(source: &BrepSolid, distance: f64, depth: usize) -> Result<Opti
 }
 
 /// How many plane sets one [`reflex_growth`] tries at most, over all its
-/// levels (`BREP_OFFSET_REFLEX_RECURSE`).
+/// levels.
 const REFLEX_BUDGET: usize = 24;
 
 /// Each plane alone, then all of them when there are two to eight: one plane
@@ -1123,7 +1014,7 @@ fn plane_sets(planes: &[(Vec3, Vec3)]) -> Vec<Vec<(Vec3, Vec3)>> {
     sets
 }
 
-/// [`reflex_growth`] with `BREP_OFFSET_REFLEX_RECURSE`: the first set of
+/// The first set of
 /// `planes` whose every piece grows free of reflex planes (a piece with reflex
 /// planes of its own grown again, `depth` more levels), or `None`; never a
 /// piece rounded by the fillet across a reflex edge beside a planar face (one

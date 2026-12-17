@@ -62,7 +62,7 @@ fn outside(body: &BrepSolid, parts: &[BrepSolid]) -> Result<f64, String> {
             Err(refusal) => return Err(format!("could not check the bead against the parts: {refusal}")),
         }
     }
-    crate::solid_mass_properties(&rest).map(|m| m.volume.abs()).map_err(|error| format!("could not measure the bead: {error}"))
+    brep_topology::solid_mass_properties(&rest).map(|m| m.volume.abs()).map_err(|error| format!("could not measure the bead: {error}"))
 }
 
 fn finish(ctx: &FeatureContext, result: &mut FeatureResult, bodies: Vec<BrepSolid>, colour: &str) {
@@ -540,7 +540,7 @@ fn surfacing(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         }
         if !build { continue; }
         let layer_of = |depth: f64, direction: Vec3| -> Result<BrepSolid, String> {
-            let mut layer = crate::extrude_profile_brep(&loops[outer], direction, depth).map_err(|error| error.to_string())?;
+            let mut layer = crate::extrude_profile_brep_per_curve(&loops[outer], direction, depth).map_err(|error| error.to_string())?;
             for (k, inner) in loops.iter().enumerate() {
                 if k == outer { continue; }
                 // A hole's plug, a hair longer than the layer at both ends.
@@ -549,7 +549,7 @@ fn surfacing(ctx: &FeatureContext) -> Result<FeatureResult, String> {
                 let shift = crate::AffineTransform::new([1., 0., 0., back.x, 0., 1., 0., back.y, 0., 0., 1., back.z, 0., 0., 0., 1.])?;
                 let moved: Vec<crate::NurbsCurve> = inner.iter().map(|c| crate::transform_topology::transform_curve(c, shift))
                     .collect::<Result<_, _>>()?;
-                let plug = crate::extrude_profile_brep(&moved, direction, depth + 2.0 * hair).map_err(|error| error.to_string())?;
+                let plug = crate::extrude_profile_brep_per_curve(&moved, direction, depth + 2.0 * hair).map_err(|error| error.to_string())?;
                 layer = common::subtract_solid(layer, plug).map_err(|refusal| format!("could not open a hole in the layer: {refusal}"))?;
             }
             Ok(layer)

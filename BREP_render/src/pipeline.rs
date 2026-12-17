@@ -16,6 +16,8 @@ pub struct WeldRecord {
     pub prepared: Vec<String>,
     pub deposited: Option<f64>,
     pub beads: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_filler: Option<String>,
 }
 
 /// Non-fatal diagnostics from a scene build (mirrors the previous app's run-history
@@ -144,6 +146,8 @@ pub struct SceneBuildReport {
     pub paths: Vec<(String, Vec<brep_kernel::NurbsCurve>)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_cuts: Vec<brep_kernel::feature_pipeline::MemberCut>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_bends: Vec<brep_kernel::feature_pipeline::MemberBend>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub weld_records: std::collections::BTreeMap<String,WeldRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -408,6 +412,10 @@ fn fold_history(result: &brep_kernel::HistoryResult, report: &mut SceneBuildRepo
             report.fillet_joints.extend(feature.fillet_joint.iter().cloned());
         }
         report.member_cuts.extend(feature.member_cut.iter().cloned());
+        if feature.error.is_none() && feature.suppressed_by.is_none() {
+            report.member_bends.extend(feature.member_bend.iter().cloned());
+            report.member_bends.extend(feature.member_bend_rows.iter().cloned());
+        }
         if brep_kernel::is_weld_type(&feature.feature_type) {
             let reason = feature.weld_path_limit.as_deref().or_else(|| {
                 if feature.fulfilment.is_some() { Some("Incomplete joint fit. Rebuild every bead against its supports.") }
@@ -422,6 +430,7 @@ fn fold_history(result: &brep_kernel::HistoryResult, report: &mut SceneBuildRepo
                 a.name.strip_prefix(&feature.id).is_some_and(|suffix| suffix.starts_with(":Bead"))).count();
             let status = if feature.suppressed_by.is_some() { "SUPPRESSED" }
                 else if feature.error.is_some() || !feature.unresolved.is_empty() { "UNRESOLVED" }
+                else if feature.weld_custom_filler.is_some() { "CUSTOM" }
                 else if feature.fulfilment.is_some() { "PARTIAL" }
                 else if beads>0 { "MODELED" }
                 else if feature.points.iter().any(|(key,_)|key==&format!("{}:Callout",feature.id)) { "ANNOTATION" }
@@ -430,7 +439,7 @@ fn fold_history(result: &brep_kernel::HistoryResult, report: &mut SceneBuildRepo
             let prepared = feature.removed.iter().filter(|name|feature.added.iter().any(|a| &a.name==*name)).cloned().collect();
             report.weld_records.insert(feature.id.clone(),WeldRecord {
                 status:status.to_string(),joints:feature.weld_joint_solids.clone(),prepared,
-                deposited:feature.deposited_length,beads,
+                deposited:feature.deposited_length,beads,custom_filler:feature.weld_custom_filler.clone(),
             });
         }
         for (name, curves) in &feature.paths {

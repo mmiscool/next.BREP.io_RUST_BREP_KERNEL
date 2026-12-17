@@ -322,7 +322,7 @@ pub fn invert_checked_uncached(surface: &NurbsSurface, point: Vec3) -> Result<([
     // Retain the projector's actual result, before the ordinary inverter
     // reduces it to parameters and distance. A later precision scope still
     // refines this input; it does not reconstruct a foot from rounded data.
-    if crate::switch!("BREP_STEP_PRECISION_FOOT_REUSE", true) && !crate::projection::global_site_filter_active() {
+    if !crate::projection::global_site_filter_active() {
         FOOT_MEMO.with(|memo| {
             if let Some(open) = memo.borrow_mut().as_mut().filter(|m| !m.precision && std::ptr::eq(m.surface,surface)) {
                 let key = point_bits(point);
@@ -335,37 +335,6 @@ pub fn invert_checked_uncached(surface: &NurbsSurface, point: Vec3) -> Result<([
         });
     }
     Ok(([projection.u, projection.v], projection.distance))
-}
-
-/// Whether an end station at a cone's apex takes its nearest regular
-/// station's u (`true`), as in `build_interpolant`, or the projector's
-/// arbitrary u there as before 2026-09-27. `BREP_PCURVE_CONE_APEX_U=0`
-/// restores the projector's u, for a same-binary A/B.
-fn cone_apex_u() -> bool {
-    switch!("BREP_PCURVE_CONE_APEX_U", true)
-}
-
-/// Whether a round with more candidates than the cap has room for keeps its
-/// WORST probes (`true`), or the first in span order as before 2026-09-27.
-/// `BREP_PCURVE_WORST_FIRST=0` restores span order, for a same-binary A/B.
-fn worst_first() -> bool {
-    switch!("BREP_PCURVE_WORST_FIRST", true)
-}
-
-/// `BREP_PCURVE_C0_JOIN=0` builds one C2 interpolant through the stations as
-/// before 2026-10-03 (the C0 joins at the curve's corners off), for a
-/// same-binary A/B. Read once per process.
-/// `BREP_PCURVE_POLE_ROW_CROSSING` (default on, `0` off): on a closed-u
-/// carrier other than the analytic sphere (which has its own pole rules), a C0
-/// join of a trim on the carrier's collapsed row (a pole) where the trim comes in
-/// along one longitude and leaves along another is built as the incoming piece
-/// held at its longitude, a link along the row, and the outgoing piece held at
-/// its own. Off, both pieces share the pole station's single (arbitrary)
-/// longitude, and the piece whose meridian it is not swings sideways in its
-/// last span: a trim through a spherical cap's pole read 1.0e-3 off its edge
-/// at v = 0.9995 while every station read 1e-8 (1.2e-5 of a union's volume).
-fn pole_row_crossing() -> bool {
-    switch!(live "BREP_PCURVE_POLE_ROW_CROSSING", true)
 }
 
 /// Whether `v`'s row of `surface` is collapsed. The row is the curve whose
@@ -539,14 +508,6 @@ fn sphere_pole_end_links(
     Ok(Some(NurbsCurve::new(3, knots, control)?))
 }
 
-fn c0_joins() -> bool {
-    switch!("BREP_PCURVE_C0_JOIN", true)
-}
-
-fn seeded_inserts() -> bool {
-    switch!("BREP_PCURVE_SEEDED_INSERTS", true)
-}
-
 /// [`invert_checked`] for a station inserted between two whose feet are known:
 /// Newton from the pcurve's own `(u, v)` at that fraction, which already lies
 /// between the neighbours' feet on their branch, and the global search only
@@ -554,15 +515,13 @@ fn seeded_inserts() -> bool {
 /// refinement floor) — a local minimum the curve does not sit at. The global
 /// search was 30 s of a 54 s `abc_00000011` import (732k calls, 41 µs each,
 /// measured 2026-09-26). Planes and analytic carriers keep their closed forms.
-/// `BREP_PCURVE_SEEDED_INSERTS=0` restores the global search at every insert,
-/// for a same-binary A/B.
 fn invert_near(
     surface: &NurbsSurface,
     point: Vec3,
     seed: [f64; 2],
     neighbour_gap: f64,
 ) -> Result<([f64; 2], f64), String> {
-    if !seeded_inserts() || surface.is_affine()? || surface.analytic().is_some() || surface.affine_sphere().is_some() {
+    if surface.is_affine()? || surface.analytic().is_some() || surface.affine_sphere().is_some() {
         return invert_checked(surface, point);
     }
     let seeded = project_point_to_surface_seeded(surface, point, seed[0], seed[1])?;
@@ -673,9 +632,8 @@ pub fn build_interpolant_joined(
     // apex station read u = 1.0 (2026-09-27). An apex station at either end of
     // the run takes the u of its nearest regular station, so a generatrix's
     // pcurve is the straight u = const it is. Interior apex crossings are left
-    // to the branch logic below. `BREP_PCURVE_CONE_APEX_U=0` switches this off,
-    // for a same-binary A/B.
-    if cone_apex_u() && matches!(surface.analytic(), Some(AnalyticSurface::RuledRevolution { .. })) && parameters.len() >= 2 {
+    // to the branch logic below.
+    if matches!(surface.analytic(), Some(AnalyticSurface::RuledRevolution { .. })) && parameters.len() >= 2 {
         let speeds = parameters
             .iter()
             .map(|parameter| section_u_speed(surface, parameter[0], parameter[1]))
@@ -816,11 +774,11 @@ pub fn build_interpolant_joined(
     }
     // A trim that ENDS on a collapsed row (a pole of a closed-u carrier)
     // holds the longitude of its nearest regular station through the pole
-    // band, as the cone apex does (`BREP_PCURVE_POLE_ROW_CROSSING`).
+    // band, as the cone apex does.
     // The analytic sphere has its own pole rules above; this reads every
     // other closed-u carrier (a surface of revolution's pole, e.g. a cap of a
     // cone filled out to its sphere).
-    let pole_rows = pole_row_crossing() && closed_u && !matches!(surface.analytic(), Some(AnalyticSurface::Sphere { .. }));
+    let pole_rows = closed_u && !matches!(surface.analytic(), Some(AnalyticSurface::Sphere { .. }));
     if pole_rows {
         hold_pole_row_ends(surface, &mut points, curve_parameters)?;
     }
@@ -853,7 +811,7 @@ fn interpolate_stations(
         .collect();
     bounds.sort_unstable();
     bounds.dedup();
-    if degree < 3 || bounds.is_empty() || !c0_joins() {
+    if degree < 3 || bounds.is_empty() {
         return interpolate_curve(&points, degree, curve_parameters);
     }
     // Every piece needs four stations for a cubic: drop the join that
@@ -873,8 +831,7 @@ fn interpolate_stations(
     }
     // A join on a collapsed row (a pole of a closed-u carrier) where the
     // trim leaves along another longitude than it came in on: each side holds
-    // its own longitude up to the pole and a link runs along the row
-    // (`BREP_PCURVE_POLE_ROW_CROSSING`).
+    // its own longitude up to the pole and a link runs along the row.
     let mut points = points;
     let crossings = if pole_rows { pole_row_crossings(surface, &mut points, curve_parameters, &pieces)? } else { Vec::new() };
     let mut knots: Vec<f64> = Vec::with_capacity(curve_parameters.len() + 8);
@@ -1363,7 +1320,7 @@ impl<'a> FootMemoScope<'a> {
     fn precision(surface: &'a NurbsSurface) -> Self {
         let mut next = FootMemo::new(surface);
         next.precision = true;
-        if crate::switch!("BREP_STEP_PRECISION_FOOT_REUSE", true) && !crate::projection::global_site_filter_active() {
+        if !crate::projection::global_site_filter_active() {
             FOOT_MEMO.with(|memo| {
                 if let Some(parent) = memo.borrow().as_ref().filter(|m| !m.precision && std::ptr::eq(m.surface,surface)) {
                     let mut coarse = parent.global.clone();
@@ -1570,6 +1527,17 @@ impl Drop for PcurveFitScope {
             scopes.borrow_mut().pop();
         });
     }
+}
+
+/// Folds `ledger` into this thread's open [`PcurveFitScope`], if any: the
+/// fits a reused result made when it was built, replayed for its new caller
+/// (the boolean's imprint memo).
+pub fn fold_into_open_fit_scope(ledger: &PcurveFitLedger) {
+    PCURVE_FIT_SCOPES.with(|scopes| {
+        if let Some(open) = scopes.borrow_mut().last_mut() {
+            open.fold(ledger);
+        }
+    });
 }
 
 pub fn record_fit(report: &PcurveFitReport) {
@@ -1793,9 +1761,8 @@ pub type NativeReadMemo = rustc_hash::FxHashMap<u64, NativeRead>;
 /// pcurve and the fraction. The reader caches nothing but its span walk, the
 /// sample caches return the values they would compute, and the seed is the
 /// pcurve's own uv. The maximum over a set of finite values does not depend
-/// on their order. So the result is the uncached one, bit for bit, while
-/// `BREP_PCURVE_READ_MEMO` is on (default). A fraction whose reading is not
-/// finite fails as before, and failures are not stored.
+/// on their order. The result is the uncached one, bit for bit. Only finite
+/// probe readings are stored.
 fn native_read_memo(
     surface: &NurbsSurface,
     curve: &NurbsCurve,
@@ -1834,14 +1801,6 @@ fn native_read_memo(
     }
     crate::work_counts::add(|c| { c.pcurve_native_passes += 1; c.pcurve_native_samples += computed; });
     Ok(read)
-}
-
-/// `BREP_PCURVE_READ_MEMO` (default on; `0` reads every probe afresh): the
-/// standoff-tracking rungs keep each pcurve's probe readings
-/// ([`native_read_memo`]), so a standing fit is not read again at fractions
-/// it was already read at.
-fn pcurve_read_memo_enabled() -> bool {
-    crate::switch!("BREP_PCURVE_READ_MEMO", true)
 }
 
 /// Whether an off-carrier tracking candidate replaces the standing fit, both
@@ -2034,16 +1993,6 @@ pub fn refine_pcurve(
         // within the floor ([`standoff_tracking_rungs`]). A total residual
         // under standoff + floor does not prove that: a tangential slip t over
         // a standoff g reads sqrt(g^2 + t^2) < g + t.
-        // `BREP_PCURVE_STANDOFF_TRACKING=0`: diagnostic A/B hatch, not a
-        // policy. It restores the earlier answer (before this tracking: an
-        // off-carrier first pass is returned as it stands) for a same-binary
-        // attribution of a volume or census delta to this lane. Default (unset
-        // or any other value) is unchanged. It does not touch the in-floor
-        // tracking rungs or their raise rule, nor the range lane's end-span
-        // challenger.
-        if !standoff_tracking_enabled() {
-            return Ok(best);
-        }
         return standoff_tracking_rungs(surface, curve, domain, u_domain, v_domain, floor, joins,
             parameters, raw, pcurve, best, trace, call, &mut insert);
     }
@@ -2182,13 +2131,6 @@ pub fn tracking_rungs<S>(
     best
 }
 
-/// Whether [`refine_pcurve`] takes [`standoff_tracking_rungs`] for an
-/// off-carrier first pass: true unless `BREP_PCURVE_STANDOFF_TRACKING=0`
-/// (diagnostic A/B hatch, read once per process).
-fn standoff_tracking_enabled() -> bool {
-    switch!("BREP_PCURVE_STANDOFF_TRACKING", true)
-}
-
 /// The tracking rungs for an edge curve that stands OFF its carrier by more
 /// than the floor ([`refine_pcurve`]). The first pass is read natively
 /// ([`native_read`] on its own knot spans and endpoints); when its tracking is
@@ -2221,12 +2163,10 @@ fn standoff_tracking_rungs(
     call: u64,
     insert: &mut impl FnMut(f64, Vec3, Vec3) -> Result<(Option<[f64; 2]>, f64), String>,
 ) -> Result<Refinement, String> {
-    // Each pcurve's probe readings, kept while it is the standing fit or the
-    // candidate (`BREP_PCURVE_READ_MEMO`).
-    let memoise = pcurve_read_memo_enabled();
+    // Keep each pcurve's probe readings while that fit can be compared.
     let mut standing_memo = NativeReadMemo::default();
     let first = native_probe_fractions(&[&*pcurve])
-        .and_then(|probes| native_read_memo(surface, curve, pcurve, domain, &probes, memoise.then_some(&mut standing_memo)));
+        .and_then(|probes| native_read_memo(surface, curve, pcurve, domain, &probes, Some(&mut standing_memo)));
     if trace {
         eprintln!("PCURVE-TRACK call={call} standoff-tracking first-pass native={first:?} floor={floor:e}");
     }
@@ -2248,8 +2188,8 @@ fn standoff_tracking_rungs(
         let reads = candidate.as_ref().ok().map(|_| {
             native_probe_fractions(&[&*pcurve, &refined_curve]).and_then(|probes| {
                 Ok((
-                    native_read_memo(surface, curve, pcurve, domain, &probes, memoise.then_some(&mut standing_memo))?,
-                    native_read_memo(surface, curve, &refined_curve, domain, &probes, memoise.then_some(&mut candidate_memo))?,
+                    native_read_memo(surface, curve, pcurve, domain, &probes, Some(&mut standing_memo))?,
+                    native_read_memo(surface, curve, &refined_curve, domain, &probes, Some(&mut candidate_memo))?,
                 ))
             })
         });
@@ -2869,7 +2809,7 @@ fn sphere_ends_as_incumbent(surface: &NurbsSurface, edge: &NurbsCurve, incumbent
     let sheet = if pole_distance(ends[1])? > pole_distance(ends[0])? { 1 } else { 0 };
     if period > 0.0 {
         let shift = ((ends[sheet].x - reached[sheet].x) / period).round() * period;
-        for point in &mut moved.control_points {
+        for point in moved.control_points_mut() {
             point.x += shift;
         }
     }
@@ -4273,15 +4213,6 @@ pub fn common_station_read(
 /// foot's own distance at that probe (the part over the edge's standoff
 /// there, which the every-use controls bar at the original 1e-7). Returns
 /// `[tracking, deviation, excess]` for the legacy and the candidate.
-/// `BREP_TRACKING_CLOSED_FOOT` (default on, `=0` restores the seeded Newton
-/// feet): [`common_station_read_with_excess`] reads a curve against itself on
-/// an analytic carrier at the closed-form foot when that foot is admitted.
-fn tracking_closed_foot_enabled() -> bool {
-    let enabled = crate::switch!("BREP_TRACKING_CLOSED_FOOT", true);
-    enabled
-}
-
-
 pub fn common_station_read_with_excess(
     surface: &NurbsSurface,
     evaluate_edge: &dyn Fn(f64) -> Result<Vec3, String>,
@@ -4316,13 +4247,12 @@ pub fn common_station_read_with_excess(
     // otherwise reads as before. brep-bench boolean/cross-drilled-cube: every
     // cylinder-cylinder crossing an operand hands on is read once, 11 000
     // probes of a 480-control pcurve, a seeded Newton each (5.2 s of 20 s).
-    // `BREP_TRACKING_CLOSED_FOOT` (default on; `=0` restores the Newton feet).
     // Curved carriers only: a plane's Newton foot is cheap, and on a weighted
     // plane far from the origin its two evaluation paths part by more than the
     // floor (`step_import::builder::loops::derived_floor_tracking_tests`).
     // On a curved carrier a self-read is no longer the two-object read of the
     // same trim to the bit; the two differ by the Newton feet's rounding.
-    let analytic = if same && ellipsoid.is_none() && tracking_closed_foot_enabled() {
+    let analytic = if same && ellipsoid.is_none() {
         surface.analytic().filter(|analytic| !matches!(analytic, crate::AnalyticSurface::Plane { .. }))
     } else {
         None
@@ -5034,10 +4964,8 @@ pub fn fit_station_pcurve_mode(
             let target = tolerance;
             let mut candidates = Vec::new();
             let mut round_max = 0.0_f64;
-            let mut truncated = false;
             let mut skipped_narrow = false;
-            let worst_first = worst_first();
-            'spans: for index in 0..parameters.len() - 1 {
+            for index in 0..parameters.len() - 1 {
                 // The loop's own resolution floor: a span narrower than this
                 // is not subdivided. Without it the
                 // raised pass inserted into a vanishing span at a trim's end
@@ -5051,10 +4979,6 @@ pub fn fit_station_pcurve_mode(
                     continue;
                 }
                 for local in [0.25, 0.5, 0.75] {
-                    if !worst_first && parameters.len() + candidates.len() >= cap {
-                        truncated = true;
-                        break 'spans;
-                    }
                     let fraction =
                         parameters[index] + (parameters[index + 1] - parameters[index]) * local;
                     let uv = pcurve.evaluate(fraction)?;
@@ -5089,7 +5013,7 @@ pub fn fit_station_pcurve_mode(
             // the four rows stopped on their quarter probes and read 1.144e-7 /
             // 1.590e-7 at the common probes (2026-10-05).
             let mut verify_blocked = false;
-            if track_projection && candidates.is_empty() && !truncated && !skipped_narrow {
+            if track_projection && candidates.is_empty() && !skipped_narrow {
                 for fraction in verification_fractions(&pcurve, verify)? {
                     let index = parameters.partition_point(|parameter| *parameter <= fraction).saturating_sub(1).min(parameters.len() - 2);
                     let uv = pcurve.evaluate(fraction)?;
@@ -5129,8 +5053,8 @@ pub fn fit_station_pcurve_mode(
             // over the corpus (a 1.3e-5 trim of `abc_00000011` fell back to its
             // 4.4e-4 size-ask fit), measured 2026-09-27.
             let room = cap.saturating_sub(parameters.len());
-            if candidates.len() > room {
-                truncated = true;
+            let truncated = candidates.len() > room;
+            if truncated {
                 let mut order: Vec<usize> = (0..candidates.len()).collect();
                 order.sort_by(|&a, &b| candidates[b].4.total_cmp(&candidates[a].4).then(a.cmp(&b)));
                 order.truncate(room);

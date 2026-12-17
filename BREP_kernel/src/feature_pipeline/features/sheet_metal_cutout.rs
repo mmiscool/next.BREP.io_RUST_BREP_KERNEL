@@ -626,7 +626,7 @@ fn extrude_footprint(
         profile.push(first);
         profile.push(second);
     }
-    crate::extrude_profile_brep(&profile, Vec3::new(0.0, 0.0, 1.0), z_len).map_err(String::from)
+    crate::extrude_profile_brep_per_curve(&profile, Vec3::new(0.0, 0.0, 1.0), z_len).map_err(String::from)
 }
 
 /// Read the union prism's perpendicular TOP cross-section back out as closed
@@ -1229,7 +1229,7 @@ fn extrude_world_loop(
         .iter()
         .map(|curve| common::translate_curve(curve, offset))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut solid = crate::extrude_profile_brep(&profile, direction, top - bottom)?;
+    let mut solid = crate::extrude_profile_brep_per_curve(&profile, direction, top - bottom)?;
     for face in solid
         .shells
         .iter_mut()

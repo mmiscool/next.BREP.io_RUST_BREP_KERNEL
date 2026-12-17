@@ -4,12 +4,6 @@ use super::types::{Chain, ChainSource};
 use super::sampling::{enforce_boundary_crossing_parity, refine_near_hints, sag_refine_chain, sample_boundary_chain, sample_chain, trimmed_curve};
 pub use super::loops::{build_loop, edge_for, interior_points, pcurve_for, point_in_polygon, segment_tag, tag_chain, vertex_point};
 pub use super::loop_split::{fragments_agree, loop_split_census, loop_split_face, loop_split_mode, LoopSplitMode};
-/// `BREP_BOUNDARY_VERTEX_HINTS=0|off` restores boundary sampling that is blind
-/// to the face's other loops (see the BOUNDARY-VERTEX HINTS note in
-/// `fragment_face`).
-fn boundary_vertex_hints_enabled() -> bool {
-    switch!("BREP_BOUNDARY_VERTEX_HINTS", true)
-}
 
 /// Imprint id-index shared across every face of one operand. Built ONCE in
 /// `fragment_solid`; without it each face rebuilt `pieces_by_id`/`vertex_by_id`
@@ -19,20 +13,35 @@ fn boundary_vertex_hints_enabled() -> bool {
 /// thinning): a chain smaller than the arrangement's junction radius keeps its
 /// shape (see SMALL RING in `fragment_face_arranged`) instead of collapsing
 /// onto its ends.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn small_ring_enabled() -> bool {
+    small_ring_enabled_switch()
+}
+
+pub(crate) fn small_ring_enabled_switch() -> bool {
     switch!("BREP_FRAGMENT_SMALL_RING", true)
 }
 
 /// `BREP_FRAGMENT_RING_THIN_TO_SIZE` (default on): a closed chain smaller than
 /// twice the face's junction radius is thinned at a tenth of its own size.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn ring_thin_to_size_enabled() -> bool {
+    ring_thin_to_size_switch()
+}
+
+fn ring_thin_to_size_switch() -> bool {
     switch!("BREP_FRAGMENT_RING_THIN_TO_SIZE", true)
 }
 
 /// `BREP_FRAGMENT_CHAIN_SPACING` (default on; `=0` restores the original chain): a section chain of eight or
 /// more steps, each shorter than three arrangement tolerances, keeps no interior
 /// point within one tolerance of the point kept before it or of its end.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn chain_spacing_enabled() -> bool {
+    chain_spacing_switch()
+}
+
+fn chain_spacing_switch() -> bool {
     switch!("BREP_FRAGMENT_CHAIN_SPACING", true)
 }
 
@@ -269,27 +278,19 @@ pub(super) fn cosurface_copy_possible(solid: &BrepSolid, face: &FaceRecord, face
     piece_ids.iter().filter_map(|id| index.pieces_by_id.get(id)).any(|piece| {
         face.loops.iter().flat_map(|lp| &lp.coedges).any(|coedge| {
             boundary_has_cosurface_partner(solid, face_key, coedge.edge_id, piece, index)
-                || (cosurface_corner_copy_on() && boundary_is_cosurface_corner(solid, face_key, coedge.edge_id, piece, index))
+                || boundary_is_cosurface_corner(solid, face_key, coedge.edge_id, piece, index)
         })
     })
 }
 
-/// `BREP_COSURFACE_CORNER_COPY` (default on; `=0` restores the 1e-7 bound): a cut on a face that reads as one
-/// surface with the cut's other support face, lying along a boundary edge whose
-/// neighbouring face also reads as one surface with a face of the other operand
-/// that carries the cut too, is that operand's copy of the same corner edge: the two corners sit within the
+/// A cut on a face that reads as one surface with the cut's other support
+/// face, lying along a boundary edge whose neighbouring face also reads as one
+/// surface with a face of the other operand that carries the cut too, is that
+/// operand's copy of the same corner edge: the two corners sit within the
 /// pairs' separations of one another, so the duplicate test measures it at the
-/// weld floor. Without it a copy a little more than the model tolerance off the
-/// boundary splits off a sub-resolution strip whose test point can read Out
-/// beside a side face that reads On.
-fn dup_cut_space_nomination_enabled() -> bool {
-    crate::switch!("BREP_DUP_CUT_SPACE_NOMINATION", true)
-}
-
-fn cosurface_corner_copy_on() -> bool {
-    crate::switch!("BREP_COSURFACE_CORNER_COPY", true)
-}
-
+/// weld floor (not the 1e-7 bound). Otherwise a copy a little more than the
+/// model tolerance off the boundary splits off a sub-resolution strip whose
+/// test point can read Out beside a side face that reads On.
 fn boundary_is_cosurface_corner(
     solid: &BrepSolid,
     face: FaceKey,
@@ -375,7 +376,7 @@ fn thin_boundary_resolution(
             }
             let strip = strip_between(face, &cut, &boundary.pcurve, search);
             take(match strip {
-                None if crate::feature_scale::fragment_enabled() => {
+                None if crate::feature_scale::fragment_switch() => {
                     let touch = near_touch(face, &cut, &boundary.pcurve, search);
                     if touch.is_some() && env_read!("BREP_DEBUG_FEATURE_SCALE").is_some() {
                         eprintln!("feature_scale: face {} near touch cut p{piece_id} / boundary e{} -> {touch:?}", face.id, boundary.edge_id);
@@ -385,14 +386,12 @@ fn thin_boundary_resolution(
                 }
                 strip => strip,
             });
-            if wedge_enabled() {
-                let found = wedge(face, &cut, &boundary.pcurve, search);
-                if found.is_some() && env_read!("BREP_DEBUG_FEATURE_SCALE").is_some() {
-                    eprintln!("feature_scale: face {} wedge cut p{piece_id} / boundary e{} -> {found:?}", face.id, boundary.edge_id);
-                }
-                take_wedge(found);
+            let found = wedge(face, &cut, &boundary.pcurve, search);
+            if found.is_some() && env_read!("BREP_DEBUG_FEATURE_SCALE").is_some() {
+                eprintln!("feature_scale: face {} wedge cut p{piece_id} / boundary e{} -> {found:?}", face.id, boundary.edge_id);
             }
-            if end_gap_enabled() {
+            take_wedge(found);
+            if end_gap_switch() {
                 let gap = end_gap(face, &cut, &boundary.pcurve, search);
                 if gap.is_some() && env_read!("BREP_DEBUG_FEATURE_SCALE").is_some() {
                     eprintln!("feature_scale: face {} end gap cut p{piece_id} / boundary e{} -> {gap:?}", face.id, boundary.edge_id);
@@ -402,21 +401,19 @@ fn thin_boundary_resolution(
             }
         }
     }
-    if crate::feature_scale::fragment_enabled() {
+    if crate::feature_scale::fragment_switch() {
         for (i, cut) in cuts.iter().enumerate() {
             for other in &cuts[i + 1..] {
                 let strip = strip_between(face, cut, other, search);
                 let found = strip.or_else(|| near_touch(face, cut, other, search));
-                if wedge_enabled() {
-                    let found = match (wedge(face, cut, other, search), wedge(face, other, cut, search)) {
-                        (Some(x), Some(y)) => Some((x.0.min(y.0), x.1.min(y.1), x.2 || y.2)),
-                        (x, y) => x.or(y),
-                    };
-                    if found.is_some() && env_read!("BREP_DEBUG_FEATURE_SCALE").is_some() {
-                        eprintln!("feature_scale: face {} wedge cut pair {i} -> {found:?}", face.id);
-                    }
-                    take_wedge(found);
+                let wedged_pair = match (wedge(face, cut, other, search), wedge(face, other, cut, search)) {
+                    (Some(x), Some(y)) => Some((x.0.min(y.0), x.1.min(y.1), x.2 || y.2)),
+                    (x, y) => x.or(y),
+                };
+                if wedged_pair.is_some() && env_read!("BREP_DEBUG_FEATURE_SCALE").is_some() {
+                    eprintln!("feature_scale: face {} wedge cut pair {i} -> {wedged_pair:?}", face.id);
                 }
+                take_wedge(wedged_pair);
                 if found.is_some() && env_read!("BREP_DEBUG_FEATURE_SCALE").is_some() {
                     eprintln!("feature_scale: face {} cut pair {i} {} -> {} {found:?}", face.id, if strip.is_some() { "strip" } else { "near touch" }, i);
                 }
@@ -457,12 +454,6 @@ fn thin_boundary_resolution(
         }
     }
     (resolution, feature_found, wedged, lens_found)
-}
-
-/// FEATURE SCALE, wedge (`BREP_FEATURE_SCALE_WEDGE`, default on; `=0` leaves
-/// wedges to the bands as before): see [`wedge`].
-fn wedge_enabled() -> bool {
-    crate::switch!("BREP_FEATURE_SCALE_WEDGE", true)
 }
 
 /// The arrangement and sampling resolutions a WEDGE needs: `cut` and `other`
@@ -612,12 +603,6 @@ fn lens_enabled() -> bool {
     crate::switch!("BREP_FEATURE_SCALE_LENS", true)
 }
 
-/// `BREP_FRAGMENT_EXACT_END_STAYS` (default on; `=0` restores the snap): see the endpoint snap in
-/// [`fragment_face_arranged`].
-fn exact_end_stays_on() -> bool {
-    crate::switch!("BREP_FRAGMENT_EXACT_END_STAYS", true)
-}
-
 /// FEATURE SCALE, end gap (`BREP_FEATURE_SCALE_END_GAP`, default on, `=0` off): an
 /// open cut that ENDS near a boundary edge of the face without ending on it.
 /// `near_touch` declines every approach at a cut's end, because a marched cut
@@ -633,7 +618,12 @@ fn exact_end_stays_on() -> bool {
 /// more than the weld floor in model space (so a marched cut's slack is not
 /// one) and within the wide bands in the chart; the face's resolutions are
 /// then taken to that gap, as for a near touch.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn end_gap_enabled() -> bool {
+    end_gap_switch()
+}
+
+fn end_gap_switch() -> bool {
     crate::switch!("BREP_FEATURE_SCALE_END_GAP", true)
 }
 
@@ -697,9 +687,6 @@ fn near_touch(face: &FaceRecord, cut: &NurbsCurve, other: &NurbsCurve, search: f
     if !hull(cut)?.intersects(hull(other)?, search * 8.0) {
         return None;
     }
-    if !near_touch_held_enabled() {
-        return near_touch_search(face, cut, other, search, None);
-    }
     let held = crate::projection::HeldCurve::new(other.clone());
     let quick = NearTouchQuick { held: &held, spans: span_hulls(other) };
     let found = near_touch_search(face, cut, other, search, Some(&quick));
@@ -711,19 +698,15 @@ fn near_touch(face: &FaceRecord, cut: &NurbsCurve, other: &NurbsCurve, search: f
     found
 }
 
-/// `BREP_NEAR_TOUCH_HELD` (default on; =0 runs the full scan with fresh projections): [`near_touch`] projects onto `other`
+/// [`near_touch`] projects onto `other`
 /// through a [`crate::projection::HeldCurve`] (its seed samples read once, not
 /// its content hashed into the seed cache on each of the search's ~420
 /// projections; the same answers bit for bit) and its closest-approach scan
 /// projects only the samples whose distance bound from `other`'s span hulls
 /// could reach the scan's minimum. The scan's pick, the first sample at the
-/// least distance, is the same. `BREP_NEAR_TOUCH_HELD_CHECK=1` (read only with
-/// the switch on, like every check mode of a default-off switch) searches both
-/// ways and stops on any difference.
-fn near_touch_held_enabled() -> bool {
-    crate::switch!("BREP_NEAR_TOUCH_HELD", true)
-}
-
+/// least distance, is the same. `BREP_NEAR_TOUCH_HELD_CHECK=1` searches both
+/// ways (the held search and the full scan with fresh projections) and stops
+/// on any difference.
 fn near_touch_held_check() -> bool {
     crate::switch!("BREP_NEAR_TOUCH_HELD_CHECK", false)
 }
@@ -1576,8 +1559,8 @@ fn fragment_face_arranged(
             // A closed chain less than twice the radius across (its bulge is
             // then its reach from its own vertex) is thinned as a small ring
             // is, at a tenth of its own size; an open one is left as it was.
-            let undersized = ring_thin_to_size_enabled() && closed && bulge < 2.0 * junction_radius;
-            if (kept.len() < if closed { 4 } else { 3 } || undersized) && small_ring_enabled() {
+            let undersized = ring_thin_to_size_switch() && closed && bulge < 2.0 * junction_radius;
+            if (kept.len() < if closed { 4 } else { 3 } || undersized) && small_ring_enabled_switch() {
                 // On a lens's face the arcs bound a strip eight resolutions
                 // wide, at least one of them bulging by four.
                 if bulge > arrangement_tolerance * if lens_face { 4.0 } else { 10.0 } {
@@ -1603,7 +1586,7 @@ fn fragment_face_arranged(
                 points.len() > 8
                     && points.windows(2).all(|pair| pair[1].sub(pair[0]).length() < 3.0 * arrangement_tolerance)
             };
-            if chain_spacing_enabled() && !is_boundary && points.len() > 2 && crowded() {
+            if chain_spacing_switch() && !is_boundary && points.len() > 2 && crowded() {
                 let end = points[points.len() - 1];
                 let reach = arrangement_tolerance;
                 let mut spaced = vec![points[0]];
@@ -1687,22 +1670,17 @@ fn fragment_face_arranged(
     // approaches within its length is drawn sixteen times finer there (sag 5e-5
     // against the 0.011 clearance). A chord's own endpoints are not hints for
     // it (every chord ends at a vertex), and a straight pcurve has no chords to
-    // refine. Escape hatch `BREP_BOUNDARY_VERTEX_HINTS=0|off`.
-    let boundary_vertex_hints: Vec<Vec2> = if boundary_vertex_hints_enabled() {
-        let mut hints = Vec::new();
-        for loop_record in &face.loops {
-            for coedge in &loop_record.coedges {
-                let [start, end] = coedge.pcurve.domain().or_refuse(KernelStage::Fragment, "domain")?;
-                for parameter in [start, end] {
-                    let point = coedge.pcurve.evaluate(parameter).or_refuse(KernelStage::Fragment, "evaluate")?;
-                    hints.push(Vec2 { x: point.x, y: point.y });
-                }
+    // refine.
+    let mut boundary_vertex_hints: Vec<Vec2> = Vec::new();
+    for loop_record in &face.loops {
+        for coedge in &loop_record.coedges {
+            let [start, end] = coedge.pcurve.domain().or_refuse(KernelStage::Fragment, "domain")?;
+            for parameter in [start, end] {
+                let point = coedge.pcurve.evaluate(parameter).or_refuse(KernelStage::Fragment, "evaluate")?;
+                boundary_vertex_hints.push(Vec2 { x: point.x, y: point.y });
             }
         }
-        hints
-    } else {
-        Vec::new()
-    };
+    }
     for (loop_index, loop_record) in face.loops.iter().enumerate() {
         // SEAM-HOP UNWRAP: a loop whose pcurves are drawn IN-DOMAIN but hop
         // the seam between consecutive coedges (t91's face 675: the boundary
@@ -2064,7 +2042,7 @@ fn fragment_face_arranged(
             let keep = own.is_none_or(|vertex| moved.sub(*vertex).length() <= at.sub(*vertex).length());
             keep
         };
-        // `BREP_FRAGMENT_EXACT_END_STAYS` (default on, `=0` restores): on a plane, a straight
+        // On a plane, a straight
         // cut's end is an exact vertex, not a marched end's slack. One that its
         // own vertex places a resolvable distance off the domain edge (more
         // than eight identity bands in model space) stays where it is: a box
@@ -2074,8 +2052,7 @@ fn fragment_face_arranged(
         // A face read as one surface with a face of the other operand keeps the
         // snap: its pair's slivers are below resolution and its vertices are
         // read at the pair's band, not placed exactly.
-        let straight_on_plane = exact_end_stays_on()
-            && !index.cosurface_pairs.iter().any(|(first, _)| *first == face_key)
+        let straight_on_plane = !index.cosurface_pairs.iter().any(|(first, _)| *first == face_key)
             && face.surface.is_affine().unwrap_or(false)
             && piece.curve.degree == 1
             && piece.curve.control_points.len() == 2;
@@ -2583,8 +2560,7 @@ fn fragment_face_arranged(
         }
         let copy_boundary = index.pieces_by_id.get(piece_id).is_some_and(|piece| {
             boundary_has_cosurface_partner(solid, face_key, coedge.edge_id, piece, index)
-                || (cosurface_corner_copy_on()
-                    && boundary_is_cosurface_corner(solid, face_key, coedge.edge_id, piece, index))
+                || boundary_is_cosurface_corner(solid, face_key, coedge.edge_id, piece, index)
         });
         let bound = if weld_scale {
             if copy_boundary { crate::tolerance::WELD_FLOOR } else { 1e-7 }
@@ -2685,8 +2661,7 @@ fn fragment_face_arranged(
                         && near_chain(a.add(*b).scale(0.5), boundary, midpoint_tolerance)
                 })
             };
-            // DUPLICATE CUT BY SPACE (`BREP_DUP_CUT_SPACE_NOMINATION`, default
-            // on, `=0` restores): a cut whose ends match the boundary's and that follows it in
+            // DUPLICATE CUT BY SPACE: a cut whose ends match the boundary's and that follows it in
             // model space at every station ([`coincident_in_space`] at the weld
             // band, both ways: the boundary's stations lie on the cut too, and
             // only along a boundary with the other operand's coincident copy
@@ -2699,7 +2674,7 @@ fn fragment_face_arranged(
             // 5047's moved copy (b's rim 4.7e-6 off a's top rim, translated)
             // kept the rim as a cut and split the cap into slivers.
             let interior_coincident = interior_coincident
-                || (dup_cut_space_nomination_enabled() && follows_copy_both_ways(chain, boundary));
+                || follows_copy_both_ways(chain, boundary);
             if !interior_coincident {
                 continue;
             }
@@ -3254,9 +3229,8 @@ fn fragment_face_arranged(
     }
     profile.dedup_bridge += profile.lap(lap_start);
     profile.arranged_faces += 1;
-    // LENS PAIRS APART (`BREP_LENS_PAIR_APART`, default on, `=0` restores;
-    // `BREP_LENS_PAIR_APART_CHECK` reports the pairs and keeps the plain
-    // arrangement): on a lens's face, two open chains sharing both ends and
+    // LENS PAIRS APART (`BREP_LENS_PAIR_APART_CHECK` reports the pairs): on a
+    // lens's face, two open chains sharing both ends and
     // parting on one side between them (a cap's rim and the other prism's
     // section a hair inside it, both sampled at one set of stations) are
     // arranged apart in the zone beside each end where their polylines run
@@ -3265,9 +3239,8 @@ fn fragment_face_arranged(
     // node of two samples there, or of two chords crossing at a grazing
     // angle, a chord away from the true crossing: the runs ended there and
     // the loop's vertex stood 0.025 off its edge.
-    let lens_apart_on = lens_face && crate::switch!("BREP_LENS_PAIR_APART", true);
     let lens_apart_check = lens_face && crate::switch!("BREP_LENS_PAIR_APART_CHECK", false);
-    let lens_pairs: Vec<crate::LensPair> = if lens_apart_on || lens_apart_check {
+    let lens_pairs: Vec<crate::LensPair> = if lens_face {
         let shapes: Vec<(Vec2, Vec2, &[(Vec2, Vec2)])> = chains.iter().map(|chain| (chain.start, chain.end, chain.segments.as_slice())).collect();
         let pairs = lens_pairs(&shapes, arrangement_tolerance);
         if lens_apart_check && !pairs.is_empty() {
@@ -3278,7 +3251,7 @@ fn fragment_face_arranged(
     } else {
         Vec::new()
     };
-    let regions = if lens_apart_on && !lens_pairs.is_empty() {
+    let regions = if !lens_pairs.is_empty() {
         let chain_of: Vec<u64> = segments.iter().map(|segment| tag_chain(&segment.tag).unwrap_or(u64::MAX)).collect();
         let apart = crate::LensApart { chain_of: &chain_of, pairs: &lens_pairs };
         crate::arrange_segments_lens_apart(&segments, arrangement_tolerance, &apart).or_refuse(KernelStage::Fragment, "arrange_segments")?
@@ -3313,7 +3286,7 @@ fn fragment_face_arranged(
     // wall) splits nothing, and the region's points are found from the region's
     // boundary alone, so one can land on the piece itself, where the face
     // touches the other body and reads as lying ON it.
-    let stray_pieces: Vec<Vec<Vec2>> = if stray_piece_clearance_enabled() {
+    let stray_pieces: Vec<Vec<Vec2>> = {
         let used: HashSet<u64> = regions
             .iter()
             .flat_map(|region| region.outer.iter().chain(region.holes.iter().flatten()))
@@ -3332,8 +3305,6 @@ fn fragment_face_arranged(
                 path
             })
             .collect()
-    } else {
-        Vec::new()
     };
     let mut fragments = Vec::new();
     for mut region in regions {
@@ -3663,14 +3634,14 @@ fn bounded_carrier(face: &FaceRecord) -> bool {
     // Extended trims may live outside the carrier hull. Positive pcurve
     // controls within both knot domains certify the whole trim stays inside;
     // otherwise retain the existing extension/seam handling, without epsilon.
-    // ROUNDING SLACK (`BREP_FRAGMENT_SCOPE_ULPS`, default on; `=0` restores the exact test): a trim that runs ALONG a domain
+    // ROUNDING SLACK: a trim that runs ALONG a domain
     // border carries controls a few ulps past it (a hole wall's seam at u = -7.8e-16 or
     // 1.0000000000000009, a bore's floor at 1.5200000000000002 of 1.52), and the exact test then
     // called every such carrier unbounded: on a part of countersunk seats and blind bores no face
-    // was ever separated and each of 88 booleans arranged all ~500 faces to cut 6. A control within
+    // was ever separated and each boolean arranged every face to cut a few. A control within
     // `SCOPE_ULPS` ulps of the border moves the trim off the hull by that many ulps of the
     // carrier's size, orders below the separation band every caller adds.
-    let slack = |d: [f64; 2]| if scope_ulps_on() { SCOPE_ULPS * f64::EPSILON * d[0].abs().max(d[1].abs()).max(d[1] - d[0]) } else { 0.0 };
+    let slack = |d: [f64; 2]| SCOPE_ULPS * f64::EPSILON * d[0].abs().max(d[1].abs()).max(d[1] - d[0]);
     let (su, sv) = (slack(u), slack(v));
     face.surface.control_points.iter().flatten().all(positive_finite)
         && face.loops.iter().flat_map(|lp| &lp.coedges).all(|coedge| {
@@ -3683,10 +3654,6 @@ fn bounded_carrier(face: &FaceRecord) -> bool {
 
 /// The rounding slack of `bounded_carrier`'s trim test, in ulps of the domain.
 const SCOPE_ULPS: f64 = 64.0;
-
-fn scope_ulps_on() -> bool {
-    crate::switch!("BREP_FRAGMENT_SCOPE_ULPS", true)
-}
 
 /// Exact control-hull separation, including the extended-trim guard.
 pub fn face_separated(face: &FaceRecord, bounds: crate::Aabb, band: f64) -> bool {
@@ -3758,13 +3725,6 @@ fn untouched_fragment(
 
 /// A point of `face`'s material beside its trim, with up to two more as
 /// extra test points, or `None` when no station of the ladder is owned.
-/// Keep a region's test points clear of the section pieces that end inside it
-/// (`BREP_FRAGMENT_STRAY_PIECE_CLEARANCE`, default on; `=0` reads the region's
-/// boundary alone).
-fn stray_piece_clearance_enabled() -> bool {
-    switch!("BREP_FRAGMENT_STRAY_PIECE_CLEARANCE", true)
-}
-
 fn trim_interior_probe(
     face: &FaceRecord,
     u: [f64; 2],
@@ -3865,7 +3825,7 @@ fn fragment_against(
     opposite: Option<&BrepSolid>,
 ) -> Result<Vec<FaceFragmentRecord>, KernelRefusal> {
     let mut index = FragmentIndex::build(imprint);
-    if let Some(opposite) = opposite.filter(|_| crate::switch!("BREP_FRAGMENT_EXACT_CUT_IMAGE", true)) {
+    if let Some(opposite) = opposite {
         index.opposite_cylinders = opposite.shells.iter().flat_map(|shell| &shell.faces)
             .filter(|face| matches!(face.surface.analytic(),
                 Some(crate::AnalyticSurface::RuledRevolution { rho0, rho1, .. }) if *rho0 > 0.0 && rho0 == rho1))
@@ -3934,7 +3894,7 @@ fn rim_bridge_enabled() -> bool {
 }
 
 /// The lens pairs among `chains` (start, end, segments) that an arrangement
-/// at `tolerance` keeps apart in their end zones (`BREP_LENS_PAIR_APART`):
+/// at `tolerance` keeps apart in their end zones:
 /// two open chains sharing both ends (within ten tolerances), every sample of
 /// each farther than the tolerance from the other standing on one side of it,
 /// and the samples within the tolerance only running unbroken from the two

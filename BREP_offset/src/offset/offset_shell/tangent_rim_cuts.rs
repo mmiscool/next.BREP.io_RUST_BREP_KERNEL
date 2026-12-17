@@ -18,13 +18,6 @@ pub(super) fn shared_rim_tangency_on() -> bool {
     switch!("BREP_OFFSET_SHARED_RIM_TANGENCY", true)
 }
 
-/// `BREP_OFFSET_TANGENT_RIM_CUTS` (default on; `=0` restores): a carrier whose
-/// trim was rebuilt over its whole domain is cut along the rims it shares
-/// TANGENTIALLY with retained neighbours (`imprint_tangent_rim_cuts`).
-pub(super) fn tangent_rim_cuts_enabled() -> bool {
-    switch!("BREP_OFFSET_TANGENT_RIM_CUTS", true)
-}
-
 /// TANGENT RIM CUTS: the offsets of two faces that meet tangentially along a
 /// source edge stay joined edge to edge along that edge's image. While both
 /// carriers keep the image of their source trim, the image is a boundary edge

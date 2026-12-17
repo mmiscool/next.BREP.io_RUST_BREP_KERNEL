@@ -56,27 +56,6 @@ fn distinct_projected_pierces(a: crate::CurveProjection, b: crate::CurveProjecti
 }
 
 
-/// Record one split parameter on `edge`, honouring the near-endpoint guard
-/// and the dedupe band.  Two split points closer than the assembler's weld
-/// tolerance can never survive as distinct vertices — they weld at assembly
-/// and leave zero-length edges behind — so they are folded here instead.
-///
-/// Free-standing because the SOLID-level self-touch scan
-/// ([`super::self_touch::self_touch_edge_splits`]) has no builder to record
-/// into and must not diverge from the guard the builder applies.
-/// `BREP_IMPRINT_HULL_CULL`: skips the overlap test and curve crossing for
-/// boundary edges whose control hull is clear of the section's. On by
-/// default; `0`/`off` disables it.
-/// `BREP_IMPRINT_PIERCE_CULL` (lane P3b row 1, 2026-10-26): skips the exact
-/// edge/carrier pierce solve for a boundary edge whose control hull is clear
-/// of the section's by more than every band a pierce is read through (see
-/// the PIERCE CULL note in `process_curve`). On by default (promoted 2026-10-26
-/// after the 98 + 144 case body-digest census); `0`/`off` disables it.
-pub(super) fn pierce_cull_enabled() -> bool {
-    switch!("BREP_IMPRINT_PIERCE_CULL", true)
-}
-
-
 thread_local! {
     pub(super) static PIERCE_CULLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -84,17 +63,6 @@ thread_local! {
 pub fn take_pierce_culls() -> u64 {
     PIERCE_CULLS.with(|count| count.replace(0))
 }
-
-/// `BREP_IMPRINT_EXCHANGE_HULL` (lane P3b row 7, 2026-10-27): in
-/// [`ImprintBuilder::exchange_piece_endpoint_junctions`], a piece whose
-/// control hull is clear of a ridden edge's control hull by more than the
-/// overlap limit cannot ride it (no station is within the limit), and a
-/// station outside that expanded hull is off the edge without a projection.
-/// On by default (promoted 2026-10-27); `0`/`off` disables it.
-pub(super) fn exchange_hull_enabled() -> bool {
-    switch!("BREP_IMPRINT_EXCHANGE_HULL", true)
-}
-
 
 thread_local! {
     static EXCHANGE_HULL_SKIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -138,18 +106,6 @@ struct PendingSplit<'a> {
     point: Vec3,
 }
 
-/// Whether the pierce recovery projects each pierce onto the section once
-/// and reuses the reading: ON unless
-/// `BREP_PIERCE_PROJECTION_CACHE=0`.
-pub(super) fn pierce_projection_cache_enabled() -> bool {
-    switch!("BREP_PIERCE_PROJECTION_CACHE", true)
-}
-
-pub(super) fn hull_cull_enabled() -> bool {
-    switch!("BREP_IMPRINT_HULL_CULL", true)
-}
-
-
 thread_local! {
     /// Edges the hull cull skipped since the last [`take_hull_culls`].
     pub(super) static HULL_CULLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -159,6 +115,14 @@ pub fn take_hull_culls() -> u64 {
     HULL_CULLS.with(|count| count.replace(0))
 }
 
+/// Record one split parameter on `edge`, honouring the near-endpoint guard
+/// and the dedupe band.  Two split points closer than the assembler's weld
+/// tolerance can never survive as distinct vertices — they weld at assembly
+/// and leave zero-length edges behind — so they are folded here instead.
+///
+/// Free-standing because the SOLID-level self-touch scan
+/// ([`super::self_touch::self_touch_edge_splits`]) has no builder to record
+/// into and must not diverge from the guard the builder applies.
 pub(super) fn push_edge_split(
     parameters: &mut Vec<f64>,
     edge: &EdgeRecord,
@@ -236,11 +200,10 @@ fn section_endpoint_parameters<'p>(curve: &NurbsCurve, supports: [FaceKey; 2],
                         *id != piece.id && other.sub(point).length() <= tolerance
                     });
                 if unanchored_overlap {
-                    let reject = switch!("BREP_PLANAR_SECTION_FREE_OVERLAP_GUARD", true);
                     if switch!("BREP_PLANAR_SECTION_END_DISCOVERY_CHECK", false) {
-                        eprintln!("planar local discovery: free overlap end piece={} vertex={} pair={supports:?} rejected={reject}", piece.id, vertex);
+                        eprintln!("planar local discovery: free overlap end piece={} vertex={} pair={supports:?} rejected=true", piece.id, vertex);
                     }
-                    if reject { continue; }
+                    continue;
                 }
                 parameters.push(foot.u);
             }
@@ -309,6 +272,12 @@ pub(super) struct ImprintBuilder<'a> {
     pub(super) exchanged_rides: Vec<(NurbsCurve, f64, f64)>,
     pub(super) exchanged_rides_mode: crate::env_read::Mode,
     pub(super) by_face: HashMap<FaceKey, Vec<u64>>,
+    /// Edge-on-edge stretches and the end of each that lies inside both
+    /// edges ([`edge_ride_boundary_enabled`]).
+    pub(super) edge_stubs: Vec<(u64, u64)>,
+    /// Edge splits only an edge-on-edge stretch's inside end claims: the
+    /// stretch, the edge and the parameter added there.
+    pub(super) edge_stub_splits: Vec<(u64, (u8, u64), f64)>,
     pub(super) edge_splits: HashMap<(u8, u64), Vec<f64>>,
     pub(super) barrier_edges: HashSet<(u8, u64)>,
     /// Operand edges some section curve geometrically RODE (the overlap
@@ -324,13 +293,12 @@ pub(super) struct ImprintBuilder<'a> {
     /// closure, and dissolving it moved an offset shell's corners (see there).
     pub(super) marched_pieces: HashSet<u64>,
     /// Set by the driver around an EXACT section's `process_curve` (an
-    /// analytic lane's line, circle or ellipse): with
-    /// `BREP_EXACT_TANGENT_TOUCH`, its tangential hits on an edge it touches in
-    /// passing are junctions, not grazes. See TANGENT TOUCH in `process_curve`.
+    /// analytic lane's line, circle or ellipse): its tangential hits on an
+    /// edge it touches in passing are junctions, not grazes. See TANGENT TOUCH in `process_curve`.
     pub(super) exact_section: bool,
     pub(super) pending_ruling: Option<brep_geometry::certified_planar::ruling::CertifiedRuling>,
-    /// Set with `exact_section` around a plane's exact iso circle
-    /// (`BREP_PLANAR_ISO_TANGENT_TOUCH`): its touch is a junction only where
+    /// Set with `exact_section` around a plane's exact iso circle: its touch
+    /// is a junction only where
     /// it is EXTERNAL, the section and a curved edge bending away from each
     /// other. See TANGENT TOUCH in `process_curve`.
     pub(super) external_touch_only: bool,
@@ -411,14 +379,6 @@ fn pcurve_images_apart(
     Ok((apart, worst_t))
 }
 
-fn near_seam_ring_vertex_enabled() -> bool {
-    crate::switch!("BREP_NEAR_SEAM_RING_VERTEX", true)
-}
-
-fn pole_split_enabled() -> bool {
-    crate::switch!("BREP_SECTION_POLE_SPLIT", true)
-}
-
 impl<'a> ImprintBuilder<'a> {
     fn vertex(&mut self, point: Vec3, merge_radius: f64) -> (u64, Vec3) {
         self.vertex_apart_from(point, merge_radius, None)
@@ -477,6 +437,9 @@ impl<'a> ImprintBuilder<'a> {
                 continue;
             }
             if distance <= base.max(existing_radius).max(merge_radius) {
+                if self.feature_scale.section_area_pierces.is_some_and(|proof| proof.separate(point, vertex.point)) {
+                    continue;
+                }
                 if distance > self.tolerance && env_read!("BREP_DEBUG_PROCESS_CURVE").is_some() {
                     eprintln!(
                         "vertex: MERGE v{} dist={distance:.3e} base={base:.3e} existing_radius={existing_radius:.3e} merge_radius={merge_radius:.3e} at=({:.7},{:.7},{:.7}) -> ({:.7},{:.7},{:.7})",
@@ -534,6 +497,66 @@ impl<'a> ImprintBuilder<'a> {
             tolerance,
             weld_cap,
         )
+    }
+
+    /// Drop each edge-on-edge stretch ([`edge_ride_boundary_enabled`]) whose
+    /// inside end no other piece reaches: a marched section that ran on past
+    /// its end along an edge of both its faces, cut off at a junction read off
+    /// that tail. Run once every pair is done, so a stretch that is a real
+    /// contact, whose inside end other sections meet, is kept.
+    pub(super) fn drop_dangling_edge_stubs(&mut self) {
+        if self.edge_stubs.is_empty() {
+            return;
+        }
+        // Peeled until nothing changes: a tail marched in several stretches
+        // leaves the next one dangling once the outermost is dropped.
+        let mut dropped: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        loop {
+            let mut degree: HashMap<u64, usize> = HashMap::default();
+            for piece in self.pieces.iter().filter(|piece| !dropped.contains(&piece.id)) {
+                *degree.entry(piece.start_vertex_id).or_insert(0) += 1;
+                *degree.entry(piece.end_vertex_id).or_insert(0) += 1;
+            }
+            let peeled: Vec<u64> = self
+                .edge_stubs
+                .iter()
+                .filter(|(piece_id, vertex_id)| !dropped.contains(piece_id) && degree.get(vertex_id).copied().unwrap_or(0) == 1)
+                .map(|(piece_id, _)| *piece_id)
+                .collect();
+            if peeled.is_empty() {
+                break;
+            }
+            dropped.extend(peeled);
+        }
+        if dropped.is_empty() {
+            return;
+        }
+        if edge_ride_boundary_trace() {
+            for piece in self.pieces.iter().filter(|piece| dropped.contains(&piece.id)) {
+                let ends = [piece.curve.evaluate(piece.t0), piece.curve.evaluate(piece.t1)].map(|point| point.unwrap_or_default());
+                eprintln!("imprint edge ride boundary: dropped the stretch of {:?} from {:?} to {:?}, an end no other piece reaches", piece.support_faces, ends[0], ends[1]);
+            }
+        }
+        self.pieces.retain(|piece| !dropped.contains(&piece.id));
+        // A split only a stretch's inside end claimed leaves with it, unless
+        // a stretch that stays claims it too.
+        let kept: HashSet<((u8, u64), u64)> = self
+            .edge_stub_splits
+            .iter()
+            .filter(|(piece_id, _, _)| !dropped.contains(piece_id))
+            .map(|(_, key, parameter)| (*key, parameter.to_bits()))
+            .collect();
+        for (piece_id, key, parameter) in &self.edge_stub_splits {
+            if dropped.contains(piece_id) && !kept.contains(&(*key, parameter.to_bits())) {
+                if let Some(splits) = self.edge_splits.get_mut(key) {
+                    splits.retain(|existing| existing.to_bits() != parameter.to_bits());
+                }
+            }
+        }
+        for ids in self.by_face.values_mut() {
+            ids.retain(|id| !dropped.contains(id));
+        }
+        self.by_face.retain(|_, ids| !ids.is_empty());
     }
 
     /// OVERLAP-JUNCTION EXCHANGE, PIECE-ENDPOINT POST-PASS (rotated
@@ -594,17 +617,13 @@ impl<'a> ImprintBuilder<'a> {
             }
             let low = edge.t0.min(edge.t1);
             let high = edge.t0.max(edge.t1);
-            // HULL PRE-GATE (`BREP_IMPRINT_EXCHANGE_HULL`): the edge's control
-            // hull expanded by the overlap limit holds every point within the
-            // limit of the edge; a piece whose control hull misses it has no
-            // station on the edge (`on` would read 0), and a station outside
-            // it is off without being projected. The counts are unchanged.
-            let edge_hull = if exchange_hull_enabled() {
-                edge.curve.control_points.iter().map(|control| control.point()).collect::<Result<Vec<_>, _>>().ok()
-                    .map(|points| crate::spatial::Aabb::from_points(points).expanded(overlap_limit))
-            } else {
-                None
-            };
+            // HULL PRE-GATE: the edge's control hull expanded by the overlap
+            // limit holds every point within the limit of the edge; a piece
+            // whose control hull misses it has no station on the edge (`on`
+            // would read 0), and a station outside it is off without being
+            // projected. The counts are unchanged.
+            let edge_hull = edge.curve.control_points.iter().map(|control| control.point()).collect::<Result<Vec<_>, _>>().ok()
+                .map(|points| crate::spatial::Aabb::from_points(points).expanded(overlap_limit));
             for piece in &self.pieces {
                 // Open pieces only: a CLOSED piece riding a closed ring is
                 // the shared-section RING reuse's territory; splitting the
@@ -710,6 +729,50 @@ impl<'a> ImprintBuilder<'a> {
 
     fn face_has_seam_at(&self, face: TaggedFace<'_>, point: Vec3) -> Result<bool, KernelRefusal> {
         self.face_has_seam_within(face, point, WELD_FLOOR * merge_scale(self.scale))
+    }
+
+    /// Whether the sub-segment `piece` over `[t0, t1]` lies along one edge of
+    /// `face`: its ends and its quarter, half and three-quarter stations all
+    /// within the overlap limit (the tolerance, at least 1e-5) of that edge
+    /// ([`edge_ride_boundary_enabled`]). When it does, whether each of its two
+    /// ends lies inside that edge, farther than the limit from both of the
+    /// edge's ends; `None` when it lies along no edge of the face.
+    fn rides_face_edge(&self, face: TaggedFace<'_>, piece: &NurbsCurve, t0: f64, t1: f64) -> Result<Option<[bool; 2]>, KernelRefusal> {
+        let limit = self.tolerance.max(1e-5);
+        let stations = [0.0, 0.25, 0.5, 0.75, 1.0]
+            .map(|fraction| piece.evaluate(t0 + fraction * (t1 - t0)))
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .or_refuse(KernelStage::Intersect, "evaluate")?;
+        let mut seen = std::collections::HashSet::new();
+        for coedge in face.face.loops.iter().flat_map(|loop_record| &loop_record.coedges) {
+            if !seen.insert(coedge.edge_id) {
+                continue;
+            }
+            let Some(edge) = self.edges.get(&(face.operand, coedge.edge_id)) else { continue };
+            if edge.degenerate {
+                continue;
+            }
+            let (low, high) = (edge.t0.min(edge.t1), edge.t0.max(edge.t1));
+            let mut along = true;
+            for &point in &stations {
+                let projection = project_point_to_curve(&edge.curve, point).or_refuse(KernelStage::Intersect, "project_point_to_curve")?;
+                let nearest = edge.curve.evaluate(projection.u.clamp(low, high)).or_refuse(KernelStage::Intersect, "evaluate")?;
+                if nearest.sub(point).length() > limit {
+                    along = false;
+                    break;
+                }
+            }
+            if along {
+                let ends = [edge.curve.evaluate(edge.t0), edge.curve.evaluate(edge.t1)]
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .or_refuse(KernelStage::Intersect, "evaluate")?;
+                let inside = [stations[0], stations[4]].map(|point| ends.iter().all(|end| end.sub(point).length() > limit));
+                return Ok(Some(inside));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether `point` lies within `tolerance` of an edge the face uses
@@ -967,20 +1030,18 @@ impl<'a> ImprintBuilder<'a> {
         } else {
             target_faces.to_vec()
         };
-        // HULL CULL (`BREP_IMPRINT_HULL_CULL`, lane X): a boundary edge whose
-        // control hull stays farther than the overlap and crossing bands from
-        // the section's can neither be ridden by it nor crossed by it (a NURBS
-        // curve lies in its control hull), so the overlap test and the curve
-        // crossing are skipped for it; its exact pierces still run.
-        let hull_cull = hull_cull_enabled();
+        // HULL CULL: a boundary edge whose control hull stays farther than the
+        // overlap and crossing bands from the section's can neither be ridden
+        // by it nor crossed by it (a NURBS curve lies in its control hull), so
+        // the overlap test and the curve crossing are skipped for it; its
+        // exact pierces still run.
         let hull_band = overlap_limit.max(1e-5) * 4.0;
         let control_hull = |nurbs: &NurbsCurve| -> Option<crate::spatial::Aabb> {
             let points = nurbs.control_points.iter().map(|control| control.point()).collect::<Result<Vec<_>, _>>().ok()?;
             Some(crate::spatial::Aabb::from_points(points))
         };
-        let curve_hull = if hull_cull { control_hull(&curve) } else { None };
-        // PIERCE CULL (`BREP_IMPRINT_PIERCE_CULL`, lane P3b row 1). Every use of
-        // an edge's pierce set below is local to that edge and bounded in
+        let curve_hull = control_hull(&curve);
+        // PIERCE CULL. Every use of an edge's pierce set below is local to that edge and bounded in
         // distance from the section: a pierce is a fuzzy-junction candidate
         // only within `4e-3 * (1 + |hit|)` of a curve hit ON the section, is
         // recovered as a cut only when it projects onto the section within
@@ -991,9 +1052,6 @@ impl<'a> ImprintBuilder<'a> {
         // point of the edge is in its hull, every point of the section in its —
         // can contribute nothing, and its curve/carrier solve is skipped
         // outright. The overlap test and the curve crossing are untouched.
-        let pierce_cull = refine && pierce_cull_enabled();
-        let pierce_hull = if pierce_cull && curve_hull.is_none() { control_hull(&curve) } else { None };
-        let section_hull = curve_hull.or(pierce_hull);
         let farthest_corner = |hull: &crate::spatial::Aabb| -> f64 {
             hull.minimum.length().max(hull.maximum.length())
                 .max(Vec3::new(hull.minimum.x, hull.minimum.y, hull.maximum.z).length())
@@ -1011,8 +1069,7 @@ impl<'a> ImprintBuilder<'a> {
             };
             for edge in face_edges(face, &self.edges)? {
                 if edge.degenerate {
-                    // POLE SPLIT (
-                    // `BREP_SECTION_POLE_SPLIT`, default on, `=0` off). A section through
+                    // POLE SPLIT. A section through
                     // a face's pole meets no edge there that has length: the
                     // pole is a degenerate edge, which no crossing or pierce
                     // reads. Two balls meeting through a pole of each
@@ -1023,20 +1080,18 @@ impl<'a> ImprintBuilder<'a> {
                     // the piece was never attached there; the second ball was
                     // kept whole. Splitting the section at the pole gives each
                     // half an end on the pole row and a regular midpoint.
-                    if pole_split_enabled() {
-                        let pole = edge.curve.evaluate(edge.t0).or_refuse(KernelStage::Intersect, "evaluate")?;
-                        let projection = project_point_to_curve(&curve, pole)
-                            .or_refuse(KernelStage::Intersect, "project_point_to_curve")?;
-                        if projection.distance <= overlap_limit
-                            && projection.u > whole_start + 1e-7
-                            && projection.u < whole_end - 1e-7
-                            && !near_curve_end(pole)
-                            && !split_parameters
-                                .iter()
-                                .any(|value: &f64| (*value - projection.u).abs() <= 1e-6)
-                        {
-                            split_parameters.push(projection.u);
-                        }
+                    let pole = edge.curve.evaluate(edge.t0).or_refuse(KernelStage::Intersect, "evaluate")?;
+                    let projection = project_point_to_curve(&curve, pole)
+                        .or_refuse(KernelStage::Intersect, "project_point_to_curve")?;
+                    if projection.distance <= overlap_limit
+                        && projection.u > whole_start + 1e-7
+                        && projection.u < whole_end - 1e-7
+                        && !near_curve_end(pole)
+                        && !split_parameters
+                            .iter()
+                            .any(|value: &f64| (*value - projection.u).abs() <= 1e-6)
+                    {
+                        split_parameters.push(projection.u);
                     }
                     continue;
                 }
@@ -1058,7 +1113,7 @@ impl<'a> ImprintBuilder<'a> {
                     }
                     Ok(pierces)
                 };
-                let pierce_apart = match (&section_hull, pierce_cull) {
+                let pierce_apart = match (&curve_hull, refine) {
                     (Some(hull), true) => control_hull(&edge.curve).is_some_and(|edge_hull| {
                         let band = 4e-3 * (1.0 + farthest_corner(hull).max(farthest_corner(&edge_hull)));
                         !hull.intersects(edge_hull, band)
@@ -1068,17 +1123,16 @@ impl<'a> ImprintBuilder<'a> {
                 if pierce_apart {
                     PIERCE_CULLS.with(|count| count.set(count.get() + 1));
                 }
-                // Switch off: the production order, the solve before the overlap test.
-                let mut pierces = if refine && !pierce_cull { solve_pierces(self)? } else { Vec::new() };
+                let mut pierces = Vec::new();
                 // A (near-)coincident overlap must exchange ENDPOINTS only:
                 // intersect_curves between overlapping curves reports
                 // spurious subdivision hits along the whole shared span,
                 // spraying micro edge-splits (glue unions copy each face's
                 // edges onto the other and then hit-test them against their
                 // own coincident twins).
-                let apart = match (&curve_hull, hull_cull) {
-                    (Some(hull), true) => control_hull(&edge.curve).is_some_and(|edge_hull| !hull.intersects(edge_hull, hull_band)),
-                    _ => false,
+                let apart = match &curve_hull {
+                    Some(hull) => control_hull(&edge.curve).is_some_and(|edge_hull| !hull.intersects(edge_hull, hull_band)),
+                    None => false,
                 };
                 if apart {
                     HULL_CULLS.with(|count| count.set(count.get() + 1));
@@ -1133,9 +1187,9 @@ impl<'a> ImprintBuilder<'a> {
                     }
                     continue;
                 }
-                // Switch on: the solve runs only here, past the overlap branch
-                // that never reads it, and only for an edge the cull admits.
-                if refine && pierce_cull && !pierce_apart {
+                // The solve runs only here, past the overlap branch that never
+                // reads it, and only for an edge the cull admits.
+                if refine && !pierce_apart {
                     pierces = solve_pierces(self)?;
                 }
                 let split_clock = profile.then(Instant::now);
@@ -1150,14 +1204,13 @@ impl<'a> ImprintBuilder<'a> {
                     if hit.t < edge.t0 - 1e-9 || hit.t > edge.t1 + 1e-9 {
                         continue;
                     }
-                    // `BREP_FEATURE_SCALE_CROSSING_CAP` (default on, `=0` restores): the crossing
-                    // search reads curves within 1e-5 as meeting; beside a
+                    // The crossing search reads curves within 1e-5 as meeting; beside a
                     // registered sliver that band is capped at the sliver's
                     // local scale, so a section that passes a few 1e-6 from an
                     // edge it never meets (a turned box's corner edge piercing
                     // the other's face just inside that face's edge) does not
                     // plant a vertex on the edge where the solid has none.
-                    if crossing_cap_enabled() && !self.feature_scale.is_empty() {
+                    if !self.feature_scale.is_empty() {
                         if let (Ok(on_curve), Ok(on_edge)) = (curve.evaluate(hit.s), edge.curve.evaluate(hit.t)) {
                             let gap = on_curve.sub(on_edge).length();
                             if gap > self.feature_scale.cap(on_curve, 1e-5).max(self.tolerance) {
@@ -1278,7 +1331,7 @@ impl<'a> ImprintBuilder<'a> {
                         None => curve.evaluate(curve_parameter).or_refuse(KernelStage::Intersect, "evaluate")?,
                     };
                     let ends_on = !interior && near_curve_end(junction_point);
-                    // TANGENT TOUCH (`BREP_EXACT_TANGENT_TOUCH`, default on): an
+                    // TANGENT TOUCH: an
                     // EXACT section (an analytic lane's circle) that touches an
                     // edge in passing touches it at a true point: the plane's
                     // circle of a ball inscribed in a cube's edges touches each
@@ -1301,7 +1354,6 @@ impl<'a> ImprintBuilder<'a> {
                         && self.exact_section
                         && external
                         && interior
-                        && exact_tangent_touch_enabled()
                         && edge.curve.evaluate(edge_parameter).ok().is_some_and(|on_edge| {
                             on_edge.sub(junction_point).length() <= 1e-9 * (1.0 + junction_point.length())
                         })
@@ -1408,9 +1460,7 @@ impl<'a> ImprintBuilder<'a> {
                     // pierces and the read went quadratic in projections (12
                     // s a boolean). Each pierce's projection is computed
                     // where it was first computed and reused after, so every
-                    // reading is the one the projector returned. Escape
-                    // hatch BREP_PIERCE_PROJECTION_CACHE=0.
-                    let cache_projections = pierce_projection_cache_enabled();
+                    // reading is the one the projector returned.
                     let rescue_branch = switch!("BREP_PIERCE_BRANCH_PROJECTION", false);
                     let check_branch = switch!("BREP_PIERCE_BRANCH_PROJECTION_CHECK", false);
                     let pierce_tolerance = self.tolerance;
@@ -1422,9 +1472,7 @@ impl<'a> ImprintBuilder<'a> {
                         let projection = project_section_pierce(&curve, pierces[index].point,
                             pierce_tolerance, rescue_branch, check_branch)
                             .or_refuse(KernelStage::Intersect, "project_point_to_curve")?;
-                        if cache_projections {
-                            raw_projections[index] = Some(projection);
-                        }
+                        raw_projections[index] = Some(projection);
                         Ok(projection)
                     };
                     for (pierce_index, pierce) in pierces.iter().enumerate() {
@@ -1606,16 +1654,12 @@ impl<'a> ImprintBuilder<'a> {
         // projector — and every candidate is verified evaluate-vs-evaluate
         // before it is accepted. Planes self-clip through their real coplanar
         // trim edges, so they are excluded. A shallow graze that never leaves
-        // the on-carrier band (max excursion below `out_tol`) is left
+        // the on-carrier band (max excursion below 1e-2 of the local scale) is left
         // untouched: only a genuine deep exit, the class that errors today,
         // gets a split. Escape hatch `BREP_SECTION_DOMAIN_SPLIT=0`.
         let exit_clock = profile.then(Instant::now);
-        // `BREP_SECTION_DOMAIN_SPLIT_ONCE` (default on, `=0` the old reading):
-        // each station's point, gap and scale are read once; the old pass
-        // evaluated the curve three times and projected twice per station for
-        // the same values.
-        let exit_once = switch!("BREP_SECTION_DOMAIN_SPLIT_ONCE", true);
-        if refine && exit_once && brep_geometry::env_read::var("BREP_SECTION_DOMAIN_SPLIT").as_deref() != Ok("0") {
+        // Each station's point, gap and scale are read once.
+        if refine && brep_geometry::env_read::var("BREP_SECTION_DOMAIN_SPLIT").as_deref() != Ok("0") {
             for face in [first, second] {
                 let Some(analytic) = face.face.surface.analytic() else {
                     continue;
@@ -1665,75 +1709,6 @@ impl<'a> ImprintBuilder<'a> {
                             {
                                 split_parameters.push(crossing);
                             }
-                        }
-                    }
-                    previous_f = f;
-                    previous_inside = inside;
-                    previous_far = far;
-                }
-            }
-        }
-        if refine && !exit_once && brep_geometry::env_read::var("BREP_SECTION_DOMAIN_SPLIT").as_deref() != Ok("0") {
-            for face in [first, second] {
-                let Some(analytic) = face.face.surface.analytic() else {
-                    continue;
-                };
-                if matches!(analytic, crate::AnalyticSurface::Plane { .. }) {
-                    continue;
-                }
-                // Local per-point tolerances: `in_tol` is the on-carrier band
-                // (kept << build_pcurve's 1e-3·scale endpoint floor so a
-                // clipped endpoint always passes); `out_tol` confirms a real
-                // deep exit before any split is registered.
-                let off_gap = |f: f64| -> Result<f64, KernelRefusal> {
-                    let point = curve.evaluate(f).or_refuse(KernelStage::Intersect, "evaluate")?;
-                    Ok(analytic
-                        .project(&face.face.surface, point)
-                        .map(|projection| projection.point.sub(point).length())
-                        .unwrap_or(0.0))
-                };
-                let local_scale = |f: f64| -> Result<f64, KernelRefusal> {
-                    Ok(1.0 + curve.evaluate(f).or_refuse(KernelStage::Intersect, "evaluate")?.length())
-                };
-                let is_inside = |f: f64| -> Result<bool, KernelRefusal> {
-                    Ok(off_gap(f)? <= 1e-4 * local_scale(f)?)
-                };
-                const STATIONS: usize = 96;
-                let mut previous_f = whole_start;
-                let mut previous_inside = is_inside(previous_f)?;
-                let mut previous_far = off_gap(previous_f)?;
-                for index in 1..=STATIONS {
-                    let f = whole_start + (whole_end - whole_start) * (index as f64) / (STATIONS as f64);
-                    let inside = is_inside(f)?;
-                    let far = off_gap(f)?;
-                    // A genuine crossing: the two flanking stations disagree on
-                    // membership AND at least one is DEEP off the carrier
-                    // (>out_tol), so marched-section noise around 0 can never
-                    // register a spurious split.
-                    let deep = previous_far.max(far) > 1e-2 * local_scale(f)?;
-                    if inside != previous_inside && deep {
-                        // Bisect to the boundary, keeping the accepted parameter
-                        // on the INSIDE flank so the retained arc ends on-carrier.
-                        let (mut lo, mut hi) = (previous_f, f);
-                        let lo_inside = previous_inside;
-                        for _ in 0..48 {
-                            let mid = 0.5 * (lo + hi);
-                            if is_inside(mid)? == lo_inside {
-                                lo = mid;
-                            } else {
-                                hi = mid;
-                            }
-                        }
-                        let crossing = if lo_inside { lo } else { hi };
-                        if crossing > whole_start + 1e-7
-                            && crossing < whole_end - 1e-7
-                            && !near_curve_end(curve.evaluate(crossing).or_refuse(KernelStage::Intersect, "evaluate")?)
-                            && off_gap(crossing)? <= 1e-4 * local_scale(crossing)?
-                            && !split_parameters
-                                .iter()
-                                .any(|value: &f64| (*value - crossing).abs() <= 1e-6)
-                        {
-                            split_parameters.push(crossing);
                         }
                     }
                     previous_f = f;
@@ -1928,6 +1903,10 @@ impl<'a> ImprintBuilder<'a> {
         // The ends of every sub-segment minted below: `(t0, t1, start, end,
         // start radius, end radius)`, what a pending split must land on.
         let mut minted_ends: Vec<(f64, f64, Vec3, Vec3, f64, f64)> = Vec::new();
+        // Per minted end, the edge-on-edge stretch whose inside end it is
+        // ([`edge_ride_boundary_enabled`]), so a split only such an end
+        // claims can be taken back when the stretch is dropped.
+        let mut minted_stub_ends: Vec<[Option<u64>; 2]> = Vec::new();
         for (piece, piece_pcurves) in pieces {
             let [t0, t1] = piece.domain().or_refuse(KernelStage::Intersect, "domain")?;
             if debug_process {
@@ -2004,6 +1983,25 @@ impl<'a> ImprintBuilder<'a> {
             }
             let mut attach = Vec::new();
             let mut invalid_boundary = false;
+            // An edge-on-edge stretch ([`edge_ride_boundary_enabled`]): the
+            // sub-segment lies along an edge of each of its two faces and one
+            // of its ends lies inside both edges. It is minted as before and
+            // flagged; [`Self::drop_dangling_edge_stubs`] drops it once every
+            // pair is done if nothing else reaches that end.
+            let mut edge_stub_ends = [false, false];
+            if edge_ride_boundary_enabled() && target_faces.len() == 2 {
+                let mut inside = [true, true];
+                for face in target_faces {
+                    match self.rides_face_edge(*face, &piece, t0, t1)? {
+                        Some(ends) => {
+                            inside[0] &= ends[0];
+                            inside[1] &= ends[1];
+                        }
+                        None => inside = [false, false],
+                    }
+                }
+                edge_stub_ends = inside;
+            }
             for face in target_faces {
                 if statuses.get(&face.key()) == Some(&PolygonClass::Boundary) {
                     if !self.face_has_seam_at(*face, midpoint)? {
@@ -2102,15 +2100,14 @@ impl<'a> ImprintBuilder<'a> {
                     start.x, start.y, start.z, end.x, end.y, end.z, start_fuzzy.is_some(), end_fuzzy.is_some()
                 );
             }
-            // NEAR-SEAM RING VERTEX (`BREP_NEAR_SEAM_RING_VERTEX`, default on,
-            // `=0` off): a section cut where it crosses the seam of a face it
-            // attaches to, with its other end farther than the assembler weld
+            // NEAR-SEAM RING VERTEX: a section cut where it crosses the seam of
+            // a face it attaches to, with its other end farther than the assembler weld
             // but inside the registry's size-relative band, has both ends
             // fused into one vertex, placed where the first end registered.
             // Placed off the seam, the face's ring no longer meets its seam
             // and the fragment's loop opens. The seam end registers first, so
             // the shared vertex lies on the seam the face is cut along.
-            let seam_end_first = near_seam_ring_vertex_enabled() && {
+            let seam_end_first = {
                 let apart = start.sub(end).length();
                 let weld = assembler_weld(self.tolerance);
                 if apart > weld && apart <= self.tolerance * 10.0 * merge_scale(self.scale) {
@@ -2260,6 +2257,7 @@ impl<'a> ImprintBuilder<'a> {
                 self.by_face.entry(face.key()).or_default().push(id);
             }
             minted_ends.push((t0, t1, start, end, start_radius, end_radius));
+            minted_stub_ends.push(edge_stub_ends.map(|inside| inside.then_some(id)));
             super::work_profile::add(|c| c.minted_pieces += 1);
             let certified_ruling_side = ruling.filter(|r| {
                 let accepted = r.accepts_subcurve(&snapped);
@@ -2290,21 +2288,43 @@ impl<'a> ImprintBuilder<'a> {
                 shared_edge: None,
                 certified_ruling_side,
             });
+            for (inside, vertex_id) in edge_stub_ends.into_iter().zip([start_vertex_id, end_vertex_id]) {
+                if inside {
+                    self.edge_stubs.push((id, vertex_id));
+                }
+            }
         }
         // Commit the splits a minted sub-segment ends at; the rest were
         // crossings of sub-segments the trims rejected (`minted_splits_enabled`).
         let end_parameter_band = 1e-6f64.max(split_tolerance);
         let merge_base = self.tolerance * 10.0 * merge_scale(self.scale);
         for split in pending_splits {
-            let claimed = !minted_only
-                || minted_ends.iter().any(|(t0, t1, start, end, start_radius, end_radius)| {
-                    (split.curve_parameter - t0).abs() <= end_parameter_band
-                        || (split.curve_parameter - t1).abs() <= end_parameter_band
-                        || split.point.sub(*start).length() <= overlap_limit.max(*start_radius).max(merge_base)
-                        || split.point.sub(*end).length() <= overlap_limit.max(*end_radius).max(merge_base)
-                });
+            let mut claimed = !minted_only;
+            let mut stub_claims = Vec::new();
+            for ((t0, t1, start, end, start_radius, end_radius), stubs) in minted_ends.iter().zip(&minted_stub_ends) {
+                let at_start = (split.curve_parameter - t0).abs() <= end_parameter_band
+                    || split.point.sub(*start).length() <= overlap_limit.max(*start_radius).max(merge_base);
+                let at_end = (split.curve_parameter - t1).abs() <= end_parameter_band
+                    || split.point.sub(*end).length() <= overlap_limit.max(*end_radius).max(merge_base);
+                for (at, stub) in [(at_start, stubs[0]), (at_end, stubs[1])] {
+                    match (at, stub) {
+                        (true, Some(piece_id)) => stub_claims.push(piece_id),
+                        (true, None) => claimed = true,
+                        _ => {}
+                    }
+                }
+            }
             if claimed {
                 self.add_edge_split(split.operand, split.edge, split.edge_parameter)?;
+            } else if !stub_claims.is_empty() {
+                let key = (split.operand, split.edge.id);
+                let before = self.edge_splits.get(&key).map_or(0, Vec::len);
+                self.add_edge_split(split.operand, split.edge, split.edge_parameter)?;
+                if let Some(&parameter) = self.edge_splits.get(&key).filter(|splits| splits.len() > before).and_then(|splits| splits.last()) {
+                    for piece_id in stub_claims {
+                        self.edge_stub_splits.push((piece_id, key, parameter));
+                    }
+                }
             } else if debug_process {
                 eprintln!(
                     "process_curve[{:?}/{:?}]: DROP stray edge split op={} edge={} t={:.6} at ({:.5},{:.5},{:.5}): no minted sub-segment ends there",
@@ -2334,12 +2354,6 @@ fn grazing_crossing_enabled() -> bool {
     crate::switch!("BREP_FEATURE_SCALE_GRAZING_CROSSING", true)
 }
 
-/// `BREP_EXACT_TANGENT_TOUCH` (default on; `=0` restores skipping every
-/// tangential hit): see TANGENT TOUCH in [`ImprintBuilder::process_curve`].
-fn exact_tangent_touch_enabled() -> bool {
-    crate::switch!("BREP_EXACT_TANGENT_TOUCH", true)
-}
-
 /// Whether `section` at `s` and `edge` at `t` (a tangential touch) curve away
 /// from each other: both bend there and their curvature vectors point to
 /// opposite sides. A straight edge says nothing about which side the section
@@ -2360,10 +2374,6 @@ fn external_touch(section: &NurbsCurve, s: f64, edge: &NurbsCurve, t: f64) -> Op
         return Some(false);
     }
     Some(a.dot(b) < 0.0)
-}
-
-fn crossing_cap_enabled() -> bool {
-    crate::switch!("BREP_FEATURE_SCALE_CROSSING_CAP", true)
 }
 
 /// `BREP_BOOLEAN_EXACT_REVOLUTION_FOOT` (default on; `=0` restores): while a
@@ -2387,4 +2397,21 @@ fn section_circle_foot(curve: &NurbsCurve) -> Option<crate::ExactRevolutionFoot>
     let [t0, t1] = curve.domain().ok()?;
     let circle = curve.degree == 2 && crate::recognize_circle(curve, t0, t1, 1e-9).is_some();
     crate::ExactRevolutionFoot::open(circle && crate::switch!("BREP_BOOLEAN_EXACT_REVOLUTION_FOOT", true))
+}
+
+/// `BREP_IMPRINT_EDGE_RIDE_BOUNDARY` (default on, `=0` off; debug trace
+/// `BREP_IMPRINT_EDGE_RIDE_BOUNDARY_TRACE=1`): a section piece that lies along
+/// an edge of each of its two support faces ([`ImprintBuilder::rides_face_edge`])
+/// and ends inside both edges where no other piece reaches is dropped
+/// ([`ImprintBuilder::drop_dangling_edge_stubs`]). Off, a marched section that ran past its end along a face edge,
+/// a micron or two off it (outside the classifier's band, inside the fuzzy
+/// junction radius), had a stretch between two junctions minted as a piece
+/// inside the face, ending at a vertex nothing else reached, and fragmenting
+/// refused.
+fn edge_ride_boundary_enabled() -> bool {
+    crate::switch!("BREP_IMPRINT_EDGE_RIDE_BOUNDARY", true)
+}
+
+fn edge_ride_boundary_trace() -> bool {
+    crate::switch!("BREP_IMPRINT_EDGE_RIDE_BOUNDARY_TRACE", false)
 }

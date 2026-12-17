@@ -1,4 +1,7 @@
 use super::*;
+use super::display_cylinder::DisplayFaceBudget;
+use super::spline_chord_audit::{CapturedUvs, FaceUvs, wants_uv};
+use std::borrow::Cow;
 
 /// Tessellate only the faces whose global sequential index `i` satisfies
 /// `i % stride == offset`, leaving every other face out of the returned mesh.
@@ -39,6 +42,16 @@ pub fn tessellate_brep_watertight_face_stride_keyed(
     stride: usize,
     offset: usize,
 ) -> Result<(Mesh, Vec<[u64; 2]>), String> {
+    tessellate_face_stride_with_uv(solid, chord_tolerance, stride, offset, None)
+}
+
+pub(super) fn tessellate_face_stride_with_uv(
+    solid: &BrepSolid,
+    chord_tolerance: f64,
+    stride: usize,
+    offset: usize,
+    captured: Option<&mut CapturedUvs>,
+) -> Result<(Mesh, Vec<[u64; 2]>), String> {
     if !(chord_tolerance > 0.0) || !chord_tolerance.is_finite() {
         return Err("tessellate_brep_watertight: chord tolerance must be positive".into());
     }
@@ -48,7 +61,9 @@ pub fn tessellate_brep_watertight_face_stride_keyed(
     let sampling_ms = elapsed_ms(started);
     tess_profile(|p| p.edge_sampling_ms += sampling_ms);
     let mut keys = Vec::new();
-    let mesh = tessellate_faces_stride_keyed(solid, &samples, chord_tolerance, stride, offset, Some(&mut keys))?;
+    let mesh = tessellate_faces_stride_with_chords(
+        solid, &samples, chord_tolerance, stride, offset, Some(&mut keys), None, captured,
+    )?;
     profile::end(armed_here, chord_tolerance, mesh.indices.len() / 3);
     Ok((mesh, keys))
 }
@@ -121,8 +136,50 @@ pub(super) fn tessellate_faces_stride_keyed(
     offset: usize,
     keys: Option<&mut Vec<[u64; 2]>>,
 ) -> Result<Mesh, String> {
+    tessellate_faces_stride_with_chords(solid, samples, chord_tolerance, stride, offset, keys, None, None)
+}
+
+pub(super) fn tessellate_faces_stride_with_chords(
+    solid: &BrepSolid,
+    samples: &HashMap<u64, EdgeSamples>,
+    chord_tolerance: f64,
+    stride: usize,
+    offset: usize,
+    keys: Option<&mut Vec<[u64; 2]>>,
+    display_chords: Option<&[Option<&super::display_cylinder::DisplayFaceBudget>]>,
+    captured: Option<&mut CapturedUvs>,
+) -> Result<Mesh, String> {
+    tessellate_faces_stride_with_parts(
+        solid, samples, chord_tolerance, stride, offset, keys, display_chords, captured, None,
+    ).map(|(mesh, _)| mesh)
+}
+
+/// Raw face fragments belong to one display payload before body-wide finishing.
+/// A retained face is reusable only with its ordinary budget and edge samples.
+pub(super) enum DisplayFaceParts<'a> {
+    Keep(&'a mut Vec<Mesh>),
+    Reuse {
+        ordinary: &'a [Mesh],
+        remesh: &'a [bool],
+        finished: &'a Mesh,
+    },
+}
+
+/// Returns the assembled mesh and whether it includes the ordinary finishing.
+pub(super) fn tessellate_faces_stride_with_parts(
+    solid: &BrepSolid,
+    samples: &HashMap<u64, EdgeSamples>,
+    chord_tolerance: f64,
+    stride: usize,
+    offset: usize,
+    keys: Option<&mut Vec<[u64; 2]>>,
+    display_chords: Option<&[Option<&super::display_cylinder::DisplayFaceBudget>]>,
+    captured: Option<&mut CapturedUvs>,
+    parts: Option<DisplayFaceParts<'_>>,
+) -> Result<(Mesh, bool), String> {
     let stride = stride.max(1);
     let offset = offset % stride;
+    debug_assert!(parts.is_none() || (stride == 1 && captured.is_none()));
     let mut work: Vec<(u32, &FaceRecord)> = Vec::new();
     let mut sequential_face_id = 0u32;
     for shell in &solid.shells {
@@ -140,13 +197,34 @@ pub(super) fn tessellate_faces_stride_keyed(
     let armed_here = arm_for_face_lines();
     let face_lines = face_lines_enabled();
     tess_profile(|p| p.faces += work.len() as u64);
-    let mesh_fresh = |face_id: u32, face: &FaceRecord| -> Result<Mesh, String> {
+    let mesh_fresh = |face_id: u32, face: &FaceRecord, uv: Option<&mut Vec<[f64; 2]>>| -> Result<Mesh, String> {
         let mut fragment = Mesh::default();
+        let budget = display_chords.and_then(|chords| chords[face_id as usize]);
+        let build = |fragment: &mut Mesh| match budget {
+            Some(DisplayFaceBudget::Cylinder { chord, ruled_band: true }) => {
+                tessellate_partial_cylinder_display(face, samples, *chord, face_id, fragment)
+            }
+            Some(DisplayFaceBudget::Cylinder { chord, ruled_band: false }) => {
+                tessellate_face_watertight(face, samples, *chord, face_id, fragment, uv)
+            }
+            Some(DisplayFaceBudget::Sector(directions)) => {
+                if tessellate_sector_rectangle(face, samples, chord_tolerance, face_id, fragment, directions)? {
+                    Ok(())
+                } else {
+                    tessellate_face_watertight(face, samples, chord_tolerance, face_id, fragment, uv)
+                }
+            }
+            Some(DisplayFaceBudget::Spline(cap)) => {
+                let _azimuth = super::triangulate::AzimuthCapScope::set(*cap);
+                tessellate_face_watertight(face, samples, chord_tolerance, face_id, fragment, uv)
+            }
+            None => tessellate_face_watertight(face, samples, chord_tolerance, face_id, fragment, uv),
+        };
         if face_lines {
             let before = snapshot();
             let started = web_time::Instant::now();
             tess_profile(|p| p.route = 0);
-            tessellate_face_watertight(face, samples, chord_tolerance, face_id, &mut fragment)?;
+            build(&mut fragment)?;
             report_face(
                 face_id,
                 face,
@@ -156,10 +234,21 @@ pub(super) fn tessellate_faces_stride_keyed(
             );
             return Ok(fragment);
         }
-        tessellate_face_watertight(face, samples, chord_tolerance, face_id, &mut fragment)?;
+        build(&mut fragment)?;
         Ok(fragment)
     };
-    let memo = super::face_memo::enabled();
+    let export_angle = export_angle();
+    let memo = export_angle.is_none()
+        && display_chords.is_none()
+        && super::face_memo::enabled()
+        && super::torus_band::mode() != crate::env_read::Mode::Check
+        && super::sphere_certificate::mode() != crate::env_read::Mode::Check
+        && super::trimmed_torus::mode() != crate::env_read::Mode::Check
+        && super::rational_trim::mode() != crate::env_read::Mode::Check
+        && super::skew_cone_trim::mode() != crate::env_read::Mode::Check
+        && super::rectangle::sparse_rectangle_mode() != crate::env_read::Mode::Check;
+    let metric_check = super::sphere_atlas::metric_interior_mode() == crate::env_read::Mode::Check
+        && super::sphere_certificate::mode() == crate::env_read::Mode::On;
     // The faces' content keys, computed once here when the memo or the caller
     // wants them (the key is a hash of the face and its samples, cheap next to
     // a mesh).
@@ -171,14 +260,55 @@ pub(super) fn tessellate_faces_stride_keyed(
     let scan_mesh = super::scan_mesh::active();
     let spline_force = super::scan_mesh::spline_force();
     let apex_force = super::scan_mesh::apex_force();
-    let mesh_one = |index: usize, face_id: u32, face: &FaceRecord| -> Result<Mesh, String> {
+    let uv_slots = captured.as_ref().map(|_| {
+        (0..work.len()).map(|_| std::sync::Mutex::new(None)).collect::<Vec<_>>()
+    });
+    let reused = match &parts {
+        Some(DisplayFaceParts::Reuse { ordinary, remesh, .. }) => Some((*ordinary, *remesh)),
+        _ => None,
+    };
+    let cylinder_context = if reused.is_some()
+        && !scan_mesh && spline_force.is_none() && apex_force.is_none()
+        && export_angle.is_none()
+        && super::face_memo::enabled()
+    {
+        super::display_cylinder_memo::context(tess_profile_enabled() || face_lines)
+    } else {
+        None
+    };
+    let mesh_one = |index: usize, face_id: u32, face: &FaceRecord| -> Result<Cow<'_, Mesh>, String> {
+        if let Some((ordinary, remesh)) = reused {
+            let face_index = face_id as usize;
+            if !remesh[face_index] {
+                return Ok(Cow::Borrowed(&ordinary[face_index]));
+            }
+        }
+        let _angle = export_angle.map(|angle| ExportAngleScope::set(Some(angle)));
         let _scan_mesh = super::scan_mesh::ScanMeshScope::set(scan_mesh);
         let _spline_force = super::scan_mesh::SplineForceScope::set(spline_force);
         let _apex_force = super::scan_mesh::ApexForceScope::set(apex_force);
+        let budget = display_chords.and_then(|chords| chords[face_id as usize]);
+        if let (Some((context, mode)), Some(DisplayFaceBudget::Cylinder { chord, ruled_band: true })) =
+            (cylinder_context, budget)
+        {
+            if let Some(key) = super::display_cylinder_memo::key(context, face, samples, *chord) {
+                return super::display_cylinder_memo::read_face(key, mode, face_id, face.id, || {
+                    mesh_fresh(face_id, face, None)
+                }).map(Cow::Owned);
+            }
+        }
         // The content memo (`face_memo.rs`): a face meshed before under the
         // same carrier, trims, shared samples and chord is served its stored
         // fragment, restamped. A miss meshes as before and stores the result.
-        let key = if memo { face_keys.as_ref().map(|keys| keys[index]) } else { None };
+        let mut uv = (uv_slots.is_some() && wants_uv(face)).then(Vec::new);
+        let key = if memo
+            && uv.is_none()
+            && !(metric_check && crate::SphereAtlas::of_surface(&face.surface).is_some())
+        {
+            face_keys.as_ref().map(|keys| keys[index])
+        } else {
+            None
+        };
         if let Some(key) = key {
             if face_lines { super::face_memo::trace_key(face_id, face, samples, chord_tolerance, key); }
             if let Some(fragment) = super::face_memo::lookup(key, face_id) {
@@ -189,14 +319,19 @@ pub(super) fn tessellate_faces_stride_keyed(
                         fragment.indices.len() / 3
                     );
                 }
-                return Ok(fragment);
+                return Ok(Cow::Owned(fragment));
             }
         }
-        let fragment = mesh_fresh(face_id, face)?;
+        let fragment = mesh_fresh(face_id, face, uv.as_mut())?;
+        if let (Some(slots), Some(uv)) = (&uv_slots, uv) {
+            if !uv.is_empty() && uv.len() == fragment.positions.len() / 3 {
+                *slots[index].lock().expect("face UV slot") = Some(uv);
+            }
+        }
         if let Some(key) = key {
             super::face_memo::store(key, &fragment);
         }
-        Ok(fragment)
+        Ok(Cow::Owned(fragment))
     };
     #[cfg(feature = "parallel")]
     let fragments = {
@@ -206,15 +341,55 @@ pub(super) fn tessellate_faces_stride_keyed(
             .par_iter()
             .enumerate()
             .map(|(index, face)| mesh_one(index, face.0, face.1))
-            .collect::<Result<Vec<Mesh>, String>>()?
+            .collect::<Result<Vec<_>, _>>()?
     };
     #[cfg(not(feature = "parallel"))]
     let fragments = work
         .iter()
         .enumerate()
         .map(|(index, &(id, face))| mesh_one(index, id, face))
-        .collect::<Result<Vec<Mesh>, String>>()?;
-    let mesh = concatenate_meshes(fragments);
+        .collect::<Result<Vec<_>, _>>()?;
+    if export_angle.is_some()
+        && fragments.iter().map(|mesh| mesh.indices.len() / 3).sum::<usize>()
+            > super::orient::MAX_EXPORT_MESH_TRIANGLES
+    {
+        return Err(super::orient::EXPORT_MESH_LIMIT_ERROR.into());
+    }
+    if let (Some(captured), Some(slots)) = (captured, uv_slots) {
+        let mut first_vertex = 0;
+        for (((face_id, _), slot), fragment) in work.into_iter().zip(slots).zip(&fragments) {
+            if let Some(values) = slot.into_inner().expect("face UV slot") {
+                captured.insert(face_id, FaceUvs { first_vertex, values });
+            }
+            first_vertex += fragment.positions.len() / 3;
+        }
+    }
+    let (mesh, already_finished) = match parts {
+        // Finishing depends on the complete raw mesh and the unchanged solid.
+        // Identical fragments in face order produce the same finished buffers.
+        Some(DisplayFaceParts::Reuse { ordinary, finished, .. })
+            if fragments.len() == ordinary.len()
+                && fragments.iter().zip(ordinary).all(|(candidate, base)| match candidate {
+                    Cow::Borrowed(_) => true,
+                    Cow::Owned(candidate) => super::display_cylinder_memo::same_fragment_bits(candidate, base),
+                }) => (finished.clone(), true),
+        Some(DisplayFaceParts::Keep(ordinary)) => {
+            let mut mesh = Mesh::default();
+            ordinary.reserve(fragments.len());
+            for fragment in fragments {
+                append_fragment(&mut mesh, &fragment);
+                ordinary.push(fragment.into_owned());
+            }
+            (mesh, false)
+        }
+        _ => {
+            let mut mesh = Mesh::default();
+            for fragment in fragments {
+                append_fragment(&mut mesh, &fragment);
+            }
+            (mesh, false)
+        }
+    };
     if tess_profile_enabled() {
         let (hits, misses, entries, triangles) = super::face_memo::take_counts();
         profile_line!("tess.memo enabled={memo} hits={hits} misses={misses} entries={entries} stored_tris={triangles}");
@@ -222,22 +397,15 @@ pub(super) fn tessellate_faces_stride_keyed(
     if armed_here.is_some() {
         profile::end(armed_here, chord_tolerance, mesh.indices.len() / 3);
     }
-    Ok(mesh)
+    Ok((mesh, already_finished))
 }
 
-/// Concatenate mesh fragments in order, re-basing each fragment's triangle
-/// indices by the running vertex count (same math as the worker-split weld).
-pub(super) fn concatenate_meshes(fragments: Vec<Mesh>) -> Mesh {
-    let mut mesh = Mesh::default();
-    for fragment in fragments {
-        let base = (mesh.positions.len() / 3) as u32;
-        mesh.positions.extend_from_slice(&fragment.positions);
-        mesh.normals.extend_from_slice(&fragment.normals);
-        mesh.indices
-            .extend(fragment.indices.iter().map(|index| index + base));
-        mesh.face_ids.extend_from_slice(&fragment.face_ids);
-    }
-    mesh
+fn append_fragment(mesh: &mut Mesh, fragment: &Mesh) {
+    let base = (mesh.positions.len() / 3) as u32;
+    mesh.positions.extend_from_slice(&fragment.positions);
+    mesh.normals.extend_from_slice(&fragment.normals);
+    mesh.indices.extend(fragment.indices.iter().map(|index| index + base));
+    mesh.face_ids.extend_from_slice(&fragment.face_ids);
 }
 
 /// Display edge polylines for native in-process consumers (brep-render): every
@@ -253,6 +421,10 @@ pub fn sample_edge_polylines(
         return Err("tessellate_brep_watertight: chord tolerance must be positive".into());
     }
     let samples = sample_all_edges(solid, chord_tolerance)?;
+    Ok(edge_polylines(solid, samples))
+}
+
+pub(super) fn edge_polylines(solid: &BrepSolid, samples: HashMap<u64, EdgeSamples>) -> Vec<(u64, Vec<Vec3>)> {
     let degenerate: std::collections::HashSet<u64> = solid
         .edges
         .iter()
@@ -265,7 +437,7 @@ pub fn sample_edge_polylines(
         .map(|(id, samples)| (id, samples.positions))
         .collect();
     out.sort_by_key(|(id, _)| *id);
-    Ok(out)
+    out
 }
 
 /// Compute every edge's shared samples and serialize them into a flat f64

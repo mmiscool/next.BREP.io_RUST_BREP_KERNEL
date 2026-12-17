@@ -57,10 +57,6 @@
 //! * [`crate::ClosureReading::Open`] — an edge used once. `validate()` runs
 //!   first and rejects an open sheet, so this arm is unreachable on a body
 //!   that reaches the gate; it is written rather than assumed away.
-//!
-//! `BREP_IMPORT_CLOSURE_GUARD=0` holds the refusal (the reading is still
-//! taken), so the guard can be shown to bite and a body it refuses can be read
-//! through the probes.
 
 use super::*;
 use crate::{
@@ -96,14 +92,14 @@ pub(in crate::step_import) enum ClosureNote {
     Unreadable { first: String, count: usize },
     /// No closed shell to judge (unreachable after `validate()`; kept as an arm).
     Unjudged,
-    /// The gate would have refused this body and `BREP_IMPORT_CLOSURE_GUARD=0`
-    /// held it back, or the capture lane asked for the body regardless.
+    /// The gate would have refused this body and the capture lane asked for
+    /// the body regardless.
     Overridden(KernelRefusal),
 }
 
 impl ClosureNote {
-    /// The refusal this body carries when the guard is off — the capture lane
-    /// reads it, the ordinary lane never sees this arm.
+    /// The refusal this body carries when the capture lane held it — the
+    /// ordinary lane never sees this arm.
     pub(in crate::step_import) fn overridden(&self) -> Option<&KernelRefusal> {
         match self {
             Self::Overridden(refusal) => Some(refusal),
@@ -118,10 +114,6 @@ impl ClosureNote {
             _ => None,
         }
     }
-}
-
-fn guard_enabled() -> bool {
-    switch!("BREP_IMPORT_CLOSURE_GUARD", true)
 }
 
 /// What the gate needs from the builder once the solid has been assembled
@@ -223,7 +215,7 @@ impl ClosureContext {
         }
         if let Some(shell) = over_cap {
             let refusal = self.closure_refusal(solid, shell_ref, shell);
-            if hold || !guard_enabled() {
+            if hold {
                 return Ok(ClosureNote::Overridden(refusal));
             }
             return Err(refusal);

@@ -110,8 +110,8 @@ pub fn revolution_structure(surface: &NurbsSurface) -> Option<RevolutionStructur
     if !nearly_equal_points(surface, &rebuilt, scale) {
         // A turn of 90 to 180 degrees in ONE span, as
         // `make_revolution_one_span` builds it (a one-conic corner's torus
-        // sector or horn; `BREP_REVOLUTION_ONE_SPAN_READ`).
-        if !(spans == 1 && sweep > std::f64::consts::FRAC_PI_2 && sweep < std::f64::consts::PI - 1e-6 && one_span_read_on()) {
+        // sector or horn).
+        if !(spans == 1 && sweep > std::f64::consts::FRAC_PI_2 && sweep < std::f64::consts::PI - 1e-6) {
             return None;
         }
         let one_span = crate::surface::make_revolution_one_span(frame.origin, frame.axis, &generatrix, sweep).ok()?;
@@ -267,7 +267,7 @@ pub(super) fn intersect_coaxial_revolutions(
     Some(curves)
 }
 
-/// COAXIAL ISO SECTION (`BREP_COAXIAL_ISO_SECTION`, default on). A cylinder
+/// A cylinder
 /// (a revolution whose generatrix is a straight segment parallel to its axis)
 /// against a surface whose distance from that axis does not change along one
 /// of its parameters, as a wall carried along a screw or turned about that
@@ -607,11 +607,4 @@ pub(super) fn clip_to_cylinder_height(curve: &NurbsCurve, frame: &RevolutionFram
         out.push(piece);
     }
     Some(out)
-}
-
-/// `BREP_REVOLUTION_ONE_SPAN_READ` (on by default; `=0` reads only
-/// `make_revolution`'s split turns): a turn of 90 to 180 degrees in ONE
-/// rational span is a surface of revolution too.
-fn one_span_read_on() -> bool {
-    crate::switch!(live "BREP_REVOLUTION_ONE_SPAN_READ", true)
 }

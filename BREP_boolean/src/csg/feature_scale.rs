@@ -18,7 +18,12 @@ pub use crate::{BrepSolid, NurbsSurface, Vec3};
 /// `BREP_FEATURE_SCALE_IMPRINT` (default on, `=0` off): the imprint's identity bands
 /// (B1″, the edge-split endpoint guard, so far) are capped at the local
 /// feature size.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn imprint_enabled() -> bool {
+    imprint_switch()
+}
+
+pub(crate) fn imprint_switch() -> bool {
     crate::switch!("BREP_FEATURE_SCALE_IMPRINT", true)
 }
 
@@ -27,14 +32,24 @@ pub fn imprint_enabled() -> bool {
 /// [`imprint_enabled`]: a sliver kept from the rescue but never imprinted is
 /// classified whole, and the wedge then built a valid two-face solid of the
 /// wrong volume (all lane switches on but `_IMPRINT`, 2026-11-07).
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn select_enabled() -> bool {
-    crate::switch!("BREP_FEATURE_SCALE_SELECT", true) && imprint_enabled()
+    select_switch()
+}
+
+pub(crate) fn select_switch() -> bool {
+    crate::switch!("BREP_FEATURE_SCALE_SELECT", true) && imprint_switch()
 }
 
 /// `BREP_FEATURE_SCALE_FRAGMENT` (default on, `=0` off): the fragmenter measures a
 /// strip between two cuts as it measures one between a cut and the face's
 /// boundary, and resolves the arrangement to it (B4).
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn fragment_enabled() -> bool {
+    fragment_switch()
+}
+
+pub(crate) fn fragment_switch() -> bool {
     crate::switch!("BREP_FEATURE_SCALE_FRAGMENT", true)
 }
 
@@ -81,6 +96,8 @@ pub struct FeatureScale {
     /// pair `BREP_FEATURE_SCALE_OPERAND_WEDGES` registered: only these are
     /// sectioned below the plane-pair section's usual angle floor.
     pub operand_wedges: Vec<(u64, u64)>,
+    /// Section-local junction separation evidence carried with the imprint.
+    pub(crate) section_area_pierces: Option<crate::split::SectionPierces>,
 }
 
 impl FeatureScale {
@@ -260,7 +277,7 @@ impl FeatureScale {
                 }
             }
         }
-        Ok(Self { thin_pairs, operand_slivers, operand_sliver_regions, operand_wedges })
+        Ok(Self { thin_pairs, operand_slivers, operand_sliver_regions, operand_wedges, section_area_pierces: None })
     }
 
     /// Whether the first operand's face `first` and the second's `second`

@@ -621,7 +621,7 @@ impl<'a> SolidBuilder<'a> {
         // 1.2e-1 on `abc_00000026`, whose edges lie within 7.6e-4 of those
         // carriers.
         //
-        // `BREP_STEP_ALIAS_VERDICTS` (`builder/alias_verdicts.rs`): a loop a
+        // Aliasing verdicts (`builder/alias_verdicts.rs`): a loop a
         // prefit helper already scanned, with the same inputs bit for bit and
         // no aliasing, is answered from that reading (never under the trace).
         if !dbg && super::alias_verdicts::known_unaliased(surface, &coedges) {
@@ -756,23 +756,21 @@ impl<'a> SolidBuilder<'a> {
             )?);
         }
         // Every trim the loop keeps must pass the same-parameter check the
-        // solid's validation applies (`BREP_JOINT_CHAIN_HULL_GUARD`): a curve
-        // whose refinement stopped early, or whose plain interpolation already
-        // strays from its edge between stations, sends the whole loop to the
-        // per-coedge fit instead of into the solid.
-        if joint_chain_hull_guard() {
-            let scale = solid_like_scale(&self.vertices);
-            let limit = crate::KernelTolerances::for_scale(1.0 + scale, 1e-7).pcurve_acceptance(2.0 * scale);
-            for (ci, pcurve) in pcurves.iter().enumerate() {
-                let (edge_id, forward) = specs[ci];
-                let edge = self.edge_record(edge_id);
-                let error = brep_topology::topology::coedge_error_floored(surface, pcurve, &edge.curve, edge, forward, limit);
-                if !matches!(error, Ok(error) if error.is_finite() && error <= limit) {
-                    if dbg {
-                        eprintln!("joint-branch: REFUSED adopt m={m}: coedge {ci} (edge {edge_id}) reads {error:?} against the same-parameter limit {limit:.3e}");
-                    }
-                    return Ok(None);
+        // solid's validation applies: a curve whose refinement stopped early,
+        // or whose plain interpolation already strays from its edge between
+        // stations, sends the whole loop to the per-coedge fit instead of into
+        // the solid.
+        let scale = solid_like_scale(&self.vertices);
+        let limit = crate::KernelTolerances::for_scale(1.0 + scale, 1e-7).pcurve_acceptance(2.0 * scale);
+        for (ci, pcurve) in pcurves.iter().enumerate() {
+            let (edge_id, forward) = specs[ci];
+            let edge = self.edge_record(edge_id);
+            let error = brep_topology::topology::coedge_error_floored(surface, pcurve, &edge.curve, edge, forward, limit);
+            if !matches!(error, Ok(error) if error.is_finite() && error <= limit) {
+                if dbg {
+                    eprintln!("joint-branch: REFUSED adopt m={m}: coedge {ci} (edge {edge_id}) reads {error:?} against the same-parameter limit {limit:.3e}");
                 }
+                return Ok(None);
             }
         }
         if brep_geometry::env_read::var("BREP_DEBUG_PCURVE").is_ok() {
@@ -824,9 +822,6 @@ impl<'a> SolidBuilder<'a> {
             crate::interpolate_curve(&points, 3, fractions)
         };
         let plain = interpolate(parameters, chain)?;
-        if !switch!("BREP_JOINT_CHAIN_REFINE", true) {
-            return Ok(plain);
-        }
         let debug = brep_geometry::env_read::var("BREP_DEBUG_PCURVE").is_ok();
         let edge = self.edge_record(edge_id);
         let edge_point = |fraction: f64| {
@@ -906,16 +901,15 @@ impl<'a> SolidBuilder<'a> {
                 feet.insert(index, at);
             }
             // A refined net that cannot be interpolated keeps the last curve.
-            // So does one whose interpolant swings away from its own feet
-            // (`BREP_JOINT_CHAIN_HULL_GUARD`, default on): a cubic through
-            // dense, uneven stations can oscillate between them, where nothing
+            // So does one whose interpolant swings away from its own feet: a
+            // cubic through dense, uneven stations can oscillate between them, where nothing
             // above reads it. ABC 00000647 refined a coedge along a bicubic's
             // u = 1 side to 213 stations whose interpolant reached v = 4e5 on
             // the unit chart between them (3.2e7 off its edge) and lost the
             // solid at validation. Its control points must stay within the
             // feet's box grown by that box's own size.
             match interpolate(&fractions, &feet) {
-                Ok(refined) if !joint_chain_hull_guard() || controls_hug_feet(&refined, &feet) => curve = refined,
+                Ok(refined) if controls_hug_feet(&refined, &feet) => curve = refined,
                 Ok(_) => {
                     if debug {
                         eprintln!("joint-chain refine: edge {edge_id} round {round}: the refined interpolant leaves its feet; keeping the last curve");
@@ -927,12 +921,6 @@ impl<'a> SolidBuilder<'a> {
         }
         Ok(curve)
     }
-}
-
-/// `BREP_JOINT_CHAIN_HULL_GUARD` (default on, `=0` off): see
-/// [`SolidBuilder::refined_chain_pcurve`].
-fn joint_chain_hull_guard() -> bool {
-    switch!("BREP_JOINT_CHAIN_HULL_GUARD", true)
 }
 
 /// Whether every control point of `curve` lies within the box of `feet` grown

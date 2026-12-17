@@ -148,6 +148,8 @@ pub use watertight_tessellation::{
 #[path = "brep/classification.rs"]
 #[doc(hidden)]
 pub mod classification;
+// The five `*_SWITCH` names are deprecated (always on) and still re-exported until 0.41.0.
+#[allow(deprecated)]
 pub use classification::{
     classify_point, containment_lane, horizon_cross_frame, parameter_point_in_face,
     trim_sample_count, trim_station, ContainmentLane, PointClass, PointClassification,
@@ -196,6 +198,8 @@ pub const SOURCE_HASH: Option<&str> = option_env!("BREP_KERNEL_SOURCE_HASH");
 #[doc(hidden)]
 #[path = "brep/canonical_carriers.rs"]
 pub mod canonical_carriers;
+// `canonical_carriers_enabled` is deprecated (always on) and still re-exported until 0.41.0.
+#[allow(deprecated)]
 pub use canonical_carriers::{canonical_carriers_enabled, canonicalise_carriers};
 #[doc(hidden)]
 #[path = "brep/edge_subcurve.rs"]

@@ -1,4 +1,4 @@
-//! `BREP_OFFSET_CONVEX_EROSION` (default on; `=0` restores): the SHRINK
+//! The shrink
 //! by `d` of a convex body bounded by planes and spheres (material inside), as
 //! the intersection of its faces' regions each shrunk: erosion distributes over
 //! intersection, `(∩ Rᵢ) ⊖ B = ∩ (Rᵢ ⊖ B)`, a ball of radius `R` shrinks to
@@ -17,12 +17,6 @@
 use super::*;
 use crate::{boolean_operation, make_sphere_brep, solid_mass_properties, split_solid_by_plane, AnalyticSurface, BooleanOperation, BooleanOptions, KernelRefusal, KernelStage, OrRefuse};
 
-/// The switch, default on (`=0` restores).
-fn convex_erosion_on() -> bool {
-    switch!("BREP_OFFSET_CONVEX_EROSION", true)
-}
-
-
 /// One face's region: a ball, or the half-space behind a plane (outward `normal`).
 #[derive(Clone, Copy, Debug)]
 enum Region {
@@ -33,7 +27,7 @@ enum Region {
 /// The shrink of `source` by `distance` (< 0), or `None` where the lane is
 /// off or declines.
 pub(super) fn convex_erosion(source: &BrepSolid, distance: f64) -> Option<OffsetShellResultRecord> {
-    if !convex_erosion_on() || !(distance < 0.0) || !distance.is_finite() {
+    if !(distance < 0.0) || !distance.is_finite() {
         return None;
     }
     match convex_erosion_impl(source, -distance) {
@@ -181,25 +175,10 @@ fn intersection(regions: &[Region], amount: f64, scale: f64) -> Result<Option<Br
     Ok(Some(body))
 }
 
-/// `BREP_OFFSET_HORN_TORUS` (default on; `=0` restores): a solid torus
-/// (tube radius `r` about a circle of radius `R`) grown by `d = R − r` is
-/// the horn torus, the disk of radius `R` about the middle circle's point
-/// revolved, closing on the axis at the centre: every point within `d` of
-/// the torus is within `r + d` of its middle circle. Built as that disk's two
-/// half circles from the axis point revolved, as a horn torus is.
-///
-/// Cause (brep-bench offset/torus-grown-to-its-hole): the general route's fold
-/// carve refuses ("the fold locus between the two crossings is a single
-/// point"): the grown tube meets itself at one point on the axis.
-fn horn_torus_on() -> bool {
-    switch!("BREP_OFFSET_HORN_TORUS", true)
-}
-
-
 /// The horn torus `source` grows to by `distance`, or `None` (module doc of
 /// [`horn_torus_on`]).
 pub(super) fn horn_torus_growth(source: &BrepSolid, distance: f64) -> Option<OffsetShellResultRecord> {
-    if !horn_torus_on() || !(distance > 0.0) {
+    if !(distance > 0.0) {
         return None;
     }
     let faces = source.shells.iter().flat_map(|shell| &shell.faces).collect::<Vec<_>>();

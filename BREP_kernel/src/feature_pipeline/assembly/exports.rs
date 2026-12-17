@@ -194,25 +194,36 @@ pub(crate) fn publish_weld_scene(scene: &SceneMap, moved: &[(String, u32)]) {
 }
 
 /// The components of the last run whose members a weld prepared in context
-/// (`SceneMap::weld_prepared`): root component id -> the preparing welds. Read by
+/// (`SceneMap::weld_prepared`): root component id -> the fabrication label. Read by
 /// the structured STEP export, which writes such an instance from its
 /// as-welded bodies instead of the shared part.
-pub(crate) fn context_prepared_components() -> BTreeMap<String, Vec<String>> {
+pub(crate) fn context_prepared_components() -> BTreeMap<String, String> {
     SESSION.with(|slot| {
-        let mut prepared: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut prepared: BTreeMap<String, [Vec<String>;2]> = BTreeMap::new();
         if let Some(session) = slot.borrow().as_ref() {
             let scene = &session.scene;
-            for member in scene.weld_prepared.keys() {
+            for (member,chain) in &scene.weld_prepared {
                 let (Some(entry), Some(record)) = (scene.context_member(member), scene.owning_component(member)) else { continue };
                 // A flexible occurrence (`ACOMP1:ACOMP2`) is written with the
                 // root instance that places it.
                 let root = record.id.split(':').next().unwrap_or(&record.id).to_string();
-                let welds = prepared.entry(root).or_default();
-                if !welds.contains(&entry.weld) { welds.push(entry.weld.clone()); }
+                let [welds,cuts] = prepared.entry(root).or_default();
+                if !entry.machined { welds.push(entry.weld.clone()); }
+                cuts.extend(chain.iter().filter(|step| step.machined).map(|step| step.weld.clone()));
             }
         }
-        for welds in prepared.values_mut() { welds.sort(); }
-        prepared
+        prepared.into_iter().map(|(root,mut groups)| {
+            for ids in &mut groups { ids.sort(); ids.dedup(); }
+            let [welds,cuts] = groups;
+            let label = if cuts.is_empty() {
+                format!("as welded by {}",welds.join(", "))
+            } else if welds.is_empty() {
+                format!("as machined by {}",cuts.join(", "))
+            } else {
+                format!("as machined by {} after welding by {}",cuts.join(", "),welds.join(", "))
+            };
+            (root,label)
+        }).collect()
     })
 }
 

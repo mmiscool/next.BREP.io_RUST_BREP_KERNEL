@@ -252,7 +252,9 @@ pub use regularity::{certify_regular, Irregularity, RegularityReport};
 pub mod analytic_surface;
 pub use analytic_surface::{
     circle_angle_to_parameter, intersect_analytic_pair, plane_ruled_section_arc,
-    revolution_structure, AnalyticSurface, RevolutionFrame, RevolutionStructure,
+    partial_cylinder_output_mode, recognize_partial_cylinder, revolution_structure, AnalyticSurface,
+    PartialCylinder, RevolutionFrame, RevolutionStructure,
+    PartialConeTorus, PartialConeTorusKind, partial_cone_torus_output_mode, recognize_partial_cone_torus,
 };
 pub use analytic_surface::{
     intersect_analytic_pair_with, ruled_gate, ExactRevolutionFoot,
@@ -307,6 +309,9 @@ pub use curve_curve_intersection::{intersect_curves, CurveCurveIntersection};
 #[path = "intersect/certified_planar.rs"]
 #[doc(hidden)]
 pub mod certified_planar;
+#[path = "intersect/plane_contour.rs"]
+#[doc(hidden)]
+pub mod plane_contour;
 #[path = "intersect/surface_surface_intersection.rs"]
 #[doc(hidden)]
 pub mod surface_surface_intersection;
@@ -315,6 +320,7 @@ pub use surface_surface_intersection::{
     SurfaceIntersectionOptions,
 };
 pub use surface_surface_intersection::TRANSVERSE_SEED_CROSS;
+#[allow(deprecated)]
 pub use surface_surface_intersection::{carriers_proved_apart, hull_sets_proved_apart, separation_prefilter_enabled, SpanHullSet};
 #[path = "intersect/tangent_curve.rs"]
 #[doc(hidden)]
@@ -324,6 +330,7 @@ pub mod tangent_curve;
 pub mod crossing_node;
 #[path = "intersect/node_near_miss.rs"]
 mod node_near_miss;
+#[allow(deprecated)]
 pub use crossing_node::{crossing_node_split_enabled, split_at_crossing_nodes};
 pub use tangent_curve::{
     classify_tangent_contact_at, find_tangent_contact, trace_tangent_curve, TangentContact,

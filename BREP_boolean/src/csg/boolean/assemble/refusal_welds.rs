@@ -264,8 +264,7 @@ fn vertex_endpoint_error(vertices: &[VertexRecord], edges: &[EdgeRecord], id: u6
     worst
 }
 
-/// `BREP_OPEN_CORNER_CLOSED_WELD` (default on, `=0` off): the open-corner
-/// weld also shuts a corner that is NOT section-to-section when both its
+/// CLOSED CORNERS: the open-corner weld also shuts a corner that is NOT section-to-section when both its
 /// edges are already used twice (closed everywhere else, so no conformance
 /// lane, which reads one-use edges only, has anything to do there) and its
 /// two vertices lie within ten identity tolerances
@@ -278,10 +277,7 @@ fn vertex_endpoint_error(vertices: &[VertexRecord], edges: &[EdgeRecord], id: u6
 /// The tangency band is not used for such a corner: an operand's own short
 /// edges (8e-6 there) must stay, and the live-edge check keeps any pair an
 /// edge joins apart.
-pub fn open_corner_closed_weld_enabled() -> bool {
-    crate::switch!("BREP_OPEN_CORNER_CLOSED_WELD", true)
-}
-
+///
 /// The reach, in identity tolerances, of the closed-corner weld.
 const CLOSED_CORNER_IDENTITIES: f64 = 10.0;
 
@@ -328,7 +324,6 @@ pub(super) fn weld_open_loop_corners(
 ) -> Vec<u64> {
     let band = tangency_weld_band(vertices, tolerance);
     let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok();
-    let closed_corners = open_corner_closed_weld_enabled();
     let closed_reach = CLOSED_CORNER_IDENTITIES * tolerance.max(1e-7);
     let mut survivors = Vec::new();
     // Welds chain (a corner's loser may be another corner's survivor), so
@@ -342,10 +337,8 @@ pub(super) fn weld_open_loop_corners(
         let mut pairs: Vec<(f64, u64, u64, bool)> = Vec::new();
         // Uses of every edge, for the closed corners below.
         let mut uses: HashMap<u64, usize> = HashMap::default();
-        if closed_corners {
-            for coedge in faces.iter().flat_map(|face| &face.loops).flat_map(|lp| &lp.coedges) {
-                *uses.entry(coedge.edge_id).or_default() += 1;
-            }
+        for coedge in faces.iter().flat_map(|face| &face.loops).flat_map(|lp| &lp.coedges) {
+            *uses.entry(coedge.edge_id).or_default() += 1;
         }
         for loop_record in faces.iter().flat_map(|face| &face.loops) {
             let count = loop_record.coedges.len();
@@ -354,8 +347,7 @@ pub(super) fn weld_open_loop_corners(
                 let next = &loop_record.coedges[(index + 1) % count];
                 let (current_section, next_section) =
                     (section_edges.contains(&current.edge_id), section_edges.contains(&next.edge_id));
-                let closed = closed_corners
-                    && !(current_section && next_section)
+                let closed = !(current_section && next_section)
                     && uses.get(&current.edge_id) == Some(&2)
                     && uses.get(&next.edge_id) == Some(&2);
                 if !(current_section && next_section) && !closed {
@@ -509,14 +501,6 @@ pub(super) fn split_vertices_shared_across_shells(
     added
 }
 
-/// `BREP_PINCH_VERTEX_FANS` (default on; `=0` restores the genus refusal on a
-/// pinched shell): see [`split_pinched_vertices_by_fan`]. Promoted once the
-/// watertight tessellation meshes a pinch edge-manifold (mesher
-/// `BREP_TESS_PINCH_CUSP`): viviani-cut reads its closed form and its mesh closes.
-pub(super) fn pinch_vertex_fans_enabled() -> bool {
-    switch!("BREP_PINCH_VERTEX_FANS", true)
-}
-
 /// A vertex where ONE shell touches itself (the ball bored by Viviani's
 /// cylinder: two slivers meeting at the tangent node) carries two or more
 /// separate fans of faces: walking corner to corner around it never gets from
@@ -643,7 +627,7 @@ fn weld_vertex_onto(
                         let gap = p.sub(target).length();
                         if gap > 0.0 && gap < band {
                             let w = edge.curve.control_points[0].w;
-                            edge.curve.control_points[0] = crate::Vec4 {
+                            edge.curve.control_points_mut()[0] = crate::Vec4 {
                                 x: target.x * w,
                                 y: target.y * w,
                                 z: target.z * w,
@@ -658,7 +642,7 @@ fn weld_vertex_onto(
                         if gap > 0.0 && gap < band {
                             let last = edge.curve.control_points.len() - 1;
                             let w = edge.curve.control_points[last].w;
-                            edge.curve.control_points[last] = crate::Vec4 {
+                            edge.curve.control_points_mut()[last] = crate::Vec4 {
                                 x: target.x * w,
                                 y: target.y * w,
                                 z: target.z * w,

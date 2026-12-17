@@ -1,7 +1,6 @@
 //! A cone (a point and a flat base) TURNED about a line that crosses its
-//! axis inside it, aslant or square (`BREP_SWEEP_CONE_ACROSS`, default on; a
-//! rescue: it answers only where the general route refuses, and `=0` restores
-//! that refusal).
+//! axis inside it, aslant or square (a rescue: it answers only where the
+//! general route refuses).
 //!
 //! Let O be where the turn's axis meets the cone's, between its point and its
 //! base. Every point of the base's rim lies at one distance R from O, so fill
@@ -28,11 +27,6 @@
 //! declines (None) and the refusal stands. The sweep is then the union of the
 //! four solids of revolution: cones, spheres and planes.
 use super::*;
-
-/// The switch (default on; `BREP_SWEEP_CONE_ACROSS=0` restores the refusal).
-pub(super) fn cone_across_on() -> bool {
-    crate::switch!("BREP_SWEEP_CONE_ACROSS", true)
-}
 
 /// Circles of the check: heights along e and radii about it, and the samples round each.
 const GRID: usize = 48;

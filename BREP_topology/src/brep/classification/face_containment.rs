@@ -1,3 +1,7 @@
+#[path = "face_containment_cutoff.rs"]
+mod distance_cutoff;
+
+use distance_cutoff::{PreparedDistanceCutoff, TrimDistanceCutoff};
 use crate::curve::interior_knot_count;
 use crate::topology::LoopRecord;
 pub use super::*;
@@ -41,26 +45,46 @@ pub fn trim_station(start: f64, end: f64, index: usize, count: usize) -> f64 {
 /// doubly-periodic seam-band lane stops unwrapping a single merged seam-carrying
 /// loop, and that face goes on to the two-loop analyses or the generic scan.
 /// Read when a face is prepared; part of the prepared-face cache key.
-pub const SEAM_BAND_MERGED_SWITCH: &str = "BREP_SEAM_BAND_MERGED";
+const SEAM_BAND_MERGED: &str = "BREP_SEAM_BAND_MERGED";
+/// The name of the switch above. Deprecated: the switch is on by default and
+/// will no longer be read from 0.41.0, which removes this name.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
+pub const SEAM_BAND_MERGED_SWITCH: &str = SEAM_BAND_MERGED;
 
 /// `BREP_HORIZON_CONTAINMENT`: set to `"0"`, the wrapped-horizon lane declines
 /// every face. Read when a face is prepared; part of the cache key.
-pub const HORIZON_CONTAINMENT_SWITCH: &str = "BREP_HORIZON_CONTAINMENT";
+const HORIZON_CONTAINMENT: &str = "BREP_HORIZON_CONTAINMENT";
+/// The name of the switch above. Deprecated: the switch is on by default and
+/// will no longer be read from 0.41.0, which removes this name.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
+pub const HORIZON_CONTAINMENT_SWITCH: &str = HORIZON_CONTAINMENT;
 
 /// `BREP_HORIZON_SINGLE_LOOP`: set to `"0"`, the wrapped-horizon lane declines a
 /// face of one or two loops (compared: `face.loops.len() <= 2`). Read when a
 /// face is prepared; part of the cache key.
-pub const HORIZON_SINGLE_LOOP_SWITCH: &str = "BREP_HORIZON_SINGLE_LOOP";
+const HORIZON_SINGLE_LOOP: &str = "BREP_HORIZON_SINGLE_LOOP";
+/// The name of the switch above. Deprecated: the switch is on by default and
+/// will no longer be read from 0.41.0, which removes this name.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
+pub const HORIZON_SINGLE_LOOP_SWITCH: &str = HORIZON_SINGLE_LOOP;
 
 /// `BREP_HORIZON_CROSS_FRAME`: set to `"0"`, the wrapped-horizon lane combines
 /// its period images per image (Inside when any image counts odd) instead of
 /// summing each loop's parity over the images. Read per QUERY, not when the
 /// face is prepared; see [`horizon_cross_frame`].
-pub const HORIZON_CROSS_FRAME_SWITCH: &str = "BREP_HORIZON_CROSS_FRAME";
+const HORIZON_CROSS_FRAME: &str = "BREP_HORIZON_CROSS_FRAME";
+/// The name of the switch above. Deprecated: the switch is on by default and
+/// will no longer be read from 0.41.0, which removes this name.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
+pub const HORIZON_CROSS_FRAME_SWITCH: &str = HORIZON_CROSS_FRAME;
 
 /// `BREP_COVERING_RIM_STRIP`: set to `"0"`, the covering-rim-strip lane declines
 /// every face. Read when a face is prepared; part of the cache key.
-pub const COVERING_RIM_STRIP_SWITCH: &str = "BREP_COVERING_RIM_STRIP";
+const COVERING_RIM_STRIP: &str = "BREP_COVERING_RIM_STRIP";
+/// The name of the switch above. Deprecated: the switch is on by default and
+/// will no longer be read from 0.41.0, which removes this name.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
+pub const COVERING_RIM_STRIP_SWITCH: &str = COVERING_RIM_STRIP;
 
 /// `BREP_NO_SPHERE_CHART_TRIM`: SET to any value (compared: present in the
 /// environment), the sphere-chart lane stops substituting for the generic scan's
@@ -81,7 +105,7 @@ pub const NO_SPHERE_CHART_TRIM_SWITCH: &str = "BREP_NO_SPHERE_CHART_TRIM";
 /// (`false`, [`HORIZON_CROSS_FRAME_SWITCH`] = `"0"`). Read from the environment
 /// on every call, as the lane reads it on every query.
 pub fn horizon_cross_frame() -> bool {
-    switch!(HORIZON_CROSS_FRAME_SWITCH, true)
+    switch!(HORIZON_CROSS_FRAME, true)
 }
 
 /// Whether the sphere-chart lane may substitute for the generic scan's parity
@@ -125,16 +149,16 @@ struct SegmentPrep {
 /// queries on one thread never answers from data prepared under the other.
 pub fn lane_switches() -> f64 {
     let mut bits = 0u32;
-    if !switch!(SEAM_BAND_MERGED_SWITCH, true) {
+    if !switch!(SEAM_BAND_MERGED, true) {
         bits |= 1;
     }
-    if !switch!(HORIZON_CONTAINMENT_SWITCH, true) {
+    if !switch!(HORIZON_CONTAINMENT, true) {
         bits |= 2;
     }
-    if !switch!(HORIZON_SINGLE_LOOP_SWITCH, true) {
+    if !switch!(HORIZON_SINGLE_LOOP, true) {
         bits |= 4;
     }
-    if !switch!(COVERING_RIM_STRIP_SWITCH, true) {
+    if !switch!(COVERING_RIM_STRIP, true) {
         bits |= 8;
     }
     bits as f64
@@ -188,6 +212,8 @@ pub struct GenericPrep {
     /// The chords indexed ([`ChordIndex`]), built the first time a query asks
     /// for the index; `None` inside when a sample is too large or not finite.
     index: std::cell::OnceCell<Option<ChordIndex>>,
+    /// The distance bound uses the same prepared samples as the index.
+    distance_cutoff: std::cell::OnceCell<Option<Box<PreparedDistanceCutoff>>>,
 }
 
 /// The fewest chords a lane must carry before a query goes through its
@@ -377,7 +403,12 @@ impl ChordIndex {
     /// The scan's nearest chord of `loops` to `point` as `(loop, chord,
     /// distance)`: the least distance, and of equal distances the first in
     /// loop-then-chord order.
-    fn nearest<L: ChordLoops + ?Sized>(&self, loops: &L, point: Vec2) -> Option<(usize, usize, f64)> {
+    fn nearest<L: ChordLoops + ?Sized>(
+        &self,
+        loops: &L,
+        point: Vec2,
+        cutoff: Option<&TrimDistanceCutoff<'_>>,
+    ) -> Option<(usize, usize, f64)> {
         let slack = self.slack_at(point);
         let mut best: Option<(f64, u32, u32)> = None;
         let mut stack: Vec<(u32, f64)> = Vec::with_capacity(64);
@@ -389,6 +420,15 @@ impl ChordIndex {
                 continue;
             }
             let node = self.nodes[node_index as usize];
+            if let Some(cutoff) = cutoff.filter(|cutoff| cutoff.excludes(bound)) {
+                cutoff.audit_prune(
+                    loops.polygon(node.loop_index as usize),
+                    point,
+                    node.first as usize,
+                    node.last as usize,
+                );
+                continue;
+            }
             match node.children {
                 None => {
                     let polygon = loops.polygon(node.loop_index as usize);
@@ -514,74 +554,52 @@ fn in_index_range(point: Vec2) -> bool {
 }
 
 /// The generic scan over every chord: `(odd loops, boundary, nearest chord as
-/// (loop, chord, distance))`. The reference the index answers as.
+/// (loop, chord, distance))`. The reference the index answers as. Each chord's
+/// distance is computed once and feeds both the boundary test and the nearest
+/// chord; parity is counted only off the boundary, as [`point_in_polygon`]
+/// does.
 fn linear_scan(
     generic: &GenericPrep,
     point: Vec2,
     tolerance: f64,
+    cutoff: Option<&TrimDistanceCutoff<'_>>,
 ) -> (usize, bool, Option<(usize, usize, f64)>) {
     let mut crossings = 0;
     let mut boundary = false;
     // `(loop index, chord index, distance)` of the nearest chord, scanned in
     // loop order then chord order so a tie resolves as it always has.
     let mut nearest: Option<(usize, usize, f64)> = None;
-    let fused = fused_scan_enabled();
     for (loop_index, (samples, chords)) in generic.loops.iter().zip(&generic.segments).enumerate() {
         let polygon = &samples.polygon;
-        if fused {
-            // One distance per chord serves the boundary test and the nearest
-            // chord; `chords` holds one entry per polygon sample.
-            let mut on_boundary = false;
-            for index in 0..polygon.len() {
-                let distance = point_segment_distance(point, polygon[index], polygon[(index + 1) % polygon.len()]);
-                if distance <= tolerance {
-                    on_boundary = true;
-                }
-                if index < chords.len()
-                    && nearest
-                        .as_ref()
-                        .is_none_or(|(_, _, nearest_distance)| distance < *nearest_distance)
-                {
-                    nearest = Some((loop_index, index, distance));
-                }
+        // One distance per chord serves the boundary test and the nearest
+        // chord; `chords` holds one entry per polygon sample.
+        let mut on_boundary = false;
+        let visit = |index| {
+            let distance = point_segment_distance(point, polygon[index], polygon[(index + 1) % polygon.len()]);
+            if distance <= tolerance {
+                on_boundary = true;
             }
-            if on_boundary {
-                boundary = true;
-            } else if polygon_parity_inside(point, polygon) {
-                crossings += 1;
-            }
-            continue;
-        }
-        match point_in_polygon(point, polygon, tolerance) {
-            PolygonClass::Boundary => boundary = true,
-            PolygonClass::Inside => crossings += 1,
-            PolygonClass::Outside => {}
-        }
-        for index in 0..chords.len() {
-            let start = polygon[index];
-            let end = polygon[(index + 1) % polygon.len()];
-            let distance = point_segment_distance(point, start, end);
-            if nearest
-                .as_ref()
-                .is_none_or(|(_, _, nearest_distance)| distance < *nearest_distance)
+            if index < chords.len()
+                && nearest
+                    .as_ref()
+                    .is_none_or(|(_, _, nearest_distance)| distance < *nearest_distance)
             {
                 nearest = Some((loop_index, index, distance));
             }
+        };
+        if let Some(cutoff) = cutoff {
+            cutoff.visit_linear(loop_index, polygon, point, visit);
+        } else {
+            (0..polygon.len()).for_each(visit);
+        }
+        if on_boundary {
+            boundary = true;
+        } else if polygon_parity_inside(point, polygon) {
+            crossings += 1;
         }
     }
     (crossings, boundary, nearest)
 }
-
-/// FUSED SCAN (lane O row 24, 2026-10-29; on by default since the batch 6 promotion, `BREP_CONTAINMENT_FUSED_SCAN=0` restores the two passes).
-/// [`linear_scan`] measured every chord's distance twice, once in
-/// [`point_in_polygon`]'s boundary pass and once for the nearest chord; on the
-/// D2 outward shells that pair was most of the point-in-face query's own time.
-/// The fused pass computes each distance once and feeds both, then counts
-/// parity only off the boundary, as `point_in_polygon` does. Read once per process.
-fn fused_scan_enabled() -> bool {
-    switch!("BREP_CONTAINMENT_FUSED_SCAN", true)
-}
-
 
 /// The generic scan's `(odd loops, boundary, nearest chord)` for `point`, read
 /// as `scan` says. When the index answers, `odd loops` is not counted on a
@@ -591,6 +609,7 @@ fn generic_scan(
     point: Vec2,
     tolerance: f64,
     scan: ChordScan,
+    cutoff: Option<&TrimDistanceCutoff<'_>>,
 ) -> (usize, bool, Option<(usize, usize, f64)>) {
     if scan.indexes(generic.chord_count) && in_index_range(point) {
         if let Some(index) = generic.index.get_or_init(|| {
@@ -604,7 +623,7 @@ fn generic_scan(
             built
         }) {
             let loops = generic.loops.as_slice();
-            let nearest = index.nearest(loops, point);
+            let nearest = index.nearest(loops, point, cutoff);
             let boundary = nearest.is_some_and(|(_, _, distance)| distance <= tolerance);
             let crossings = if boundary {
                 0
@@ -616,7 +635,52 @@ fn generic_scan(
             return (crossings, boundary, nearest);
         }
     }
-    linear_scan(generic, point, tolerance)
+    linear_scan(generic, point, tolerance, cutoff)
+}
+
+/// Ignore a distant nearest chord only on the containment path that can
+/// consume the far-field answer. Explicit scan controls and traces retain
+/// the uncapped nearest tuple.
+fn containment_scan(
+    face: &FaceRecord,
+    generic: &GenericPrep,
+    point: Vec2,
+    tolerance: f64,
+    scan: ChordScan,
+) -> (usize, bool, Option<(usize, usize, f64)>) {
+    use crate::env_read::Mode;
+    let mode = crate::mode_switch!("BREP_CONTAINMENT_DISTANCE_CAP", true);
+    if mode == Mode::Off || scan != ChordScan::Auto || containment_trace_enabled() {
+        return generic_scan(generic, point, tolerance, scan, None);
+    }
+    let check = mode == Mode::Check;
+    let Some(cutoff) = generic.distance_cutoff
+        .get_or_init(|| PreparedDistanceCutoff::new(generic).map(Box::new))
+        .as_deref()
+        .and_then(|prepared| prepared.query(point, tolerance, check))
+    else {
+        return generic_scan(generic, point, tolerance, scan, None);
+    };
+    let (crossings, boundary, nearest) = generic_scan(generic, point, tolerance, scan, Some(&cutoff));
+    let candidate = (crossings, boundary, cutoff.keep_nearest(nearest));
+    if check {
+        static REPORTED: std::sync::Once = std::sync::Once::new();
+        REPORTED.call_once(|| eprintln!("containment.distance_cap check active"));
+        let reference = generic_scan(generic, point, tolerance, scan, None);
+        let bits = |nearest: Option<(usize, usize, f64)>| {
+            nearest.map(|(loop_index, index, distance)| (loop_index, index, distance.to_bits()))
+        };
+        if cutoff.observed_bad_prune() || candidate.0 != reference.0 || candidate.1 != reference.1
+            || bits(candidate.2) != bits(cutoff.keep_nearest(reference.2))
+        {
+            eprintln!(
+                "containment.distance_cap MISMATCH face={} point={point:?} tolerance={tolerance:?} capped={candidate:?} full={reference:?} bad_prune={}",
+                face.id, cutoff.observed_bad_prune(),
+            );
+        }
+        return reference;
+    }
+    candidate
 }
 
 /// Everything [`parameter_point_in_face`] derives from the FACE alone, so a
@@ -684,7 +748,11 @@ fn loop_samples(prepared: &PreparedFace, face: &FaceRecord, loop_index: usize) -
 /// `BREP_LOOP_SAMPLE_MEMO`: set to `"0"`, [`loop_samples`] samples every loop
 /// of a newly prepared face again instead of serving a loop this thread
 /// sampled before from [`LOOP_SAMPLE_MEMO`].
-pub const LOOP_SAMPLE_MEMO_SWITCH: &str = "BREP_LOOP_SAMPLE_MEMO";
+const LOOP_SAMPLE_MEMO_NAME: &str = "BREP_LOOP_SAMPLE_MEMO";
+/// The name of the switch above. Deprecated: the switch is on by default and
+/// will no longer be read from 0.41.0, which removes this name.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
+pub const LOOP_SAMPLE_MEMO_SWITCH: &str = LOOP_SAMPLE_MEMO_NAME;
 
 /// Loops this thread sampled most recently, keyed by everything sampling
 /// reads: per coedge, in order, the pcurve's degree, knots and control points
@@ -710,6 +778,16 @@ const LOOP_SAMPLE_MEMO_POINTS: usize = 1 << 21;
 thread_local! {
     static LOOP_SAMPLE_MEMO: std::cell::RefCell<LoopSampleMemo> =
         const { std::cell::RefCell::new(LoopSampleMemo { entries: Vec::new(), points: 0 }) };
+}
+
+fn loop_signature_len(record: &LoopRecord) -> usize {
+    1 + record.coedges.iter()
+        .map(|coedge| {
+            let curve = &coedge.pcurve;
+            // Degree, knot count and control count each occupy one value.
+            3 + curve.knots.len() + 4 * curve.control_points.len()
+        })
+        .sum::<usize>()
 }
 
 /// Walks what [`sample_loop`] reads of `record`, every count before the
@@ -742,6 +820,7 @@ fn sample_loop(record: &LoopRecord) -> Result<Vec<Vec2>, String> {
         let curve = &coedge.pcurve;
         let [start, end] = curve.domain()?;
         let sample_count = trim_sample_count(curve);
+        points.reserve(sample_count);
         for index in 0..sample_count {
             let parameter = trim_station(start, end, index, sample_count);
             let evaluated = curve.evaluate(parameter)?;
@@ -758,7 +837,7 @@ fn sample_loop(record: &LoopRecord) -> Result<Vec<Vec2>, String> {
 /// thread sampled a loop with the same signature to the bit. An error is
 /// returned and not kept.
 fn shared_loop_samples(record: &LoopRecord) -> Result<std::rc::Rc<Vec<Vec2>>, String> {
-    if !switch!(LOOP_SAMPLE_MEMO_SWITCH, true) {
+    if !switch!(LOOP_SAMPLE_MEMO_NAME, true) {
         return sample_loop(record).map(std::rc::Rc::new);
     }
     use std::hash::Hasher;
@@ -807,11 +886,13 @@ fn shared_loop_samples(record: &LoopRecord) -> Result<std::rc::Rc<Vec<Vec2>>, St
     if samples.len() > LOOP_SAMPLE_MEMO_POINTS {
         return Ok(samples);
     }
-    let mut signature = Vec::new();
+    let signature_len = loop_signature_len(record);
+    let mut signature = Vec::with_capacity(signature_len);
     walk_loop_signature(record, &mut |value: f64| {
         signature.push(value);
         true
     });
+    debug_assert_eq!(signature.len(), signature_len);
     LOOP_SAMPLE_MEMO.with(|memo| {
         let mut memo = memo.borrow_mut();
         memo.points += samples.len();
@@ -972,10 +1053,10 @@ thread_local! {
     };
 }
 
-/// Walks a face's signature — `switches` ([`lane_switches`], read once by the
-/// caller), then the face's data in a fixed order, every count before the
-/// values it counts — handing each value to `visit` until it returns false.
-/// Returns whether every value was visited.
+fn coedge_ids(face: &FaceRecord) -> impl Iterator<Item = u64> + '_ {
+    face.loops.iter().flat_map(|record| record.coedges.iter().map(|coedge| coedge.edge_id))
+}
+
 /// Each coedge's SLOT: the flat index (loops in order, coedges in order) of
 /// the first coedge of this face that names the same edge. The prepared face
 /// reads an edge id only to see whether one face uses an edge twice (a slit,
@@ -985,17 +1066,29 @@ thread_local! {
 /// (the elephant's fold: 167 misses of 167 uncut probes, 1.47 s of region
 /// builds, 2026-11-02). Keying and storing the slot instead
 /// serves the same prepared face, whose every lane reads the same pattern.
-fn coedge_slots(face: &FaceRecord) -> Vec<usize> {
-    let ids = || face.loops.iter().flat_map(|record| record.coedges.iter().map(|coedge| coedge.edge_id));
-    let mut slots = Vec::with_capacity(face.loops.iter().map(|record| record.coedges.len()).sum());
-    for (at, id) in ids().enumerate() {
-        slots.push(ids().take(at).position(|earlier| earlier == id).unwrap_or(at));
-    }
-    slots
+fn coedge_slot(face: &FaceRecord, index: usize, edge_id: u64) -> usize {
+    coedge_ids(face).take(index).position(|earlier| earlier == edge_id).unwrap_or(index)
 }
 
+fn coedge_slots(face: &FaceRecord) -> impl Iterator<Item = usize> + '_ {
+    coedge_ids(face).enumerate().map(move |(index, id)| coedge_slot(face, index, id))
+}
+
+fn face_signature_len(face: &FaceRecord) -> usize {
+    let surface = &face.surface;
+    let net = surface.control_points.iter().map(|row| 1 + 4 * row.len()).sum::<usize>();
+    // Each face coedge also contributes its slot and traversal direction.
+    let trims = face.loops.iter()
+        .map(|record| loop_signature_len(record) + 2 * record.coedges.len())
+        .sum::<usize>();
+    8 + surface.knots_u.len() + surface.knots_v.len() + net + trims
+}
+
+/// Walks a face's signature — `switches` ([`lane_switches`], read once by the
+/// caller), then the face's data in a fixed order, every count before the
+/// values it counts — handing each value to `visit` until it returns false.
+/// Returns whether every value was visited.
 fn walk_face_signature<F: FnMut(f64) -> bool>(face: &FaceRecord, switches: f64, visit: &mut F) -> bool {
-    let slots = coedge_slots(face);
     let mut flat = 0usize;
     let surface = &face.surface;
     let point = |visit: &mut F, p: &crate::Vec4| visit(p.x) && visit(p.y) && visit(p.z) && visit(p.w);
@@ -1027,7 +1120,7 @@ fn walk_face_signature<F: FnMut(f64) -> bool>(face: &FaceRecord, switches: f64, 
         }
         for coedge in &loop_record.coedges {
             let curve = &coedge.pcurve;
-            let slot = slots[flat];
+            let slot = coedge_slot(face, flat, coedge.edge_id);
             flat += 1;
             if !(visit(slot as f64)
                 && visit(if coedge.forward { 1.0 } else { 0.0 })
@@ -1053,7 +1146,6 @@ fn walk_face_signature<F: FnMut(f64) -> bool>(face: &FaceRecord, switches: f64, 
 /// whose signatures agree to the bit hash the same.
 fn face_key_hash(face: &FaceRecord, switches: f64) -> u64 {
     use std::hash::Hasher;
-    let slots = coedge_slots(face);
     let mut flat = 0usize;
     let mut hasher = rustc_hash::FxHasher::default();
     let mut write = |value: f64| hasher.write_u64(value.to_bits());
@@ -1074,7 +1166,7 @@ fn face_key_hash(face: &FaceRecord, switches: f64) -> u64 {
         write(loop_record.coedges.len() as f64);
         for coedge in &loop_record.coedges {
             let curve = &coedge.pcurve;
-            write(slots[flat] as f64);
+            write(coedge_slot(face, flat, coedge.edge_id) as f64);
             flat += 1;
             write(if coedge.forward { 1.0 } else { 0.0 });
             write(curve.degree as f64);
@@ -1151,11 +1243,13 @@ pub fn prepared_face(face: &FaceRecord) -> std::rc::Rc<PreparedFace> {
             }
             return entries[0].2.clone();
         }
-        let mut signature = Vec::new();
+        let signature_len = face_signature_len(face);
+        let mut signature = Vec::with_capacity(signature_len);
         walk_face_signature(face, switches, &mut |value: f64| {
             signature.push(value);
             true
         });
+        debug_assert_eq!(signature.len(), signature_len);
         let prepared = std::rc::Rc::new(PreparedFace::new());
         entries.insert(0, (hash, signature, prepared.clone()));
         entries.truncate(PREPARED_FACE_CACHE_ENTRIES);
@@ -1246,7 +1340,7 @@ fn prepare_seam_band(face: &FaceRecord) -> Result<SeamBandPrep, String> {
     // polygon, and even-odd the query's period images against it. Gated on a
     // genuinely seam-crossing single loop on a doubly-periodic surface; every
     // other face falls through unchanged. Hatch: BREP_SEAM_BAND_MERGED=0.
-    if loops_uv.len() == 1 && switch!(SEAM_BAND_MERGED_SWITCH, true) {
+    if loops_uv.len() == 1 && switch!(SEAM_BAND_MERGED, true) {
         let coedges = &face.loops[retained[0]].coedges;
         let offsets = crate::topology::loop_seam_offsets(coedges, true, true, u_span, v_span)?;
         if offsets.iter().any(|o| o[0] != 0.0 || o[1] != 0.0) {
@@ -1423,7 +1517,7 @@ fn prepare_wrapped_horizon(face: &FaceRecord, prepared: &PreparedFace) -> Result
     if face.surface.closed_directions()? != (true, false) || face.loops.is_empty() {
         return Ok(None);
     }
-    if !switch!(HORIZON_CONTAINMENT_SWITCH, true) {
+    if !switch!(HORIZON_CONTAINMENT, true) {
         return Ok(None);
     }
     // SINGLE/DOUBLE-LOOP straddlers (t91's face 675: ONE loop drawn in-domain
@@ -1436,7 +1530,7 @@ fn prepare_wrapped_horizon(face: &FaceRecord, prepared: &PreparedFace) -> Result
     // only requires a non-empty loop set; non-straddling loops still bail to
     // the plain path unchanged. Escape hatch: BREP_HORIZON_SINGLE_LOOP=0
     // restores the old minimum.
-    if face.loops.len() <= 2 && !switch!(HORIZON_SINGLE_LOOP_SWITCH, true) {
+    if face.loops.len() <= 2 && !switch!(HORIZON_SINGLE_LOOP, true) {
         return Ok(None);
     }
     let [u0, u1] = face.surface.domain_u()?;
@@ -1766,7 +1860,7 @@ fn prepare_covering_rim_strip(face: &FaceRecord) -> Result<Option<RimStripPrep>,
     if face.surface.closed_directions()? != (true, false) || face.loops.len() != 2 {
         return Ok(None);
     }
-    if !switch!(COVERING_RIM_STRIP_SWITCH, true) {
+    if !switch!(COVERING_RIM_STRIP, true) {
         return Ok(None);
     }
     let [u0, u1] = face.surface.domain_u()?;
@@ -1921,7 +2015,6 @@ fn covering_rim_strip_point_in_face(
 /// (degree + 1) × 4` chords, the closed polygon per loop, and the chord
 /// parameters behind every polygon edge.
 pub fn prepare_generic(face: &FaceRecord, prepared: &PreparedFace) -> Result<GenericPrep, String> {
-    let slots = coedge_slots(face);
     let mut flat = 0usize;
     let mut loops: Vec<LoopSamples> = Vec::with_capacity(face.loops.len());
     let mut segments: Vec<Vec<SegmentPrep>> = Vec::with_capacity(face.loops.len());
@@ -1948,7 +2041,7 @@ pub fn prepare_generic(face: &FaceRecord, prepared: &PreparedFace) -> Result<Gen
                     parameter_end,
                 });
             }
-            coedges.push((slots[flat] as u64, first, sample_count));
+            coedges.push((coedge_slot(face, flat, coedge.edge_id) as u64, first, sample_count));
             flat += 1;
             first += sample_count;
         }
@@ -1963,6 +2056,7 @@ pub fn prepare_generic(face: &FaceRecord, prepared: &PreparedFace) -> Result<Gen
         segments,
         chord_count,
         index: std::cell::OnceCell::new(),
+        distance_cutoff: std::cell::OnceCell::new(),
     })
 }
 
@@ -2008,18 +2102,16 @@ fn sphere_chart_point_in_face(
     let Some(atlas) = sphere_chart_atlas(face) else {
         return Ok(None);
     };
-    if sphere_region_reduced_enabled() {
-        let reduced = lane(&prepared.sphere_region_reduced, || build_sphere_region_reduced(face, &atlas, sampled))?;
-        if let Some((region, margin)) = reduced {
-            if !region.is_whole_sphere() && region.is_decidable() {
-                let probe = face.surface.evaluate(point.x, point.y)?;
-                if region.clear_of_boundary(atlas.centre, probe, *margin) {
-                    return Ok(Some(if region.contains(atlas.centre, probe) {
-                        PolygonClass::Inside
-                    } else {
-                        PolygonClass::Outside
-                    }));
-                }
+    let reduced = lane(&prepared.sphere_region_reduced, || build_sphere_region_reduced(face, &atlas, sampled))?;
+    if let Some((region, margin)) = reduced {
+        if !region.is_whole_sphere() && region.is_decidable() {
+            let probe = face.surface.evaluate(point.x, point.y)?;
+            if region.clear_of_boundary(atlas.centre, probe, *margin) {
+                return Ok(Some(if region.contains(atlas.centre, probe) {
+                    PolygonClass::Inside
+                } else {
+                    PolygonClass::Outside
+                }));
             }
         }
     }
@@ -2038,12 +2130,6 @@ fn sphere_chart_point_in_face(
     } else {
         PolygonClass::Outside
     }))
-}
-
-/// `BREP_SPHERE_REGION_REDUCED` (default on, `=0` restores): see
-/// [`build_sphere_region_reduced`].
-fn sphere_region_reduced_enabled() -> bool {
-    crate::switch!("BREP_SPHERE_REGION_REDUCED", true)
 }
 
 /// Trims with fewer samples than this build only the full region.
@@ -2080,8 +2166,11 @@ pub fn build_sphere_region_reduced(
         *uses.entry(slot as u64).or_insert(0) += 1;
     }
     let outward_face_normal = face.same_sense == atlas.parameterization_is_outward(&face.surface)?;
-    let memo = sphere_reduction_memo_enabled();
-    let carrier = memo.then(|| {
+    // A coedge's reduction is served from [`SPHERE_REDUCTIONS`]: on a ball
+    // cut again and again (a golf ball's dimples) each cut changes the face,
+    // and its first query rebuilt the reduced region from every rim's
+    // samples; with the memo each cut reduces its one new rim.
+    let carrier = Some({
         let mut lane = crate::mass_properties::TwoLane::new();
         crate::mass_properties::hash_surface(&mut lane, &face.surface);
         lane.finish()
@@ -2204,18 +2293,6 @@ fn reduce_sphere_coedge(
     Ok(Some((std::rc::Rc::new(kept.iter().map(|&i| along[i]).collect()), kept_deviation)))
 }
 
-/// `BREP_SPHERE_REDUCTION_MEMO` (default on, `=0` reduces every coedge afresh):
-/// [`build_sphere_region_reduced`] serves a coedge's reduction from
-/// [`SPHERE_REDUCTIONS`]. brep-bench boolean/golf-ball: every cut changes the
-/// ball face, so its first query rebuilt the reduced region from all 540 000
-/// trim samples of its 55 dimple rims, 54 of them the previous cut's (4.3 s of
-/// the case's 40 s); now each cut reduces its one new rim.
-fn sphere_reduction_memo_enabled() -> bool {
-    let enabled = crate::switch!("BREP_SPHERE_REDUCTION_MEMO", true);
-    enabled
-}
-
-
 /// Bound on [`SPHERE_REDUCTIONS`]; the memo is emptied when it is reached.
 const SPHERE_REDUCTION_ENTRIES: usize = 4096;
 
@@ -2334,6 +2411,7 @@ fn build_sphere_region(
     });
     Ok(region)
 }
+
 
 
 /// The sphere the sphere-chart lane reads a face on: an analytic sphere, with
@@ -2601,7 +2679,7 @@ fn point_in_prepared_face(
         p.generic_preps += 1;
         p.generic_ms += ms;
     })?;
-    let (crossings, boundary, nearest) = generic_scan(generic, point, tolerance, scan);
+    let (crossings, boundary, nearest) = containment_scan(face, generic, point, tolerance, scan);
     if boundary {
         trace_lane(face, point, "polygon_boundary", PolygonClass::Boundary);
         return Ok(PolygonClass::Boundary);
@@ -2669,6 +2747,7 @@ fn point_in_prepared_face(
                 / (segment_length * segment_length))
                 .clamp(0.0, 1.0);
     let [domain_start, domain_end] = curve.domain()?;
+    #[allow(deprecated)]
     let small = crate::curve::small_curve_derivatives_enabled();
     let read = |parameter: f64, count: usize| -> Result<[Vec3; 3], String> {
         if small {

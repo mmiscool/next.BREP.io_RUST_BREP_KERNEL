@@ -61,7 +61,7 @@ pub enum ExportFormat {
     /// The native document (`history_request_json`).
     Brep,
     Step,
-    /// BINARY STL of the display mesh, what slicers expect. Binary, so
+    /// BINARY STL, what slicers expect. Binary, so
     /// `base64`.
     Stl,
     /// The same triangles as ASCII STL text.
@@ -74,10 +74,10 @@ pub enum ExportFormat {
     /// The same part in Parasolid neutral binary (`.x_b`). Binary, so
     /// `base64`.
     ParasolidBinary,
-    /// Binary glTF 2.0 of the display mesh. A BINARY format, so it comes back
+    /// Binary glTF 2.0. A BINARY format, so it comes back
     /// in `base64` rather than `text`.
     Glb,
-    /// A 3MF package of the display mesh, one object per body with the
+    /// A 3MF package, one object per body with the
     /// document's colours as base materials. Binary (a ZIP), so `base64`.
     /// Named for the extension, as the import format is.
     #[serde(rename = "3mf")]
@@ -117,22 +117,79 @@ pub enum ExportFormat {
     /// version "E"): every part and every net with its pins, under the
     /// Connectivity panel's net names.
     KicadNetlist,
+    /// An editable KiCad project and its local libraries in one ZIP.
+    KicadProject,
     /// The assembly's BOM as CSV — the File ▸ Export BOM file: one row per
     /// part with its quantity, material, density (g/cm³), volume (mm³), mass
     /// and total mass (kg), all read off the PART, then the harness wires.
     BomCsv,
     /// The same BOM as a JSON array.
     BomJson,
+    /// One row per solved member bend in the same CSV as File > Export.
+    BendScheduleCsv,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExportArgs {
     pub format: ExportFormat,
+    /// Choose KiCad 9 or 10 for the editable project export. Omit for KiCad 10.
+    #[serde(default)]
+    pub kicad_version: Option<KicadVersion>,
     /// STEP or IGES: export just these resident solids of a part document
     /// (default: every solid). A STEP subset leaves its PMI out.
     #[serde(default)]
     pub solids: Option<Vec<String>>,
+    /// Mesh formats only. Omit to write the current export mesh.
+    #[serde(default)]
+    pub quality: Option<MeshQualityArgs>,
+    /// With explicit mesh quality, check the chord of the prepared facets.
+    #[serde(default)]
+    pub report_accuracy: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub enum KicadVersion {
+    #[serde(rename = "9")]
+    Nine,
+    #[serde(rename = "10")]
+    Ten,
+}
+
+impl From<KicadVersion> for crate::panels::kicad_export::Edition {
+    fn from(version: KicadVersion) -> Self {
+        match version {
+            KicadVersion::Nine => Self::Nine,
+            KicadVersion::Ten => Self::Ten,
+        }
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(tag = "preset", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MeshQualityArgs {
+    Current,
+    Draft,
+    Fine,
+    ExtraFine,
+    Custom {
+        /// Positive chord tolerance in millimetres.
+        chord_mm: f64,
+        /// Positive angular tolerance in degrees, up to 180.
+        angle_degrees: f64,
+    },
+}
+
+impl From<MeshQualityArgs> for brep_render::engine_state::MeshExportQuality {
+    fn from(args: MeshQualityArgs) -> Self {
+        match args {
+            MeshQualityArgs::Current => Self::Current,
+            MeshQualityArgs::Draft => Self::Draft,
+            MeshQualityArgs::Fine => Self::Fine,
+            MeshQualityArgs::ExtraFine => Self::ExtraFine,
+            MeshQualityArgs::Custom { chord_mm, angle_degrees } => Self::Custom { chord_mm, angle_degrees },
+        }
+    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -215,6 +272,10 @@ pub struct Exported {
     /// which is how a caller tells the two apart without knowing the format.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base64: Option<String>,
+    /// The optional prepared-mesh chord audit. The angle is the requested
+    /// sampling setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_accuracy: Option<Value>,
     /// How many pages the file has, for a paged format (`sheet_pdf`: one per
     /// sheet). Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,8 +290,8 @@ pub struct Exported {
     /// the bytes written. Absent for a file with no 3D.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model3d: Option<Model3dSummary>,
-    /// `fabrication`: every file in the zip, in archive order, READ BACK from
-    /// the archive written. Absent for every other format.
+    /// `fabrication` and `kicad_project`: files read back from the written
+    /// ZIP archive, in archive order.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<ZipEntry>>,
     /// `fabrication`: what the board's files hold, counted from their text.
@@ -518,9 +579,20 @@ fn doc_open_with(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
 
 fn doc_export(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let a: ExportArgs = parse_args(args)?;
+    if a.kicad_version.is_some() && !matches!(a.format, ExportFormat::KicadProject) {
+        return Err("`kicad_version` applies to kicad_project exports".into());
+    }
     if a.solids.is_some() && !matches!(a.format, ExportFormat::Step | ExportFormat::Iges | ExportFormat::Parasolid | ExportFormat::ParasolidBinary) {
         return Err("`solids` selects what a STEP, IGES or Parasolid export writes; other formats export the whole document".into());
     }
+    if a.quality.is_some() && !matches!(
+        a.format,
+        ExportFormat::Stl | ExportFormat::StlAscii | ExportFormat::Obj
+            | ExportFormat::Glb | ExportFormat::ThreeMf | ExportFormat::ThreeMfBambu
+    ) {
+        return Err("`quality` applies to STL, OBJ, GLB and 3MF exports".into());
+    }
+    let quality = a.quality.map(brep_render::engine_state::MeshExportQuality::from).unwrap_or_default();
     // Files and the root PRODUCT take the document's DISPLAY name, as the
     // UI's Export does (its name field starts from `model_display_name`). A
     // document saved through the explorer is named by its full path, and the
@@ -533,23 +605,60 @@ fn doc_export(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
         .name()
         .map(crate::store::model_display_name)
         .unwrap_or_else(|| "Part".to_string());
+    if a.report_accuracy {
+        use brep_render::engine_state::{MeshExportKind, MeshExportPayload};
+        let (format, kind) = match a.format {
+            ExportFormat::Stl => ("stl", MeshExportKind::Stl),
+            ExportFormat::StlAscii => ("stl_ascii", MeshExportKind::StlAscii),
+            ExportFormat::Obj => ("obj", MeshExportKind::Obj),
+            ExportFormat::Glb => ("glb", MeshExportKind::Glb),
+            ExportFormat::ThreeMf => ("3mf", MeshExportKind::ThreeMf),
+            ExportFormat::ThreeMfBambu => ("3mf_bambu", MeshExportKind::ThreeMfBambu),
+            _ => return Err("`report_accuracy` applies to STL, OBJ, GLB and 3MF exports".into()),
+        };
+        let (payload, report) = ctx.app.docs.engine()
+            .export_mesh_with_accuracy(kind, &document_name, quality)?;
+        let (text, bytes, base64) = match payload {
+            MeshExportPayload::Text(text) => {
+                let bytes = text.len();
+                (text, bytes, None)
+            }
+            MeshExportPayload::Bytes(raw) => (String::new(), raw.len(), Some(base64_encode(&raw))),
+        };
+        let exported = Exported {
+            format: format.into(),
+            text,
+            bytes,
+            base64,
+            mesh_accuracy: Some(serde_json::to_value(report).map_err(|e| e.to_string())?),
+            pages: None,
+            texts: None,
+            model3d: None,
+            files: None,
+            read_back: None,
+            warnings: None,
+            rows: None,
+            bom_rows: None,
+        };
+        return serde_json::to_value(exported).map(Outcome::Done).map_err(|e| e.to_string());
+    }
     // The BINARY formats take their own exit: the bytes never become a lossy
     // `String`, and the caller reads them from `base64`. A PDF is ASCII as this
     // writer emits it, but it is a byte format and goes out as one — the field
     // the caller reads must not depend on what happens to be in the file.
     let binary: Option<(&str, Vec<u8>, Option<usize>)> = match a.format {
-        ExportFormat::Stl => Some(("stl", ctx.app.docs.engine().export_stl_bytes()?, None)),
+        ExportFormat::Stl => Some(("stl", ctx.app.docs.engine().export_stl_bytes_with_quality(quality)?, None)),
         ExportFormat::Glb => {
-            Some(("glb", ctx.app.docs.engine().export_glb_bytes(&document_name)?, None))
+            Some(("glb", ctx.app.docs.engine().export_glb_bytes_with_quality(&document_name, quality)?, None))
         }
         ExportFormat::ParasolidBinary => {
             Some(("parasolid_binary", ctx.app.docs.engine().export_parasolid_selected(&document_name, a.solids.as_deref(), true)?, None))
         }
         ExportFormat::ThreeMf => {
-            Some(("3mf", ctx.app.docs.engine().export_3mf_bytes(&document_name)?, None))
+            Some(("3mf", ctx.app.docs.engine().export_3mf_bytes_with_quality(&document_name, quality)?, None))
         }
         ExportFormat::ThreeMfBambu => {
-            Some(("3mf_bambu", ctx.app.docs.engine().export_3mf_bambu_bytes(&document_name)?, None))
+            Some(("3mf_bambu", ctx.app.docs.engine().export_3mf_bambu_bytes_with_quality(&document_name, quality)?, None))
         }
         ExportFormat::SheetPdf => {
             let engine = ctx.app.docs.engine_mut();
@@ -561,6 +670,13 @@ fn doc_export(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
             let pages = engine.sheet_state().sheets.len() + 1;
             Some(("sheet_pdf_3d", engine.export_document_pdf_3d()?, Some(pages)))
         }
+        ExportFormat::KicadProject => {
+            use crate::panels::kicad_export;
+            let name = ctx.app.docs.active().name().map(crate::store::model_display_name);
+            let edition = a.kicad_version.map(kicad_export::Edition::from).unwrap_or_default();
+            let files = kicad_export::prepare(ctx.app.docs.engine(), name.as_deref(), edition)?;
+            Some(("kicad_project", kicad_export::archive(&files), None))
+        }
         ExportFormat::Fabrication => {
             let bundle = crate::panels::fabrication_export::bundle(ctx.app.docs.engine(), &document_name)?;
             let raw = bundle.zip();
@@ -570,6 +686,7 @@ fn doc_export(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
                 text: String::new(),
                 bytes: raw.len(),
                 base64: Some(base64_encode(&raw)),
+                mesh_accuracy: None,
                 pages: None,
                 texts: None,
                 model3d: None,
@@ -603,15 +720,20 @@ fn doc_export(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
             .then(|| brep_render::sheets::pdf3d::summary(&raw))
             .flatten()
             .map(|s| Model3dSummary { annotations: s.annotations, views: s.views, links: s.links, u3d_bytes: s.u3d_bytes });
+        let files = (format == "kicad_project").then(|| {
+            brep_ecad_core::fabrication::zip_entries(&raw).into_iter()
+                .map(|(name, bytes)| ZipEntry { name, bytes }).collect()
+        });
         let exported = Exported {
             format: format.into(),
             text: String::new(),
             bytes: raw.len(),
             base64: Some(base64_encode(&raw)),
+            mesh_accuracy: None,
             pages,
             texts,
             model3d,
-            files: None,
+            files,
             read_back: None,
             warnings: None,
             rows: None,
@@ -641,8 +763,8 @@ fn doc_export(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let (format, text) = match a.format {
         ExportFormat::Brep => ("brep", engine.history_request_json()),
         ExportFormat::Step => ("step", engine.export_step_text_selected(&document_name, a.solids.as_deref())?),
-        ExportFormat::StlAscii => ("stl_ascii", engine.export_stl_text()?),
-        ExportFormat::Obj => ("obj", engine.export_obj_text()?),
+        ExportFormat::StlAscii => ("stl_ascii", engine.export_stl_text_with_quality(quality)?),
+        ExportFormat::Obj => ("obj", engine.export_obj_text_with_quality(quality)?),
         ExportFormat::Iges => ("iges", engine.export_iges_text_selected(&document_name, a.solids.as_deref())?),
         ExportFormat::Parasolid => (
             "parasolid",
@@ -663,25 +785,35 @@ fn doc_export(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
         }
         ExportFormat::BomCsv => ("bom_csv", engine.export_bom_csv()?),
         ExportFormat::BomJson => ("bom_json", engine.export_bom_json()?),
+        ExportFormat::BendScheduleCsv => {
+            if engine.member_bends().is_empty() {
+                return Err("No bends to export".into());
+            }
+            ("bend_schedule_csv", engine.export_bend_schedule_csv())
+        }
         ExportFormat::KicadNetlist => {
             ("kicad_netlist", crate::panels::fabrication_export::text(engine, crate::panels::fabrication_export::Output::Netlist, &document_name)?)
         }
-        ExportFormat::Stl | ExportFormat::Glb | ExportFormat::ParasolidBinary | ExportFormat::ThreeMf | ExportFormat::ThreeMfBambu | ExportFormat::SheetPdf | ExportFormat::SheetPdf3d | ExportFormat::Fabrication => {
+        ExportFormat::Stl | ExportFormat::Glb | ExportFormat::ParasolidBinary | ExportFormat::ThreeMf | ExportFormat::ThreeMfBambu | ExportFormat::SheetPdf | ExportFormat::SheetPdf3d | ExportFormat::Fabrication | ExportFormat::KicadProject => {
             unreachable!("the binary lane returned above")
         }
     };
     let bytes = text.len();
     let texts = (format == "sheet_svg").then(|| brep_render::sheets::svg::text_strings(&text));
-    let rows = format.ends_with("_csv").then(|| text.lines().count().saturating_sub(1));
+    let rows = if format == "bend_schedule_csv" {
+        Some(engine.member_bends().len())
+    } else {
+        format.ends_with("_csv").then(|| text.lines().count().saturating_sub(1))
+    };
     let bom_rows = bom_read_back(format, &text);
-    serde_json::to_value(Exported { format: format.into(), text, bytes, base64: None, pages: None, texts, model3d: None, files: None, read_back: None, warnings: None, rows, bom_rows }).map(Outcome::Done).map_err(|e| e.to_string())
+    serde_json::to_value(Exported { format: format.into(), text, bytes, base64: None, mesh_accuracy: None, pages: None, texts, model3d: None, files: None, read_back: None, warnings: None, rows, bom_rows }).map(Outcome::Done).map_err(|e| e.to_string())
 }
 
 /// A BOM export answered after its measurements landed (see `doc_export`).
 fn bom_exported(format: &str, text: String) -> Outcome {
     let rows = format.ends_with("_csv").then(|| text.lines().count().saturating_sub(1));
     let bom_rows = bom_read_back(format, &text);
-    let exported = Exported { format: format.into(), bytes: text.len(), text, base64: None, pages: None, texts: None, model3d: None, files: None, read_back: None, warnings: None, bom_rows, rows };
+    let exported = Exported { format: format.into(), bytes: text.len(), text, base64: None, mesh_accuracy: None, pages: None, texts: None, model3d: None, files: None, read_back: None, warnings: None, bom_rows, rows };
     Outcome::Done(serde_json::to_value(exported).unwrap_or(Value::Null))
 }
 
@@ -763,7 +895,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     app_command!("document", "doc_json", "The active document as `.nbrep` (the history request with metadata).", NoArgs, doc_json, Read, READ, doc_json_result_schema),
     app_command!("document", "doc_import", "Append an Import 3D Model feature from STEP / IGES / Parasolid (text or binary) / SolidWorks (.sldprt, or a .sldasm whose `name` is its path on disk, its parts beside it) or STL / OBJ / 3MF bytes (base64). STL, OBJ and 3MF go through mesh reconstruction on the runner; a 3MF is read to the 3MF core specification and its build instances are flattened first.", ImportArgs, doc_import, Mutate, MUTATE, doc_import_result_schema),
     app_command!("document", "doc_open_with", "Open a file the way the OS \"Open with\" / a double click hands it to the app, when it is not a model document: a STEP (.step/.stp/.p21), IGES, STL, 3MF, OBJ or KiCad file (`name` with its extension, content as `base64`) goes through the File > Import importer for its extension into a NEW untitled tab labelled with the file's stem (a plain Save then asks for a name). STEP assemblies raise the import-as-assembly choice and meshes the reconstruction preview, as from the menu. Any other extension is refused. Returns the tabs.", OpenWithArgs, doc_open_with, Mutate, MUTATE, schema_of::<Tabs>),
-    app_command!("document", "doc_export", "Export the active document: brep (native JSON), step, stl_ascii (ASCII STL), obj, iges, the sheet-metal flat pattern as dxf / svg, or the open drawing sheet as sheet_svg, all as `text`; stl (binary STL of the display mesh, what slicers expect), glb (binary glTF 2.0 of the display mesh), 3mf (a 3MF package of the display mesh: one object per body, the document's colours as base materials) and EVERY drawing sheet as sheet_pdf (one PDF, a page per sheet in sheet order, with the count in `pages`) and the same set with the live 3D model as sheet_pdf_3d (PDF 1.7: a 3D box over every placement marked `threeD` and a last page given over to the model, read back in `model3d`) as `base64`. The two sheet formats also answer `texts`: every text string the file shows, read back from the bytes written. For a document whose PCB board has parts: fabrication (one zip of Gerber X2 layers, Excellon drills, the pick-and-place and parts-BOM CSVs and a README) as `base64`, with its `files` read back from the archive's directory, `readBack` (top/bottom copper flashes, plated/unplated drill hits, the outline's size in mm and the CSVs' row counts, counted from the files) and `warnings`; and the CSVs alone as pick_place_csv (JLCPCB CPL columns) and ecad_bom_csv (JLCPCB BOM columns), as `text` with their data `rows`. For a document with components or harness wires: bom_csv / bom_json, the assembly BOM the File menu exports (part rows carry material, densityGcm3, volumeMm3, massKg and totalMassKg read off each PART; waits for the measurements). For a document whose PCB schematic has parts: kicad_netlist, its KiCad netlist (`.net`, export version \"E\": the parts and every net with its pins, under the Connectivity panel's net names) as `text`.", ExportArgs, doc_export, Read, READ, schema_of::<Exported>),
+    app_command!("document", "doc_export", "Export the active document: brep (native JSON), step, stl_ascii (ASCII STL), obj, iges, the sheet-metal flat pattern as dxf / svg, or the open drawing sheet as sheet_svg, all as `text`; stl (binary STL, what slicers expect), glb (binary glTF 2.0), 3mf (a 3MF package: one object per body, the document's colours as base materials) and EVERY drawing sheet as sheet_pdf (one PDF, a page per sheet in sheet order, with the count in `pages`) and the same set with the live 3D model as sheet_pdf_3d (PDF 1.7: a 3D box over every placement marked `threeD` and a last page given over to the model, read back in `model3d`) as `base64`. The two sheet formats also answer `texts`: every text string the file shows, read back from the bytes written. Mesh formats accept optional quality presets or custom chord tolerance and angle. For a document whose PCB board has parts: fabrication (one zip of Gerber X2 layers, Excellon drills, the pick-and-place and parts-BOM CSVs and a README) as `base64`, with its `files` read back from the archive's directory, `readBack` (top/bottom copper flashes, plated/unplated drill hits, the outline's size in mm and the CSVs' row counts, counted from the files) and `warnings`; and the CSVs alone as pick_place_csv (JLCPCB CPL columns) and ecad_bom_csv (JLCPCB BOM columns), as `text` with their data `rows`. For a document with components or harness wires: bom_csv / bom_json, the assembly BOM the File menu exports (part rows carry material, densityGcm3, volumeMm3, massKg and totalMassKg read off each PART; waits for the measurements). For a document whose PCB schematic has parts: kicad_netlist, its KiCad netlist (`.net`, export version \"E\": the parts and every net with its pins, under the Connectivity panel's net names) as `text`. For a supported PCB assembly, kicad_project exports the editable project and its local libraries as one ZIP. KiCad 10 is the default and supports rigid stacks of any even number of copper layers from 2 to 32 (an explicit physical stack beyond two), through vias, curved edges, quarter-turn bottom placements and direct single or repeated child sheets drawn from one schematic file (a tree of several child files is refused by name). KiCad 9 supports flat schematics and the same child sheets on boards with two copper layers or an explicit rigid stack of any even number of copper layers up to 32. It supports top- and bottom-side placements and line-and-arc board outlines and cutouts. Both editions preserve named net classes with explicit net assignments, clearance, track width, and through-via diameter and drill. The ZIP is returned in `base64` with archive entries in `files`. The bend_schedule_csv format returns the same solved Bend schedule CSV as File > Export in `text`, with a count of bends in `rows`.", ExportArgs, doc_export, Read, READ, schema_of::<Exported>),
     app_command!("document", "part_attributes_get", "The active document's own BOM part attributes (`partAttributes`) — the record the toolbar's Part Properties dialog edits, and the one an assembly's BOM reads off this part — with `record` (Mass in kg and Volume in mm³ computed from the document's geometry and density, Density in g/cm³ resolved from the Material when none is typed) and `massProperties`, the reading behind it. Gross includes internal resistance nuggets. Waits for the measurement.", PartReading, part_attributes_get, Read, READ, super::assembly_output_schema::part_attributes),
     app_command!("document", "part_attribute_set", "Write ONE of the active document's own BOM part attributes (Part_Number, Material, Density in g/cm³, or any custom field); a null or empty value removes it. One undo step per field. Mass is computed from the geometry and refused while there is any; Volume is never written.", PartAttributeArgs, part_attribute_set, Mutate, MUTATE, document_attributes_result_schema),
     app_command!("document", "docs_list", "The open document tabs and which is active. Each tab's `id` and `revision` are the document context any command accepts at the root of its arguments, `context: {documentId: id, expectedRevision: revision}`: checked right before the command runs, it must name the visible document (else `document_not_active`; a tab with a Work part edited in place answers `document_busy`), a write's `expectedRevision` must be the current revision (else `revision_conflict`), and an object result answers with `context: {documentId, expectedRevision}` as it stands after the command. Errors begin with that stable code. A geometry run the command starts moves the revision again when it lands.", NoArgs, docs_list, Read, READ, schema_of::<Tabs>),

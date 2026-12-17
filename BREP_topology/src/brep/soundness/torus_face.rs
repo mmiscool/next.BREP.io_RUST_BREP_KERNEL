@@ -1,5 +1,4 @@
-//! Single exact torus face certificate (`BREP_SOUNDNESS_TORUS_FACE`, default
-//! on since the 2026-11-19 promotion; `=0` scans): a body (or the subset an acceptance hands the scan) of ONE face whose
+//! Single exact torus face certificate: a body (or the subset an acceptance hands the scan) of ONE face whose
 //! carrier is, to `DELTA`, the torus `make_torus_surface` rebuilds from the
 //! carrier's own recognised centre, axis and radii, with the tube clear of the
 //! axis, and every trim control inside the carrier's domain, holds no crossing
@@ -14,19 +13,25 @@ use super::*;
 /// body certificate holds its planes and cylinders).
 const DELTA: f64 = 1e-12;
 
-pub(super) fn enabled() -> bool {
-    crate::switch!("BREP_SOUNDNESS_TORUS_FACE", true)
+pub(super) fn chart_check_mode() -> bool {
+    crate::switch!("BREP_SOUNDNESS_TORUS_CHART_CHECK", false)
 }
 
-pub(super) fn certifies(solid: &BrepSolid, _options: SelfIntersectionOptions) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Certificate {
+    Canonical,
+    ChartSeam,
+}
+
+pub(super) fn certifies(solid: &BrepSolid) -> Option<Certificate> {
     let faces: Vec<&FaceRecord> = solid.shells.iter().flat_map(|shell| &shell.faces).collect();
-    let [face] = faces[..] else { return false };
-    let Some((u, v)) = exact_torus_domain(&face.surface) else { return false };
+    let [face] = faces[..] else { return None };
+    let (u, v, certificate) = exact_torus_domain(&face.surface)?;
     // Every trim control inside the domain: the face is the image of a
     // region of the injective chart.
     let span = (u[1] - u[0]).abs().max(v[1] - v[0]).max(1.0);
     let band = 1e-12 * span;
-    face.loops.iter().flat_map(|loop_record| &loop_record.coedges).all(|coedge| {
+    let covered = face.loops.iter().flat_map(|loop_record| &loop_record.coedges).all(|coedge| {
         coedge.pcurve.control_points.iter().all(|control| {
             let w = control.w;
             if !(w > 0.0 && w.is_finite()) {
@@ -35,12 +40,13 @@ pub(super) fn certifies(solid: &BrepSolid, _options: SelfIntersectionOptions) ->
             let (x, y) = (control.x / w, control.y / w);
             x >= u[0] - band && x <= u[1] + band && y >= v[0] - band && y <= v[1] + band
         })
-    })
+    });
+    covered.then_some(certificate)
 }
 
-/// The carrier's (u, v) domain when it is, to `DELTA`, the canonical torus of
-/// its own recognised centre, axis and radii with the tube clear of the axis.
-fn exact_torus_domain(s: &NurbsSurface) -> Option<([f64; 2], [f64; 2])> {
+/// The carrier's domain when its full net agrees with an exact torus to
+/// `DELTA` and the tube clears the axis.
+fn exact_torus_domain(s: &NurbsSurface) -> Option<([f64; 2], [f64; 2], Certificate)> {
     let Some(crate::AnalyticSurface::Torus { frame, major_radius, minor_radius }) = s.analytic() else {
         return None;
     };
@@ -50,13 +56,15 @@ fn exact_torus_domain(s: &NurbsSurface) -> Option<([f64; 2], [f64; 2])> {
     }
     let rebuilt = crate::make_torus_surface(frame.origin, frame.axis, big, small).ok()?;
     let same_bits = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
-    if !same_bits(&s.knots_u, &rebuilt.knots_u)
-        || !same_bits(&s.knots_v, &rebuilt.knots_v)
-        || s.degree_u != rebuilt.degree_u
-        || s.degree_v != rebuilt.degree_v
-        || s.control_points.len() != rebuilt.control_points.len()
-        || s.control_points.iter().zip(&rebuilt.control_points).any(|(a, b)| a.len() != b.len())
-    {
+    let same_layout = |candidate: &NurbsSurface| {
+        same_bits(&s.knots_u, &candidate.knots_u)
+            && same_bits(&s.knots_v, &candidate.knots_v)
+            && s.degree_u == candidate.degree_u
+            && s.degree_v == candidate.degree_v
+            && s.control_points.len() == candidate.control_points.len()
+            && s.control_points.iter().zip(&candidate.control_points).all(|(a, b)| a.len() == b.len())
+    };
+    if !same_layout(&rebuilt) {
         return None;
     }
     // Relative to the torus's OWN size, never its distance from the origin
@@ -67,15 +75,29 @@ fn exact_torus_domain(s: &NurbsSurface) -> Option<([f64; 2], [f64; 2])> {
     if !(DELTA * size <= 1e-3 * (big - small)) {
         return None;
     }
-    let close = s.control_points.iter().flatten().zip(rebuilt.control_points.iter().flatten()).all(|(a, b)| {
-        (a.x - b.x).abs() <= DELTA * size
-            && (a.y - b.y).abs() <= DELTA * size
-            && (a.z - b.z).abs() <= DELTA * size
-            && (a.w - b.w).abs() <= DELTA
-            && a.w > 0.0
-    });
-    if !close {
-        return None;
-    }
-    Some(([*s.knots_u.first()?, *s.knots_u.last()?], [*s.knots_v.first()?, *s.knots_v.last()?]))
+    let close = |candidate: &NurbsSurface| {
+        s.control_points.iter().flatten().zip(candidate.control_points.iter().flatten()).all(|(a, b)| {
+            (a.x - b.x).abs() <= DELTA * size
+                && (a.y - b.y).abs() <= DELTA * size
+                && (a.z - b.z).abs() <= DELTA * size
+                && (a.w - b.w).abs() <= DELTA
+                && a.w > 0.0
+        })
+    };
+    let certificate = if close(&rebuilt) {
+        Certificate::Canonical
+    } else {
+        // A rigid placement can rotate the chart away from the canonical
+        // perpendicular while preserving the exact torus and its seams.
+        let axis = frame.axis.normalized().ok()?;
+        let tube = crate::make_arc(frame.origin.add(frame.x_axis.scale(big)), frame.x_axis,
+            axis, small, 0.0, std::f64::consts::TAU).ok()?;
+        let aligned = crate::make_revolution(frame.origin, axis, &tube, std::f64::consts::TAU).ok()?;
+        if !same_layout(&aligned) || !close(&aligned) {
+            return None;
+        }
+        Certificate::ChartSeam
+    };
+    Some(([*s.knots_u.first()?, *s.knots_u.last()?], [*s.knots_v.first()?, *s.knots_v.last()?], certificate))
 }
+

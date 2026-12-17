@@ -2320,12 +2320,10 @@ pub fn sweep_solid(tool: &SolidTool, motion: &SolidMotion) -> Result<BrepSolid, 
         body => return body,
     };
     // A rescue where the general route refuses: a cone turned about a line
-    // crossing its axis inside it (`BREP_SWEEP_CONE_ACROSS`).
+    // crossing its axis inside it.
     if let SolidTool::Revolved { axis_origin, axis_direction, meridian, .. } = tool {
-        if cone_across::cone_across_on() {
-            if let Ok(Some(body)) = cone_across::cone_across_axis(&screw, *axis_origin, *axis_direction, meridian) {
-                return Ok(body);
-            }
+        if let Ok(Some(body)) = cone_across::cone_across_axis(&screw, *axis_origin, *axis_direction, meridian) {
+            return Ok(body);
         }
     }
     Err(refusal)
@@ -2347,21 +2345,21 @@ fn sweep_with(screw: &Screw, tool: &SolidTool) -> Result<BrepSolid, KernelRefusa
             (SolidTool::Revolved { radial, .. }, Ok(w)) => radial.sub(w.scale(radial.dot(w))).normalized().is_ok(),
             _ => false,
         };
-        if radial_holds && ball_screw::ball_screw_on() {
+        if radial_holds {
             if let Some(body) = ball_screw::ball_screwed_past_fold(&screw, *axis_origin, *axis_direction, meridian)? {
                 return Ok(body);
             }
         }
     }
     if let SolidTool::Revolved { axis_origin, axis_direction, radial, meridian } = tool {
-        if ring_fold::ring_fold_on() {
-            if let [OutlinePiece::Arc { centre, radius, start, end }] = meridian.as_slice() {
-                if ((end - start).abs() - TAU).abs() < 1e-12 {
-                    let w = axis_direction.normalized().map_err(|_| input("axis", "the tool's axis has no direction".into()))?;
-                    let u1 = radial.sub(w.scale(radial.dot(w))).normalized().map_err(|_| input("radial", "the radial direction lies along the axis".into()))?;
-                    if let Some(body) = ring_fold::ring_slid_past_fold(&screw, *axis_origin, w, u1, w.cross(u1), *centre, *radius)? {
-                        return Ok(body);
-                    }
+        // A ring slid along a line past the lean at which its inner outline
+        // folds is built by the construction in `ring_fold`, instead of refused.
+        if let [OutlinePiece::Arc { centre, radius, start, end }] = meridian.as_slice() {
+            if ((end - start).abs() - TAU).abs() < 1e-12 {
+                let w = axis_direction.normalized().map_err(|_| input("axis", "the tool's axis has no direction".into()))?;
+                let u1 = radial.sub(w.scale(radial.dot(w))).normalized().map_err(|_| input("radial", "the radial direction lies along the axis".into()))?;
+                if let Some(body) = ring_fold::ring_slid_past_fold(&screw, *axis_origin, w, u1, w.cross(u1), *centre, *radius)? {
+                    return Ok(body);
                 }
             }
         }
@@ -2374,7 +2372,7 @@ fn sweep_with(screw: &Screw, tool: &SolidTool) -> Result<BrepSolid, KernelRefusa
     }
     if let SolidTool::Polyhedron { vertices, faces } = tool {
         let slid = screw.omega == 0.0 && screw.c2 == 0.0 && screw.frame.is_none() && screw.turns.is_none();
-        if slid && slid_hull_on() {
+        if slid {
             return slid_polyhedron_hull(&screw, vertices, faces);
         }
     }
@@ -2566,8 +2564,8 @@ fn sweep_with(screw: &Screw, tool: &SolidTool) -> Result<BrepSolid, KernelRefusa
     if !issues.is_empty() {
         return Err(refuse("assembly", format!("the assembled sweep is not valid: {:?}", issues.first())));
     }
-    // A ball under one screw is proved one pass from its centre's helix
-    // (`BREP_SWEEP_BALL_ONE_PASS`, default on): nothing for the walk to find.
+    // A ball under one screw is proved one pass from its centre's helix:
+    // nothing for the walk to find (the walk only checks, the body is the same).
     if !crate::solid_sweep_one_pass::ball_screw_one_pass(&screw, tool) {
         check_single_pass(&screw, &split, &body, &sliding)?;
     }
@@ -3351,15 +3349,11 @@ fn trim_to_clip(screw: &Screw, vertices: &[Vec3], faces: &[Vec<usize>], clip: &c
     Ok(Some(polyhedron_of_planes(&planes)?))
 }
 
-/// `BREP_SWEEP_SLID_POLYHEDRON_HULL` (default on; `=0` restores the refusal): a convex polyhedron slid
-/// straight sweeps exactly the convex hull of its two end positions (every
-/// point between is on a segment from one to the other), so the sweep is that
-/// hull. The grazing split refused a face the slide moves in its own plane (a
-/// block slid along one of its faces: the face's sweep is flat).
-fn slid_hull_on() -> bool {
-    crate::switch!("BREP_SWEEP_SLID_POLYHEDRON_HULL", true)
-}
-
+/// A convex polyhedron slid straight sweeps exactly the convex hull of its two
+/// end positions (every point between is on a segment from one to the other),
+/// so the sweep is that hull. (The grazing split refuses a face the slide moves
+/// in its own plane: a block slid along one of its faces, whose sweep is flat.)
+///
 /// The convex hull of the polyhedron at the screw's two ends, the screw being a
 /// straight slide. The polyhedron must be the convex one its faces bound (the
 /// hull of a concave tool is not its sweep), so its faces are read first: each
@@ -4001,10 +3995,6 @@ fn polyhedron_shadow(corners: &[[f64; 3]], faces: &[Vec<usize>], through: bool) 
 /// less the ball at the start. The two caps meet along the far arc, from S to
 /// N, of the circle where the two spheres meet. None when the motion or tool
 /// is not of that kind.
-fn ball_whole_turn_on() -> bool {
-    crate::switch!("BREP_SWEEP_BALL_WHOLE_TURN", true)
-}
-
 fn ball_across_axis(screw: &Screw, origin: Vec3, axis: Vec3, radial: Vec3, meridian: &[OutlinePiece]) -> Result<Option<BrepSolid>, KernelRefusal> {
     let [OutlinePiece::Arc { centre, radius, start, end }, OutlinePiece::Line { .. }] = meridian else { return Ok(None) };
     let (centre, r) = (*centre, *radius);
@@ -4015,12 +4005,11 @@ fn ball_across_axis(screw: &Screw, origin: Vec3, axis: Vec3, radial: Vec3, merid
     let centre_tool = origin.add(w.scale(centre[1]));
     let turned = screw.omega * (screw.t1 - screw.t0);
     if turned.abs() >= TAU - 1e-9 {
-        // `BREP_SWEEP_BALL_WHOLE_TURN` (default on; `=0` restores the refusal): a ball turned a whole
-        // turn about an axis that misses it sweeps the torus its great circle
+        // A ball turned a whole turn about an axis that misses it sweeps the torus its great circle
         // in the axis' half-plane turns: that circle, revolved about the axis.
         let finite = |p: Vec3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
         let unit = |p: Vec3| finite(p) && (p.length() - 1.0).abs() <= 1e-9;
-        if ball_whole_turn_on() && turned.is_finite() && finite(radial) && finite(origin) && finite(axis) && unit(w) && finite(screw.a) && unit(screw.e) {
+        if turned.is_finite() && finite(radial) && finite(origin) && finite(axis) && unit(w) && finite(screw.a) && unit(screw.e) {
             // The tool's own frame must be one (as every route reads it), and
             // its meridian the half disc: the arc closed by the diameter back
             // from the arc's end to its start.
@@ -4228,9 +4217,9 @@ pub fn sweep_solid_along(tool: &SolidTool, path: &FrameCurve) -> Result<BrepSoli
     // tool, built face by face; every sweep the general routes build is theirs
     // as before, and where the direct build declines their refusal stands.
     // With the direct build off the route takes every upright sweep.
-    if crate::solid_sweep_upright::upright_slot_on() {
+    if crate::solid_sweep_upright::upright_slot_on_switch() {
         if let Some(slot) = crate::solid_sweep_upright::upright_slot(tool, path) {
-            if !crate::solid_sweep_upright::upright_direct_on() {
+            if !crate::solid_sweep_upright::upright_direct_on_switch() {
                 return slot.solid();
             }
             let general = sweep_solid_along_general(tool, path);
@@ -4250,7 +4239,7 @@ pub fn sweep_solid_along(tool: &SolidTool, path: &FrameCurve) -> Result<BrepSoli
 fn sweep_solid_along_general(tool: &SolidTool, path: &FrameCurve) -> Result<BrepSolid, KernelRefusal> {
     let _stage = brep_geometry::profile::Stage::open("sweep.other");
     // A ring on a planar curve, from its slices (`BREP_SWEEP_PLANAR_RING`).
-    if let Some(ring) = crate::solid_sweep_planar_ring::planar_ring_on().then(|| crate::solid_sweep_planar_ring::planar_ring_sweep(tool, path)).flatten() {
+    if let Some(ring) = crate::solid_sweep_planar_ring::planar_ring_on_switch().then(|| crate::solid_sweep_planar_ring::planar_ring_sweep(tool, path)).flatten() {
         return ring;
     }
     let up = path.up.normalized().map_err(|_| input("up", "the frame's up direction is zero".into()))?;
@@ -4670,14 +4659,6 @@ pub fn sweep_tube_slid_across(
     )
 }
 
-/// The crossing search's box culling in [`region_from_paths`]
-/// (`BREP_SWEEP_REGION_CROSS_BOXES`, default on; `=0` visits every segment
-/// pair, the same crossings found more slowly: square-on-a-planet-carrier
-/// tests 74.4M pairs without it, 0.75M with it, for the same 74 Newton runs).
-fn region_cross_boxes_on() -> bool {
-    crate::switch!("BREP_SWEEP_REGION_CROSS_BOXES", true)
-}
-
 /// The plane region bounded by pieces of the candidate `count` paths (each
 /// `eval(index, t)`, t ∈ [0, 1]), extruded along `up` from `heights.0` to
 /// `heights.1`: the paths are split where they cross each other or
@@ -4706,19 +4687,18 @@ fn region_from_paths(
     let polylines: Vec<Vec<[f64; 2]>> = (0..count).map(|p| (0..=m).map(|i| eval(p, i as f64 / m as f64)).collect()).collect();
     let mut cuts: Vec<Vec<f64>> = vec![vec![0.0, 1.0]; count];
     let tol = 1e-10 * scale;
-    // Under `BREP_SWEEP_REGION_CROSS_BOXES` the segment pairs are visited
-    // chunk by chunk (16 segments each), a chunk pair only where their boxes,
-    // grown by 1e-6 of the scale and by the pair test's own reach past a
-    // segment's ends, overlap: a crossing the test takes lies in both boxes,
-    // and none is missed. The cuts are
-    // sorted after, so the order they are found in does not matter.
+    // The segment pairs are visited chunk by chunk (16 segments each), a
+    // chunk pair only where their boxes, grown by 1e-6 of the scale and by the
+    // pair test's own reach past a segment's ends, overlap: a crossing the
+    // test takes lies in both boxes, and none is missed (the same crossings as
+    // visiting every pair: a square on a planet carrier tests 0.75M pairs
+    // instead of 74.4M, for the same 74 Newton runs). The cuts are sorted
+    // after, so the order they are found in does not matter.
     const CHUNK: usize = 16;
-    let boxed = region_cross_boxes_on();
     let chunks = (m + CHUNK - 1) / CHUNK;
     let grow = 1e-6 * scale;
     let boxes: Vec<Vec<[f64; 4]>> = polylines
         .iter()
-        .filter(|_| boxed)
         .map(|line| {
             (0..chunks)
                 .map(|c| {
@@ -4784,24 +4764,16 @@ fn region_from_paths(
                         cuts[b].push(tb);
                     }
             };
-            if boxed {
-                // Only the segment pairs of chunks whose boxes overlap.
-                for ca in 0..chunks {
-                    for cb in 0..chunks {
-                        if !overlap(&boxes[a][ca], &boxes[b][cb]) {
-                            continue;
-                        }
-                        for i in ca * CHUNK..((ca + 1) * CHUNK).min(m) {
-                            for j in cb * CHUNK..((cb + 1) * CHUNK).min(m) {
-                                test(i, j);
-                            }
-                        }
+            // Only the segment pairs of chunks whose boxes overlap.
+            for ca in 0..chunks {
+                for cb in 0..chunks {
+                    if !overlap(&boxes[a][ca], &boxes[b][cb]) {
+                        continue;
                     }
-                }
-            } else {
-                for i in 0..m {
-                    for j in 0..m {
-                        test(i, j);
+                    for i in ca * CHUNK..((ca + 1) * CHUNK).min(m) {
+                        for j in cb * CHUNK..((cb + 1) * CHUNK).min(m) {
+                            test(i, j);
+                        }
                     }
                 }
             }
@@ -5094,7 +5066,7 @@ pub fn sweep_solid_tumbled(tool: &SolidTool, motion: &TwoTurns) -> Result<BrepSo
     // A ring's sweep is recorded with its motion (and whether the tube route
     // built it), so a boolean of two can take the dedicated two-tube route
     // (BREP_SWEEP_TUBE_BOOLEAN, on unless =0).
-    if crate::solid_sweep_tube::boolean::tube_boolean_on() {
+    if crate::solid_sweep_tube::boolean::tube_boolean_on_switch() {
         if let Some(tube) = ring_tube(tool, motion) {
             crate::solid_sweep_tube::boolean::record(&solid, tube, by_tube);
         }
@@ -5122,7 +5094,7 @@ fn sweep_solid_tumbled_any_route(tool: &SolidTool, motion: &TwoTurns) -> Result<
     // routes refuse in 0.4 s ("the ring's grazing curves turn too fast"), the
     // tube builds it in 14 s (one core).
     let Err(refusal) = built else { return built };
-    if crate::solid_sweep_tube::torus_tube_rescue_on() && !crate::solid_sweep_tube::torus_tube_on() && !tube_declined {
+    if crate::solid_sweep_tube::torus_tube_rescue_on_switch() && !crate::solid_sweep_tube::torus_tube_on() && !tube_declined {
         if let Some(tube) = ring_tube(tool, motion) {
             if let Ok(solid) = crate::solid_sweep_tube::sweep_torus_tube(&tube) {
                 return Ok((solid, true));
@@ -5143,16 +5115,13 @@ fn sweep_solid_tumbled_routes(tool: &SolidTool, motion: &TwoTurns, tube_declined
     // refuses too. Rows the walls build are left to them.
     let Err(refusal) = lofted else {
         return lofted.map(|mut solid| {
-            if cusp_first_on() {
-                start_loops_at_cusps(&mut solid);
-            }
+            start_loops_at_cusps(&mut solid);
             (solid, false)
         });
     };
-    // A wall whose double curve reaches a corner: the trim route meets that
-    // double curve's tip, which it does not yet write so a reader integrates
-    // round it, and refuses after the work; declined before it.
-    if !crate::solid_sweep_trim::ring_trim_on() || (refusal.to_string().contains(DOUBLE_CURVE_CORNER) && !crate::solid_sweep_trim::tip_splice_on()) {
+    // A wall whose double curve reaches a corner goes to the trim route too:
+    // the tip splice closes the double curve's tip there.
+    if !crate::solid_sweep_trim::ring_trim_on_switch() {
         return Err(refusal);
     }
     let SolidTool::Revolved { axis_origin, axis_direction, meridian, .. } = tool else { return Err(refusal) };
@@ -5171,7 +5140,7 @@ fn sweep_solid_tumbled_routes(tool: &SolidTool, motion: &TwoTurns, tube_declined
     // lofted walls refuse so where the grazing curve's base angle steps over
     // 0.5 rad between samples: 1.25 for that case and 2.90 for crossed-reverse,
     // 0.41 at most for the rest of the tumbling family, which never comes here.
-    if crate::solid_sweep_tube::torus_tube_grazing_on() && refusal.to_string().contains(GRAZING_TURNS_TOO_FAST) {
+    if crate::solid_sweep_tube::torus_tube_grazing_on_switch() && refusal.to_string().contains(GRAZING_TURNS_TOO_FAST) {
         if let Some(tube) = ring_tube(tool, motion) {
             match crate::solid_sweep_tube::sweep_torus_tube(&tube) {
                 Ok(solid) => return Ok((solid, true)),
@@ -5180,12 +5149,6 @@ fn sweep_solid_tumbled_routes(tool: &SolidTool, motion: &TwoTurns, tube_declined
         }
     }
     crate::solid_sweep_trim::sweep_ring_tumbled(ring_centre, axis, centre[0], *radius, &two, motion.from, motion.to).map(|solid| (solid, false)).or(Err(refusal))
-}
-
-/// `BREP_SWEEP_CUSP_FIRST` (on unless =0): each loop of a tumbled sweep starts
-/// at its cusp corner, where it has one.
-fn cusp_first_on() -> bool {
-    crate::switch!("BREP_SWEEP_CUSP_FIRST", true)
 }
 
 /// Each loop rotated to start at its cusp corner (a zero-angle corner: the
@@ -5267,12 +5230,10 @@ fn sweep_solid_tumbled_lofted(tool: &SolidTool, motion: &TwoTurns) -> Result<Bre
         directions[k] = motion.axes[k].1.normalized().map_err(|_| input("axis", "a turn's axis has no direction".into()))?;
     }
     let turns = Turns { points, directions, rates: motion.rates };
-    // A convex polyhedron, by the trim engine (default off).
+    // A convex polyhedron, by the trim engine.
     if let SolidTool::Polyhedron { vertices, faces } = tool {
-        if crate::solid_sweep_trim::trim_engine_on() {
-            let two = crate::solid_sweep_trim::TwoTurnMotion { points, directions, rates: motion.rates };
-            return crate::solid_sweep_trim::sweep_convex_tumbled(vertices, faces, &two, motion.from, motion.to);
-        }
+        let two = crate::solid_sweep_trim::TwoTurnMotion { points, directions, rates: motion.rates };
+        return crate::solid_sweep_trim::sweep_convex_tumbled(vertices, faces, &two, motion.from, motion.to);
     }
     let SolidTool::Revolved { axis_origin, axis_direction, radial, meridian } = tool else {
         return Err(refuse("tumble_tool", "a tumble sweeps a solid of revolution only".into()));
@@ -5389,12 +5350,6 @@ thread_local! {
     /// Set while a split is read only for its curves and structure (a loft's
     /// interior times): its caps' pcurves are then never used.
     static PCURVES_SKIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// The switch for skipping the cap pcurves of a loft's interior splits
-/// (default on, `=0` fits them all; the body is the same either way).
-fn loft_splits_lean_on() -> bool {
-    crate::switch!("BREP_SWEEP_LOFT_SPLITS_LEAN", true)
 }
 
 /// `action` with the split's cap pcurves read at their ends only: a split at
@@ -5687,13 +5642,12 @@ fn lofted(screw: &Screw, origin: Vec3, axis: Vec3, radial: Vec3, meridian: &[Out
         // The walls' second parameter runs 0 -> 1 over the motion.
         let times: Vec<f64> = fractions.iter().map(|&f| if f == 1.0 { screw.t1 } else { screw.t0 + (screw.t1 - screw.t0) * f }).collect();
         // Only the end poses' caps are built: the interior splits are read
-        // for their curves and structure, their caps' pcurves skipped
-        // (`BREP_SWEEP_LOFT_SPLITS_LEAN`).
-        let lean = loft_splits_lean_on();
+        // for their curves and structure, their caps' pcurves skipped (the
+        // body is the same as with every pcurve fitted).
         let splits: Vec<std::rc::Rc<Split>> = times
             .iter()
             .enumerate()
-            .map(|(j, &t)| if lean && j != 0 && j != count { with_pcurves_skipped(|| split_at(t)) } else { split_at(t) })
+            .map(|(j, &t)| if j != 0 && j != count { with_pcurves_skipped(|| split_at(t)) } else { split_at(t) })
             .collect::<Result<_, _>>()?;
         if splits.iter().any(|split| !split.slides.is_empty() || !split.slide_sides.is_empty()) {
             return Err(refuse("loft_structure", "a flat end that slides within its own plane is not lofted".into()));
@@ -5815,7 +5769,7 @@ fn lofted(screw: &Screw, origin: Vec3, axis: Vec3, radial: Vec3, meridian: &[Out
         for j in 0..count {
             let t = 0.5 * (times[j] + times[j + 1]);
             let fraction = 0.5 * (fractions[j] + fractions[j + 1]);
-            let split = if lean { with_pcurves_skipped(|| split_at(t))? } else { split_at(t)? };
+            let split = with_pcurves_skipped(|| split_at(t))?;
             if signature(&split)? != shape {
                 return Err(refuse("loft_structure", "the grazing loop changes its structure along the curve".into()));
             }
@@ -6005,15 +5959,6 @@ fn hull_straddles(pcurve: &NurbsCurve, tip: &[f64; 2], v_lo: f64, v_hi: f64, dep
     }
 }
 
-/// `BREP_SWEEP_SPLIT_CROSSING` (default on; `=0` off): a lofted wall that
-/// turns over near one end is split at its swallowtail's point whenever the
-/// split segment to the far row crosses no trim curve, not only where the
-/// trimmed row keeps to its side of the tip's u; otherwise the wall stays one
-/// face carrying its double curve as a slot (one edge used twice), which
-/// meshes poorly at the slot's tip.
-fn split_crossing_on() -> bool {
-    crate::switch!("BREP_SWEEP_SPLIT_CROSSING", true)
-}
 
 fn restrict_u(surface: &NurbsSurface, a: f64, b: f64) -> Result<NurbsSurface, KernelRefusal> {
     let [u0, u1] = frag(surface.domain_u(), "domain")?;
@@ -6714,7 +6659,9 @@ fn assemble_lofted(
         // Or, where the trimmed row strays across the tip's u only beyond the
         // tip (near its own end), the split segment itself: from the tip to
         // the far row, crossed by none of either end's trim curves. Each strip
-        // then lies on the wall over the u its own pcurves span.
+        // then lies on the wall over the u its own pcurves span. (Unsplit, the
+        // wall would stay one face carrying its double curve as a slot, one
+        // edge used twice, which meshes poorly at the slot's tip.)
         let crossing_free = |trim_near: &EndTrim| -> Result<bool, KernelRefusal> {
             let v_far = far as f64;
             for tip in &tips {
@@ -6734,7 +6681,7 @@ fn assemble_lofted(
         };
         let split_here = !tips.is_empty()
             && match trims.get(&(index, 1 - far)) {
-                Some(trim) => straight(trim)? || (split_crossing_on() && crossing_free(trim)?),
+                Some(trim) => straight(trim)? || crossing_free(trim)?,
                 None => false,
             };
         if split_here {
@@ -6978,7 +6925,7 @@ fn assemble_lofted(
             let (mut ua, mut ub) = (if j == 0 { 0.0 } else { lines[j - 1].1 }, lines.get(j).map_or(1.0, |line| line.1));
             // A strip whose trim strays past its split line (beyond the tip)
             // takes the wall over that u too: the parameters are the wall's.
-            if lines.len() > 0 && split_crossing_on() {
+            if lines.len() > 0 {
                 // Its control points bound each pcurve (positive weights).
                 for (_, _, pcurve) in &coedges {
                     for point in &pcurve.control_points {
@@ -7099,45 +7046,25 @@ struct Glide {
     c: f64,
     c2: f64,
     curve: f64,
-    /// Under `frame_glide_on`, a frame riding a curve: the probe's preimage
+    /// For a frame riding a curve: the probe's preimage
     /// `a + R(−θ(t))(y − P(t))` read through the frame (frame, y).
     riding: Option<(Frame, Vec3)>,
-    /// Under `turns_glide_on`, two turns about fixed axes: the probe's preimage under them (turns, y).
+    /// For two turns about fixed axes: the probe's preimage under them (turns, y).
     turning: Option<(Turns, Vec3)>,
-    /// Under `frame_windows_on`, the bound on |p''| over each of equal windows
-    /// of the motion (start, width, bounds), each no looser than `curve`.
+    /// For a riding frame, the bound on |p''| over each of equal windows of the
+    /// motion (start, width, bounds), each no looser than `curve`: either is a
+    /// bound, and a window's is read where the step stays within it, so steps
+    /// lengthen where the curve bends gently.
     windows: Option<(f64, f64, Vec<f64>)>,
-}
-
-/// The riding frame's |p''| bound read window by window (default on; `=0`
-/// keeps one bound over the whole motion). Either is a bound; a window's is
-/// read where the step stays within it, so steps lengthen where the curve
-/// bends gently.
-fn frame_windows_on() -> bool {
-    crate::switch!("BREP_SWEEP_FRAME_WINDOWS", true)
-}
-
-/// The second-order step for two turns about fixed axes (`BREP_SWEEP_TURNS_GLIDE`, default on;
-/// `=0` restores the first-order walk).
-fn turns_glide_on() -> bool {
-    crate::switch!("BREP_SWEEP_TURNS_GLIDE", true)
-}
-
-/// The second-order step for frames riding a curve (default on; `=0` restores the first-order walk).
-fn frame_glide_on() -> bool {
-    crate::switch!("BREP_SWEEP_FRAME_GLIDE", true)
 }
 
 impl Glide {
     fn of(screw: &Screw, y: Vec3) -> Option<Glide> {
-        if let (Some(frame), None, true) = (&screw.frame, &screw.turns, frame_glide_on()) {
+        if let (Some(frame), None) = (&screw.frame, &screw.turns) {
             return Glide::riding(screw, frame, y);
         }
-        if let (Some(turns), true) = (&screw.turns, turns_glide_on()) {
+        if let Some(turns) = &screw.turns {
             return Glide::turning(turns, y);
-        }
-        if screw.frame.is_some() || screw.turns.is_some() {
-            return None;
         }
         let r = y.sub(screw.a);
         let u = r.sub(screw.e.scale(r.dot(screw.e)));
@@ -7182,7 +7109,7 @@ impl Glide {
         // |P''| (linear) at the window's ends, the floor on |P'| from eight
         // samples less |P''| times half their spacing, |q| from the window's
         // start; each bound kept no looser than the whole motion's.
-        let windows = frame_windows_on().then(|| {
+        let windows = Some({
             let count = 32usize;
             let width = (t1 - t0) / count as f64;
             let bounds = (0..count)
@@ -7320,7 +7247,6 @@ impl Glide {
                 let dflat = velocity.sub(axis.scale(dz));
                 let drho = flat.dot(dflat) / rho;
                 let q = [rho, z];
-                let walk_sqrt = walk_sqrt_on();
                 let mut best = 0.0f64;
                 let mut h = (d + margin) / speed;
                 for _ in 0..64 {
@@ -7342,11 +7268,7 @@ impl Glide {
                     }
                     let bend = 2.0 * m + speed * speed / low;
                     let end = [rho + drho * h, z + dz * h];
-                    let clear = if walk_sqrt {
-                        meridian.iter().map(|piece| segment_clearance_sqrt(piece, q, end)).fold(f64::INFINITY, f64::min)
-                    } else {
-                        meridian.iter().map(|piece| segment_clearance(piece, q, end)).fold(f64::INFINITY, f64::min)
-                    };
+                    let clear = meridian.iter().map(|piece| segment_clearance_sqrt(piece, q, end)).fold(f64::INFINITY, f64::min);
                     // A segment that touches the outline may enter the tool: no bound.
                     let held = clear - 0.5 * bend * h * h;
                     if !held.is_finite() || clear <= 0.0 || held < -margin {
@@ -7399,12 +7321,6 @@ fn segment_clearance(piece: &OutlinePiece, a: [f64; 2], b: [f64; 2]) -> f64 {
         // no bound read for an ellipse: zero is one
         OutlinePiece::Ellipse { .. } => 0.0,
     }
-}
-
-/// The switch for [`segment_clearance_sqrt`] in the walk's second-order step
-/// (default on; `=0` reads `segment_clearance`).
-fn walk_sqrt_on() -> bool {
-    crate::switch!("BREP_SWEEP_WALK_SQRT", true)
 }
 
 /// [`segment_clearance`] without `hypot`: a line piece's least squared gap,

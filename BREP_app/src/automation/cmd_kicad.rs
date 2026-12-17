@@ -486,7 +486,23 @@ fn part_library_settings(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, Stri
     Ok(Outcome::Done(out))
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectCheckArgs {
+    /// The `.kicad_pro` file, read with its companions from the same folder as
+    /// File > Import reads them.
+    pub path: String,
+}
+
+fn kicad_project_check(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let a: ProjectCheckArgs = parse_args(args)?;
+    let (_, _, store) = ctx.app.file_docs_store();
+    let check = crate::panels::file::check_kicad_project(store, &a.path)?;
+    Ok(Outcome::Done(serde_json::to_value(check).map_err(|e| e.to_string())?))
+}
+
 pub static COMMANDS: &[CommandSpec] = &[
+    app_command!("ecad", "kicad_project_check", "List every refusal importing a KiCad project (`path`, the .kicad_pro) would meet, in one pass, without opening it: `refusals` holds each one's `file`, `item` (kind, reference or key, and position) and `reason`, the message the import stops at. `warnings` are what an import would report and still open. An empty `refusals` means the project imports. Read only.", ProjectCheckArgs, kicad_project_check, Read, READ, super::domain_output_schema::kicad_project_check),
     app_command!("ecad", "kicad_library_search", "Search the KiCad library on disk for symbols (`kind: symbol`, the default) and footprints (`footprint`, or `both`) by words in their `Library:Name` id; a `Library:` prefix keeps to one library, and `for_symbol` lists the footprints a generic symbol's filters offer. Symbol rows carry the description, reference, pin count and the footprint the symbol names (or its `footprintFilters` when it names none). `folders` says which folders were read and whether each exists: pass `symbols` / `footprints` / `models` to read others. Nothing is downloaded. Then add a match with `kicad_part_add`.", SearchArgs, kicad_library_search, Read, READ, super::domain_output_schema::kicad_library_search),
     app_command!("ecad", "kicad_part_add", "Add a KiCad library part to the open assembly as a component, the way Import → KiCad then Add part to assembly does: the symbol (`Library:Name`), its footprint (the one it names, or `footprint` for a generic symbol or to override), and the footprint's STEP model become a part document saved in the models folder (`name`, default `Library_Name`), which is inserted through the assembly's insert flow (an ACOMP feature; the first is grounded). A footprint alone adds a pads-only part. On the PCB workbench a part with pads is seated on the board and its sheet the next frame; on the Diagram workbench it is offered as a card in the Assembly parts pane (`ecadparts/parts:card:<reference>`, `hit_rects`) and placed by dragging the card onto `ecad/canvas` (`drag_widget`). Returns the ACOMP id, the document, pad count, model file and the import's notes (each link it could not follow).", AddArgs, kicad_part_add, Mutate, MUTATE, super::domain_output_schema::kicad_part_add),
     app_command!("ecad", "part_library_state", "Insert component's part-library source: the online source's settings (KiCad libraries tag, server, this user's cache folder, the license note) and, while the modal shows a library source, the picker's state: `source` (kicad-online / kicad-installed), `stage` (browse, footprint, parsing, review), `busy` and `progress` while fetching, the library listed, `error`, and in review the part's symbol, footprint, pad count, model and notes. The picker is driven by its hit keys (`file/insert:source`, `file/insert:kicad:*`). Read only.", PartLibraryStateArgs, part_library_state, Read, READ, super::domain_output_schema::part_library_state),

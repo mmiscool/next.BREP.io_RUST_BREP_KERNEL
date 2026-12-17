@@ -116,27 +116,9 @@ impl Bridged {
     }
 }
 
-/// `BREP_TESS_DEVELOPABLE_CDT=0` sends a developable wall's simple loop to the
-/// ear clip as before 2026-10-17; unset or anything else takes the CDT first.
-/// Read once; the browser build reads the default.
-fn developable_cdt_enabled() -> bool {
-    switch!("BREP_TESS_DEVELOPABLE_CDT", true)
-}
-
-/// `BREP_TESS_RULED_BAND_FALLBACK` (default on, `=0` restores): the ruled band (`ruled_band.rs`)
-/// for the cylinder and cone walls the general road cannot mesh well, whatever
-/// `BREP_TESS_RULED_BAND` says. A wall of [`RULED_BAND_FIRST_STATIONS`] boundary stations or more
-/// tries the band first and the general road after it; a smaller wall the general road cannot mesh
-/// within the face budget (`MAX_FACE_TRIANGLES`) is tried once more as a band, and a band that
-/// declines leaves that refusal as it was. Every smaller wall the general road meshes is meshed
-/// as before.
-fn ruled_band_fallback_enabled() -> bool {
-    switch!("BREP_TESS_RULED_BAND_FALLBACK", true)
-}
-
-/// A wall with at least this many boundary stations tries the ruled band before the general road
-/// (`BREP_TESS_RULED_BAND_FALLBACK`): the general road on such a wall at a fine chord takes minutes
-/// before it runs out of budget, if it does.
+/// A wall with at least this many boundary stations tries the ruled band before the general road:
+/// the general road on such a wall at a fine chord takes minutes before it runs out of budget, if
+/// it does.
 const RULED_BAND_FIRST_STATIONS: usize = 2048;
 
 /// How the ruled band is offered to this face ([`tessellate_face_watertight`]).
@@ -146,6 +128,8 @@ pub(super) enum BandMode {
     Default,
     /// Tried first; the general road follows if it declines (a wall of many stations).
     First,
+    /// A display-only cylinder with a proved partial circular net in u.
+    PartialCylinder,
     /// The retry after the general road ran out of budget: a decline is that refusal again.
     Retry,
 }
@@ -171,27 +155,52 @@ fn with_band_mode<T>(mode: BandMode, action: impl FnOnce() -> T) -> T {
     out
 }
 
+pub(super) fn tessellate_partial_cylinder_display(
+    face: &FaceRecord,
+    samples: &HashMap<u64, EdgeSamples>,
+    chord: f64,
+    face_id: u32,
+    mesh: &mut Mesh,
+) -> Result<(), String> {
+    with_band_mode(BandMode::PartialCylinder, || {
+        tessellate_face_general(face, samples, chord, face_id, mesh, None)
+    })
+}
+
 pub(super) fn tessellate_face_watertight(
     face: &FaceRecord,
     samples: &HashMap<u64, EdgeSamples>,
     chord_tolerance: f64,
     face_id: u32,
     mesh: &mut Mesh,
+    mut uv_capture: Option<&mut Vec<[f64; 2]>>,
 ) -> Result<(), String> {
     let (positions, normals, indices, face_ids) =
         (mesh.positions.len(), mesh.normals.len(), mesh.indices.len(), mesh.face_ids.len());
-    let ruled = ruled_band_fallback_enabled()
-        && matches!(face.surface.analytic(), Some(crate::AnalyticSurface::RuledRevolution { .. }));
+    // The ruled band (`ruled_band.rs`) for the cylinder and cone walls the general road cannot
+    // mesh well, whatever `BREP_TESS_RULED_BAND` says. A wall of [`RULED_BAND_FIRST_STATIONS`]
+    // boundary stations or more tries the band first and the general road after it; a smaller wall
+    // the general road cannot mesh within the face budget (`MAX_FACE_TRIANGLES`) is tried once more
+    // as a band, and a band that declines leaves that refusal as it was. Every smaller wall the
+    // general road meshes is meshed as before.
+    let ruled = matches!(face.surface.analytic(), Some(crate::AnalyticSurface::RuledRevolution { .. }));
     let stations: usize = face.loops.iter().flat_map(|l| l.coedges.iter())
         .map(|c| samples.get(&c.edge_id).map_or(0, |s| s.positions.len()))
         .sum();
     if ruled && stations >= RULED_BAND_FIRST_STATIONS {
         return with_band_mode(BandMode::First, || {
-            tessellate_face_general(face, samples, chord_tolerance, face_id, mesh)
+            tessellate_face_general(face, samples, chord_tolerance, face_id, mesh, uv_capture)
         });
     }
-    let result = tessellate_face_general(face, samples, chord_tolerance, face_id, mesh);
+    let result = tessellate_face_general(
+        face, samples, chord_tolerance, face_id, mesh, uv_capture.as_deref_mut(),
+    );
     let Err(why) = &result else { return result };
+    if torus_band::mode() == crate::env_read::Mode::Check
+        && matches!(face.surface.analytic(), Some(crate::AnalyticSurface::Torus { .. }))
+    {
+        eprintln!("TESS_ANISOTROPIC_TORUS_BAND id={} legacy refusal: {why}", face.id);
+    }
     if !why.starts_with("tessellation budget") || !ruled {
         return result;
     }
@@ -200,7 +209,7 @@ pub(super) fn tessellate_face_watertight(
     mesh.indices.truncate(indices);
     mesh.face_ids.truncate(face_ids);
     let retried = with_band_mode(BandMode::Retry, || {
-        tessellate_face_general(face, samples, chord_tolerance, face_id, mesh)
+        tessellate_face_general(face, samples, chord_tolerance, face_id, mesh, uv_capture)
     });
     match retried {
         Ok(()) => Ok(()),
@@ -220,6 +229,50 @@ fn tessellate_face_general(
     chord_tolerance: f64,
     face_id: u32,
     mesh: &mut Mesh,
+    uv_capture: Option<&mut Vec<[f64; 2]>>,
+) -> Result<(), String> {
+    use crate::env_read::Mode;
+    let mode = skew_cone_trim::mode();
+    let trim = (mode != Mode::Off && !scan_mesh::active())
+        .then(|| skew_cone_trim::TrimDomain::recognize(face))
+        .flatten();
+    let Some(trim) = trim else {
+        return tessellate_face_general_impl(face, samples, chord_tolerance, face_id, mesh, None, uv_capture);
+    };
+
+    if mode == Mode::Check {
+        let first = mesh.face_ids.len();
+        tessellate_face_general_impl(face, samples, chord_tolerance, face_id, mesh, None, uv_capture)?;
+        let legacy = mesh.face_ids.len() - first;
+        let mut candidate = Mesh::default();
+        match tessellate_face_general_impl(face, samples, chord_tolerance, face_id, &mut candidate, Some(&trim), None) {
+            Ok(()) => eprintln!(
+                "TESS_SKEW_CONE_TRIM id={} legacy={} candidate={}",
+                face.id, legacy, candidate.face_ids.len()
+            ),
+            Err(error) => eprintln!(
+                "TESS_SKEW_CONE_TRIM id={} legacy={} candidate declined: {error}",
+                face.id, legacy
+            ),
+        }
+        return Ok(());
+    }
+    let mut candidate = Mesh::default();
+    if tessellate_face_general_impl(face, samples, chord_tolerance, face_id, &mut candidate, Some(&trim), None).is_ok() {
+        append_face_fragment(mesh, candidate);
+        return Ok(());
+    }
+    tessellate_face_general_impl(face, samples, chord_tolerance, face_id, mesh, None, uv_capture)
+}
+
+fn tessellate_face_general_impl(
+    face: &FaceRecord,
+    samples: &HashMap<u64, EdgeSamples>,
+    chord_tolerance: f64,
+    face_id: u32,
+    mesh: &mut Mesh,
+    skew_cone: Option<&skew_cone_trim::TrimDomain>,
+    mut uv_capture: Option<&mut Vec<[f64; 2]>>,
 ) -> Result<(), String> {
     // A SPHERE is meshed in the pole-free cube atlas instead of its polar domain
     // (`sphere_atlas.rs`): the two degenerate poles and the periodic seam are
@@ -240,7 +293,9 @@ fn tessellate_face_general(
     }
     // Rectangular general NURBS faces consume the shared boundary unchanged.
     // The opt-in grid lane declines every other trim or primitive carrier.
-    if tessellate_rectangle_watertight(face, samples, chord_tolerance, face_id, mesh)? {
+    if tessellate_rectangle_with_uv(
+        face, samples, chord_tolerance, face_id, mesh, uv_capture.as_deref_mut(),
+    )? {
         tess_route(Route::NurbsRectangle);
         return Ok(());
     }
@@ -382,6 +437,7 @@ fn tessellate_face_general(
     // cross-period chords are subdivided down to the surface.
     let mut skip_interior = false;
     let mut periodic_interior = false;
+    let mut closed_rim_band = false;
     // A `periodic_interior` region that is still ONE parameter period wide — a
     // cross-seam torus band whose far rim was lifted a whole cross period — as
     // opposed to a MULTI-period helical cover. Such a region is an ordinary
@@ -475,6 +531,7 @@ fn tessellate_face_general(
     } else {
         None
     };
+    let mut paired_cut = None;
     let bridged = if let Some((outer, holes)) = recut {
         if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
             eprintln!(
@@ -592,6 +649,7 @@ fn tessellate_face_general(
         if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
             eprintln!("[DISPATCH] face {face_id}: -> close_periodic_trim (wraps_cross_seam={wraps_cross_seam})");
         }
+        closed_rim_band = closed_u && closed_v && face.loops.len() == 2;
         // A band whose material side crosses the CROSS seam (a fillet torus)
         // carries cross parameters past the domain end: refine it through the
         // domain-wrapping evaluator and skip the grid seed, whose extent assumes
@@ -636,7 +694,7 @@ fn tessellate_face_general(
         // close_periodic_trim).
         tess_route(Route::PeriodicBand);
         Bridged::Ready(polygon)
-    } else if let Some(polygon) =
+    } else if let Some(annulus) =
         close_periodic_spiral_annulus(face, &chains, [u0, u1, v0, v1], closed_u, closed_v)?
     {
         if brep_geometry::env_read::var("BREP_DEBUG_TESS_DISPATCH").is_ok() {
@@ -648,7 +706,8 @@ fn tessellate_face_general(
         // domain-wrapping evaluator, with no grid seed (single-period extent).
         periodic_interior = true;
         tess_route(Route::SpiralAnnulus);
-        Bridged::Ready(polygon)
+        paired_cut = Some(annulus.paired_cut);
+        Bridged::Ready(annulus.polygon)
     } else if let Some((polygon, needs_periodic)) = unwrap_seam_crossing_trim(
         face,
         &chains,
@@ -773,12 +832,10 @@ fn tessellate_face_general(
         // converts to the ladder one rung a round (that bore wall: 730 rounds,
         // 67 837 flips, 0.26 s of a 0.55 s soundness scan on every feature
         // after the shell). Where the CDT declines, the ear clip runs as before.
-        // `BREP_TESS_DEVELOPABLE_CDT=0` keeps a developable wall on the ear
-        // clip (the road before 2026-10-17), for an on/off census.
         let developable = matches!(
             face.surface.analytic(),
             Some(crate::AnalyticSurface::RuledRevolution { .. })
-        ) && developable_cdt_enabled();
+        );
         // Certified edges can carry far more stations than the legacy cap.
         // A dense ear fan can exhaust the flip budget before it reaches the
         // boundary ladder, leaving long diagonals for every refinement pass.
@@ -800,13 +857,56 @@ fn tessellate_face_general(
     // 166 ms per face) and its polygon is dropped unread whenever
     // `surface_cdt` succeeds.
     let mut bridged = bridged;
+    let mut torus_check = None;
+    let torus_mode = torus_band::mode();
+    if closed_rim_band && torus_mode != crate::env_read::Mode::Off {
+        let check = torus_mode == crate::env_read::Mode::Check;
+        if let Some(band) = torus_band::Band::recognize(face) {
+            match torus_band::build(bridged.polygon(), &band, chord_tolerance) {
+                Ok(trial) => {
+                    let mut fragment = Mesh::default();
+                    let result = emit_parametric_face(
+                        face, face_id, &trial.vertices, &trial.triangles,
+                        [u0, u1, v0, v1], [closed_u, closed_v], &mut fragment,
+                    );
+                    match (result, check) {
+                        (Ok(()), false) => {
+                            append_face_fragment(mesh, fragment);
+                            tess_route(Route::PeriodicTrim);
+                            return Ok(());
+                        }
+                        (Ok(()), true) => {
+                            let (count, max, mean) = band.centroid_stats(&fragment, 0);
+                            eprintln!(
+                                "TESS_ANISOTROPIC_TORUS_BAND id={} candidate triangles={count} centroid_max={max:.9e} centroid_mean={mean:.9e} bound={:.9e}",
+                                face.id, trial.bound,
+                            );
+                        }
+                        (Err(why), true) => {
+                            eprintln!("TESS_ANISOTROPIC_TORUS_BAND id={} candidate decline: {why}", face.id);
+                        }
+                        (Err(_), false) => {}
+                    }
+                }
+                Err(why) => {
+                    if check {
+                        eprintln!("TESS_ANISOTROPIC_TORUS_BAND id={} candidate decline: {why}", face.id);
+                    }
+                }
+            }
+            if check {
+                torus_check = Some(band);
+            }
+        }
+    }
     if matches!(face.surface.analytic(), Some(crate::AnalyticSurface::RuledRevolution { .. }))
         && tessellate_pointed_cone_fan(face, bridged.polygon(), [u0, u1, v0, v1], chord_tolerance, face_id, mesh)?
     {
         tess_route(Route::PointedCone);
         return Ok(());
     }
-    if matches!(face.surface.analytic(), Some(crate::AnalyticSurface::RuledRevolution { .. })) {
+    if ruled_band_mode() == BandMode::PartialCylinder
+        || matches!(face.surface.analytic(), Some(crate::AnalyticSurface::RuledRevolution { .. })) {
         if tessellate_ruled_band(face, bridged.polygon(), [u0, u1, v0, v1], closed_u, chord_tolerance, face_id, mesh)? {
             tess_route(Route::RuledBand);
             return Ok(());
@@ -816,22 +916,7 @@ fn tessellate_face_general(
             return Err("tessellation budget: the ruled band declined this wall".into());
         }
     }
-    // Intrinsic uv scale, computed HERE (before triangulation) so the CDT path
-    // can metric-scale its Delaunay too: maximum first-derivative magnitude per
-    // direction, so flips, margins, and CDT quality act in (approximately)
-    // unrolled 3D proportions.
-    let mut scale = [1e-12f64, 1e-12f64];
-    for i in 0..=3 {
-        for j in 0..=3 {
-            let derivatives = face.surface.derivatives_small(
-                u0 + (u1 - u0) * i as f64 / 3.0,
-                v0 + (v1 - v0) * j as f64 / 3.0,
-                1,
-            )?;
-            scale[0] = scale[0].max(derivatives[1][0].length());
-            scale[1] = scale[1].max(derivatives[0][1].length());
-        }
-    }
+    let scale = face_metric_scale(face, [u0, u1, v0, v1])?;
     // Triangulate the trim region with a metric-aware constrained Delaunay instead
     // of bridge_holes + ear_clip whenever an offered `cdt_input` (the generic
     // branch and the biperiodic-unwrapped branch) forms a clean simple PSLG.
@@ -991,6 +1076,7 @@ fn tessellate_face_general(
                 scale,
                 periodic_interior,
                 BoundaryForm::Constrained,
+                MAX_FACE_TRIANGLES,
             )?;
         }
         refine_interior(
@@ -1002,6 +1088,8 @@ fn tessellate_face_general(
             scale,
             periodic_interior,
             seed_fixed_point,
+            skew_cone,
+            MAX_FACE_TRIANGLES,
         )?;
     } else if periodic_interior {
         // A single-period periodic cover (the cross-seam torus band) is seeded
@@ -1020,6 +1108,7 @@ fn tessellate_face_general(
                 scale,
                 true,
                 BoundaryForm::SingleRing,
+                MAX_FACE_TRIANGLES,
             )?;
         }
         refine_interior(
@@ -1031,6 +1120,8 @@ fn tessellate_face_general(
             scale,
             true,
             seed_fixed_point,
+            skew_cone,
+            MAX_FACE_TRIANGLES,
         )?;
     } else if !skip_interior {
         seed_fixed_point = seed_interior_grid(
@@ -1043,6 +1134,7 @@ fn tessellate_face_general(
             scale,
             false,
             BoundaryForm::SingleRing,
+            MAX_FACE_TRIANGLES,
         )?;
         refine_interior(
             face,
@@ -1053,6 +1145,8 @@ fn tessellate_face_general(
             scale,
             false,
             seed_fixed_point,
+            skew_cone,
+            MAX_FACE_TRIANGLES,
         )?;
     }
     if let Some((outer, holes)) = planar_trim {
@@ -1073,31 +1167,73 @@ fn tessellate_face_general(
         }
     }
 
+    let first_index = mesh.indices.len();
+    let periodic = skip_interior || periodic_interior;
+    let domains = [u0, u1, v0, v1];
+    let wrap = [closed_u && periodic, closed_v && periodic];
+    if let Some(fragment) = certified_trim::try_mesh(
+        face, &vertices, &triangles, &boundary_pairs, paired_cut, chord_tolerance, scale, periodic,
+        |vertices, triangles| {
+            let mut fragment = Mesh::default();
+            emit_parametric_face(face, face_id, vertices, triangles, domains, wrap, &mut fragment)?;
+            Ok(fragment)
+        },
+    ) {
+        append_face_fragment(mesh, fragment);
+    } else {
+        emit_parametric_face(face, face_id, &vertices, &triangles, domains, wrap, mesh)?;
+        if let Some(uv) = uv_capture {
+            uv.extend(vertices.iter().map(|vertex| vertex.uv));
+        }
+    }
+    if let Some(band) = torus_check {
+        let (count, max, mean) = band.centroid_stats(mesh, first_index);
+        eprintln!(
+            "TESS_ANISOTROPIC_TORUS_BAND id={} legacy triangles={count} centroid_max={max:.9e} centroid_mean={mean:.9e}",
+            face.id,
+        );
+    }
+    Ok(())
+}
+
+fn append_face_fragment(mesh: &mut Mesh, fragment: Mesh) {
     let base = (mesh.positions.len() / 3) as u32;
-    for vertex in &vertices {
+    mesh.positions.extend(fragment.positions);
+    mesh.normals.extend(fragment.normals);
+    mesh.indices.extend(fragment.indices.into_iter().map(|i| i + base));
+    mesh.face_ids.extend(fragment.face_ids);
+}
+
+fn emit_parametric_face(
+    face: &FaceRecord,
+    face_id: u32,
+    vertices: &[FaceVertex],
+    triangles: &[[usize; 3]],
+    domains: [f64; 4],
+    wrap: [bool; 2],
+    mesh: &mut Mesh,
+) -> Result<(), String> {
+    let [u0, u1, v0, v1] = domains;
+    let base = (mesh.positions.len() / 3) as u32;
+    for vertex in vertices {
         // Unwrapped vertices carry a periodic parameter shifted past the seam
         // (a short straddle, many periods on a helical ribbon, or a cross-seam
         // band on a torus); reduce EVERY closed direction into its domain so the
         // normal evaluates in the real domain. Singly-periodic faces are
         // unaffected — only their one closed direction can be out of domain.
-        let normal_uv = if skip_interior || periodic_interior {
-            let mut uv = vertex.uv;
-            if closed_u {
-                uv[0] = u0 + (uv[0] - u0).rem_euclid(u1 - u0);
-            }
-            if closed_v {
-                uv[1] = v0 + (uv[1] - v0).rem_euclid(v1 - v0);
-            }
-            uv
-        } else {
-            vertex.uv
-        };
-        let normal = face_normal_at(face, normal_uv, [u0, u1, v0, v1])?;
+        let mut normal_uv = vertex.uv;
+        if wrap[0] {
+            normal_uv[0] = u0 + (normal_uv[0] - u0).rem_euclid(u1 - u0);
+        }
+        if wrap[1] {
+            normal_uv[1] = v0 + (normal_uv[1] - v0).rem_euclid(v1 - v0);
+        }
+        let normal = face_normal_at(face, normal_uv, domains)?;
         mesh.positions
             .extend([vertex.position.x, vertex.position.y, vertex.position.z]);
         mesh.normals.extend([normal.x, normal.y, normal.z]);
     }
-    for triangle in &triangles {
+    for triangle in triangles {
         let [a, b, c] = *triangle;
         // Drop only triangles with two POINT-COINCIDENT vertices (pole fans,
         // degenerate-edge slivers): their remaining two edges weld to the

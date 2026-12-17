@@ -22,10 +22,10 @@ pub fn is_weld_type(type_code: &str) -> bool {
 pub static WELDING: Workbench = Workbench {
     id: "welding",
     label: "Welding",
-    glyph: "\u{E0D6}",
+    glyph: "\u{E12D}",
     includes: |feature: &FeatureInfo<'_>| {
         is_weld_type(feature.type_code)
-            || matches!(feature.type_code, "FRAME" | "FRAME.PLATE" | "S" | "D" | "P" | "ACOMP" | "APAT")
+            || matches!(feature.type_code, "FRAME" | "FRAME.BEND" | "FRAME.PLATE" | "WELDMENT.CUT" | "S" | "D" | "P" | "ACOMP" | "APAT")
     },
     buttons: &[],
     panels: &[

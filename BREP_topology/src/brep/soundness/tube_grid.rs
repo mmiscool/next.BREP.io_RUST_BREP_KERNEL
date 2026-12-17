@@ -816,8 +816,7 @@ fn injective_with_stride(grid: &[Vec<Cell>], cyclic: bool, tau: f64, stride: usi
 
 /// `Ok(cells)` when the body is proved free of crossings and folds.
 pub fn verdict(solid: &BrepSolid, options: SelfIntersectionOptions) -> Result<usize, Decline> {
-    let group = if switch!("BREP_TUBE_GRID_GROUPED_CELLS", true) { 4 } else { 1 };
-    verdict_with_fallback(solid, options, group)
+    verdict_with_fallback(solid, options, 4)
 }
 
 pub fn verdict_with_fallback(solid: &BrepSolid, options: SelfIntersectionOptions, group: usize) -> Result<usize, Decline> {

@@ -3,6 +3,10 @@ use super::mass_profile;
 use std::cell::Cell;
 
 thread_local! {
+    /// Set while the check mode of `BREP_MASS_ISO_RECT_ROUNDOFF` reads a face
+    /// on the old route for comparison, so that reading does not re-enter
+    /// the round-off route.
+    static ROUNDOFF_COMPARING: Cell<bool> = const { Cell::new(false) };
     /// While set, [`curved_boundary_correction`] skips the chords whose
     /// pcurve is straight in uv ([`is_straight_in_uv`]): their sliver has no
     /// area and the correction is zero to rounding. Set only by
@@ -75,18 +79,6 @@ pub fn with_coarse_quadtree<T>(depth: usize, f: impl FnOnce() -> T) -> (T, Coars
     let result = f();
     let measure = COARSE_QUADTREE.with(|cell| cell.replace(previous)).unwrap_or(start);
     (result, measure)
-}
-
-/// `BREP_MASS_COARSE_DECLINE_STOP` (default on since 0.37.0, `=0` off): inside
-/// [`with_coarse_quadtree`], a face's cells stop at the first one that
-/// declines the reading. A declined measure never clears (every update only
-/// sets `declined`), and its one caller, the coarse sign certificate, drops
-/// a declined face's terms (reading it exactly instead, or settling nothing),
-/// so the cells after it change nothing that is used. On the bench's crossed
-/// tumbling tori the declining faces' cells took 0.4 to 0.5 s of the STEP
-/// export (one core).
-fn coarse_decline_stop_on() -> bool {
-    crate::switch!("BREP_MASS_COARSE_DECLINE_STOP", true)
 }
 
 fn note_coarse(update: impl FnOnce(&mut CoarseMeasure)) {
@@ -201,12 +193,149 @@ pub fn integrate_trimmed_multi_with(
     integrate_trimmed_route(face, kinds, allow_winding)
 }
 
+/// One `mass.iso_rect_roundoff` line for a face the round-off rule admits,
+/// in its check mode: every integrand on the old route and on the
+/// iso-rectangle route, and the carrier's control-net diagonal, so a census
+/// can scale each term by what it measures.
+fn log_roundoff_check(face: &FaceRecord, kinds: &[Integrand], rectangle: [f64; 4], old: &[f64], admitted: &[f64]) {
+    let label = |kind: &Integrand| -> String {
+        match kind {
+            Integrand::Area => "area".into(),
+            Integrand::Volume | Integrand::VolumeAbout(_) => "volume".into(),
+            Integrand::NormalX => "nx".into(),
+            Integrand::NormalY => "ny".into(),
+            Integrand::NormalZ => "nz".into(),
+            Integrand::MomentX => "m0".into(),
+            Integrand::MomentY => "m1".into(),
+            Integrand::MomentZ => "m2".into(),
+            Integrand::MomentAbout(axis, _) => format!("m{axis}"),
+            Integrand::SecondXX => "s0".into(),
+            Integrand::SecondYY => "s1".into(),
+            Integrand::SecondZZ => "s2".into(),
+            Integrand::SecondAbout(axis, _) => format!("s{axis}"),
+            Integrand::ProductXY => "p0".into(),
+            Integrand::ProductXZ => "p1".into(),
+            Integrand::ProductYZ => "p2".into(),
+            Integrand::ProductAbout(pair, _) => format!("p{pair}"),
+        }
+    };
+    let infinite = f64::INFINITY;
+    let (mut low, mut high) = (Vec3::new(infinite, infinite, infinite), Vec3::new(-infinite, -infinite, -infinite));
+    for control in face.surface.control_points.iter().flatten() {
+        if let Ok(point) = control.point() {
+            low = Vec3::new(low.x.min(point.x), low.y.min(point.y), low.z.min(point.z));
+            high = Vec3::new(high.x.max(point.x), high.y.max(point.y), high.z.max(point.z));
+        }
+    }
+    let scale = high.sub(low).length();
+    // An independent reference over the same rectangle: 8-point Gauss on a
+    // grid at least 16 cells a side, cut at the carrier's knots, and again at
+    // twice that density; `oracle_change` is how far the two levels differ,
+    // relative to the term's natural size (area times scale to its power).
+    let (oracle, change) = match (roundoff_oracle(face, kinds, rectangle, 16), roundoff_oracle(face, kinds, rectangle, 32)) {
+        (Ok(Some(coarse)), Ok(Some(fine))) => {
+            let area = fine.iter().zip(kinds).find(|(_, kind)| matches!(kind, Integrand::Area)).map(|(value, _)| value.abs());
+            let change = kinds
+                .iter()
+                .zip(coarse.iter().zip(&fine))
+                .map(|(kind, (a, b))| {
+                    let natural = area.map(|area| area * scale.powi(roundoff_power(kind) - 2)).unwrap_or(0.0);
+                    (a - b).abs() / natural.max(a.abs()).max(b.abs()).max(f64::MIN_POSITIVE)
+                })
+                .fold(0.0f64, f64::max);
+            (Some(fine), change)
+        }
+        _ => (None, f64::NAN),
+    };
+    let terms: Vec<String> = kinds
+        .iter()
+        .enumerate()
+        .map(|(index, kind)| match &oracle {
+            Some(oracle) => format!("{}:{:.17e}:{:.17e}:{:.17e}", label(kind), old[index], admitted[index], oracle[index]),
+            None => format!("{}:{:.17e}:{:.17e}", label(kind), old[index], admitted[index]),
+        })
+        .collect();
+    eprintln!(
+        "mass.iso_rect_roundoff face={} same_sense={} rectangle={:?} scale={scale:.17e} oracle_change={change:.3e} {}",
+        face.id,
+        face.same_sense,
+        rectangle,
+        terms.join(" ")
+    );
+}
+
+/// The power of length an integrand carries: area and the vector area 2,
+/// volume 3, first moments 4, second and product moments 5.
+fn roundoff_power(kind: &Integrand) -> i32 {
+    match kind {
+        Integrand::Area | Integrand::NormalX | Integrand::NormalY | Integrand::NormalZ => 2,
+        Integrand::Volume | Integrand::VolumeAbout(_) => 3,
+        Integrand::MomentX | Integrand::MomentY | Integrand::MomentZ | Integrand::MomentAbout(..) => 4,
+        _ => 5,
+    }
+}
+
+/// `=check` only: every `kind` over the rectangle by 8-point Gauss on a grid
+/// cut at the carrier's knots and refined to at least `per_direction` cells a
+/// side, with compensated sums. `None` when the grid would pass 4096 knot
+/// cells (a dense fitted carrier), where it costs too much to be a check.
+fn roundoff_oracle(face: &FaceRecord, kinds: &[Integrand], rectangle: [f64; 4], per_direction: usize) -> Result<Option<Vec<f64>>, String> {
+    let breaks = |knots: &[f64], lo: f64, hi: f64| {
+        let mut out = vec![lo];
+        for &knot in knots {
+            if knot > lo && knot < hi && knot > out[out.len() - 1] {
+                out.push(knot);
+            }
+        }
+        out.push(hi);
+        out
+    };
+    let refine = |coarse: Vec<f64>| {
+        let pieces = per_direction.div_ceil(coarse.len() - 1).max(1);
+        let mut out = vec![coarse[0]];
+        for pair in coarse.windows(2) {
+            for step in 1..=pieces {
+                out.push(if step == pieces { pair[1] } else { pair[0] + (pair[1] - pair[0]) * step as f64 / pieces as f64 });
+            }
+        }
+        out
+    };
+    let (knot_u, knot_v) = (breaks(&face.surface.knots_u, rectangle[0], rectangle[1]), breaks(&face.surface.knots_v, rectangle[2], rectangle[3]));
+    if (knot_u.len() - 1) * (knot_v.len() - 1) > 4096 {
+        return Ok(None);
+    }
+    let (grid_u, grid_v) = (refine(knot_u), refine(knot_v));
+    let sign = if face.same_sense { 1.0 } else { -1.0 };
+    let (mut sum, mut carry) = (vec![0.0f64; kinds.len()], vec![0.0f64; kinds.len()]);
+    for cell_u in grid_u.windows(2) {
+        let (middle_u, half_u) = (0.5 * (cell_u[0] + cell_u[1]), 0.5 * (cell_u[1] - cell_u[0]));
+        for cell_v in grid_v.windows(2) {
+            let (middle_v, half_v) = (0.5 * (cell_v[0] + cell_v[1]), 0.5 * (cell_v[1] - cell_v[0]));
+            for i in 0..GAUSS_COUNT {
+                for j in 0..GAUSS_COUNT {
+                    let (point, su, sv) = face.surface.deriv1(middle_u + half_u * GAUSS_X[i], middle_v + half_v * GAUSS_X[j])?;
+                    let normal = su.cross(sv).scale(sign);
+                    let weight = GAUSS_W[i] * GAUSS_W[j] * half_u * half_v;
+                    for (slot, kind) in kinds.iter().enumerate() {
+                        // Neumaier's compensated sum.
+                        let term = weight * integrand_value(*kind, point, normal);
+                        let total = sum[slot] + term;
+                        carry[slot] += if sum[slot].abs() >= term.abs() { (sum[slot] - total) + term } else { (term - total) + sum[slot] };
+                        sum[slot] = total;
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(sum.iter().zip(&carry).map(|(a, b)| a + b).collect()))
+}
+
 fn integrate_trimmed_route(
     face: &FaceRecord,
     kinds: &[Integrand],
     allow_winding: bool,
 ) -> Result<Vec<f64>, String> {
-    // `BREP_MASS_ISO_RECT_TRIMMED` (default on, `=0` off): a face whose one loop is
+    // A face whose one loop is
     // an iso-rectangle of its carrier (pole sides included) is read on the
     // untrimmed sweep's rules over that rectangle, as the sign reading
     // already does, instead of by chord polygons and the cell quadtree.
@@ -219,9 +348,31 @@ fn integrate_trimmed_route(
     // of the rectangle (`spherical_hole_measures_the_complement_in_both_face_
     // orientations`). `BREP_MASS_ISO_RECT=0` keeps it off with the sign
     // reading's own route.
-    if super::polygons::pole_side_clip_on() && face.same_sense && super::measures::iso_rectangle_route_on() {
+    if face.same_sense && super::measures::iso_rectangle_route_on() {
         if let Some(rectangle) = iso_rectangle_trim(face)? {
             return integrate_iso_rectangle_multi(face, rectangle, kinds);
+        }
+    }
+    // `BREP_MASS_ISO_RECT_ROUNDOFF`: the same route for a trim the exact
+    // recognizer declines only for round-off, and for a reversed face's
+    // clockwise rectangle (`polygons::iso_rect_roundoff_mode` states the
+    // admission and its bound).
+    let roundoff = super::polygons::iso_rect_roundoff_mode();
+    if roundoff != crate::env_read::Mode::Off
+        && super::measures::iso_rectangle_route_on()
+        && !ROUNDOFF_COMPARING.with(|cell| cell.get())
+    {
+        if let Some(rectangle) = super::polygons::iso_rectangle_trim_roundoff(face)? {
+            let admitted = integrate_iso_rectangle_multi(face, rectangle, kinds)?;
+            if roundoff == crate::env_read::Mode::On {
+                return Ok(admitted);
+            }
+            let previous = ROUNDOFF_COMPARING.with(|cell| cell.replace(true));
+            let old = integrate_trimmed_route(face, kinds, allow_winding);
+            ROUNDOFF_COMPARING.with(|cell| cell.set(previous));
+            let old = old?;
+            log_roundoff_check(face, kinds, rectangle, &old, &admitted);
+            return Ok(old);
         }
     }
     let ku = crate::KnotVector::new(face.surface.knots_u.clone(), face.surface.degree_u)?;
@@ -417,13 +568,6 @@ fn runs_past_domain(face: &FaceRecord, polygons: &[TrimPolygon], [u0, u1, v0, v1
 /// exactly, so the result does not depend on how finely the trim was
 /// sampled — a fitted sphere rim curved in uv, sampled at 128 chords, put the
 /// r = 1 two-sphere fillet 5e-2 above its closed form before this term.
-/// `BREP_MASS_COLUMN_CLIP` (default on; `0` clips every cell in four passes): the base grid's clip of every trim
-/// loop to every cell runs its u passes once per grid column instead of once
-/// per cell ([`clip_polygon_to_column_into`]); the fragments are the four-pass
-/// clip's, bit for bit.
-fn column_clip_on() -> bool {
-    crate::switch!("BREP_MASS_COLUMN_CLIP", true)
-}
 
 pub fn integrate_trimmed_polys(
     face: &FaceRecord,
@@ -502,12 +646,16 @@ pub fn integrate_trimmed_polys(
     // covering-plane path keeps the per-station `deriv1_extended` (its wrap is
     // a per-station decision), and so does a patch above the stack-basis
     // degree.
-    let interior_fast = switch!("BREP_MASS_EXTENDED_INTERIOR", true);
     let extension_partials = switch!("BREP_MASS_EXTENSION_PARTIALS", true);
     let prepared_trim = if extended && switch!("BREP_MASS_TRIM_BASIS", true) {
         crate::surface::PreparedTrimPartials::new(&face.surface).ok().flatten()
     } else { None };
-    let tensor_block = !extended && face.surface.deriv1_tensor_supported() && tensor_blocks_on();
+    let tensor_block = !extended && face.surface.deriv1_tensor_supported();
+    if tensor_block && (face.surface.degree_u, face.surface.degree_v) == (2, 1)
+        && kinds.iter().any(|kind| matches!(kind, Integrand::Area))
+    {
+        rules.ruled_area_mode = super::ruled_revolution::mode();
+    }
     let mut totals = vec![0.0f64; kinds.len()];
     let station = |u: f64, v: f64, weight: f64, totals: &mut [f64]| -> Result<(), String> {
         // On the unwrapped grid a station can sit one or more periods past the
@@ -517,7 +665,7 @@ pub fn integrate_trimmed_polys(
         let in_domain = u >= u0 && u <= u1 && v >= v0 && v <= v1;
         let (point, su, sv) = if let Some(prepared) = &prepared_trim {
             prepared.deriv1(u,v)?
-        } else if extended && !(interior_fast && in_domain) {
+        } else if extended && !in_domain {
             if extension_partials { face.surface.deriv1_extended_trim(u,v)? }
             else { face.surface.deriv1_extended(u,v)? }
         } else {
@@ -563,11 +711,13 @@ pub fn integrate_trimmed_polys(
     // a surviving fragment is handed to the stack as its own allocation.
     let mut clip_scratch: Vec<[f64; 2]> = Vec::new();
     let mut clip_result: Vec<[f64; 2]> = Vec::new();
-    let column_clip = column_clip_on();
     for upair in u_breaks.windows(2) {
-        // `BREP_MASS_COLUMN_CLIP`: each loop's u passes, once per grid column
-        // (filled the first time a cell of the column needs that loop).
-        let mut columns: Vec<Option<Vec<[f64; 2]>>> = vec![None; if column_clip { polygons.len() } else { 0 }];
+        // The base grid's clip of every trim loop to every cell runs its u
+        // passes once per grid column instead of once per cell
+        // ([`clip_polygon_to_column_into`], filled the first time a cell of
+        // the column needs that loop); the fragments are the four-pass
+        // clip's, bit for bit.
+        let mut columns: Vec<Option<Vec<[f64; 2]>>> = vec![None; polygons.len()];
         for vpair in v_breaks.windows(2) {
             let cell = [upair[0], upair[1], vpair[0], vpair[1]];
             let mut clipped: Vec<Vec<[f64; 2]>> = Vec::new();
@@ -582,21 +732,12 @@ pub fn integrate_trimmed_polys(
                 {
                     continue;
                 }
-                if column_clip {
-                    let column = columns[index].get_or_insert_with(|| {
-                        let mut column = Vec::new();
-                        clip_polygon_to_column_into(&polygon.points, cell[0], cell[1], &mut clip_scratch, &mut column);
-                        column
-                    });
-                    clip_column_to_cell_into(column, cell[2], cell[3], &mut clip_scratch, &mut clip_result);
-                } else {
-                    clip_polygon_to_cell_into(
-                        &polygon.points,
-                        cell,
-                        &mut clip_scratch,
-                        &mut clip_result,
-                    );
-                }
+                let column = columns[index].get_or_insert_with(|| {
+                    let mut column = Vec::new();
+                    clip_polygon_to_column_into(&polygon.points, cell[0], cell[1], &mut clip_scratch, &mut column);
+                    column
+                });
+                clip_column_to_cell_into(column, cell[2], cell[3], &mut clip_scratch, &mut clip_result);
                 if clip_result.len() >= 3 {
                     // Copy the fragment out rather than donating the buffer:
                     // the ping-pong vectors carry the WHOLE trim loop's
@@ -615,10 +756,14 @@ pub fn integrate_trimmed_polys(
     });
     let memo_before = super::cell_memo::counts();
     let cells_started = super::profile::profile_started();
-    let decline_stop = coarse && coarse_decline_stop_on();
     while let Some((cell, depth, clipped)) = stack.pop() {
-        if decline_stop && COARSE_QUADTREE.with(|cell| cell.get()).is_some_and(|m| m.declined) {
-            // The reading is declined: its caller drops these terms.
+        // Inside [`with_coarse_quadtree`], a face's cells stop at the first
+        // one that declines the reading. A declined measure never clears
+        // (every update only sets `declined`), and its one caller, the coarse
+        // sign certificate, drops a declined face's terms (reading it exactly
+        // instead, or settling nothing), so the cells after it change nothing
+        // that is used.
+        if coarse && COARSE_QUADTREE.with(|cell| cell.get()).is_some_and(|m| m.declined) {
             break;
         }
         let cell_area = (cell[1] - cell[0]) * (cell[3] - cell[2]);
@@ -642,7 +787,7 @@ pub fn integrate_trimmed_polys(
             }
             mass_profile(|p| p.full_cells += 1);
             let full_started = super::profile::profile_started();
-            let interior_stations = if extended && interior_fast && cell[0] >= u0 && cell[1] <= u1
+            let interior_stations = if extended && cell[0] >= u0 && cell[1] <= u1
                 && cell[2] >= v0 && cell[3] <= v1 {
                 super::integration::integrate_interior_cell_base(
                     face, cell, winding * orientation, kinds, &mut totals, &mut rules,
@@ -798,6 +943,7 @@ pub fn integrate_trimmed_polys(
         mass_profile(|p| p.leaf_ms += super::profile::elapsed_ms(leaf_started));
     }
     mass_profile(|p| p.cells_ms += super::profile::elapsed_ms(cells_started));
+    rules.ruled_area.report(rules.ruled_area_mode);
     if crate::profile::profile_enabled() {
         let after = super::cell_memo::counts();
         eprintln!("mass.cell_memo hits={} misses={}", after.0 - memo_before.0, after.1 - memo_before.1);
@@ -993,3 +1139,4 @@ pub(super) fn planar_metric(face: &FaceRecord) -> Result<f64, String> {
         .derivatives(ku.domain()[0], kv.domain()[0], 1)?;
     Ok(derivatives[1][0].cross(derivatives[0][1]).length())
 }
+

@@ -1,4 +1,9 @@
 use super::*;
+use brep_geometry::certified_planar::line_surface::{span_hulls_meet, PreparedLineSurface};
+
+fn spline_ray_cover_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_CLASSIFY_SPLINE_RAY_COVER", true)
+}
 
 fn face_normal(face: &FaceRecord, u: f64, v: f64) -> Result<Vec3, String> {
     let normal = match face.surface.normal(u, v) {
@@ -14,7 +19,7 @@ fn face_normal(face: &FaceRecord, u: f64, v: f64) -> Result<Vec3, String> {
             // shares the same limit normal, so the offset direction does not
             // matter). Escape hatch: BREP_POLE_NORMAL_RESCUE=0.
             if !error.contains("zero-length")
-                || brep_geometry::env_read::var("BREP_POLE_NORMAL_RESCUE").as_deref() == Ok("0")
+                || env_read!("BREP_POLE_NORMAL_RESCUE").as_deref() == Some("0")
             {
                 return Err(error);
             }
@@ -49,18 +54,6 @@ fn face_normal(face: &FaceRecord, u: f64, v: f64) -> Result<Vec3, String> {
 /// `surface_uv_tolerance`).  Capped to a fraction of the smaller domain
 /// span so a pole or collapsed direction cannot widen the band into the
 /// whole face.
-/// `BREP_CLASSIFY_THIN_BODY_BAND` (default on, `=0` off): see
-/// [`SolidClassifier::classify`].
-fn thin_body_band_enabled() -> bool {
-    crate::switch!("BREP_CLASSIFY_THIN_BODY_BAND", true)
-}
-
-/// `BREP_CLASSIFY_THIN_BODY_BAND_CHECK` (default off, `=1` on): measure the
-/// thin-body band and report where it would change the answer, keeping it.
-fn thin_body_band_check() -> bool {
-    crate::switch!("BREP_CLASSIFY_THIN_BODY_BAND_CHECK", false)
-}
-
 fn face_uv_tolerance(face: &FaceRecord, u: f64, v: f64, spatial: f64) -> f64 {
     surface_uv_band(&face.surface, u, v, spatial)
 }
@@ -80,20 +73,6 @@ pub fn surface_uv_band(surface: &crate::NurbsSurface, u: f64, v: f64, spatial: f
         _ => f64::INFINITY,
     };
     band.min(cap)
-}
-
-/// `BREP_CLASSIFY_METRIC_TRIM` (default on; `=0` reads the isotropic band as
-/// before): see [`metric_trim`].
-fn metric_trim_enabled() -> bool {
-    switch!("BREP_CLASSIFY_METRIC_TRIM", true)
-}
-
-/// `BREP_CLASSIFY_PREPARED_HOLD` (default on since the 2026-12-10 promotion;
-/// `=0` finds the record by content hash per test as before): the classifier holds each
-/// face's prepared trim record instead of finding it by content hash on every
-/// trim test (see `SolidClassifier::trim_test`).
-fn prepared_hold_enabled() -> bool {
-    switch!("BREP_CLASSIFY_PREPARED_HOLD", true)
 }
 
 /// `BREP_CLASSIFY_PREPARED_HOLD_CHECK` (default off): every trim test read
@@ -133,7 +112,7 @@ fn metric_trim(
     let band = face_uv_tolerance(face, u, v, spatial);
     let old = trim(Vec2 { x: u, y: v }, band)?;
     let check = metric_trim_check();
-    if old != PolygonClass::Boundary || !(metric_trim_enabled() || check) {
+    if old != PolygonClass::Boundary {
         return Ok(old);
     }
     let Ok(derivatives) = face.surface.derivatives(u, v, 1) else {
@@ -167,7 +146,7 @@ fn metric_trim(
             face.id
         );
     }
-    Ok(if metric_trim_enabled() { answer } else { old })
+    Ok(answer)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -202,7 +181,7 @@ pub struct ClassifyProfile {
     pub rays: u64,
     pub ray_faces: u64,
     pub ray_csi_ms: f64,
-    /// Ray-face intersections the exact lane seeded (`exact_ray_enabled`) and
+    /// Ray-face intersections the exact lane seeded and
     /// the ones it declined to the sampled search.
     pub ray_exact_faces: u64,
     pub ray_fallback_faces: u64,
@@ -267,31 +246,21 @@ pub fn classify_profile_report(label: &str) {
     CLASSIFY_PROFILE.with(|cell| cell.set(ClassifyProfile::default()));
 }
 
-/// The exact ray lane (lane B row 1, 2026-10-17): a ray against an ANALYTIC
-/// face is seeded with its closed-form roots (`crate::exact_line_surface`)
-/// instead of the sampled search's 32-sample scan, then solved and filtered
-/// by the same code. Default ON since its on/off census (production 96/96,
-/// bench 52/52 bodies and 1197/1197 lines) read identical;
-/// `BREP_CLASSIFY_EXACT_RAY=0` (or `off`) restores the sampled search.
-fn exact_ray_enabled() -> bool {
-    switch!("BREP_CLASSIFY_EXACT_RAY", true)
-}
-
-/// One ray-face intersection of the ray pass: the exact lane's seeds when it
-/// is on and the face admits them, the sampled search otherwise. Counted on
+/// One ray-face intersection of the ray pass: a ray against an ANALYTIC face
+/// is seeded with its closed-form roots (`crate::exact_line_surface`) instead
+/// of the sampled search's 32-sample scan, then solved and filtered by the
+/// same code; a face that admits no seeds takes the sampled search. Counted on
 /// the profile as `exact_faces` / `fallback_faces` (never timed).
 fn ray_face_intersections(
     sub_ray: &NurbsCurve,
     surface: &crate::NurbsSurface,
     tolerance: f64,
 ) -> Result<Vec<crate::CurveSurfaceIntersection>, String> {
-    if exact_ray_enabled() {
-        if let Some(seeds) = crate::exact_line_surface::exact_line_surface_seeds(sub_ray, surface, tolerance) {
-            classify_profile(|p| p.ray_exact_faces += 1);
-            return crate::curve_surface_intersection::intersect_curve_surface_from_seeds(sub_ray, surface, tolerance, seeds);
-        }
-        classify_profile(|p| p.ray_fallback_faces += 1);
+    if let Some(seeds) = crate::exact_line_surface::exact_line_surface_seeds(sub_ray, surface, tolerance) {
+        classify_profile(|p| p.ray_exact_faces += 1);
+        return crate::curve_surface_intersection::intersect_curve_surface_from_seeds(sub_ray, surface, tolerance, seeds);
     }
+    classify_profile(|p| p.ray_fallback_faces += 1);
     // A ray proved clear of the face: the sampled search's answer is known to be empty (the check
     // mode runs the search anyway and stops on a disagreement).
     let check = crate::curve_clear::check_mode();
@@ -333,18 +302,28 @@ pub struct SolidClassifier<'a> {
     /// `BREP_FEATURE_SCALE_SELECT` sets it with [`Self::with_coincident_caps`]).
     coincident_caps: Vec<(Aabb, f64)>,
     /// Each face's prepared trim record and the lane switches it was taken
-    /// under, held for the classifier's life (`BREP_CLASSIFY_PREPARED_HOLD`).
+    /// under, held for the classifier's life.
     prepared: std::cell::RefCell<Vec<Option<(u64, std::rc::Rc<PreparedFace>)>>>,
     /// `BREP_CLASSIFY_PREPARED_HOLD_CHECK`: trim tests read both ways, and how
     /// many of them differed; printed once when the classifier is dropped.
     hold_check: std::cell::Cell<(usize, usize)>,
+    /// Proof preparation belongs to the immutable faces borrowed for this
+    /// classifier. Ordinary mode never allocates these slots.
+    spline_ray_covers: std::cell::RefCell<Vec<std::cell::OnceCell<Option<PreparedLineSurface<'a>>>>>,
+    spline_ray_check: std::cell::Cell<(usize, usize)>,
+    spline_ray_reach: std::cell::Cell<(usize, usize, usize)>,
 }
 
 impl Drop for SolidClassifier<'_> {
     fn drop(&mut self) {
         let (tests, differ) = self.hold_check.get();
         if tests > 0 {
-            eprintln!("CLASSIFY_PREPARED_HOLD tests={tests} disagree={differ} applied={}", prepared_hold_enabled());
+            eprintln!("CLASSIFY_PREPARED_HOLD tests={tests} disagree={differ} applied=true");
+        }
+        let (points, changed) = self.spline_ray_check.get();
+        if points > 0 {
+            let (rays, candidates, covered) = self.spline_ray_reach.get();
+            eprintln!("CLASSIFY_SPLINE_RAY_COVER points={points} changed={changed} rays={rays} candidates={candidates} covered={covered}");
         }
     }
 }
@@ -386,18 +365,14 @@ fn clip_segment_to_aabb(
     Some([s0, s1])
 }
 
-/// `BREP_CLASSIFY_PLANAR_TRIM_BOXES` (default on; `=0` restores): a planar
-/// face's box is its boundary's (the control points of the edges its loops
+/// The box of a planar face is its boundary's (the control points of the edges its loops
 /// use), not its carrier's. A linear function over a plane region takes its
 /// extremes on the region's boundary, so the region lies in the boundary's
 /// box. A boolean's planar faces keep the carrier they were cut from: on a
 /// molded bottle cap 180 of 484 planes span up to 85 times their trims, every
 /// ray met about 100 face boxes against 14 on the same body read back from
 /// STEP, and 4096 points took 57 s against 8 s.
-fn planar_trim_boxes_enabled() -> bool {
-    switch!("BREP_CLASSIFY_PLANAR_TRIM_BOXES", true)
-}
-
+///
 /// The box of a planar face's boundary curves, when every coedge's edge is
 /// known; `None` for a curved face, a face with no loop, or a missing edge.
 fn planar_trim_box(face: &FaceRecord, edges: &std::collections::HashMap<u64, &crate::topology::EdgeRecord>) -> Option<Aabb> {
@@ -416,8 +391,7 @@ impl<'a> SolidClassifier<'a> {
     pub fn new(solid: &'a BrepSolid, tolerance: f64) -> Result<Self, String> {
         let build_started = classify_profile_started();
         let faces: Vec<&FaceRecord> = solid.shells.iter().flat_map(|shell| &shell.faces).collect();
-        let edges: std::collections::HashMap<u64, &crate::topology::EdgeRecord> =
-            if planar_trim_boxes_enabled() { solid.edges.iter().map(|edge| (edge.id, edge)).collect() } else { Default::default() };
+        let edges: std::collections::HashMap<u64, &crate::topology::EdgeRecord> = solid.edges.iter().map(|edge| (edge.id, edge)).collect();
         let face_boxes = faces
             .iter()
             .map(|face| match planar_trim_box(face, &edges) {
@@ -443,24 +417,23 @@ impl<'a> SolidClassifier<'a> {
             coincident_caps: Vec::new(),
             prepared: std::cell::RefCell::new(Vec::new()),
             hold_check: std::cell::Cell::new((0, 0)),
+            spline_ray_covers: std::cell::RefCell::new(Vec::new()),
+            spline_ray_check: std::cell::Cell::new((0, 0)),
+            spline_ray_reach: std::cell::Cell::new((0, 0, 0)),
         })
     }
 
     /// The trim test of face `index` (`face`) at `point`: [`parameter_point_in_face`],
-    /// or, with `BREP_CLASSIFY_PREPARED_HOLD`, the same read on the face's
-    /// prepared record held by this classifier. `prepared_face` hashes the
+    /// read on the face's prepared record held by this classifier. `prepared_face` hashes the
     /// whole face to find that record on every call (3.1% of kernel CPU on
     /// the conformance cases around the board's median, S1's prof6); the
     /// record is the one the cache returns, taken again whenever the lane
     /// switches it was taken under change, so the answer is the same.
     /// `BREP_CLASSIFY_PREPARED_HOLD_CHECK=1` reads both, counts the tests whose
     /// answers differ and prints the counts once when the classifier is
-    /// dropped (`disagree=` the count), keeping the switch's answer.
+    /// dropped (`disagree=` the count), keeping the held answer.
     fn trim_test(&self, index: usize, face: &FaceRecord, point: Vec2, tolerance: f64) -> Result<PolygonClass, String> {
-        let (hold, check) = (prepared_hold_enabled(), prepared_hold_check());
-        if !hold && !check {
-            return parameter_point_in_face(face, point, tolerance);
-        }
+        let check = prepared_hold_check();
         let switches = lane_switches().to_bits();
         let prepared = {
             let mut held = self.prepared.borrow_mut();
@@ -482,9 +455,6 @@ impl<'a> SolidClassifier<'a> {
             let disagree = format!("{held:?}") != format!("{fresh:?}");
             let (tests, differ) = self.hold_check.get();
             self.hold_check.set((tests + 1, differ + usize::from(disagree)));
-            if !hold {
-                return fresh;
-            }
         }
         held
     }
@@ -610,6 +580,50 @@ impl<'a> SolidClassifier<'a> {
     }
 
     pub fn classify(&self, point: Vec3) -> Result<PointClassification, String> {
+        // `BREP_REAL_ROOTS_QUADRATIC=check`: the point is read with the degree-2 closed form off
+        // and on, every differing verdict is reported, and the reading without it is returned.
+        if crate::poly::quadratic_closed_form_mode() == crate::env_read::Mode::Check
+            && !crate::poly::quadratic_closed_form_forced()
+        {
+            let kept = crate::poly::with_quadratic_closed_form(false, || self.classify(point));
+            let closed = crate::poly::with_quadratic_closed_form(true, || self.classify(point));
+            let same = match (&kept, &closed) {
+                (Ok(a), Ok(b)) => a.class == b.class,
+                (Err(a), Err(b)) => a == b,
+                _ => false,
+            };
+            if !same {
+                eprintln!(
+                    "classify.real_roots_quadratic_check VERDICT_DIFFERS point={point:?} bisected={:?} closed={:?}",
+                    kept.as_ref().map(|r| r.class),
+                    closed.as_ref().map(|r| r.class)
+                );
+            }
+            return kept;
+        }
+        match spline_ray_cover_mode() {
+            crate::env_read::Mode::Off => self.classify_unchecked(point, false),
+            crate::env_read::Mode::On => self.classify_unchecked(point, true),
+            crate::env_read::Mode::Check => {
+                let kept = self.classify_unchecked(point, false);
+                let covered = self.classify_unchecked(point, true);
+                let verdict = |result: &Result<PointClassification, String>| {
+                    result.as_ref().map(|read| read.class).map_err(String::clone)
+                };
+                let (old, new) = (verdict(&kept), verdict(&covered));
+                let changed = old != new;
+                let (points, differences) = self.spline_ray_check.get();
+                self.spline_ray_check.set((points + 1, differences + usize::from(changed)));
+                if changed {
+                    eprintln!("classify.spline_ray_cover VERDICT_DIFFERS point={point:?} sampled={old:?} covered={new:?}");
+                }
+                kept
+            }
+        }
+    }
+
+
+    fn classify_unchecked(&self, point: Vec3, spline_ray_cover: bool) -> Result<PointClassification, String> {
     let _wall = crate::wall_profile::Scope::enter(crate::wall_profile::CLASSIFY);
         classify_profile(|p| p.classify_calls += 1);
         let tolerance = self.tolerance;
@@ -626,38 +640,22 @@ impl<'a> SolidClassifier<'a> {
         if !self.coincident_caps.is_empty() && env_read!("BREP_DEBUG_FEATURE_SCALE").is_some() {
             eprintln!("feature_scale: classify at {point:?} on band {on_tolerance:.3e} (uncapped {:.3e}, {} caps)", tolerance * 10.0, self.coincident_caps.len());
         }
-        // THIN-BODY BAND (`BREP_CLASSIFY_THIN_BODY_BAND`, default on; with it
-        // off and `BREP_CLASSIFY_THIN_BODY_BAND_CHECK` on, the band is measured
-        // and a differing answer reported, the answer kept): where the body is
+        // THIN-BODY BAND: where the body is
         // thinner than four On bands at a face the point lies within the band
         // of, the band is capped at a quarter of the body's local thickness
         // there, measured exactly along the face's inward normal from the
         // point's foot to the next face. A lens 1.8e-6 thick read a point
         // 4.7e-7 outside it On its wall (the band is 1e-6), so inside.
-        let (thin_on, thin_check) = (thin_body_band_enabled(), thin_body_band_check());
-        if thin_on || thin_check {
-            if let Some(cap) = self.thin_body_cap(point, on_tolerance)? {
-                if cap < on_tolerance {
-                    // The rays then read crossings at a tenth of the cap: at
-                    // the classifier's own tolerance two crossings of a wall
-                    // 8e-7 across merge into one.
-                    let ray_tolerance = (0.1 * cap).min(self.tolerance);
-                    if thin_on {
-                        return self.classify_banded(point, cap, ray_tolerance);
-                    }
-                    let kept = self.classify_banded(point, on_tolerance, self.tolerance)?;
-                    let capped = self.classify_banded(point, cap, ray_tolerance)?;
-                    if kept.class != capped.class {
-                        eprintln!(
-                            "thin-body band check: {point:?} reads {:?} at the band {on_tolerance:.3e}, {:?} at the thickness cap {cap:.3e}",
-                            kept.class, capped.class
-                        );
-                    }
-                    return Ok(kept);
-                }
+        if let Some(cap) = self.thin_body_cap(point, on_tolerance)? {
+            if cap < on_tolerance {
+                // The rays then read crossings at a tenth of the cap: at
+                // the classifier's own tolerance two crossings of a wall
+                // 8e-7 across merge into one.
+                let ray_tolerance = (0.1 * cap).min(self.tolerance);
+                return self.classify_banded(point, cap, ray_tolerance, spline_ray_cover);
             }
         }
-        self.classify_banded(point, on_tolerance, self.tolerance)
+        self.classify_banded(point, on_tolerance, self.tolerance, spline_ray_cover)
     }
 
     /// The least quarter of the body's local thickness at every face whose
@@ -718,9 +716,36 @@ impl<'a> SolidClassifier<'a> {
         Ok(cap)
     }
 
+    fn covered_ray(
+        &self,
+        index: usize,
+        ray: &NurbsCurve,
+        tolerance: f64,
+    ) -> Option<Vec<crate::CurveSurfaceIntersection>> {
+        let surface = &self.faces[index].surface;
+        let (rays, candidates, covered) = self.spline_ray_reach.get();
+        self.spline_ray_reach.set((rays + 1, candidates, covered));
+        if surface.analytic().is_some() {
+            return None;
+        }
+        if !span_hulls_meet(ray, surface, tolerance)? {
+            return Some(Vec::new());
+        }
+        let mut covers = self.spline_ray_covers.borrow_mut();
+        if covers.is_empty() {
+            covers.resize_with(self.faces.len(), Default::default);
+        }
+        let hits = covers[index]
+            .get_or_init(|| PreparedLineSurface::new(surface))
+            .as_ref()
+            .and_then(|cover| cover.intersections(ray, tolerance));
+        self.spline_ray_reach.set((rays + 1, candidates + 1, covered + usize::from(hits.is_some())));
+        hits
+    }
+
     /// [`Self::classify`] at the On band `on_tolerance`, its rays' crossings
     /// read at `tolerance`.
-    fn classify_banded(&self, point: Vec3, on_tolerance: f64, tolerance: f64) -> Result<PointClassification, String> {
+    fn classify_banded(&self, point: Vec3, on_tolerance: f64, tolerance: f64, spline_ray_cover: bool) -> Result<PointClassification, String> {
         let mut candidates = Vec::new();
         self.bvh
             .containing_point(point, on_tolerance, &mut candidates);
@@ -807,8 +832,11 @@ impl<'a> SolidClassifier<'a> {
         // direction-specific accident, so require TWO clean directions to
         // AGREE before trusting the parity; on disagreement keep sampling
         // directions and return the first verdict confirmed twice. Escape
-        // hatch: BREP_CLASSIFY_RAY_AGREE=0 restores first-clean-ray.
-        let require_agreement = brep_geometry::env_read::var("BREP_CLASSIFY_RAY_AGREE").as_deref() != Ok("0");
+        // hatch: BREP_CLASSIFY_RAY_AGREE=0 restores first-clean-ray. Read
+        // through the call site's once-cell (live under
+        // BREP_ENV_READ_ONCE=0): a live read here was about 1% of the
+        // conformance board's typical case (2026-12-15).
+        let require_agreement = env_read!("BREP_CLASSIFY_RAY_AGREE").as_deref() != Some("0");
         let mut verdicts: Vec<PointClass> = Vec::new();
         'directions: for direction in directions {
             classify_profile(|p| p.rays += 1);
@@ -849,7 +877,11 @@ impl<'a> SolidClassifier<'a> {
                     point.add(direction.scale(span_end)),
                 )?;
                 let csi_started = classify_profile_started();
-                let intersections = ray_face_intersections(&sub_ray, &face.surface, tolerance)?;
+                let covered = spline_ray_cover.then(|| self.covered_ray(index, &sub_ray, tolerance)).flatten();
+                let intersections = match covered {
+                    Some(hits) => hits,
+                    None => ray_face_intersections(&sub_ray, &face.surface, tolerance)?,
+                };
                 classify_profile(|p| {
                     p.ray_faces += 1;
                     p.ray_csi_ms += classify_elapsed_ms(csi_started);
@@ -886,7 +918,7 @@ impl<'a> SolidClassifier<'a> {
                         p.ray_trim_tests += 1;
                         p.ray_trim_ms += classify_elapsed_ms(trim_started);
                     });
-                    if brep_geometry::env_read::var("BREP_DEBUG_CLASSIFY").is_ok() {
+                    if env_read!("BREP_DEBUG_CLASSIFY").is_some() {
                         eprintln!(
                             "classify ray dir=({:.3},{:.3},{:.3}) face={} hit=({:.4},{:.4},{:.4}) t3d={:.4} uv=({:.6},{:.6}) trim={:?}",
                             direction.x, direction.y, direction.z,
@@ -909,7 +941,7 @@ impl<'a> SolidClassifier<'a> {
             } else {
                 PointClass::Out
             };
-            if brep_geometry::env_read::var("BREP_DEBUG_CLASSIFY").is_ok() {
+            if env_read!("BREP_DEBUG_CLASSIFY").is_some() {
                 eprintln!(
                     "classify verdict dir=({:.3},{:.3},{:.3}) crossings={crossings} -> {verdict:?}",
                     direction.x, direction.y, direction.z

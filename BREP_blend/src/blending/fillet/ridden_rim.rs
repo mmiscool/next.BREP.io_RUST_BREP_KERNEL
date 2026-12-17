@@ -42,7 +42,7 @@ thread_local! {
     static CONVEX: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
 }
 
-/// The convex ride (`BREP_FILLET_CONVEX_RIDE`, default off): a convex edge
+/// The convex ride (`BREP_FILLET_CONVEX_RIDE`, default on): a convex edge
 /// rounded with the ball inside the solid, whose shorter support ends at a
 /// CONCAVE edge within the ball's reach (a block's top front edge where the
 /// block stands less than the radius on a slab). The ball cannot touch that
@@ -54,7 +54,7 @@ thread_local! {
 /// cutter. Asked before the plain round, which either refuses it (reach) or
 /// runs past the foot through the face beyond.
 pub(super) fn convex_on() -> bool {
-    crate::switch!("BREP_FILLET_CONVEX_RIDE", false)
+    crate::switch!("BREP_FILLET_CONVEX_RIDE", true)
 }
 
 /// Inside [`build`] for the convex edge `edge_id`: the short support it rides

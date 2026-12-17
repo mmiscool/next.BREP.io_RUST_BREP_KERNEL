@@ -260,10 +260,7 @@ pub struct RouteJob {
     item_class: Vec<usize>,
     /// Claim owner of each static item: a routed net index or `BLOCKED`.
     owners: Vec<u32>,
-    outline: Vec<Point>,
-    /// The board's cutouts, holes in the outline a route keeps the edge
-    /// clearance from as it does from the outline.
-    cutouts: Vec<Vec<Point>>,
+    boundary: RouteBoundary,
     edge_clearance: i32,
     static_claims: Vec<Claims>,
     route_claims: Vec<Claims>,
@@ -296,10 +293,80 @@ pub struct RouteJob {
     cleanup_freed: Vec<(Point, Point)>,
 }
 
+enum RouteBoundary {
+    Polygon {
+        outline: Vec<Point>,
+        cutouts: Vec<Vec<Point>>,
+    },
+    Profile(crate::board::profile::ProfileBoundary),
+    Invalid,
+}
+
+impl RouteBoundary {
+    fn bounds(&self, board: &Board) -> (Point, Point) {
+        match self {
+            Self::Polygon { .. } | Self::Invalid => board.outline_bounds(),
+            Self::Profile(profile) => profile.grid_bounds(),
+        }
+    }
+
+    fn edge_samples(&self, grid: &Grid) -> Option<Vec<f64>> {
+        match self {
+            Self::Polygon { .. } => None,
+            Self::Profile(profile) => Some(
+                (0..grid.cells())
+                    .map(|cell| {
+                        let p = grid.centre(cell);
+                        profile.signed_distance(f64::from(p.x), f64::from(p.y))
+                    })
+                    .collect(),
+            ),
+            Self::Invalid => Some(vec![f64::NEG_INFINITY; grid.cells()]),
+        }
+    }
+
+    fn allows(&self, shape: &Shape, clearance: i32) -> bool {
+        let point = shape.center();
+        let enough = |gap: f64| gap >= f64::from(clearance) && gap > 0.;
+        match self {
+            Self::Polygon { outline, cutouts } => {
+                crate::board::polygon_contains(outline, point)
+                    && !cutouts
+                        .iter()
+                        .any(|c| crate::board::polygon_contains(c, point))
+                    && std::iter::once(outline)
+                        .chain(cutouts)
+                        .flat_map(|ring| {
+                            let n = ring.len();
+                            (0..n).map(move |i| (ring[i], ring[(i + 1) % n]))
+                        })
+                        .all(|(a, b)| enough(shape.distance(&Shape::segment(a, b, 0))))
+            }
+            Self::Profile(profile) => {
+                profile.signed_distance(f64::from(point.x), f64::from(point.y)) > 0.
+                    && enough(profile.shape_gap(shape))
+            }
+            Self::Invalid => false,
+        }
+    }
+}
+
 impl RouteJob {
     /// Prepare to connect every unrouted connection. Existing copper is kept and
     /// treated as part of its net, or as an obstacle.
     pub fn new(board: &Board, netlist: &Netlist) -> Self {
+        let boundary = match board.curved_boundary() {
+            Ok(Some(profile)) => RouteBoundary::Profile(profile),
+            Ok(None) => RouteBoundary::Polygon {
+                outline: board.outline.polygon().expect("legacy polygon outline").to_vec(),
+                cutouts: board.cutouts.iter().map(|c| c.points.polygon().expect("legacy polygon cutout").to_vec()).collect(),
+            },
+            Err(_) => RouteBoundary::Invalid,
+        };
+        Self::new_with_boundary(board, netlist, boundary)
+    }
+
+    fn new_with_boundary(board: &Board, netlist: &Netlist, boundary: RouteBoundary) -> Self {
         let conn = board.connectivity(netlist);
         let rules = &board.rules;
         // Every class in play, Default first, so netless copper is class 0.
@@ -408,7 +475,7 @@ impl RouteJob {
             .copied()
             .unwrap_or(rules.track_width);
         let profiles: Vec<Profile> = tracks.into_iter().chain(vias).collect();
-        let (min, max) = board.outline_bounds();
+        let (min, max) = boundary.bounds(board);
         let dims = |pitch: i32| {
             (
                 ((i64::from(max.x) - i64::from(min.x)) / i64::from(pitch) + 1) as usize,
@@ -441,8 +508,7 @@ impl RouteJob {
             items: vec![],
             item_class,
             owners: vec![],
-            outline: board.outline.clone(),
-            cutouts: board.cutouts.iter().map(|c| c.points.clone()).collect(),
+            boundary,
             edge_clearance: rules.edge_clearance,
             static_claims: vec![Claims::new(cells); maps],
             route_claims: vec![Claims::new(cells); maps],
@@ -535,9 +601,14 @@ impl RouteJob {
             let no_via = &mut self.no_via;
             for_cells_near(&grid, &item.shape, via_reach, |cell| no_via[cell] = true);
         }
-        let outside: Vec<bool> = (0..cells)
-            .map(|cell| !board.outline_contains(grid.centre(cell)))
-            .collect();
+        let arc_edge_distance = self.boundary.edge_samples(&grid);
+        let outside: Vec<bool> = if arc_edge_distance.is_none() {
+            (0..cells)
+                .map(|cell| !board.outline_contains(grid.centre(cell)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         // The approach band around routed pads: as wide as the widest track keeps
         // from copper of its own class, plus `APPROACH`.
         let approach = (0..self.profiles.len())
@@ -593,12 +664,20 @@ impl RouteJob {
             let edge_radius = self.keep_out(board.rules.edge_clearance, class);
             for layer in 0..grid.layers {
                 let claims = &mut self.static_claims[class * grid.layers + layer];
+                if let Some(distance) = &arc_edge_distance {
+                    for (cell, gap) in distance.iter().enumerate() {
+                        if *gap < edge_radius {
+                            claims.add(cell, BLOCKED);
+                        }
+                    }
+                    continue;
+                }
                 for (cell, out) in outside.iter().enumerate() {
                     if *out {
                         claims.add(cell, BLOCKED);
                     }
                 }
-                for (a, b) in board.outline_edges() {
+                for (a, b) in board.polygon_edges() {
                     for_cells_near(&grid, &Shape::segment(a, b, 0), edge_radius, |cell| {
                         claims.add(cell, BLOCKED)
                     });
@@ -771,14 +850,7 @@ impl RouteJob {
                     || !near(&item.shape)
                     || shape.distance(&item.shape) >= f64::from(gaps[*class])
             });
-        let inside = crate::board::polygon_contains(&self.outline, shape.center())
-            && !self.cutouts.iter().any(|c| crate::board::polygon_contains(c, shape.center()))
-            && self.outline_edges().all(|(a, b)| {
-                // Copper ON an edge is never clear, even with no edge clearance:
-                // the mill would cut it.
-                let gap = shape.distance(&Shape::segment(a, b, 0));
-                gap >= f64::from(self.edge_clearance) && gap > 0.
-            });
+        let inside = self.boundary.allows(shape, self.edge_clearance);
         let routes = self.states.iter().enumerate().all(|(j, state)| {
             let clearance = f64::from(gaps[self.nets[j].class]);
             j == net
@@ -795,13 +867,6 @@ impl RouteJob {
         });
         statics && inside && routes
     }
-    fn outline_edges(&self) -> impl Iterator<Item = (Point, Point)> + '_ {
-        std::iter::once(&self.outline).chain(&self.cutouts).flat_map(|ring| {
-            let n = ring.len();
-            (0..n).map(move |i| (ring[i], ring[(i + 1) % n]))
-        })
-    }
-
     fn cell_box(&self, nodes: impl Iterator<Item = u32>) -> Option<(i64, i64, i64, i64)> {
         let cells = self.grid.cells();
         nodes.fold(None, |b, node| {

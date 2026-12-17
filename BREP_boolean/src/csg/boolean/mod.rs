@@ -1,6 +1,7 @@
 pub mod profile;
 pub use crate::arrangement::Vec2;
 use crate::classification::{classify_point, parameter_point_in_face, PolygonClass};
+use crate::coalesce::merge_curve_continuation_edges_owned;
 pub use crate::fragment::{FaceFragmentRecord, FragmentEdgeSource};
 pub use crate::imprint::{
     EdgeSplitRecord, FaceImprints, FaceKey, ImprintOptions, ImprintPieceRecord,
@@ -119,7 +120,7 @@ pub struct BooleanOptions {
     pub keep_cells: bool,
     /// The references later features hold (their `inputParams` text), when
     /// the caller knows them: `Some` admits the operand seam re-seat
-    /// (`BREP_SEAM_RESEAT`, lane X row 11b) for every cylinder wall none of
+    /// (lane X row 11b) for every cylinder wall none of
     /// them names; `None` (the caller cannot tell) never re-seats.
     #[serde(default)]
     pub seam_reseat_later_references: Option<Vec<String>>,
@@ -255,7 +256,7 @@ pub use assemble::apply_assembly_heal_chain;
 
 /// A boolean's operands at the working scale (`brep/rescale.rs`): unless `BREP_WORKING_SCALE=0`, operands whose combined box diagonal
 /// is below 1/16 are scaled up by a power of two, and the result is scaled back.
-/// Under `BREP_LARGE_WORKING_SCALE`, a refused large operation also tries a
+/// A refused large operation also tries a
 /// smaller working scale. Its successful original result always takes precedence.
 struct WorkingScale {
     factor: f64,
@@ -285,9 +286,10 @@ impl WorkingScale {
             .iter()
             .map(|solid| crate::rescale::scale_operand(solid, factor, "boolean"))
             .collect::<Result<Vec<_>, _>>()?;
-        // The one length the options carry in model units.
+        // Carry the step length and any section evidence into the working frame.
         let mut options = options.clone();
         options.imprint.maximum_ssi_step = options.imprint.maximum_ssi_step.map(|step| step * factor);
+        options.imprint.section_area_pierces = options.imprint.section_area_pierces.map(|proof| proof.scaled(factor));
         Ok(Some(Self { factor, solids, options }))
     }
 
@@ -341,9 +343,8 @@ pub fn boolean_operation(
         let at_working_scale = || boolean_operation(&scaled.solids[0], &scaled.solids[1], operation, &scaled.options)
             .map_err(|error| scaled.refusal(error))
             .and_then(|solid| scaled.back(&solid));
-        // `BREP_LARGE_SCALE_BEFORE_LADDER` (default on since 2026-11-30; `0`
-        // restores the ladder-first order): on a large model the
-        // exact lane is asked at both scales before any operand is nudged.
+        // On a large model the exact lane is asked at both scales before any
+        // operand is nudged.
         // The model-scale attempt runs first without its perturbation ladder;
         // an answer it gives is the one it gave before, bit for bit (the
         // ladder is reached only on a refusal). Where it refuses, the
@@ -351,14 +352,9 @@ pub fn boolean_operation(
         // both refuse does the order below stand: model scale with its
         // ladder, then working scale with its ladder. So the one answer that
         // changes is a nudged model-scale body where the exact lane builds
-        // at working scale. Measured on brep-bench
-        // `scale/villarceau-half-torus-ten-thousand-times-larger` (one core,
-        // 2026-11-30): the model-scale attempt refused, its ladder spent 9 s
-        // on eight rungs that every mirror refused, and the working-scale
-        // attempt then built the body exactly. A caller already under
-        // [`without_perturbation`] keeps the order it had.
+        // at working scale. A caller already under [`without_perturbation`]
+        // keeps the order it had.
         if scaled.factor < 1.0
-            && switch!("BREP_LARGE_SCALE_BEFORE_LADDER", true)
             && !WITHOUT_PERTURBATION.with(|cell| cell.get())
         {
             let exact = without_perturbation(|| {
@@ -405,10 +401,8 @@ fn boolean_operation_unscaled(
             return Ok(answer);
         }
     }
-    if crate::switch!("BREP_BOOLEAN_ECCENTRIC_BORE", true) {
-        if let Some(answer) = closed_form::eccentric_bore::build(first, second, operation, options) {
-            return Ok(answer);
-        }
+    if let Some(answer) = closed_form::eccentric_bore::build(first, second, operation, options) {
+        return Ok(answer);
     }
     match result {
         Ok(outcome) => {
@@ -435,7 +429,7 @@ fn boolean_operation_unscaled(
             }
             // A union or common part the exact lane did write over a near pair
             // welds the slivers between the pair partly; the inclusion is exact.
-            if below_tolerance_slivers_enabled()
+            if below_tolerance_slivers_switch()
                 && !matches!(operation, BooleanOperation::Subtract)
                 && [first, second].iter().all(|solid| face_count(solid) <= SLIVER_ANSWER_FACES)
                 && near_coincident_planar_faces(first, second).is_some()
@@ -641,8 +635,7 @@ const PINCH_ANGULAR_TOLERANCE: f64 = 1e-4;
 const PINCH_SEPARATION_STEP: f64 = 1e-2;
 
 /// `first − second` as `first − (first ∩ second)`, on the exact lane only, for a
-/// difference the pinch gate is about to refuse (`BREP_PINCH_COMMON_RETRY`,
-/// default on; `=0` leaves the refusal).
+/// difference the pinch gate is about to refuse.
 ///
 /// The two are the same set, and the second form is often the arrangement the
 /// exact lane can build where the first is not. A cylinder cut by a smaller one
@@ -660,7 +653,7 @@ const PINCH_SEPARATION_STEP: f64 = 1e-2;
 fn subtract_through_the_common_part(first: &BrepSolid, second: &BrepSolid, options: &BooleanOptions) -> Option<BrepSolid> {
     // With the tangent imprint switched off the caller has asked for the
     // recorded-only lane, whose answer to a pinch is its refusal.
-    if !switch!("BREP_PINCH_COMMON_RETRY", true) || !options.imprint.tangent_curve_imprint {
+    if !options.imprint.tangent_curve_imprint {
         return None;
     }
     let common = boolean_operation_with_diagnostics(first, second, BooleanOperation::Intersect, options).ok()?.value;
@@ -678,8 +671,7 @@ fn subtract_through_the_common_part(first: &BrepSolid, second: &BrepSolid, optio
 
 /// `first ∪ second` as `second ∪ (first − second)`, on the exact lane only, for
 /// a union that failed where the operands touch tangentially with co-directed
-/// normals (`BREP_TANGENT_UNION_DIFFERENCE_RETRY`, default on; `=0` leaves the
-/// union to the paths it had).
+/// normals.
 ///
 /// The two are the same set. A cylinder holding a smaller one tangent to it
 /// inside along a ruling, the smaller running on past a cap: the union's
@@ -689,7 +681,7 @@ fn subtract_through_the_common_part(first: &BrepSolid, second: &BrepSolid, optio
 /// validates and its volume is `V(first − second) + V(second)` to the drift bar;
 /// any other outcome returns `None` and the union goes on as before.
 fn union_through_the_difference(first: &BrepSolid, second: &BrepSolid, options: &BooleanOptions) -> Option<BrepSolid> {
-    if !switch!("BREP_TANGENT_UNION_DIFFERENCE_RETRY", true) || !options.imprint.tangent_curve_imprint {
+    if !options.imprint.tangent_curve_imprint {
         return None;
     }
     let pinches = |a: &BrepSolid, b: &BrepSolid| subtract_pinches_at_internal_tangency(a, b, options.tolerance).unwrap_or(false);
@@ -1406,7 +1398,12 @@ pub fn below_tolerance_refusal_enabled() -> bool {
 /// common part of that box and copy read 8e-5 apart in the two orders, both
 /// above the copy's own volume. Anything else still refuses by name, or keeps
 /// the exact lane's answer.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn below_tolerance_slivers_enabled() -> bool {
+    below_tolerance_slivers_switch()
+}
+
+fn below_tolerance_slivers_switch() -> bool {
     crate::switch!("BREP_BELOW_TOLERANCE_SLIVERS", true)
 }
 
@@ -1420,7 +1417,7 @@ fn face_count(solid: &BrepSolid) -> usize {
 
 /// The answer [`below_tolerance_slivers_enabled`] gives `operation`, if any.
 fn below_tolerance_answer(first: &BrepSolid, second: &BrepSolid, operation: BooleanOperation) -> Option<BrepSolid> {
-    if !below_tolerance_slivers_enabled() || [first, second].iter().any(|solid| face_count(solid) > SLIVER_ANSWER_FACES) {
+    if !below_tolerance_slivers_switch() || [first, second].iter().any(|solid| face_count(solid) > SLIVER_ANSWER_FACES) {
         return None;
     }
     if ![first, second].iter().all(|solid| closed_single_shell(solid)) {
@@ -1740,7 +1737,12 @@ pub fn unresolved_merge_refusal_enabled() -> bool {
 /// dropped, with the edges and vertices only they used; the point set is
 /// unchanged. Sheet and other non-solid bodies, open shells, and a body whose
 /// every shell would go are left as they are.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn sliver_shell_drop_enabled() -> bool {
+    sliver_shell_drop_switch()
+}
+
+fn sliver_shell_drop_switch() -> bool {
     crate::switch!("BREP_SLIVER_SHELL_DROP", true)
 }
 
@@ -1763,7 +1765,12 @@ const SLIVER_SHELL_THICKNESS: f64 = 1e-12;
 /// fell from about 300 ms to a few. `BREP_SLIVER_SHELL_FAST_CHECK` reads both
 /// and counts the shells whose verdicts differ
 /// ([`sliver_shell_fast_check_take`]), keeping the full reading's.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn sliver_shell_fast_on() -> bool {
+    sliver_shell_fast_switch()
+}
+
+fn sliver_shell_fast_switch() -> bool {
     crate::switch!("BREP_SLIVER_SHELL_FAST", true)
 }
 
@@ -1787,7 +1794,12 @@ fn sliver_shell_fast_check_on() -> bool {
 /// The reading reuses the face terms the assembly's own sign check retained:
 /// on the bench's drum leaning across a turn, a void capped by two such discs
 /// was read in full, 344 of its 830 ms.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn sliver_shell_fast_wide_on() -> bool {
+    sliver_shell_fast_wide_switch()
+}
+
+fn sliver_shell_fast_wide_switch() -> bool {
     crate::switch!("BREP_SLIVER_SHELL_FAST_WIDE", true)
 }
 
@@ -1876,7 +1888,7 @@ fn face_area_upper_bound(surface: &crate::NurbsSurface) -> Option<f64> {
 /// bound: `None`. The bound is doubled to cover that rounding's sliver of
 /// extension (the carrier's own polynomial continued).
 pub fn trimmed_face_area_upper_bound(face: &crate::topology::FaceRecord) -> Option<f64> {
-    if sliver_shell_fast_wide_on() {
+    if sliver_shell_fast_wide_switch() {
         if let Some(bound) = affine_trimmed_face_area_upper_bound(face) {
             return Some(bound);
         }
@@ -1946,7 +1958,12 @@ pub fn affine_trimmed_face_area_upper_bound(face: &crate::topology::FaceRecord) 
 /// A closed carrier's seam is also used out and back in one face (a sphere,
 /// a full turn), but there the width is the body's own (a sphere's is twice
 /// its diameter), so the bound keeps it.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn slit_shell_drop_enabled() -> bool {
+    slit_shell_drop_switch()
+}
+
+fn slit_shell_drop_switch() -> bool {
     crate::switch!("BREP_SLIT_SHELL_DROP", true)
 }
 
@@ -2009,11 +2026,16 @@ fn slit_shell(solid: &BrepSolid, shell: &crate::topology::ShellRecord, degenerat
 /// faces of no area, which validation and the STEP export guard both let pass
 /// and the bench's mass reader refused. The fold is kept only when validation
 /// reports no more issues after it than before; otherwise the face stays.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn zero_area_face_fold_enabled() -> bool {
+    zero_area_face_fold_switch()
+}
+
+fn zero_area_face_fold_switch() -> bool {
     crate::switch!("BREP_ZERO_AREA_FACE_FOLD", true)
 }
 
-/// `BREP_ZERO_AREA_FACE_FOLD_AT_POLES` (default off; `=1` enables): the fold
+/// `BREP_ZERO_AREA_FACE_FOLD_AT_POLES` (default on; `=0` off): the fold
 /// also takes a face whose only loop is two edges on one curve and the point
 /// edges of a pole used by that face alone ([`crate::zero_area_faces_through_poles`]),
 /// and the point edges go with the face. A ball whose seam meridian runs a
@@ -2021,15 +2043,20 @@ pub fn zero_area_face_fold_enabled() -> bool {
 /// the seam and the cut arc as a face about 2e-6 wide; the solid validated with
 /// it, and its STEP file, which drops the point edge, read back with a face of
 /// no area.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn zero_area_face_fold_at_poles_enabled() -> bool {
-    crate::switch!("BREP_ZERO_AREA_FACE_FOLD_AT_POLES", false)
+    zero_area_face_fold_at_poles_switch()
+}
+
+fn zero_area_face_fold_at_poles_switch() -> bool {
+    crate::switch!("BREP_ZERO_AREA_FACE_FOLD_AT_POLES", true)
 }
 
 /// The faces [`fold_zero_area_faces`] folds: [`crate::zero_area_faces`], and
 /// with [`zero_area_face_fold_at_poles_enabled`] those through a pole as well.
 fn zero_area_faces_to_fold(solid: &BrepSolid, weld: f64) -> Vec<crate::ZeroAreaFace> {
     let mut found = crate::zero_area_faces(solid, weld);
-    if zero_area_face_fold_at_poles_enabled() {
+    if zero_area_face_fold_at_poles_switch() {
         found.extend(crate::zero_area_faces_through_poles(solid, weld));
     }
     found
@@ -2038,7 +2065,7 @@ fn zero_area_faces_to_fold(solid: &BrepSolid, weld: f64) -> Vec<crate::ZeroAreaF
 /// Folds the zero-area faces of `solid` (see [`zero_area_face_fold_enabled`])
 /// and returns how many went.
 pub fn fold_zero_area_faces(solid: &mut BrepSolid) -> usize {
-    if !zero_area_face_fold_enabled() || !solid.kind.is_solid() {
+    if !zero_area_face_fold_switch() || !solid.kind.is_solid() {
         return 0;
     }
     let weld = crate::tolerance::COINCIDENCE_DISTANCE_FLOOR;
@@ -2170,7 +2197,7 @@ fn fold_zero_area_faces_one_by_one(solid: &mut BrepSolid, weld: f64) -> usize {
 /// Drops the sliver shells of `solid` (see [`sliver_shell_drop_enabled`] and
 /// [`slit_shell_drop_enabled`]) and returns how many went.
 fn drop_sliver_shells(solid: &mut BrepSolid) -> usize {
-    if !sliver_shell_drop_enabled() || !solid.kind.is_solid() || solid.shells.len() < 2 {
+    if !sliver_shell_drop_switch() || !solid.kind.is_solid() || solid.shells.len() < 2 {
         return 0;
     }
     let floor = SLIVER_SHELL_THICKNESS * crate::solid_tolerance::solid_scale(solid).max(1.0);
@@ -2190,12 +2217,12 @@ fn drop_sliver_shells(solid: &mut BrepSolid) -> usize {
         if uses.is_empty() || uses.values().any(|&count| count != 2) {
             continue;
         }
-        if slit_shell_drop_enabled() && slit_shell(solid, shell, &degenerate, SLIT_SHELL_WIDTH * crate::solid_tolerance::solid_scale(solid)) {
+        if slit_shell_drop_switch() && slit_shell(solid, shell, &degenerate, SLIT_SHELL_WIDTH * crate::solid_tolerance::solid_scale(solid)) {
             drop[index] = true;
             continue;
         }
         let alone = BrepSolid { shells: vec![shell.clone()], mass_properties_cache: Default::default(), ..solid.clone() };
-        let (fast, check) = (sliver_shell_fast_on(), sliver_shell_fast_check_on());
+        let (fast, check) = (sliver_shell_fast_switch(), sliver_shell_fast_check_on());
         let bar = (fast || check)
             .then(|| shell.faces.iter().map(trimmed_face_area_upper_bound).sum::<Option<f64>>().map(|area| floor * area))
             .flatten()
@@ -2207,7 +2234,7 @@ fn drop_sliver_shells(solid: &mut BrepSolid) -> usize {
                     return Some(true);
                 }
                 // A void: read against the negated bar (see `sliver_shell_fast_wide_on`).
-                (volume < -bar && sliver_shell_fast_wide_on())
+                (volume < -bar && sliver_shell_fast_wide_switch())
                     .then(|| crate::solid_signed_volume_for_sign(&alone, -bar).ok().map(|volume| volume < -bar))
                     .flatten()
             })
@@ -2641,23 +2668,10 @@ fn reverse_fragment(fragment: &mut FaceFragmentRecord) -> Result<(), KernelRefus
     Ok(())
 }
 
-/// `BREP_NARY_PAIR_BOX_CULL` (default on since 0.37.0, `=0` restores the old path): [`build_nary_imprint`] skips a
-/// pair of operands whose control-hull boxes stand apart on some axis by more
-/// than [`NARY_PAIR_CULL_BANDS`] tolerances, taking the empty record in place of
-/// its imprint. Every face lies in its carrier's control hull and every edge in
-/// its curve's (finite controls, positive weights), so no point of one operand
-/// comes within that distance of the other; the imprint's widest band is 100
-/// tolerances, so it finds no section, seed, touch, ride or sliver there and
-/// returns the empty record after its whole per-pair setup (about 80 us a pair
-/// on the conformance dense-holes replay, 9,600 such pairs).
-fn nary_pair_box_cull_enabled() -> bool {
-    crate::switch!("BREP_NARY_PAIR_BOX_CULL", true)
-}
-
-/// `BREP_NARY_PAIR_BOX_CULL_CHECK=1`: every pair the cull would skip is
+/// `BREP_NARY_PAIR_BOX_CULL_CHECK=1`: every pair the cull skips is
 /// imprinted anyway and one `NARY_PAIR_BOX_CULL` line compares its whole record
 /// (serialised) with the empty record, and says whether it refused; the answer
-/// is the one `BREP_NARY_PAIR_BOX_CULL` selects.
+/// is still the empty record.
 fn nary_pair_box_cull_check() -> bool {
     crate::switch!("BREP_NARY_PAIR_BOX_CULL_CHECK", false)
 }
@@ -2672,6 +2686,14 @@ fn culled_pair_record() -> ImprintResultRecord {
 
 
 /// The cull's distance, in tolerances: a hundred times the imprint's widest band.
+/// [`build_nary_imprint`] skips a pair of operands whose control-hull boxes
+/// stand apart on some axis by more than this many tolerances, taking the
+/// empty record in place of its imprint. Every face lies in its carrier's
+/// control hull and every edge in its curve's (finite controls, positive
+/// weights), so no point of one operand comes within that distance of the
+/// other; the imprint's widest band is 100 tolerances, so it finds no
+/// section, seed, touch, ride or sliver there and returns the empty record
+/// after its whole per-pair setup.
 const NARY_PAIR_CULL_BANDS: f64 = 1e4;
 
 /// The box of every face carrier's and every edge curve's control points;
@@ -2733,14 +2755,13 @@ fn build_nary_imprint(
     // Profile only: the pairs whose imprint came back empty, and their cost.
     let profile = crate::profile::profile_enabled();
     let (mut empty_pairs, mut empty_ms, mut full_pairs, mut full_ms) = (0usize, 0.0f64, 0usize, 0.0f64);
-    let (cull, cull_check) = (nary_pair_box_cull_enabled(), nary_pair_box_cull_check());
-    let hulls: Vec<Option<brep_geometry::Aabb>> =
-        if cull || cull_check { operands.iter().map(operand_hull_box).collect() } else { Vec::new() };
+    let cull_check = nary_pair_box_cull_check();
+    let hulls: Vec<Option<brep_geometry::Aabb>> = operands.iter().map(operand_hull_box).collect();
     let cull_margin = NARY_PAIR_CULL_BANDS * options.tolerance;
     for i in 0..operands.len() {
         for j in (i + 1)..operands.len() {
             let pair_started = profile.then(web_time::Instant::now);
-            let apart = (cull || cull_check) && hulls_apart(hulls[i], hulls[j], cull_margin);
+            let apart = hulls_apart(hulls[i], hulls[j], cull_margin);
             let pair = if apart && !cull_check {
                 culled_pair_record()
             } else if apart {
@@ -2751,13 +2772,13 @@ fn build_nary_imprint(
                 // One write per line: worker processes share the stream. A
                 // disagreement carries the imprint's record.
                 let line = format!(
-                    "NARY_PAIR_BOX_CULL pair={i},{j} refused={} disagree={} applied={cull}{}\n",
+                    "NARY_PAIR_BOX_CULL pair={i},{j} refused={} disagree={} applied=true{}\n",
                     read.is_err(),
                     !same,
                     if same { String::new() } else { format!(" read={}", read_json.as_deref().unwrap_or("-")) }
                 );
                 let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-                if cull { culled_pair_record() } else { read? }
+                culled_pair_record()
             } else {
                 build_imprints(&operands[i], &operands[j], options)?
             };
@@ -2910,7 +2931,7 @@ pub fn boolean_operation_nary_with_options(
     // intersection are associative, and a difference takes the first operand
     // less all the rest, so the answer is the one arrangement's would be.
     let most = nary_chunk();
-    if operands.len() > most && nary_chunks_on() {
+    if operands.len() > most {
         let mut whole = boolean_operation_nary_with_options(&operands[..most], operation, options)?;
         for chunk in operands[most..].chunks(most - 1) {
             // A last chunk of one operand is the binary boolean of the two
@@ -2928,9 +2949,14 @@ pub fn boolean_operation_nary_with_options(
     }
     let arranged = boolean_operation_nary_arranged(operands, operation, options);
     match arranged {
-        Err(error) if nary_sequential_fallback_enabled() && operands.len() > 2 && error.message.contains("boolean assembly") => {
-            // The binary path, operand by operand: each step is the pairwise
-            // boolean every other caller makes.
+        Err(error) if operands.len() > 2 && error.message.contains("boolean assembly") => {
+            // A single arrangement that fails to assemble is answered by the
+            // binary path, operand by operand (each step the pairwise boolean
+            // every other caller makes), and refuses as before only if that
+            // fails too. A disc less a counterbore, a hole and a countersink
+            // whose tops lie on the counterbore's floor (three faces on one
+            // plane, the countersink's rim crossing the counterbore wall's
+            // foot) left an open loop as one arrangement and builds cut by cut.
             let mut whole = operands[0].clone();
             for operand in &operands[1..] {
                 whole = match boolean_operation(&whole, operand, operation, options) {
@@ -2942,8 +2968,8 @@ pub fn boolean_operation_nary_with_options(
         }
         // The arrangement's answer gets the binary path's sliver pass: the
         // slits a subtract of several thin cuts leaves are dropped here too.
-        Ok(mut solid) if slit_shell_drop_enabled() || zero_area_face_fold_enabled() => {
-            if slit_shell_drop_enabled() {
+        Ok(mut solid) if slit_shell_drop_switch() || zero_area_face_fold_switch() => {
+            if slit_shell_drop_switch() {
                 drop_sliver_shells(&mut solid);
             }
             fold_zero_area_faces(&mut solid);
@@ -2953,13 +2979,6 @@ pub fn boolean_operation_nary_with_options(
     }
 }
 
-/// `BREP_NARY_SEQUENTIAL_FALLBACK` (default on; `=0` refuses as before): an n-ary boolean whose single
-/// arrangement fails to assemble is answered by the binary boolean applied
-/// operand by operand, and refuses as before only if that fails too. A disc
-/// less a counterbore, a hole and a countersink whose tops lie on the
-/// counterbore's floor (three faces on one plane, the countersink's rim
-/// crossing the counterbore wall's foot) left an open loop as one arrangement
-/// and builds cut by cut.
 /// The operands one n-ary arrangement takes.
 const NARY_MOST: usize = 255;
 
@@ -2969,32 +2988,6 @@ fn nary_chunk() -> usize {
     NARY_MOST
 }
 
-
-/// `BREP_NARY_CHUNKS` (on unless =0): an n-ary boolean of more operands than
-/// one arrangement takes is folded a chunk at a time instead of refused.
-fn nary_chunks_on() -> bool {
-    crate::switch!("BREP_NARY_CHUNKS", true)
-}
-
-/// `BREP_NARY_SCOPED` (default on, `=0` reads the whole result): the n-ary arrangement's inherited-trim
-/// challenger reads only the faces its operands touched (a piece, a split
-/// edge or a cosurface partner) and their ring, instead of the whole result;
-/// the weld and every other assembly pass still read the whole solid. An
-/// inherited trim on a face no operand touched is handed on as its operand
-/// held it, unrefit. (Scoping every pass, as `touched_assembly` does, moved
-/// an untouched triple-junction vertex 1.7e-9 on the benchy's glyph cut: the
-/// whole-solid junction polish puts it back, a scoped one never reaches it.) The benchy's
-/// body is cut and joined some forty times, and each call re-read every one
-/// of its thousand faces. Promoted 2026-11-28: the benchy STEP, the split
-/// census (140 rows) and the manifest census (98 cases, 352 bodies) read the
-/// same with it on and off.
-fn nary_scoped_on() -> bool {
-    crate::switch!("BREP_NARY_SCOPED", true)
-}
-
-fn nary_sequential_fallback_enabled() -> bool {
-    crate::switch!("BREP_NARY_SEQUENTIAL_FALLBACK", true)
-}
 
 fn boolean_operation_nary_arranged(
     operands: &[BrepSolid],
@@ -3044,11 +3037,10 @@ fn boolean_operation_nary_arranged(
     // clean input, so clean operands are untouched).
     let nary_clock = NaryClock::start();
     let mut healed = operands.to_vec();
-    // NARY SCOPED (`BREP_NARY_SCOPED_REFIT=0` leaves the refit whole for an
-    // A/B): each operand's refit reads only its faces that are not
+    // NARY SCOPED: each operand's refit reads only its faces that are not
     // separated (exact control hulls, past the search band) from every other
     // operand; a separated face carries no section and keeps its trims.
-    let refit_scopes: Option<Vec<std::collections::HashSet<u64>>> = (nary_scoped_on() && crate::switch!("BREP_NARY_SCOPED_REFIT", true)).then(|| {
+    let refit_scopes: Vec<std::collections::HashSet<u64>> = {
         let bounds: Vec<Option<crate::Aabb>> = operands
             .iter()
             .map(|operand| crate::fragment::bounded_carriers(operand).then(|| operand_bounds(operand)))
@@ -3070,16 +3062,13 @@ fn boolean_operation_nary_arranged(
                     .collect()
             })
             .collect()
-    });
+    };
     for (index, operand) in healed.iter_mut().enumerate() {
         crate::heal::heal_operands(operand, &policy)?;
         nary_clock.lap("nary.heal.operands_ms");
         // Then refit any inherited trim off the pcurve construction contract
         // whose edge lies on every carrier (a no-op without one).
-        match &refit_scopes {
-            Some(scopes) => crate::heal::with_refit_face_scope(scopes[index].clone(), || crate::heal::refit_inherited_trims_reused(operand, &policy))?,
-            None => crate::heal::refit_inherited_trims_reused(operand, &policy)?,
-        }
+        crate::heal::with_refit_face_scope(refit_scopes[index].clone(), || crate::heal::refit_inherited_trims_reused(operand, &policy))?;
         nary_clock.lap("nary.heal.refit_ms");
         // Same operand normalization as the binary path: seam edges for
         // seamless full-period band faces.
@@ -3118,21 +3107,20 @@ fn boolean_operation_nary_arranged(
     // face's fragment came from, for the face merge.
     let read_sources = crate::face_merge::keep_operand_splits_read();
     let mut fragment_sources: HashMap<u64, FaceKey> = HashMap::default();
-    let solid = if nary_scoped_on() {
-        // NARY SCOPED: the inherited-trim challenger reads the faces the
-        // operation touched and their ring only; every other pass reads the
-        // whole result as before.
-        let prepared: Vec<&BrepSolid> = healed.iter().collect();
-        let touch = touch::TouchCensus::build_all(&prepared, &imprint, &cosurface);
-        if read_sources {
-            assemble::assemble_fragments_with_sources(selected, &solids, &imprint, tolerance, Some(&touch), &mut fragment_sources)?
-        } else {
-            assemble::assemble_fragments_inherited_scoped(selected, &solids, &imprint, tolerance, &touch)?
-        }
-    } else if read_sources {
-        assemble::assemble_fragments_with_sources(selected, &solids, &imprint, tolerance, None, &mut fragment_sources)?
+    // NARY SCOPED: the inherited-trim challenger reads only the faces the
+    // operands touched (a piece, a split edge or a cosurface partner) and
+    // their ring, instead of the whole result; the weld and every other
+    // assembly pass still read the whole solid. An inherited trim on a face
+    // no operand touched is handed on as its operand held it, unrefit.
+    // (Scoping every pass, as `touched_assembly` does, moved an untouched
+    // triple-junction vertex 1.7e-9 on a glyph cut: the whole-solid junction
+    // polish puts it back, a scoped one never reaches it.)
+    let prepared: Vec<&BrepSolid> = healed.iter().collect();
+    let touch = touch::TouchCensus::build_all(&prepared, &imprint, &cosurface);
+    let solid = if read_sources {
+        assemble::assemble_fragments_with_sources(selected, &solids, &imprint, tolerance, Some(&touch), &mut fragment_sources)?
     } else {
-        assemble_fragments(selected, &solids, &imprint, tolerance)?
+        assemble::assemble_fragments_inherited_scoped(selected, &solids, &imprint, tolerance, &touch)?
     };
     nary_clock.lap("nary.assemble_ms");
     let solid = if options.merge_coplanar_faces
@@ -3149,7 +3137,8 @@ fn boolean_operation_nary_arranged(
                 &options.keep_unmerged_name_substrs,
             )?
         };
-        let merged = merge_curve_continuation_edges(&merged, tolerance).map_err(|refusal| KernelRefusal { stage: KernelStage::Validate, ..refusal })?;
+        let merged = merge_curve_continuation_edges_owned(merged, tolerance, None)
+            .map_err(|refusal| KernelRefusal { stage: KernelStage::Validate, ..refusal })?;
         rejoin::rejoin_unless_referenced(merged, options, tolerance)
     } else {
         solid
@@ -3419,7 +3408,7 @@ pub fn boolean_operation_with_diagnostics(
     let (first_aligned, second_aligned) = ball_align::align_balls(first, second, operation, options.tolerance);
     let (first, second) = (first_aligned.as_ref(), second_aligned.as_ref());
     let closed_inputs = matches!(brep_geometry::env_read::var("BREP_CLOSED_OPERAND_INPUT").as_deref(), Err(_) | Ok("1") | Ok("on"));
-    if let (true, Some(later)) = (reseat::seam_reseat_enabled(), &options.seam_reseat_later_references) {
+    if let Some(later) = &options.seam_reseat_later_references {
         let started = Instant::now();
         let (first, second) = reseat::reseat_tangent_seams(first, second, later, options.tolerance);
         profile_stage("seam_prepare_ms", started.elapsed().as_secs_f64() * 1000.0);
@@ -3428,62 +3417,43 @@ pub fn boolean_operation_with_diagnostics(
     // CYLINDER CONTACTS (`reseat::seam_reseat_cylinders_mode`): with no later
     // references stated, only the cylinder-against-cylinder re-seat runs.
     let cylinders = reseat::seam_reseat_cylinders_mode();
-    if reseat::seam_reseat_enabled() && cylinders != crate::env_read::Mode::Off {
+    if cylinders != crate::env_read::Mode::Off {
         let kinds = reseat::ContactKinds { planes: false, cylinders: true };
         let volume = |result: &Result<KernelOutcome<BrepSolid>, KernelRefusal>| {
             result.as_ref().ok().and_then(|outcome| crate::solid_mass_properties(&outcome.value).ok()).map(|mass| mass.volume)
         };
-        if reseat::seam_reseat_retry_enabled() {
-            // RETRY: the operands as given first; the re-seated ones (with the
-            // tangent-cylinder cosurface exchange) only when that refuses, so a
-            // body built without a re-seat stays the operand of the next cut as
-            // it would be without the switch. `check` reports what the retry
-            // would give and returns the first attempt.
-            let plain = boolean_operation_with_diagnostics_impl(first, second, operation, options, closed_inputs).map(without_sliver_shells);
-            if plain.is_ok() {
-                return plain;
-            }
-            let (reseated_first, reseated_second) = reseat::reseat_tangent_seams_of(first, second, &[], options.tolerance, kinds);
-            let moved = matches!(reseated_first, std::borrow::Cow::Owned(_)) || matches!(reseated_second, std::borrow::Cow::Owned(_));
-            if !moved {
-                return plain;
-            }
-            let reseated = crate::imprint::driver::with_tangent_cylinder_filter(|| {
-                boolean_operation_with_diagnostics_impl(&reseated_first, &reseated_second, operation, options, closed_inputs).map(without_sliver_shells)
-            });
-            if cylinders == crate::env_read::Mode::Check {
-                eprintln!(
-                    "boolean.seam_reseat_cylinders check: plain refused, reseated retry {} volume {:?}",
-                    if reseated.is_ok() { "built" } else { "refused" },
-                    volume(&reseated)
-                );
-                return plain;
-            }
-            return match reseated {
-                Ok(mut outcome) => {
-                    outcome.diagnostics.count_n("seam_reseat_cylinders.retry_built", 1);
-                    Ok(outcome)
-                }
-                Err(_) => plain,
-            };
+        // RETRY: the operands as given first; the re-seated ones (with the
+        // tangent-cylinder cosurface exchange) only when that refuses, so a
+        // body built without a re-seat stays the operand of the next cut as
+        // it would be without the re-seat. `check` reports what the retry
+        // would give and returns the first attempt.
+        let plain = boolean_operation_with_diagnostics_impl(first, second, operation, options, closed_inputs).map(without_sliver_shells);
+        if plain.is_ok() {
+            return plain;
         }
         let (reseated_first, reseated_second) = reseat::reseat_tangent_seams_of(first, second, &[], options.tolerance, kinds);
         let moved = matches!(reseated_first, std::borrow::Cow::Owned(_)) || matches!(reseated_second, std::borrow::Cow::Owned(_));
-        if moved {
-            let reseated = boolean_operation_with_diagnostics_impl(&reseated_first, &reseated_second, operation, options, closed_inputs).map(without_sliver_shells);
-            if cylinders == crate::env_read::Mode::On {
-                return reseated;
-            }
-            let plain = boolean_operation_with_diagnostics_impl(first, second, operation, options, closed_inputs).map(without_sliver_shells);
+        if !moved {
+            return plain;
+        }
+        let reseated = crate::imprint::driver::with_tangent_cylinder_filter(|| {
+            boolean_operation_with_diagnostics_impl(&reseated_first, &reseated_second, operation, options, closed_inputs).map(without_sliver_shells)
+        });
+        if cylinders == crate::env_read::Mode::Check {
             eprintln!(
-                "boolean.seam_reseat_cylinders check: plain {} volume {:?}, reseated {} volume {:?}",
-                if plain.is_ok() { "built" } else { "refused" },
-                volume(&plain),
+                "boolean.seam_reseat_cylinders check: plain refused, reseated retry {} volume {:?}",
                 if reseated.is_ok() { "built" } else { "refused" },
                 volume(&reseated)
             );
             return plain;
         }
+        return match reseated {
+            Ok(mut outcome) => {
+                outcome.diagnostics.count_n("seam_reseat_cylinders.retry_built", 1);
+                Ok(outcome)
+            }
+            Err(_) => plain,
+        };
     }
     boolean_operation_with_diagnostics_impl(first, second, operation, options, closed_inputs).map(without_sliver_shells)
 }
@@ -3984,17 +3954,6 @@ fn soundness_candidates(
 }
 
 
-/// `BREP_TOUCHING_EMPTY` (default on; =0 refuses as before): an intersection
-/// or difference of operands that only touch, which selects no fragment,
-/// returns the empty solid on the sample witnesses and an inclusion-exclusion
-/// volume of zero (`boolean_pipeline`). brep-conformance's touching families
-/// (boxes face to face, flush pockets, contact along a line) refused with
-/// "operation produced no boundary faces" where the regularized result is
-/// empty.
-fn touching_empty_enabled() -> bool {
-    switch!("BREP_TOUCHING_EMPTY", true)
-}
-
 thread_local! {
     /// Set while a touching-empty proof reads another boolean of its pair, so
     /// that reading cannot itself be rescued as empty.
@@ -4179,6 +4138,13 @@ fn empty_solid() -> BrepSolid {
 /// as the assembler suffixes a split face, geometry copied byte for byte,
 /// genus the sum. Nothing is welded: the operands are disjoint.
 fn concatenate_disjoint(first: &BrepSolid, second: &BrepSolid) -> BrepSolid {
+    concatenate_disjoint_solids(first, second)
+}
+
+/// [`concatenate_disjoint`] for a caller that has proved two solids apart by
+/// other means: shell by shell, ids minted afresh, geometry byte for byte.
+#[doc(hidden)]
+pub fn concatenate_disjoint_solids(first: &BrepSolid, second: &BrepSolid) -> BrepSolid {
     let mut vertices = Vec::new();
     let mut edges = Vec::new();
     let mut shells = Vec::new();
@@ -4610,7 +4576,7 @@ fn boolean_pipeline(
             ));
         }
     }
-    // TOUCHING-EMPTY RESULTS (`BREP_TOUCHING_EMPTY`): operands that only
+    // TOUCHING-EMPTY RESULTS: operands that only
     // touch (faces in contact, a flush pocket's tool inside its block) leave
     // section evidence, so the legitimate-empty proof above does not apply,
     // and the regularized intersection or difference is empty all the same.
@@ -4621,7 +4587,6 @@ fn boolean_pipeline(
     if selected.is_empty()
         && imprint.section_evidence
         && !matches!(operation, BooleanOperation::Union)
-        && touching_empty_enabled()
         && !TOUCHING_PROOF.with(std::cell::Cell::get)
     {
         let strict = |samples: &[Vec3], other: &BrepSolid, class: PointClass| -> Result<bool, KernelRefusal> {
@@ -4788,7 +4753,8 @@ fn boolean_pipeline(
         // segments incident to the same pair of faces. Run continuation
         // cleanup again, matching the post-merge normalization performed by
         // the former assembly pipeline.
-        let merged = merge_curve_continuation_edges(&merged, tolerance).map_err(|refusal| KernelRefusal { stage: KernelStage::Validate, ..refusal })?;
+        let merged = merge_curve_continuation_edges_owned(merged, tolerance, None)
+            .map_err(|refusal| KernelRefusal { stage: KernelStage::Validate, ..refusal })?;
         rejoin::rejoin_unless_referenced(merged, options, tolerance)
     } else {
         solid

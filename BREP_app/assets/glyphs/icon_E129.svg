@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:brep="https://brep.io/icons"
+     viewBox="0 0 24 24" width="24" height="24" brep:glyph-name="weldment_bore" brep:unicode="E129">
+  <!-- A finished bore through a welded lug, with the two toe fillets visible. -->
+  <g stroke-width="1.2" stroke-linejoin="round">
+    <path d="M1 18H23V22H1Z" fill="#f0b840" stroke="#7a4d10"/>
+    <path d="M5 18V9A7 7 0 0 1 19 9V18ZM8 9A4 4 0 1 0 16 9A4 4 0 1 0 8 9Z" fill="#ffd977" fill-rule="evenodd" stroke="#7a4d10"/>
+    <path d="M1 18 5 13V18ZM19 13 23 18H19Z" fill="#a5e8c4" stroke="#125236"/>
+    <circle cx="12" cy="9" r="4" style="fill:none" stroke="#d94438" stroke-width="2"/>
+  </g>
+</svg>

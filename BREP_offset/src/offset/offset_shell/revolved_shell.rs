@@ -1,5 +1,5 @@
 //! The INWARD shell of a solid of revolution whose half-section is a convex
-//! polygon (`BREP_OFFSET_REVOLVED_SHELL`, default on; `=0` restores): the section less its
+//! polygon: the section less its
 //! cavity, revolved a full turn, built exactly in front of the pipeline.
 //!
 //! The cavity is bounded by each retained face moved in by d and run on to
@@ -32,15 +32,10 @@ use super::revolved_parallel::half_section_polygon_reading;
 use super::*;
 use crate::{make_line, project_point_to_surface};
 
-pub(super) fn enabled() -> bool {
-    switch!("BREP_OFFSET_REVOLVED_SHELL", true)
-}
-
-
 /// The shell when the source is a convex revolved body this lane reads (see
 /// the module); `None` declines to the pipeline.
 pub(super) fn revolved_shell(source: &BrepSolid, opening_face_ids: &[u64], distance: f64) -> Option<OffsetShellResultRecord> {
-    if !enabled() || !(distance > MINIMUM_DISTANCE) || !distance.is_finite() || opening_face_ids.is_empty() {
+    if !(distance > MINIMUM_DISTANCE) || !distance.is_finite() || opening_face_ids.is_empty() {
         return None;
     }
     match revolved_shell_impl(source, opening_face_ids, distance) {

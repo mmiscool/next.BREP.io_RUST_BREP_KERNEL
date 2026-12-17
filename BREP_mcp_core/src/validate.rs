@@ -219,10 +219,17 @@ fn check_kind(
         }
         "reference_selection" => {
             let multiple = pspec.get("multiple").and_then(Value::as_bool).unwrap_or(false);
+            // A field upgraded to multi-pick can retain its published single-reference input.
+            let accept_single = pspec.get("acceptSingle").and_then(Value::as_bool) == Some(true);
             let names: Vec<&str> = match value {
                 Value::Null => vec![],
-                Value::String(s) if !multiple => vec![s.as_str()],
-                Value::Array(a) if multiple => a.iter().filter_map(Value::as_str).collect(),
+                Value::String(s) if !multiple || accept_single => vec![s.as_str()],
+                Value::Array(a) if multiple => {
+                    if accept_single && a.iter().any(|item| !item.is_string()) {
+                        v.errors.push(format!("`{key}` takes an array of reference names"));
+                    }
+                    a.iter().filter_map(Value::as_str).collect()
+                }
                 Value::String(_) => {
                     v.errors.push(format!("`{key}` takes an array of reference names"));
                     vec![]

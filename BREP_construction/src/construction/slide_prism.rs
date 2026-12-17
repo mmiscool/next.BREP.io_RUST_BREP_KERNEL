@@ -1,5 +1,4 @@
-//! A convex prism slid along a straight line in its own plane: its whole sweep, exactly
-//! (`BREP_SWEEP_SLIDE_PRISM`, on; =0 restores the engine).
+//! A convex prism slid along a straight line in its own plane: its whole sweep, exactly.
 //!
 //! A convex region slid by t covers its Minkowski sum with the segment [0, t], which is convex: its
 //! boundary is the region's boundary where the outward normal points back (against t) where the
@@ -12,11 +11,6 @@
 use crate::solid_sweep::{OutlinePiece, SolidMotion, SweepClip, SweptTool};
 use crate::{extrude_profile_brep, make_arc, make_line, BrepSolid, KernelRefusal, NurbsCurve, Vec3};
 use std::f64::consts::{FRAC_PI_2, TAU};
-
-/// `BREP_SWEEP_SLIDE_PRISM` (on unless =0): the slid-prism route of `sweep_solid_within`.
-pub(crate) fn slide_prism_on() -> bool {
-    crate::switch!("BREP_SWEEP_SLIDE_PRISM", true)
-}
 
 type P = [f64; 2];
 

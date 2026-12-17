@@ -258,14 +258,14 @@ impl Viewport {
         let Some(off) = &self.offscreen else { return };
         {
             let _span = crate::perf::span(crate::perf::Phase::Sync);
-            self.core.sync_scene(
+            self.core.sync_viewport_scene(
                 &mut self.gpu_scene,
                 &state.scene,
                 &state.settings,
                 state.settings_generation,
             );
         }
-        self.core.sync_scene(
+        self.core.sync_viewport_scene(
             &mut self.context_gpu_scene, &state.context_scene,
             &state.settings, state.settings_generation,
         );

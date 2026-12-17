@@ -133,9 +133,9 @@ impl FileDialog {
             Mode::Import => {
                 let _ = arrive(self, Purpose::Imports);
                 match browse_store(Purpose::Imports, store).read_external_file(&path) {
-                    Some(bytes) => match import_kind(&path) {
+                    Some(bytes) => match import_kind_with_contents(&path, &bytes) {
                         Some(kind) => {
-                            if !self.import_file(kind, docs.engine_mut(), store, path, bytes) {
+                            if !self.import_file(kind, docs, store, path, bytes) {
                                 return; // KiCad: its own dialog is up now.
                             }
                             self.close_after_import();

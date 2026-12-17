@@ -23,7 +23,12 @@ use crate::{make_line, BrepSolid, KernelRefusal, KernelStage, NurbsCurve, NurbsS
 use std::f64::consts::TAU;
 
 /// The switch (default on; `BREP_SWEEP_PLANAR_REGION=0` restores the level engine).
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn planar_region_on() -> bool {
+    planar_region_on_switch()
+}
+
+pub(crate) fn planar_region_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_PLANAR_REGION", true)
 }
 
@@ -319,7 +324,7 @@ impl Region<'_> {
         if !self.clip.holds(y) {
             return false;
         }
-        if margin == 0.0 && region_walk_on() {
+        if margin == 0.0 && region_walk_on_switch() {
             return self.inside_curved(y);
         }
         let speed = self.motion.speed_bound(y);
@@ -415,20 +420,35 @@ impl Region<'_> {
 /// The switch for slides in the region engine's motions (default on;
 /// `BREP_SWEEP_REGION_SLIDE=0` leaves them to the level engine): a slide
 /// square to the clip's axis beside the turns (a rack rolled round its blank).
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn region_slide_on() -> bool {
+    region_slide_on_switch()
+}
+
+pub(crate) fn region_slide_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_REGION_SLIDE", true)
 }
 
 /// The switch for [`Region::inside_curved`] (default on;
 /// `BREP_SWEEP_REGION_WALK=0` restores the first-order walk).
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn region_walk_on() -> bool {
+    region_walk_on_switch()
+}
+
+pub(crate) fn region_walk_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_REGION_WALK", true)
 }
 
 /// The switch for the side sampling bound in [`region_loops`] (default on;
 /// `BREP_SWEEP_REGION_SIDE_BOUND=0` samples every side on the common grid
 /// and never declines, as before).
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn region_side_bound_on() -> bool {
+    region_side_bound_on_switch()
+}
+
+pub(crate) fn region_side_bound_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_REGION_SIDE_BOUND", true)
 }
 
@@ -517,7 +537,7 @@ fn prepare(tool: &SweptTool, motion: &SolidMotion, clip: &SweepClip) -> Result<O
         let axis = axis_direction.normalized().or_refuse(KernelStage::Collect, "step_axis")?;
         // A slide square to the clip's axis (behind its switch): it moves
         // the plane in itself.
-        if *turn == 0.0 && *advance != 0.0 && axis.dot(ez).abs() <= 1e-12 && region_slide_on() {
+        if *turn == 0.0 && *advance != 0.0 && axis.dot(ez).abs() <= 1e-12 && region_slide_on_switch() {
             turns.push(([0.0, 0.0], 0.0));
             slides.push([axis.dot(ex) * advance, axis.dot(ey) * advance]);
             continue;
@@ -571,7 +591,12 @@ fn prepare(tool: &SweptTool, motion: &SolidMotion, clip: &SweepClip) -> Result<O
 
 /// The switch for [`cut_planar_sweep_from_prism`] (default on;
 /// `BREP_SWEEP_REGION_CUT=0` turns it off).
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn region_cut_on() -> bool {
+    region_cut_on_switch()
+}
+
+pub(crate) fn region_cut_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_REGION_CUT", true)
 }
 
@@ -766,7 +791,7 @@ pub fn target_outline_holds(outline: &[OutlinePiece], p: [f64; 2]) -> Option<boo
 /// with an outline of lines and circular arcs end to end, or a target that
 /// runs past the clip's axial range.
 pub fn cut_planar_sweep_from_prism(target: &SweptTool, tool: &SweptTool, motion: &SolidMotion, clip: &SweepClip) -> Result<Option<Vec<BrepSolid>>, KernelRefusal> {
-    if !region_cut_on() {
+    if !region_cut_on_switch() {
         return Ok(None);
     }
     let SweptTool::Prism { origin, normal, x_axis, outline, from, to } = target else { return Ok(None) };
@@ -988,7 +1013,7 @@ fn region_loops(region: &Region) -> Result<Option<Vec<Vec<Arc>>>, KernelRefusal>
         // Envelope runs: where the foot lies on the side, sampled at most the
         // bound's spacing apart (the common grid where that is finer).
         let mut side_samples = samples;
-        if region_side_bound_on() {
+        if region_side_bound_on_switch() {
             let (a, b) = (polygon.corners[k], polygon.corners[(k + 1) % n]);
             let omega = motion.turns.iter().map(|(_, w)| w).sum::<f64>().abs();
             let length = norm(sub(b, a));
@@ -1362,10 +1387,6 @@ fn loop_area(region: &Region, arcs: &[Arc]) -> f64 {
     area
 }
 
-fn sliver_holes_on() -> bool {
-    crate::switch!("BREP_PLANAR_REGION_SLIVER_HOLES", true)
-}
-
 /// Extrude the loops (outer loops with the holes inside them) over the clip's
 /// axial range: one solid per outer loop.
 fn extrude(region: &Region, loops: &[Vec<Arc>], axial: [f64; 2], lift: &dyn Fn(P2, f64) -> Vec3) -> Result<Vec<BrepSolid>, KernelRefusal> {
@@ -1385,15 +1406,11 @@ fn extrude(region: &Region, loops: &[Vec<Arc>], axial: [f64; 2], lift: &dyn Fn(P
         inside
     };
     let mut groups: Vec<(usize, Vec<usize>)> = outers.iter().map(|&o| (o, Vec::new())).collect();
-    // `BREP_PLANAR_REGION_SLIVER_HOLES` (default on; `=0` restores the refusal): a "loop" shorter in all
-    // than the model tolerance has no extent; it is a fragment of a boundary
+    // A "loop" shorter in all than the model tolerance has no extent; it is a fragment of a boundary
     // arc the tracing left over, not a hole (a block turned more than half
     // round left one arc 2.8e-8 long, its ends 2.8e-8 apart, whose Green's
     // area against the origin read -5.6e-8, and no outer loop held it).
     let sliver = |k: usize| -> bool {
-        if !sliver_holes_on() {
-            return false;
-        }
         let pts: Vec<P2> = loops[k].iter().flat_map(|arc| (0..=64).map(move |i| region.eval(arc.kind, arc.a + (arc.b - arc.a) * i as f64 / 64.0))).collect();
         let length: f64 = pts.windows(2).map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt()).sum();
         length <= 1e-7 * region.scale
@@ -1559,7 +1576,12 @@ fn extrude(region: &Region, loops: &[Vec<Arc>], axial: [f64; 2], lift: &dyn Fn(P
 /// region its outline covers turned by −z/c over its height (each slice at
 /// height z lands on the reduced plane turned back by z/c), built here as a
 /// planar region.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn screw_section_on() -> bool {
+    screw_section_on_switch()
+}
+
+pub(crate) fn screw_section_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_SCREW_SECTION", true)
 }
 

@@ -689,7 +689,7 @@ fn refit_open_piece_pcurve(
     let new_start = fitted.evaluate(f0).or_refuse(KernelStage::Refine, "evaluate")?;
     let shift = |closed: bool, from: f64, to: f64, period: f64| if closed { ((to - from) / period).round() * period } else { 0.0 };
     let (shift_u, shift_v) = (shift(closed_u, new_start.x, old_start.x, u1 - u0), shift(closed_v, new_start.y, old_start.y, v1 - v0));
-    for point in fitted.control_points.iter_mut() {
+    for point in fitted.control_points_mut() {
         point.x += shift_u * point.w;
         point.y += shift_v * point.w;
     }

@@ -113,16 +113,13 @@ pub fn span_boxes(curve: &NurbsCurve) -> Result<Option<Vec<Bounds>>, String> {
 }
 
 fn segment_boxes(curve: &NurbsCurve, count: usize) -> Result<Vec<Segment>, String> {
-    if crate::switch!(live "BREP_SEGMENT_BOX_WALK", true) {
-        if let Some(segments) = segment_boxes_walk(curve, count)? {
-            return Ok(segments);
-        }
+    if let Some(segments) = segment_boxes_walk(curve, count)? {
+        return Ok(segments);
     }
     segment_boxes_split(curve, count)
 }
 
-/// SEGMENT-BOX WALK (`BREP_SEGMENT_BOX_WALK`, default on, =0 restores;
-/// 2026-11-03). [`segment_boxes_split`] splits the REMAINDER of the curve at
+/// [`segment_boxes_split`] splits the remainder of the curve at
 /// every parameter, and each `NurbsCurve::split` copies and validates the whole
 /// remainder: O(n) per split, about 2000 splits of a 300-control-point section
 /// (8-9 ms per curve natively; the elephant's and the planter's crossing
@@ -572,7 +569,7 @@ pub(crate) fn intersect_curves_exact_only(first: &NurbsCurve, second: &NurbsCurv
         // tangents), the curves do not touch there, and the crossings beside
         // it are the roots' own seeds; where it reaches one of those hits,
         // it adds none. Any other unmatched seed declines.
-        if !graze_seeds_enabled() || !closest_approach_apart(first,second,s,t,tolerance,&hits)? { return None; }
+        if !closest_approach_apart(first,second,s,t,tolerance,&hits)? { return None; }
     }
     Some(hits)
 }
@@ -1031,16 +1028,6 @@ fn intersect_curves_general(
         })
         .collect::<Vec<_>>();
     intersect_curves_from_seeds(first, second, tolerance, seeds)
-}
-
-/// The general search past its seeding: a Newton run from each `[s, t]`
-/// seed (a Gauss–Newton retry for those that fail), then the gap filter, the
-/// duplicate guard and the tangency reading, sorted by `s`.
-/// `BREP_EXACT_CONIC_GRAZE_SEEDS` (default on, `=0` off): an exact-lane seed
-/// matching no hit is let pass by [`closest_approach_apart`] instead of
-/// declining the lane.
-fn graze_seeds_enabled() -> bool {
-    crate::switch!("BREP_EXACT_CONIC_GRAZE_SEEDS", true)
 }
 
 /// Whether Newton from the seed `(s, t)` (with curvature terms, then

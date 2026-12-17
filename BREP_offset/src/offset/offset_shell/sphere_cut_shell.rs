@@ -1,4 +1,4 @@
-//! `BREP_OFFSET_SPHERE_CUT_SHELL` (default on; `=0` restores): the inward shell
+//! The inward shell
 //! of a ball cut by planes, built as the source less its cavity.
 //!
 //! The source is a convex body `B(c, R) ∩ H₁ ∩ … ∩ Hₙ`: a ball and the half-spaces of
@@ -40,23 +40,15 @@ const LINEAR_BAR: f64 = 1e-9;
 /// Relative bar for the volume and area identities of the difference.
 const MEASURE_BAR: f64 = 1e-9;
 
-/// The switch, default on (`=0` restores the pipeline): the lane takes an inward
-/// shell of a ball cut by planes.
-fn sphere_cut_shell_on() -> bool {
-    switch!("BREP_OFFSET_SPHERE_CUT_SHELL", true)
-}
 
-
-/// The lane's answer, or `None` when it declines (or the switch is off) and the
+/// The lane's answer, or `None` when it declines and the
 /// pipeline takes the shell.
 pub(super) fn sphere_cut_shell(
     source: &BrepSolid,
     opening_face_ids: &[u64],
     distance: f64,
 ) -> Option<OffsetShellResultRecord> {
-    if !sphere_cut_shell_on() {
-        return None;
-    }
+
     match build(source, opening_face_ids, distance) {
         Ok(result) => {
             os_debug!("sphere cut shell lane built {} faces", result.face_images.len());
@@ -86,22 +78,6 @@ impl Plane {
             self.offset - distance
         }
     }
-}
-
-/// `BREP_OFFSET_SPHERE_CUT_CLOSED_VOLUME` (default on since the
-/// promotion of 2026-11-20; `=0` restores the integrals): the hull's and the
-/// cavity's volumes read in closed form ([`ball_cut_volume`]) when their caps
-/// are disjoint, each integral run only when the closed form does not agree,
-/// so nothing the measured check accepts declines. shell/sphere-pinhole-opening
-/// spent ~38 of ~145 ms on those two integrals (host); their closed forms sit
-/// 1e-15 from them, 1e-7 of the check's bar.
-fn closed_volume_on() -> bool {
-    switch!("BREP_OFFSET_SPHERE_CUT_CLOSED_VOLUME", true)
-}
-
-
-fn grazing_cavity_on() -> bool {
-    switch!("BREP_OFFSET_SHELL_GRAZING_CAVITY", true)
 }
 
 fn plane_of(face: &FaceRecord) -> Option<(Vec3, f64)> {
@@ -192,15 +168,12 @@ fn cut_ball(centre: Vec3, radius: f64, axis: Vec3, planes: &[(Vec3, f64)], linea
             return if height >= radius + linear { Ok(None) } else { Err("a plane grazes the ball".into()) };
         }
         if (height + radius).abs() <= linear {
-            // GRAZING FROM THE KEPT SIDE (`BREP_OFFSET_SHELL_GRAZING_CAVITY`, default on; `=0` restores): the
+            // Grazing from the kept side: the
             // plane touches the ball at one point with the whole ball on its kept side, so it cuts
             // nothing away. Cause (brep-bench probe, the ball r 5 below z 3 shelled open at its
             // flat with wall 2): the cavity, the ball r 3, touches the opening plane at its top;
             // the lane refused and the pipeline left the offset sphere's trim image as an open rim.
-            if grazing_cavity_on() {
-                continue;
-            }
-            return Err("a plane grazes the ball".into());
+            continue;
         }
         let foot = centre.sub(normal.scale(height));
         body = split_solid_by_plane(&body, foot, normal)?.0;
@@ -302,10 +275,9 @@ fn build(source: &BrepSolid, opening_face_ids: &[u64], distance: f64) -> Result<
     let hull = cut_ball(centre, radius, axis, &source_planes, linear)?.ok_or("the planes leave nothing of the ball")?;
     let source_volume = solid_signed_volume(source)?;
     let bar = MEASURE_BAR * source_volume.abs().max(1.0);
-    // `BREP_OFFSET_SPHERE_CUT_CLOSED_VOLUME`: the hull's closed-form volume
+    // The hull's closed-form volume
     // first; the measured one decides, as before, whenever that does not agree.
-    let hull_agrees = closed_volume_on()
-        && ball_cut_volume(centre, radius, &source_planes).is_some_and(|exact| (exact - source_volume).abs() <= bar);
+    let hull_agrees = ball_cut_volume(centre, radius, &source_planes).is_some_and(|exact| (exact - source_volume).abs() <= bar);
     if !hull_agrees && (solid_signed_volume(&hull)? - source_volume).abs() > bar {
         return Err("the source is not the ball cut by its planes".into());
     }
@@ -315,7 +287,7 @@ fn build(source: &BrepSolid, opening_face_ids: &[u64], distance: f64) -> Result<
     // opening's cut is a latitude and the pole is cut away or far from it.
     let cavity_planes = planes.iter().map(|plane| (plane.normal, plane.cavity_offset(distance))).collect::<Vec<_>>();
     let cavity = cut_ball(centre, inner, axis, &cavity_planes, linear)?.ok_or("the moved planes leave no cavity")?;
-    let closed_cavity = if closed_volume_on() { ball_cut_volume(centre, inner, &cavity_planes) } else { None };
+    let closed_cavity = ball_cut_volume(centre, inner, &cavity_planes);
     // A WHOLE ball sealed below every opening (the grazing case: it touches an opening plane at
     // one point) is the source with the ball as a void: the boolean reads a single point of
     // contact wrong (the ball r 5 below z 3 at wall 2 read 222.006 for 356.047).
@@ -324,7 +296,7 @@ fn build(source: &BrepSolid, opening_face_ids: &[u64], distance: f64) -> Result<
         let height = plane.normal.dot(centre) - plane.offset;
         plane.opening && height.abs() < inner - linear
     });
-    let result = if grazing_cavity_on() && whole_ball && sealed_below {
+    let result = if whole_ball && sealed_below {
         with_void(source, &cavity)?
     } else {
         boolean_operation(source, &cavity, BooleanOperation::Subtract, &BooleanOptions::default())

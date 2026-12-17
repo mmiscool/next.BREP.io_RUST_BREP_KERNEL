@@ -1,6 +1,4 @@
-//! `BREP_OFFSET_REVOLVED_CURVED_EROSION` (default on since the
-//! promotion of 2026-11-21; `=0` restores the refusal): the SHRUNK rounded
-//! parallel body of a solid of revolution whose half-section has curved sides,
+//! The shrunk rounded parallel body of a solid of revolution whose half-section has curved sides,
 //! the half-section's erosion by d revolved a full turn, where the pipeline
 //! refused and the polygon eroder ([`super::revolved_erosion`]) declined.
 //!
@@ -32,16 +30,10 @@
 use super::*;
 use crate::{interpolate_curve, make_arc, make_line, revolve_profile_brep_seamed, AnalyticSurface, NurbsCurve};
 
-/// The switch, default on (`=0` restores the refusal).
-fn curved_erosion_on() -> bool {
-    switch!("BREP_OFFSET_REVOLVED_CURVED_EROSION", true)
-}
-
-
 /// The shrunk rounded parallel body of `source` by `distance` (< 0), or `None`
-/// when the lane is off or declines.
+/// when the lane declines.
 pub(super) fn revolved_curved_erosion(source: &BrepSolid, distance: f64) -> Option<OffsetShellResultRecord> {
-    if !curved_erosion_on() || !(distance < 0.0) || !distance.is_finite() {
+    if !(distance < 0.0) || !distance.is_finite() {
         return None;
     }
     match curved_erosion_impl(source, -distance) {

@@ -1,6 +1,5 @@
 //! A rounded offset read back against its own definition where it is most
-//! often lost (`BREP_OFFSET_RIM_WITNESS`, default on; `=0` returns the body
-//! unread).
+//! often lost, at the source's rim.
 //!
 //! The parallel body is a set: grown by `d`, every point within `d` of the
 //! source; shrunk by `d`, every point of the source at least `d` from its
@@ -27,10 +26,6 @@
 use crate::classification::PolygonClass;
 use crate::topology::BrepSolid;
 use crate::{classify_point, parameter_point_in_face, project_point_to_surface, KernelRefusal, KernelStage, PointClass, Vec2, Vec3};
-
-pub(super) fn rim_witness_enabled() -> bool {
-    switch!("BREP_OFFSET_RIM_WITNESS", true)
-}
 
 /// The distance from `point` to the boundary of `source`: over every face, the
 /// foot on its surface where that foot lies in the face, and over every edge,
@@ -84,7 +79,7 @@ fn circle_of(edge: &crate::topology::EdgeRecord, scale: f64) -> Option<(Vec3, Ve
 /// where it disagrees with the parallel body's definition on the axis of a
 /// circular edge the offset has passed, or `None`.
 pub(super) fn rim_witness_refusal(source: &BrepSolid, result: &BrepSolid, distance: f64) -> Option<KernelRefusal> {
-    if !rim_witness_enabled() || distance == 0.0 {
+    if distance == 0.0 {
         return None;
     }
     let reach = distance.abs();

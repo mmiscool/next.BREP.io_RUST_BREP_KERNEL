@@ -46,6 +46,7 @@ pub(crate) enum Command {
         session_root: Option<PathBuf>,
         order_check: bool,
         video_root: Option<PathBuf>,
+        play_only: bool,
     },
     /// Everything after `render-mesh` (a leading `--` dropped), unparsed.
     RenderMesh { args: Vec<String> },
@@ -167,6 +168,7 @@ const TEST: Leaf = Leaf {
         opt("session-root", "SESSION_ROOT", Kind::Path),
         opt("order-check", "", Kind::Flag),
         opt("video-root", "DIR", Kind::Path),
+        Opt { conflicts: &["video-root"], ..opt("play-only", "", Kind::Flag) },
         HELP_FLAG,
     ],
     pos: &[Pos { name: "SCRIPTS", required: false, multi: true }],
@@ -615,6 +617,7 @@ fn command(leaf: &'static Leaf, args: &[String], raw: &[OsString]) -> Result<Com
             session_root: p("session-root"),
             order_check: f("order-check"),
             video_root: p("video-root"),
+            play_only: f("play-only"),
         },
         "shot" => Command::Shot {
             doc: pos(0),
@@ -999,6 +1002,7 @@ pub(crate) const TEST: &str = concat!(
     "      --session-root <SESSION_ROOT>\x20\x20\n",
     "      --order-check                  ORDER CHECK: play the whole list a second time in REVERSE, and fail if any script's session STARTED differently in the two passes. One script must not change what the next one measures; scripts run through one process, so only what a session owns is actually fresh. Artefacts go under `<out>/forward` and `<out>/reverse`. Costs two runs of the list — point it at a subset, not the whole glob\n",
     "      --video-root <DIR>             Where a script's `video.out` is resolved — the repo root, for the documentation walkthroughs (`./build.sh docs-videos`). WITHOUT it a script that declares a video is still recorded and encoded, but the GIF only reaches the run's output directory: the `test-mcp` gate plays every script and must not rewrite documentation assets as a side effect of being run\n",
+    "      --play-only                    PLAY ONLY, the walkthrough gate: every step and expectation runs and every frame's highlight and entity are still resolved, but nothing is captured or encoded and no GIF is written (`test-mcp` plays the documentation walkthroughs this way; recording them is `./build.sh docs-videos`)\n",
     "  -h, --help                         Print help\n",
 );
 pub(crate) const RENDER_MESH: &str = concat!(

@@ -80,7 +80,7 @@ impl HostIndex {
         let edge = (0..3).map(|i| [p[(i + 1) % 3][0] - p[i][0], p[(i + 1) % 3][1] - p[i][1]])
             .fold([0.0f64; 2], |longest, e| if e[0] * e[0] + e[1] * e[1] > longest[0] * longest[0] + longest[1] * longest[1] { e } else { longest });
         let length = (edge[0] * edge[0] + edge[1] * edge[1]).sqrt();
-        if slab_on() && length.is_finite() && length > 0.0 {
+        if length.is_finite() && length > 0.0 {
             let n = [-edge[1] / length, edge[0] / length];
             if n.iter().all(|x| x.is_finite() && x.abs() <= 1.0 + 4.0 * f64::EPSILON) {
                 let along = p.map(|x| n[0] * x[0] + n[1] * x[1]);
@@ -153,11 +153,5 @@ impl HostIndex {
         }
         Some(best)
     }
-}
-
-/// `BREP_TESS_HOST_SLAB` (default on; `=0` keeps the box alone): the slab
-/// described at the head of this file. The host found is the same.
-fn slab_on() -> bool {
-    switch!("BREP_TESS_HOST_SLAB", true)
 }
 

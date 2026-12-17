@@ -1,7 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:brep="https://brep.io/icons"
      viewBox="0 0 24 24" width="24" height="24" brep:glyph-name="icon_assembly_cutout" brep:unicode="E122">
-  <path d="M2 12v5l10 5 10-5v-5" fill="#7896b0" stroke="#35516e" stroke-width="1.3"/>
-  <path d="M2 12l10-5 10 5-10 5Z" fill="#c1d7e5" stroke="#35516e" stroke-width="1.3"/>
-  <ellipse cx="12" cy="12" rx="4" ry="2" fill="#30475b"/>
-  <path d="M12 1v9m-3-3 3 3 3-3" fill="none" stroke="#dc6b27" stroke-width="2.3"/>
+  <!-- A mounting tool above the clearance it removes. -->
+  <g stroke-width="1.2" stroke-linejoin="round">
+    <path d="M1 13 10 19 23 13V17L10 23 1 17Z" fill="#d4901f" stroke="#7a4d10"/>
+    <path d="M1 13 10 19V23L1 17Z" fill="#f0b840" stroke="#7a4d10"/>
+    <path d="M1 13 14 7 23 13 10 19ZM7 13a5 2.5 0 1 0 10 0 5 2.5 0 1 0-10 0Z" fill="#ffd977" fill-rule="evenodd" stroke="#7a4d10"/>
+    <ellipse cx="12" cy="13" rx="5" ry="2.5" style="fill:none" stroke="#d94438" stroke-width="2"/>
+    <path d="M8 3V7A4 2 0 0 0 16 7V3Z" fill="#8b6fd4" stroke="#3d2a6b"/>
+    <ellipse cx="12" cy="3" rx="4" ry="2" fill="#c9b6f0" stroke="#3d2a6b"/>
+  </g>
 </svg>

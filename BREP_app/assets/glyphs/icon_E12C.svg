@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:brep="https://brep.io/icons"
+     viewBox="0 0 24 24" width="24" height="24" brep:glyph-name="pmi_weld_callout" brep:unicode="E12C">
+  <!-- Fillet symbol on a leader pointing to the joint. -->
+  <path d="M1 13H4V20H11V23H1Z" fill="#f0b840" stroke="#7a4d10" stroke-width="1.2" stroke-linejoin="round"/>
+  <path d="M7 17 13 8H23" style="fill:none" stroke="#3d86c4" stroke-linejoin="round" stroke-linecap="round" stroke-width="2"/>
+  <path d="M5 19 7 11 12 15Z" fill="#3d86c4"/>
+  <path d="M14 8V1L22 8Z" fill="#a5e8c4" stroke="#125236" stroke-width="1.2" stroke-linejoin="round"/>
+</svg>

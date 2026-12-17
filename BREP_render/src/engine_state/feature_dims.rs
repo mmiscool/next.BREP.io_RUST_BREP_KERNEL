@@ -930,9 +930,18 @@ impl EngineState {
         let dir = [axis[0] / len, axis[1] / len, axis[2] / len];
         let ray = self.camera.pick_ray(x, y);
         let ray_dir = fd_normalize3(ray.dir);
-        let Some(t_world) = closest_t_on_axis(a, dir, ray.origin, ray_dir) else {
+        // Measure from the point of the leader that stays put as the value
+        // changes (its start, or the middle of a centred dimension), and scale
+        // the travel by the share of the length its arrowhead carries: a
+        // centred height's tip moves half the change, so the pointer's
+        // distance from the middle is half the value and the tip stays under
+        // the pointer, however long ago the leader was read.
+        let fixed_at = annotation.fixed_at.clamp(0.0, 0.9);
+        let fixed = [a[0] + axis[0] * fixed_at, a[1] + axis[1] * fixed_at, a[2] + axis[2] * fixed_at];
+        let Some(t_fixed) = closest_t_on_axis(fixed, dir, ray.origin, ray_dir) else {
             return;
         };
+        let t_world = t_fixed / (1.0 - fixed_at);
         // World distance → param value: correct for the local axis scale via the
         // CURRENT ratio (world length / current param). Under unit scale this is
         // the identity; when the param is ~0 there is no ratio, so use the world

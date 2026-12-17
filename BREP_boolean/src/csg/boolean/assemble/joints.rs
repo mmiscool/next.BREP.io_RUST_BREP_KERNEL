@@ -116,9 +116,8 @@ fn station_images(surface: &NurbsSurface, curve: &NurbsCurve) -> Result<Vec<(f64
 }
 
 /// [`image_distance`] with the station images of `curve` read once into
-/// `held` and kept for later targets on the same trim (`BREP_JOINT_HELD_STATIONS`,
-/// default on, `=0` reads them per call): the same evaluations, the same
-/// scan, the same answer.
+/// `held` and kept for later targets on the same trim: the same evaluations,
+/// the same scan, the same answer.
 fn image_distance_held(
     surface: &NurbsSurface,
     curve: &NurbsCurve,
@@ -212,7 +211,7 @@ fn align_period_branch(
     if shift_u == 0.0 && shift_v == 0.0 {
         return Ok(());
     }
-    for point in &mut rebuilt.control_points {
+    for point in rebuilt.control_points_mut() {
         point.x += shift_u * (u1 - u0) * point.w;
         point.y += shift_v * (v1 - v0) * point.w;
     }
@@ -706,20 +705,9 @@ fn isoparametric_image_bound(
     }
 }
 
-/// `BREP_JOINT_REGION_SCOPE` (default on since 0.37.0, `=0` restores the old path): the rebuild phase of
-/// [`close_trim_loop_joints_once`] opens a
-/// [`super::clearance::face_region_scope`] over every face, so each clearance
-/// sweep reads a face's carrier region once instead of once per candidate
-/// trim. A region is a pure function of its face, and the phase does not
-/// change the solid, so every sweep reads the same region: same answers.
-fn joint_region_scope_enabled() -> bool {
-    crate::switch!("BREP_JOINT_REGION_SCOPE", true)
-}
-
-/// `BREP_JOINT_REGION_SCOPE_CHECK=1`: the scope is open and every clearance
-/// sweep of the phase also runs outside it; one `JOINT_REGION_SCOPE` line per
-/// sweep compares the two. The answer is the one `BREP_JOINT_REGION_SCOPE`
-/// selects.
+/// `BREP_JOINT_REGION_SCOPE_CHECK=1`: every clearance sweep of the rebuild
+/// phase also runs outside the region scope; one `JOINT_REGION_SCOPE` line per
+/// sweep compares the two. The answer is the scoped one.
 fn joint_region_scope_check() -> bool {
     crate::switch!("BREP_JOINT_REGION_SCOPE_CHECK", false)
 }
@@ -736,12 +724,11 @@ fn joint_motion_clear(
     if !joint_region_scope_check() {
         return read;
     }
-    let applied = joint_region_scope_enabled();
     let fresh = super::clearance::without_face_region_scope(|| super::clearance::motion_clear(old, curve, faces, edges));
     // One write per line: worker processes share the stream.
-    let line = format!("JOINT_REGION_SCOPE clear={fresh} disagree={} applied={applied}\n", read != fresh);
+    let line = format!("JOINT_REGION_SCOPE clear={fresh} disagree={} applied=true\n", read != fresh);
     let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-    if applied { read } else { fresh }
+    read
 }
 
 fn close_trim_loop_joints_once(
@@ -897,13 +884,11 @@ fn close_trim_loop_joints_once(
     let mut accepted = Vec::<(End, NurbsCurve)>::new();
     let mut ends: Vec<End> = candidates.into_values().collect();
     ends.sort_by_key(|end| (end.face, end.loop_index, end.coedge));
-    // This phase only reads the solid: under `BREP_JOINT_REGION_SCOPE` every
-    // clearance sweep below reads each face's carrier region once.
-    let held_faces: Vec<&crate::FaceRecord> = if joint_region_scope_enabled() || joint_region_scope_check() {
-        solid.shells.iter().flat_map(|s| &s.faces).collect()
-    } else {
-        Vec::new()
-    };
+    // This phase only reads the solid, so it opens a region scope over every
+    // face: each clearance sweep below reads a face's carrier region once
+    // instead of once per candidate trim. A region is a pure function of its
+    // face, so every sweep reads the same region: same answers.
+    let held_faces: Vec<&crate::FaceRecord> = solid.shells.iter().flat_map(|s| &s.faces).collect();
     let regions = (!held_faces.is_empty()).then(|| super::clearance::face_region_scope(&held_faces));
     for end in ends {
         let (surface, old, forward, edge_id) = {
@@ -1077,13 +1062,9 @@ fn close_trim_loop_joints_once(
         // each new sample to the old image, sampled densely.
         let mut displacement = 0.0f64;
         let mut carrier_residual = 0.0f64;
-        let hold_stations = crate::switch!("BREP_JOINT_HELD_STATIONS", true);
         let mut old_stations = None;
         for t in super::edges::carrier_stations(&rebuilt, r0, r1) {
             let new_point = image(&surface, &rebuilt, t)?;
-            if !hold_stations {
-                old_stations = None;
-            }
             displacement = displacement.max(image_distance_held(&surface, &old, new_point, &mut old_stations)?);
             for &other in edge_faces
                 .get(&edge_id)

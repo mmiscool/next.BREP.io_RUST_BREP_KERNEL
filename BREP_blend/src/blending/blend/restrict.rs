@@ -1775,7 +1775,7 @@ fn fold_into_domain(surface: &crate::NurbsSurface, mut pcurve: NurbsCurve) -> Re
         }
         let shift = period * ((min - low) / period + slack).floor();
         if shift != 0.0 {
-            for c in pcurve.control_points.iter_mut() {
+            for c in pcurve.control_points_mut() {
                 if axis == 0 { c.x -= shift * c.w } else { c.y -= shift * c.w }
             }
             min -= shift;
@@ -3545,12 +3545,6 @@ fn restrict_boss_corner(
             let (Some(boss_face), Some(corner_point)) = (face_of(result, boss), result.vertices.iter().find(|v| v.id == vertex).map(|v| v.point)) else {
                 continue;
             };
-            // Recognising the shape never refuses: a reading that fails, or a
-            // corner that is not exactly this shape, is left to the code that
-            // built it.
-            if !matches!(material_side_distance(boss_face, corner_point), Ok(distance) if distance > band) {
-                continue;
-            }
             // The boss's rim edges at W on each side.
             let rim_on = |mate: u64| -> Option<u64> {
                 let rims: Vec<u64> = at_far
@@ -3588,12 +3582,20 @@ fn restrict_boss_corner(
             let (Some(a), Some(b), Some(rim1), Some(rim2)) = (a, b, rim1, rim2) else {
                 continue;
             };
-            match (single_crossing(a, rim1, band), single_crossing(b, rim2, band)) {
-                (Ok(Some(first)), Ok(Some(second))) => {
-                    found = Some((ci.edge_id, cj.edge_id, spur.id, vertex, far, *mate_a, *mate_b, boss, e1, e2, corner_point, first, second));
-                }
-                _ => continue,
+            let (Ok(Some(first)), Ok(Some(second))) = (single_crossing(a, rim1, band), single_crossing(b, rim2, band)) else {
+                continue;
+            };
+            // Recognising the shape never refuses: a reading that fails, or a
+            // corner that is not exactly this shape, is left to the code that
+            // built it. The corner's side of the boss is read last: it is a
+            // point projection onto the boss's carrier (about 125 ms on a
+            // 61 x 61 bicubic), and every test above is a pure predicate that
+            // only skips, so the corner found is the same (
+            // 2026-12-15).
+            if !matches!(material_side_distance(boss_face, corner_point), Ok(distance) if distance > band) {
+                continue;
             }
+            found = Some((ci.edge_id, cj.edge_id, spur.id, vertex, far, *mate_a, *mate_b, boss, e1, e2, corner_point, first, second));
             break;
         }
         if found.is_some() {

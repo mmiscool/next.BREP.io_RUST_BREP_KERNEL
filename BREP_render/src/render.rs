@@ -387,6 +387,7 @@ struct EdgeStyle {
 
 struct GpuSolid {
     revision: u64,
+    viewport: bool,
     /// The shape revision these buffers were built from (`shape_revision`, or
     /// the revision itself for an unposed display): a display of the same
     /// shape is re-posed by rewriting `vertex_buf`, `edge_buf` and `point_buf`.
@@ -394,6 +395,7 @@ struct GpuSolid {
     vertex_count: u32,
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
+    index_count: u32,
     /// Line-list indices for the wireframe view (each triangle → its 3 edges).
     wire_index_buf: wgpu::Buffer,
     wire_index_count: u32,

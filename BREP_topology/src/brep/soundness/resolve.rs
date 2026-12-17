@@ -16,7 +16,12 @@ use crate::projection::project_point_to_curve;
 /// On by default (2026-10-16); `BREP_SOUNDNESS_RESOLVE=0` (any value but
 /// 1/on) restores the scan without resolution, for an on/off census, and
 /// keeps the acceptance from refusing on an undecided scan.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn enabled() -> bool {
+    resolve_switch()
+}
+
+pub(crate) fn resolve_switch() -> bool {
     switch!("BREP_SOUNDNESS_RESOLVE", true)
 }
 

@@ -28,7 +28,12 @@ use crate::Vec3;
 
 /// Whether a sheet's free ends are closed by temporary faces: ON unless
 /// `BREP_SHEET_FREE_END=0` (or `off`), or a test's forced value.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn sheet_free_end_on() -> bool {
+    sheet_free_end_switch()
+}
+
+pub(crate) fn sheet_free_end_switch() -> bool {
     switch!("BREP_SHEET_FREE_END", true)
 }
 

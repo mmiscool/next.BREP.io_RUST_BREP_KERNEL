@@ -128,24 +128,25 @@ impl RenderCore {
     }
 
     /// The vertex buffer's contents: positions and normals.
-    fn mesh_vertices(solid: &SolidDisplay) -> Vec<MeshVertex> {
-        solid
-            .mesh
+    fn mesh_vertices(mesh: &crate::scene::DisplayMesh) -> Vec<MeshVertex> {
+        mesh
             .positions
             .iter()
-            .zip(&solid.mesh.normals)
+            .zip(&mesh.normals)
             .map(|(&position, &normal)| MeshVertex { position, normal })
             .collect()
     }
 
     /// The edge buffer's contents (one instance per polyline segment) and each
     /// edge's instance range.
-    fn edge_segments(solid: &SolidDisplay) -> (Vec<EdgeInstance>, Vec<EdgeRange>) {
+    fn edge_segments(solid: &SolidDisplay, viewport: bool) -> (Vec<EdgeInstance>, Vec<EdgeRange>) {
         let mut segments: Vec<EdgeInstance> = Vec::new();
         let mut edges = Vec::with_capacity(solid.edges.len());
         for edge in &solid.edges {
             let first_instance = segments.len() as u32;
-            for pair in edge.polyline.windows(2) {
+            let points = solid.viewport.as_ref().filter(|_| viewport && !edge.aux)
+                .and_then(|view| view.edges.get(&edge.topo_id)).unwrap_or(&edge.polyline);
+            for pair in points.windows(2) {
                 segments.push(EdgeInstance {
                     p0: pair[0],
                     p1: pair[1],
@@ -246,8 +247,9 @@ impl RenderCore {
     /// its vertex, edge and point buffers in place. `false` (nothing written)
     /// when any count differs, so the caller rebuilds instead.
     fn repose_solid(&self, existing: &GpuSolid, solid: &SolidDisplay) -> bool {
-        let vertices = Self::mesh_vertices(solid);
-        let (segments, edges) = Self::edge_segments(solid);
+        let mesh = solid.viewport.as_ref().filter(|_| existing.viewport).map_or(&solid.mesh, |view| &view.mesh);
+        let vertices = Self::mesh_vertices(mesh);
+        let (segments, edges) = Self::edge_segments(solid, existing.viewport);
         let points = Self::point_instances(solid);
         let same = vertices.len() as u32 == existing.vertex_count
             && segments.len() as u32 == existing.edge_instances
@@ -269,8 +271,13 @@ impl RenderCore {
         true
     }
 
-    fn upload_solid(&self, solid: &SolidDisplay, settings: &RenderSettings) -> GpuSolid {
-        let vertices = Self::mesh_vertices(solid);
+    fn upload_solid(&self, solid: &SolidDisplay, settings: &RenderSettings, viewport: bool) -> GpuSolid {
+        let view = solid.viewport.as_ref().filter(|_| viewport);
+        let mesh = view.map_or(&solid.mesh, |view| &view.mesh);
+        let face_range = |index: usize, face: &crate::scene::FaceDisplay| {
+            view.map_or([face.tri_start, face.tri_count], |view| view.face_ranges[index])
+        };
+        let vertices = Self::mesh_vertices(mesh);
         let vertex_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -283,7 +290,7 @@ impl RenderCore {
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(solid.name.as_str()),
-                contents: bytemuck::cast_slice(&solid.mesh.indices),
+                contents: bytemuck::cast_slice(&mesh.indices),
                 usage: wgpu::BufferUsages::INDEX,
             });
         // Wireframe line-list, built PER FACE and de-duplicated inside each face.
@@ -303,8 +310,8 @@ impl RenderCore {
         // triangle ranges. The seam between two faces stays doubled (once per
         // owning face) — a small fraction, and the price of a face still being able
         // to hide its own wireframe.
-        let tri_total = solid.mesh.indices.len() / 3;
-        let mut wire_indices: Vec<u32> = Vec::with_capacity(solid.mesh.indices.len());
+        let tri_total = mesh.indices.len() / 3;
+        let mut wire_indices: Vec<u32> = Vec::with_capacity(mesh.indices.len());
         let mut wire_ranges: Vec<(u32, u32)> = Vec::with_capacity(solid.faces.len());
         let mut covered = vec![false; tri_total];
         let mut seen: HashSet<(u32, u32), BuildEdgeHasher> = HashSet::default();
@@ -312,9 +319,9 @@ impl RenderCore {
                                  seen: &mut HashSet<(u32, u32), BuildEdgeHasher>,
                                  tri: usize| {
             let idx = [
-                solid.mesh.indices[tri * 3],
-                solid.mesh.indices[tri * 3 + 1],
-                solid.mesh.indices[tri * 3 + 2],
+                mesh.indices[tri * 3],
+                mesh.indices[tri * 3 + 1],
+                mesh.indices[tri * 3 + 2],
             ];
             for k in 0..3 {
                 let (a, b) = (idx[k], idx[(k + 1) % 3]);
@@ -325,11 +332,12 @@ impl RenderCore {
                 }
             }
         };
-        for face in &solid.faces {
+        for (index, face) in solid.faces.iter().enumerate() {
             let first = wire_indices.len() as u32;
             seen.clear();
-            let start = (face.tri_start as usize).min(tri_total);
-            let end = (start + face.tri_count as usize).min(tri_total);
+            let [start, count] = face_range(index, face);
+            let start = (start as usize).min(tri_total);
+            let end = (start + count as usize).min(tri_total);
             for tri in start..end {
                 covered[tri] = true;
                 emit_triangle(&mut wire_indices, &mut seen, tri);
@@ -359,19 +367,23 @@ impl RenderCore {
             .iter()
             .zip(&face_style_index)
             .zip(&wire_ranges)
-            .map(|((face, style), &(wire_first, wire_count))| FaceRange {
-                first_index: face.tri_start * 3,
-                index_count: face.tri_count * 3,
-                wire_first,
-                wire_count,
-                style: *style,
-                translucent: solid.face_opacity(face) < 1.0,
+            .enumerate()
+            .map(|(index, ((face, style), &(wire_first, wire_count)))| {
+                let [start, count] = face_range(index, face);
+                FaceRange {
+                    first_index: start * 3,
+                    index_count: count * 3,
+                    wire_first,
+                    wire_count,
+                    style: *style,
+                    translucent: solid.face_opacity(face) < 1.0,
+                }
             })
             .collect();
         let base_translucent = solid.base_opacity() < 1.0;
         let mixed_translucency = faces.iter().any(|face| face.translucent != base_translucent);
 
-        let (segments, mut edges) = Self::edge_segments(solid);
+        let (segments, mut edges) = Self::edge_segments(solid, viewport);
         let (edge_styles, edge_style_index) = self.edge_style_palette(solid, settings);
         for (range, style) in edges.iter_mut().zip(edge_style_index) {
             range.style = style;
@@ -410,6 +422,8 @@ impl RenderCore {
 
         GpuSolid {
             revision: solid.revision,
+            viewport,
+            index_count: mesh.indices.len() as u32,
             shape: Self::shape_of(solid),
             vertex_count: vertices.len() as u32,
             face_styles,
@@ -447,15 +461,37 @@ impl RenderCore {
         settings: &RenderSettings,
         settings_generation: u64,
     ) {
+        self.sync_scene_geometry(gpu, scene, settings, settings_generation, false);
+    }
+
+    pub fn sync_viewport_scene(
+        &self,
+        gpu: &mut GpuScene,
+        scene: &RenderScene,
+        settings: &RenderSettings,
+        settings_generation: u64,
+    ) {
+        self.sync_scene_geometry(gpu, scene, settings, settings_generation, scene.line_art.is_none());
+    }
+
+    fn sync_scene_geometry(
+        &self,
+        gpu: &mut GpuScene,
+        scene: &RenderScene,
+        settings: &RenderSettings,
+        settings_generation: u64,
+        viewport: bool,
+    ) {
         gpu.order.clear();
         let models = gpu.models.get_or_insert_with(|| ModelArena::new(&self.device, &self.model_layout, scene.solids().len() as u32));
         let mut seen: Vec<&str> = Vec::with_capacity(scene.solids().len());
         for solid in scene.solids() {
+            let viewport = viewport && solid.viewport.is_some();
             gpu.order.push(solid.name.clone());
             seen.push(solid.name.as_str());
             let refresh_style = gpu.settings_generation != settings_generation;
             match gpu.solids.get_mut(&solid.name) {
-                Some(existing) if existing.revision == solid.revision => {
+                Some(existing) if existing.revision == solid.revision && existing.viewport == viewport => {
                     if refresh_style {
                         self.restyle(existing, solid, settings);
                     }
@@ -465,6 +501,7 @@ impl RenderCore {
                 // write, nothing of the mesh rewritten.
                 Some(existing)
                     if existing.holds_shape
+                        && existing.viewport == viewport
                         && existing.shape == Self::shape_of(solid)
                         && (solid.pose.is_some() || solid.shape_revision == 0) =>
                 {
@@ -477,7 +514,7 @@ impl RenderCore {
                 }
                 // The same shape moved rigidly (a live drag frame, its
                 // restore): rewrite positions in place, rebuild nothing.
-                Some(existing) if existing.shape == Self::shape_of(solid) && self.repose_solid(existing, solid) => {
+                Some(existing) if existing.viewport == viewport && existing.shape == Self::shape_of(solid) && self.repose_solid(existing, solid) => {
                     // The buffers now hold this pose itself, drawn as it is.
                     models.set(existing.model_slot, None);
                     existing.holds_shape = false;
@@ -488,7 +525,7 @@ impl RenderCore {
                     }
                 }
                 _ => {
-                    let mut uploaded = self.upload_solid(solid, settings);
+                    let mut uploaded = self.upload_solid(solid, settings, viewport);
                     match gpu.solids.get(&solid.name) {
                         Some(replaced) => uploaded.model_slot = replaced.model_slot,
                         None => uploaded.model_slot = models.alloc(),
@@ -673,8 +710,9 @@ impl RenderCore {
             }
         }
         let mut segments: Vec<EdgeInstance> = Vec::new();
-        for face in &solid.faces {
-            if face.tri_count == 0 {
+        let mesh = solid.viewport.as_ref().filter(|_| gpu_solid.viewport).map_or(&solid.mesh, |view| &view.mesh);
+        for (face, range) in solid.faces.iter().zip(&gpu_solid.faces) {
+            if range.index_count == 0 {
                 continue;
             }
             let state = emphasis.face_state(&solid.name, &face.name);
@@ -682,13 +720,13 @@ impl RenderCore {
                 continue;
             }
             let mut edge_use: HashMap<(u32, u32), u32> = HashMap::new();
-            let start = face.tri_start as usize;
-            let end = (start + face.tri_count as usize).min(solid.mesh.indices.len() / 3);
+            let start = range.first_index as usize / 3;
+            let end = (start + range.index_count as usize / 3).min(mesh.indices.len() / 3);
             for tri in start..end {
                 let idx = [
-                    solid.mesh.indices[tri * 3],
-                    solid.mesh.indices[tri * 3 + 1],
-                    solid.mesh.indices[tri * 3 + 2],
+                    mesh.indices[tri * 3],
+                    mesh.indices[tri * 3 + 1],
+                    mesh.indices[tri * 3 + 2],
                 ];
                 for k in 0..3 {
                     let a = idx[k];
@@ -704,8 +742,8 @@ impl RenderCore {
             boundary.sort_unstable();
             for (a, b) in boundary {
                 segments.push(EdgeInstance {
-                    p0: solid.mesh.positions[a as usize],
-                    p1: solid.mesh.positions[b as usize],
+                    p0: mesh.positions[a as usize],
+                    p1: mesh.positions[b as usize],
                 });
             }
         }

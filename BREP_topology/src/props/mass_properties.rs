@@ -71,6 +71,15 @@ pub struct MassPropertiesCache {
     pub entry: std::cell::Cell<Option<(FaceSetIdentity, MassProperties)>>,
     pub full: std::cell::Cell<Option<(FaceSetIdentity, crate::env_read::Mode, FullMassProperties)>>,
     operand: std::cell::Cell<Option<operand_memo::Reading>>,
+    // The polygon proof reads vertices and 3D edges as well as face nets.
+    // Keep its optional, full-content-keyed result separate from both memos.
+    polyhedral: std::cell::RefCell<Option<Box<PolyhedralReading>>>,
+}
+
+#[derive(Clone, Debug)]
+struct PolyhedralReading {
+    identity: (u64, u64),
+    properties: FullMassProperties,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -194,6 +203,8 @@ pub mod polygons;
 /// polynomial integrand and a rational one is not.
 #[path = "mass_properties/rule.rs"]
 pub mod rule;
+#[path = "mass_properties/ruled_revolution.rs"]
+mod ruled_revolution;
 #[path = "mass_properties/solid_props.rs"]
 pub mod solid_props;
 /// A sphere face trimmed only by circles, read in closed form.
@@ -224,8 +235,10 @@ pub use measures::{
     curve_arc_length, edge_arc_length, face_area, face_boundary_length,
     face_volume_contribution, solid_edge_length_total,
 };
+#[allow(deprecated)] // re-exports sign_coarse_thin_enabled, deprecated in 0.40.0
 pub use solid_props::{
-    solid_mass_properties, solid_mass_properties_full, signed_volume_against, solid_signed_volume, solid_signed_volume_for_sign,
+    solid_mass_properties, solid_mass_properties_full, solid_mass_properties_query,
+    signed_volume_against, solid_signed_volume, solid_signed_volume_for_sign,
     solid_sign_coarse_certificate, solid_sign_coarse_certificate_exact_declined, sign_coarse_thin_enabled, CoarseSign, COARSE_SIGN_DEPTH,
 };
 pub use solid_props::shell_signed_volume;

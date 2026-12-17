@@ -38,7 +38,7 @@ pub(super) const FRAME_WIDTH: f64 = 0.5;
 /// A text run's CAP height as a fraction of the font's em. The layout sizes a
 /// cap; an SVG `font-size` and a PDF `Tf` size are both the em, so this is the
 /// one conversion both writers (and the viewport) have to agree on.
-pub(super) const CAP_PER_EM: f64 = 0.72;
+pub(crate) const CAP_PER_EM: f64 = 0.72;
 
 /// Serialise a projected sheet.
 pub fn to_svg(sheet: &SheetDrawing) -> String {

@@ -2,6 +2,9 @@
 use crate::board::{Footprint, Model, Pad, PadLayers, PadShape};
 use crate::graphic::{GraphicLayer, GraphicShape, LayerGraphic, arc_points};
 use crate::{Graphic, Pin, Point, Symbol};
+pub mod project;
+pub mod project_export;
+mod project_net_classes;
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug)]
 enum Expr {
@@ -467,7 +470,33 @@ fn hidden(item: &Expr) -> Option<bool> {
 /// the silkscreen, as they always have. Pads rotated by other than a multiple of 90° are approximated by
 /// their bounding box and reported in the warnings.
 pub fn import_footprint(text: &str) -> Result<(Footprint, Vec<String>), String> {
-    let root = parse(text)?;
+    footprint_from_expr(&parse(text)?)
+}
+
+fn footprint_from_expr(root: &Expr) -> Result<(Footprint, Vec<String>), String> {
+    footprint_in_frame(root, FootprintFrame::default())
+}
+
+/// Board snapshots store child positions in the placed, unrotated footprint's
+/// frame, but pad and text angles are absolute. A bottom snapshot already
+/// carries the board-side mirror and layer names.
+#[derive(Clone, Copy, Default)]
+struct FootprintFrame {
+    board_angle: f64,
+    bottom: bool,
+}
+
+impl FootprintFrame {
+    fn point(self, p: Point) -> Point {
+        Point::new(if self.bottom { -p.x } else { p.x }, p.y)
+    }
+
+    fn graphic_layer(self, layer: GraphicLayer) -> GraphicLayer {
+        if self.bottom { layer.flipped() } else { layer }
+    }
+}
+
+fn footprint_in_frame(root: &Expr, frame: FootprintFrame) -> Result<(Footprint, Vec<String>), String> {
     if !matches!(root.head(), "footprint" | "module") {
         return Err("Expected a KiCad .kicad_mod footprint".into());
     }
@@ -513,7 +542,8 @@ pub fn import_footprint(text: &str) -> Result<(Footprint, Vec<String>), String> 
     };
     let mut drawn: Vec<LayerGraphic> = vec![];
     for item in root.list().iter().skip(2) {
-        let layer = GraphicLayer::from_name(item.child("layer").map_or("", |l| l.arg(1)));
+        let layer = GraphicLayer::from_name(item.child("layer").map_or("", |l| l.arg(1)))
+            .map(|layer| frame.graphic_layer(layer));
         // The pen: `(stroke (width w))` since KiCad 7, `(width w)` before.
         let width = item
             .child("stroke")
@@ -540,7 +570,7 @@ pub fn import_footprint(text: &str) -> Result<(Footprint, Vec<String>), String> 
             "pad" => {
                 let kind = item.arg(2);
                 let at = item.required("at")?;
-                let rotation = at.number(3).unwrap_or(0.);
+                let rotation = at.number(3).unwrap_or(0.) - frame.board_angle;
                 let size = item.required("size")?;
                 let (mut w, mut h) = (size.number(1)?, size.number(2)?);
                 let (own_w, own_h) = (w, h);
@@ -697,7 +727,7 @@ pub fn import_footprint(text: &str) -> Result<(Footprint, Vec<String>), String> 
                     for p in &mut polygon {
                         let (x, y) = (f64::from(p.x), f64::from(p.y));
                         // KiCad turns counter-clockwise on a y-down board.
-                        *p = Point::new((x * c + y * s).round() as i32, (-x * s + y * c).round() as i32);
+                        *p = frame.point(Point::new((x * c + y * s).round() as i32, (-x * s + y * c).round() as i32));
                     }
                     let (min, max) = polygon.iter().fold((polygon[0], polygon[0]), |(lo, hi), p| {
                         (Point::new(lo.x.min(p.x), lo.y.min(p.y)), Point::new(hi.x.max(p.x), hi.y.max(p.y)))
@@ -710,20 +740,26 @@ pub fn import_footprint(text: &str) -> Result<(Footprint, Vec<String>), String> 
                     ));
                 }
                 let (dx, dy) = (drill.unwrap_or(0), drill_height.or(drill).unwrap_or(0));
+                if frame.bottom {
+                    std::mem::swap(&mut layers.cover_front, &mut layers.cover_back);
+                    // Reflecting a trapezoid in X reverses the difference
+                    // between the heights of its left and right sides.
+                    trapezoid_delta.x = -trapezoid_delta.x;
+                }
                 pads.push(Pad {
                     number: if kind == "np_thru_hole" {
                         String::new()
                     } else {
                         item.arg(1).into()
                     },
-                    at: xy(at)?,
+                    at: frame.point(xy(at)?),
                     size: Point::new(um(w).max(dx).max(1), um(h).max(dy).max(1)),
                     shape,
                     drill,
                     drill_height,
                     plated: kind != "np_thru_hole",
                     corner_radius,
-                    back,
+                    back: drill.is_none() && (back != frame.bottom),
                     layers,
                     trapezoid_delta,
                     polygon,
@@ -731,11 +767,12 @@ pub fn import_footprint(text: &str) -> Result<(Footprint, Vec<String>), String> 
                 });
             }
             "fp_line" if layer.is_some() => {
-                let points = vec![xy(item.required("start")?)?, xy(item.required("end")?)?];
+                let points = vec![frame.point(xy(item.required("start")?)?), frame.point(xy(item.required("end")?)?)];
                 draw(GraphicShape::Polyline { points }, false, None);
             }
             "fp_rect" if layer.is_some() => {
-                let (a, b) = (xy(item.required("start")?)?, xy(item.required("end")?)?);
+                let a = frame.point(xy(item.required("start")?)?);
+                let b = frame.point(xy(item.required("end")?)?);
                 let points = vec![a, Point::new(b.x, a.y), b, Point::new(a.x, b.y), a];
                 draw(GraphicShape::Polyline { points }, true, None);
             }
@@ -745,7 +782,7 @@ pub fn import_footprint(text: &str) -> Result<(Footprint, Vec<String>), String> 
                     .list()
                     .iter()
                     .skip(1)
-                    .map(xy)
+                    .map(|p| xy(p).map(|p| frame.point(p)))
                     .collect::<Result<Vec<_>, _>>()?;
                 if let Some(&first) = points.first() {
                     points.push(first);
@@ -760,14 +797,16 @@ pub fn import_footprint(text: &str) -> Result<(Footprint, Vec<String>), String> 
                 let e = xy(item.required("end")?)?;
                 let radius = f64::from(e.x - center.x).hypot(f64::from(e.y - center.y)).round() as i32;
                 if radius > 0 {
-                    draw(GraphicShape::Circle { center, radius }, true, None);
+                    draw(GraphicShape::Circle { center: frame.point(center), radius }, true, None);
                 }
             }
             "fp_arc" if layer.is_some() => {
                 if let Some(mid) = item.child("mid") {
                     let (start, mid, end) =
                         (xy(item.required("start")?)?, xy(mid)?, xy(item.required("end")?)?);
-                    draw(GraphicShape::Arc { start, mid, end }, false, None);
+                    draw(GraphicShape::Arc {
+                        start: frame.point(start), mid: frame.point(mid), end: frame.point(end),
+                    }, false, None);
                 } else {
                     warnings.push("Legacy arc without a midpoint skipped".into());
                 }
@@ -794,12 +833,13 @@ pub fn import_footprint(text: &str) -> Result<(Footprint, Vec<String>), String> 
                 if !text.is_empty() && !text.contains("${") {
                     // The angle is whole degrees counter-clockwise, as KiCad
                     // writes it; a fraction of a degree is rounded off.
-                    let degrees = at.number(3).unwrap_or(0.);
+                    let degrees = at.number(3).unwrap_or(0.) - frame.board_angle;
                     if degrees.fract() != 0. {
                         warnings.push(format!("Text \"{text}\" is turned to the nearest whole degree"));
                     }
+                    let degrees = if frame.bottom { -degrees } else { degrees };
                     let angle = crate::graphic::normal_angle(degrees.round() as i64);
-                    let at = xy(at)?;
+                    let at = frame.point(xy(at)?);
                     // The stroke font's pen is the font's thickness.
                     let thickness = item
                         .child("effects")

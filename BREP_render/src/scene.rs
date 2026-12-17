@@ -99,6 +99,14 @@ pub struct DisplayMesh {
     pub face_ids: Vec<u32>,
 }
 
+/// Mesh and boundary stations used only for the interactive viewport.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ViewportGeometry {
+    pub mesh: DisplayMesh,
+    pub face_ranges: Vec<[u32; 2]>,
+    pub edges: std::collections::BTreeMap<u64, Vec<[f32; 3]>>,
+}
+
 /// A displayed solid: mesh + named faces/edges/vertices + visibility.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SolidDisplay {
@@ -150,6 +158,8 @@ pub struct SolidDisplay {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pose: Option<[f32; 16]>,
     pub mesh: DisplayMesh,
+    #[serde(skip)]
+    pub(crate) viewport: Option<ViewportGeometry>,
     pub faces: Vec<FaceDisplay>,
     pub edges: Vec<EdgeDisplay>,
     pub vertices: Vec<VertexDisplay>,
@@ -239,6 +249,23 @@ pub struct LineArtLook {
 }
 
 impl SolidDisplay {
+    pub(crate) fn transform_viewport(
+        &mut self,
+        position: impl Fn([f32; 3]) -> [f32; 3],
+        normal: impl Fn([f32; 3]) -> [f32; 3],
+    ) {
+        let Some(view) = &mut self.viewport else { return };
+        for p in &mut view.mesh.positions {
+            *p = position(*p);
+        }
+        for n in &mut view.mesh.normals {
+            *n = normal(*n);
+        }
+        for p in view.edges.values_mut().flatten() {
+            *p = position(*p);
+        }
+    }
+
     /// The opacity the solid's own faces draw at (0 clear .. 1 opaque): a
     /// motion study's clip while one is set, else the `transparency`
     /// attribute, else opaque.
@@ -900,6 +927,31 @@ pub fn solid_display_from_payload(
     name: &str,
     payload: brep_kernel::DisplaySolidPayload,
 ) -> SolidDisplay {
+    let viewport = payload.viewport.map(|view| {
+        let mut face_ranges = vec![[0, 0]; payload.faces.len()];
+        for (triangle, &id) in view.mesh.face_ids.iter().enumerate() {
+            let [start, count] = &mut face_ranges[id as usize];
+            if *count == 0 {
+                *start = triangle as u32;
+            }
+            *count += 1;
+        }
+        let points = |coords: Vec<f64>| -> Vec<[f32; 3]> {
+            coords.chunks_exact(3).map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect()
+        };
+        ViewportGeometry {
+            mesh: DisplayMesh {
+                positions: points(view.mesh.positions),
+                normals: points(view.mesh.normals),
+                indices: view.mesh.indices,
+                face_ids: view.mesh.face_ids,
+            },
+            face_ranges,
+            edges: view.edges.into_iter().map(|(id, points)| {
+                (id, points.into_iter().map(|p| [p.x as f32, p.y as f32, p.z as f32]).collect())
+            }).collect(),
+        }
+    });
     let mesh_in = payload.mesh;
     let vertex_count = mesh_in.positions.len() / 3;
     let mut positions = Vec::with_capacity(vertex_count);
@@ -1008,6 +1060,7 @@ pub fn solid_display_from_payload(
             indices: mesh_in.indices,
             face_ids: mesh_in.face_ids,
         },
+        viewport,
         faces,
         edges,
         vertices,

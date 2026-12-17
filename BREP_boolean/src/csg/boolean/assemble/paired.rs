@@ -385,13 +385,14 @@ struct Boundary {
 
 fn remap(mut pc: NurbsCurve, range: [f64; 2]) -> Option<NurbsCurve> {
     let [a, b] = pc.domain().ok()?;
-    for k in &mut pc.knots {
+    let p = pc.degree;
+    let knots = pc.knots_mut();
+    for k in knots.iter_mut() {
         *k = range[0] + (*k - a) / (b - a) * (range[1] - range[0]);
     }
-    let p = pc.degree;
-    pc.knots[..=p].fill(range[0]);
-    let n = pc.knots.len();
-    pc.knots[n - p - 1..].fill(range[1]);
+    knots[..=p].fill(range[0]);
+    let n = knots.len();
+    knots[n - p - 1..].fill(range[1]);
     Some(pc)
 }
 
@@ -399,14 +400,13 @@ fn remap(mut pc: NurbsCurve, range: [f64; 2]) -> Option<NurbsCurve> {
 /// ulp off [a, b], and `difference_bound` declines unequal domains outright:
 /// whether a partner isoline certified the section used to depend on that
 /// rounding (`offset_subtract_fixture`'s faces 24 and 26, which leave a
-/// joint open by 8.7e-4 when the pierces upstream move by a few ulps). With
-/// the pin (lane O row 26, default on since batch 7; `BREP_PAIRED_PINNED_REVERSAL=0`
-/// restores the old reading) a reversal whose
-/// ends miss the range by rounding only is re-pinned to it by the same linear
-/// knot map as `remap`; one already on the range is returned untouched.
+/// joint open by 8.7e-4 when the pierces upstream move by a few ulps). A
+/// reversal whose ends miss the range by rounding only is therefore re-pinned
+/// to it by the same linear knot map as `remap`; one already on the range is
+/// returned untouched.
 fn pinned_reversal(reversed: NurbsCurve, range: [f64; 2]) -> Option<NurbsCurve> {
     let [a, b] = reversed.domain().ok()?;
-    if [a, b] == range || !pinned_reversal_enabled() {
+    if [a, b] == range {
         return Some(reversed);
     }
     let rounding = 8.0 * f64::EPSILON * range[0].abs().max(range[1].abs()).max(range[1] - range[0]);
@@ -415,11 +415,6 @@ fn pinned_reversal(reversed: NurbsCurve, range: [f64; 2]) -> Option<NurbsCurve> 
     }
     remap(reversed, range)
 }
-
-fn pinned_reversal_enabled() -> bool {
-    switch!("BREP_PAIRED_PINNED_REVERSAL", true)
-}
-
 
 /// Fit only the newly constructed carrier intersection, never inherited
 /// off-carrier stations. Affine images receive a complete rational bound;
@@ -509,7 +504,7 @@ fn companion(
     } else {
         0.0
     };
-    for h in &mut pc.control_points {
+    for h in pc.control_points_mut() {
         h.x += dx * h.w;
         h.y += dy * h.w;
     }
@@ -984,7 +979,7 @@ fn circular_material_reference(face: &FaceRecord) -> Option<(f64, f64, f64, f64)
         return None;
     }
     let mut angular = profile.angular_curve.clone();
-    for h in &mut angular.control_points {
+    for h in angular.control_points_mut() {
         h.x -= frame.origin.x * h.w;
         h.y -= frame.origin.y * h.w;
         h.z -= frame.origin.z * h.w;

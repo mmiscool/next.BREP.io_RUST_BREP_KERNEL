@@ -21,13 +21,6 @@
 
 use super::*;
 
-/// `BREP_SWEEP_RING_FOLD` (on unless =0): a ring slid along a line past the
-/// lean at which its inner outline folds is built by the construction above,
-/// instead of refused.
-pub(super) fn ring_fold_on() -> bool {
-    crate::switch!("BREP_SWEEP_RING_FOLD", true)
-}
-
 /// Samples of a stretch of outline (and of its shadow) between its ends (the
 /// steps' volume reads the same to 1e-15 from 64 up).
 const STRETCH: usize = 128;

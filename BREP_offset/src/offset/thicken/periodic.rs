@@ -92,7 +92,7 @@ pub(super) fn build(
     // Keep the fold lane's named refusals; shared seams cannot repair a
     // surface offset through its centre of curvature.
     ensure_offsets_regular(surface, loops, &[bottom_distance, top_distance])?;
-    if closed_poles_on() {
+    {
         if let Some(solid) = closed_poles_body(surface, loops, bottom_distance, top_distance)? {
             return Ok(Some(solid));
         }
@@ -100,18 +100,6 @@ pub(super) fn build(
     // A trim across the seam is not one the proved-regular entry vouches
     // for: it keeps the soundness scan.
     super::scanned(|| thicken_one_region(surface, loops, bottom_distance, top_distance)).map(Some)
-}
-
-/// `BREP_THICKEN_CLOSED_POLES` (default on; `=0` restores): a whole sheet
-/// closed round its seam and at a pole at each end (a sphere's skin) thickens
-/// to the body between its two offset sheets, each a closed shell of its own,
-/// one of them a void. Without it the strip's two pole boundaries got ruled
-/// walls of zero area on the axis, pinching both sheets into ONE shell whose
-/// sphere faces' loops (seam, pole, seam, pole) a standard reader cannot place:
-/// brep-bench's STEP measurer read thicken/sphere-skin's file as the inner
-/// sphere alone, inside out (volume -523.6 against 381.2).
-fn closed_poles_on() -> bool {
-    switch!("BREP_THICKEN_CLOSED_POLES", true)
 }
 
 /// The body between the two offset sheets of a strip that covers the whole of

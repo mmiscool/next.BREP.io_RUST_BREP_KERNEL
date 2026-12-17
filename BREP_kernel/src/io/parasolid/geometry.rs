@@ -798,12 +798,11 @@ pub fn lemon(frame: Frame, major: f64, minor: f64) -> Result<Surface, String> {
 /// `√(minor² − major²)` either side of the centre) is a horn torus and stays
 /// a torus: ABC 00001325, a hook's bend of major 1.26999999999925 mm and
 /// minor 1.27 mm, whose faces end on whole circles through that point.
-/// `BREP_XT_APPLE_TORUS_SPUN_ARC=0` writes an apple as a STEP torus again.
 pub fn meets_its_axis(major: f64, minor: f64) -> bool {
     /// Parasolid's linear resolution (1e-8 m), in mm.
     const RESOLUTION_MM: f64 = 1e-5;
     major < 0.0
-        || (major < minor && (minor * minor - major * major).sqrt() > RESOLUTION_MM && crate::switch!("BREP_XT_APPLE_TORUS_SPUN_ARC", true))
+        || (major < minor && (minor * minor - major * major).sqrt() > RESOLUTION_MM)
 }
 
 /// Read the surface node `node`.

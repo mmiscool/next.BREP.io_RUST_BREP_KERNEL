@@ -268,6 +268,14 @@ features off, and the `windows-sys` 0.59 line it uses (MIT OR Apache-2.0); its
 `log`, `raw-window-handle` and `windows-targets` 0.52 were already shipped. Not
 linked on Linux, macOS or wasm. No `AND` expression.
 
+The 0.40.0 resolution (2026-12-17, native only, through `BREP_mcp_core`'s
+`rmcp` 3.15 and the app's `flate2` 1.1.11) added `unicode-normalization`
+(`(MIT OR Apache-2.0) AND Unicode-3.0`, the same terms as `unicode-ident`
+above: a binary release ships its Unicode-3.0 text), `tinyvec` (Zlib OR
+Apache-2.0 OR MIT), `jiff`, `jiff-core` and `jiff-static` (Unlicense OR MIT)
+and `zlib-rs` (Zlib). The PLM script engine's ICU4X line added `utf_types`
+(Apache-2.0 OR MIT). One `AND` expression, nothing in the wasm bundle.
+
 To regenerate the inventory after a dependency change:
 
 ```sh

@@ -2306,7 +2306,7 @@ pub fn hole_prism(
     for curve in hole_curves {
         curves.push(translate_curve(curve, offset).or_refuse(KernelStage::Collect, "translate_curve")?);
     }
-    crate::extrude_profile_brep(&curves, dir, length)
+    crate::extrude_profile_brep_per_curve(&curves, dir, length)
 }
 
 /// Subtract one hole loop from `body` as a through prism — extrude's

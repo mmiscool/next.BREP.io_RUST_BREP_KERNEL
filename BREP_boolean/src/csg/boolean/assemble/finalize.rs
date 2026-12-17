@@ -1,4 +1,5 @@
 use crate::{KernelRefusal, KernelStage, OrRefuse, RefusalClass};
+use crate::coalesce::merge_curve_continuation_edges_owned;
 pub use super::*;
 use super::builder::snap_edge_curve_endpoints;
 use super::edge_conform::edge_lies_on;
@@ -30,11 +31,6 @@ pub struct RepairTraceWork {
     pub exact: usize,
 }
 
-fn finalize_exact_lines_enabled() -> bool {
-    switch!("BREP_FINALIZE_EXACT_LINES", true)
-}
-
-
 /// Lane O row 37's switch, default on since batch 17 (`0`/`off` restores the sampler): the repair reads an
 /// iso-line coedge in closed form.
 fn finalize_exact_iso_enabled() -> bool {
@@ -42,12 +38,11 @@ fn finalize_exact_iso_enabled() -> bool {
 }
 
 
+
 /// The existing iso bound on equivalent reversed representations. Only the
 /// temporary read is reversed; the stored edge and pcurve are never changed.
 /// A reversed pcurve covers the same point pairs in the opposite order. A
 /// reversed edge reflects its range and flips its traversal sense.
-/// `BREP_FINALIZE_REVERSED_ISO`; on by default since
-/// 2026-11-02, `0`/`off` restores the unreversed read only.
 fn reversed_iso_image_error(
     surface: &crate::NurbsSurface,
     pcurve: &crate::NurbsCurve,
@@ -55,7 +50,7 @@ fn reversed_iso_image_error(
     edge: &EdgeRecord,
     forward: bool,
 ) -> Option<f64> {
-    if curve.degree <= 1 || !switch!("BREP_FINALIZE_REVERSED_ISO", true) {
+    if curve.degree <= 1 {
         return None;
     }
     if surface.control_points.iter().flatten().chain(curve.control_points.iter()).chain(pcurve.control_points.iter())
@@ -174,16 +169,14 @@ pub fn repair_edges_from_consistent_pcurves_mode(
         // byte for byte. `BREP_OFFSET_LAZY_REPAIR_TRACE=0` restores the eager
         // trace for every edge. The identical reading is reused below if a
         // repair is needed; no station or bar changes.
-        // EXACT LINES (lane O row 10, 2026-10-28; on by default since its
-        // promotion, `BREP_FINALIZE_EXACT_LINES=0` restores the sampled reading):
-        // a straight edge on an affine 2×2 carrier has its
+        // EXACT LINES: a straight edge on an affine 2×2 carrier has its
         // true coedge error at an end, in closed form
         // (`validate::exact_line_on_plane_error`, the reading `validate` itself
         // takes). The sampled reading below never reads more than that plus
         // interior rounding, so an edge the closed form puts within the
         // repair bar is one the sampled reading skips too; it is skipped
         // without the sample. Every other edge takes the path below unchanged.
-        if lazy && finalize_exact_lines_enabled() {
+        if lazy {
             if let Some(error) = crate::topology::exact_line_on_plane_error(
                 &first_face.surface, &first_coedge.pcurve, &edge.curve, edge, first_coedge.forward,
             ) {
@@ -753,7 +746,8 @@ pub fn finalize_assembled_solid(
         );
     }
     clock.lap("euler");
-    let solid = merge_curve_continuation_edges(&solid, tolerance).map_err(|refusal| KernelRefusal { stage: KernelStage::Validate, ..refusal })?;
+    let solid = merge_curve_continuation_edges_owned(solid, tolerance, None)
+        .map_err(|refusal| KernelRefusal { stage: KernelStage::Validate, ..refusal })?;
     clock.lap("merge_continuations");
     let issues = solid.validate();
     clock.lap("validate");
@@ -888,7 +882,7 @@ pub fn repair_open_assembly_via_heal_chain(
     // Continue the normal post-assembly path with the healed solid. Any
     // failure here means the repair declines (fall through to the caller's
     // original error) rather than surfacing a different/worse failure.
-    let mut solid = merge_curve_continuation_edges(&solid, tolerance).ok()?;
+    let mut solid = merge_curve_continuation_edges_owned(solid, tolerance, None).ok()?;
     polish_triple_junction_vertices(&mut solid, tolerance).ok()?;
     if !solid.validate().is_empty() {
         return None;

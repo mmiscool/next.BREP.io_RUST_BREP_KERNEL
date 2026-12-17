@@ -652,7 +652,7 @@ impl RimSpan {
             return Ok(pcurve.clone());
         }
         let mut carried = pcurve.clone();
-        for control in &mut carried.control_points {
+        for control in carried.control_points_mut() {
             let point = control.point().or_refuse(KernelStage::Classify, "point")?;
             *control = crate::Vec4::from_point(
                 Vec3::new(point.x, (point.y - a0) / (a1 - a0), point.z),

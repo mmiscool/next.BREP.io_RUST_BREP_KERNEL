@@ -11,6 +11,8 @@
 //!   (an unrouted stub, a mechanical pad). The clearance is the larger of `N`'s net
 //!   class's and that copper's ([`DesignRules::clearance_between`](crate::board::DesignRules::clearance_between); netless copper
 //!   is Default);
+//! * minus the board's hole-to-copper clearance around each foreign drill or
+//!   slot, measured from the drilled edge on every copper layer it crosses;
 //! * minus the whole outline of every EARLIER zone on `L` of another net, grown by
 //!   the larger of the two nets' class clearances: zones are filled in the order they were drawn and the first
 //!   one keeps the ground they share (KiCad's priority, fixed to drawing order);
@@ -64,6 +66,7 @@
 use super::{Board, CopperItem, CopperRef, Connectivity, Shape, polygon_contains, point_segment_distance};
 use crate::{Document, Netlist, Point, Uuid};
 use serde::{Deserialize, Serialize};
+use super::profile::{ProfileBoundary, ProfileSegment, refill::ProfileFill, sample_segments};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// A thermal relief's default gap round a through-hole pad: KiCad's 0.5 mm.
@@ -144,9 +147,12 @@ impl Zone {
         if !size(self.thermal_gap) || !size(self.spoke_width) || !size(self.min_width) {
             return Err("A zone's thermal gap, spoke width and minimum width must be positive".into());
         }
-        let rings = self.fill.iter().flat_map(|p| std::iter::once(&p.outer).chain(&p.holes));
-        for ring in rings {
-            if ring.len() < 3 || !ring.iter().all(valid) {
+        for piece in &self.fill {
+            if let Some(profile) = &piece.profile {
+                if !piece.outer.is_empty() || !piece.holes.is_empty() || !profile.valid() {
+                    return Err("A zone's curved fill has an invalid ring".into());
+                }
+            } else if piece.polygon_rings().any(|ring| ring.len() < 3 || !ring.iter().all(valid)) {
                 return Err("A zone's fill has a ring of fewer than three valid points".into());
             }
         }
@@ -160,10 +166,51 @@ pub struct FillPiece {
     pub outer: Vec<Point>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holes: Vec<Vec<Point>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) profile: Option<ProfileFill>,
 }
 impl FillPiece {
+    pub fn polygon(outer: Vec<Point>, holes: Vec<Vec<Point>>) -> Self {
+        Self { outer, holes, profile: None }
+    }
+
+    fn polygon_rings(&self) -> impl Iterator<Item = &[Point]> {
+        std::iter::once(self.outer.as_slice()).chain(self.holes.iter().map(Vec::as_slice))
+    }
+
+    pub fn analytic_rings(&self) -> Option<Vec<Vec<ProfileSegment>>> {
+        self.profile.as_ref().map(ProfileFill::segments)
+    }
+
+    pub fn hole_count(&self) -> usize {
+        self.profile.as_ref().map_or(self.holes.len(), ProfileFill::hole_count)
+    }
+
+    pub fn vertex_count(&self) -> usize {
+        self.profile.as_ref().map_or_else(|| self.polygon_rings().map(<[Point]>::len).sum(), ProfileFill::vertex_count)
+    }
+
+    pub(crate) fn analytic_cut_ins(&self) -> Result<Option<Vec<ProfileSegment>>, String> {
+        self.profile.as_ref().map(ProfileFill::fractured).transpose()
+    }
+
+    pub fn display_rings(&self) -> Vec<std::borrow::Cow<'_, [Point]>> {
+        match self.analytic_rings() {
+            Some(rings) => rings.iter().map(|ring| std::borrow::Cow::Owned(sample_segments(ring))).collect(),
+            None => self.polygon_rings().map(std::borrow::Cow::Borrowed).collect(),
+        }
+    }
+
+    pub(super) fn marker(&self) -> Point {
+        self.profile.as_ref().map_or_else(|| self.outer[0], |profile| {
+            let p = profile.start();
+            Point::new((p.x / 1000.).round() as i32, (p.y / 1000.).round() as i32)
+        })
+    }
+
     /// Whether `p` is copper of this piece: inside the outer ring and in no hole.
     pub fn contains(&self, p: Point) -> bool {
+        if let Some(profile) = &self.profile { return profile.contains(p.into()); }
         polygon_contains(&self.outer, p) && !self.holes.iter().any(|h| polygon_contains(h, p))
     }
     /// Every edge of every ring.
@@ -174,13 +221,16 @@ impl FillPiece {
     }
     /// Area in square micrometres.
     pub fn area(&self) -> f64 {
+        if let Some(profile) = &self.profile { return profile.area(); }
         ring_area(&self.outer).abs() - self.holes.iter().map(|h| ring_area(h).abs()).sum::<f64>()
     }
     pub fn bounds(&self) -> (Point, Point) {
+        if let Some(profile) = &self.profile { return profile.bounds(); }
         super::bounds_of(&self.outer).unwrap_or_default()
     }
     /// The gap between this piece and a copper shape; zero when they touch or overlap.
     pub fn distance(&self, shape: &Shape) -> f64 {
+        if let Some(profile) = &self.profile { return profile.distance(shape); }
         if self.contains(shape.center()) {
             return 0.;
         }
@@ -193,6 +243,7 @@ impl FillPiece {
     /// near it. The board view asks this for every item on the zone's layer on
     /// every frame, so it pays for the edges beside the shape and no others.
     pub fn touches(&self, shape: &Shape) -> bool {
+        if let Some(profile) = &self.profile { return profile.touches(shape); }
         let (lo, hi) = shape.bounds();
         let near = |a: Point, b: Point| {
             a.x.min(b.x) <= hi.x + 1 && a.x.max(b.x) >= lo.x - 1 && a.y.min(b.y) <= hi.y + 1 && a.y.max(b.y) >= lo.y - 1
@@ -203,6 +254,9 @@ impl FillPiece {
     }
     /// The gap between two pieces; zero when they touch or overlap.
     pub fn distance_to_piece(&self, other: &FillPiece) -> f64 {
+        if self.profile.is_some() || other.profile.is_some() {
+            return super::profile::fill_gap(self, other);
+        }
         if other.outer.first().is_some_and(|p| self.contains(*p))
             || self.outer.first().is_some_and(|p| other.contains(*p))
         {
@@ -259,6 +313,8 @@ pub struct ZoneReport {
     pub pitch: i32,
     /// Why the zone has no fill at all, when it has none.
     pub empty_because: Option<String>,
+    /// A failed refill leaves the former fill in place.
+    pub error: Option<String>,
     /// Netless vias inside this zone that it did NOT stitch, because a zone of
     /// another net holds them too: each via's centre and the other nets.
     pub unstitched: Vec<(Point, Vec<String>)>,
@@ -281,16 +337,21 @@ pub struct ContestedVia {
 /// board: the island's vias, the zones whose polygon holds one of them on a
 /// layer the via reaches, and those zones' nets. `conn` is the connectivity
 /// WITHOUT any fill.
-struct Stitching {
+pub(super) struct Stitching {
     /// The island's net, where exactly one net's zones hold its vias.
     net: HashMap<usize, String>,
     /// Every net claiming each island that more than one net claims.
     contested: BTreeMap<usize, BTreeSet<String>>,
 }
+impl Stitching {
+    pub(super) fn net(&self, island: usize) -> Option<&str> {
+        self.net.get(&island).map(String::as_str)
+    }
+}
 fn holds(zone: &Zone, item: &CopperItem) -> bool {
     item.layers.0 <= zone.layer && zone.layer <= item.layers.1 && polygon_contains(&zone.outline, item.shape.center())
 }
-fn stitching(board: &Board, conn: &Connectivity) -> Stitching {
+pub(super) fn stitching(board: &Board, conn: &Connectivity) -> Stitching {
     let mut claims: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     for (i, item) in conn.items.iter().enumerate() {
         let island = conn.islands[i];
@@ -323,15 +384,63 @@ impl Document {
 impl Board {
     /// Refill every zone, in the order they were drawn, and say what each fill did.
     pub fn fill_zones(&mut self, netlist: &Netlist) -> Vec<ZoneReport> {
+        self.try_fill_zones(netlist).unwrap_or_else(|error| self.unfilled_reports(&error))
+    }
+
+    /// What [`Self::fill_zones`] says when the refill fails: each zone keeps the
+    /// fill it had, and carries the error.
+    pub(super) fn unfilled_reports(&self, error: &str) -> Vec<ZoneReport> {
+        self.zones.iter().map(|zone| ZoneReport {
+            zone: zone.id, pieces: zone.fill.len(), area: zone.fill.iter().map(FillPiece::area).sum(),
+            islands_removed: 0, thermals: vec![], pitch: PITCH,
+            empty_because: None, error: Some(error.to_owned()), unstitched: vec![],
+        }).collect()
+    }
+
+    /// Refill atomically. Fabrication uses the result so it can report a failed
+    /// analytic setback instead of sending a partial or stale pour to the mill.
+    pub fn try_fill_zones(&mut self, netlist: &Netlist) -> Result<Vec<ZoneReport>, String> {
+        if self.zones.is_empty() {
+            return Ok(vec![]);
+        }
+        let profile = self.curved_boundary()?;
         let conn = self.connectivity_of(netlist, false);
         let stitch = stitching(self, &conn);
-        let mut reports = Vec::with_capacity(self.zones.len());
+        let drills = self.drills(&conn, &stitch);
+        let mut solved = Vec::with_capacity(self.zones.len());
         for index in 0..self.zones.len() {
-            let (fill, report) = fill_zone(self, &conn, &stitch, index);
-            self.zones[index].fill = fill;
-            reports.push(report);
+            solved.push(self.solve_zone(profile.as_ref(), &conn, &stitch, &drills, index)?);
         }
-        reports
+        Ok(self.take_fills(solved))
+    }
+
+    /// One zone's refill, from the board as it stands: [`Self::try_fill_zones`]
+    /// solves every zone this way before it changes any, and so does the design
+    /// rule check's job a zone at a time.
+    pub(super) fn solve_zone(
+        &self,
+        profile: Option<&ProfileBoundary>,
+        conn: &Connectivity,
+        stitch: &Stitching,
+        drills: &[super::drill_clearance::Drill<'_>],
+        index: usize,
+    ) -> Result<(Vec<FillPiece>, ZoneReport), String> {
+        Ok(match profile {
+            Some(profile) => {
+                let (pieces, report) = solve_profile_zone(self, conn, stitch, drills, profile, index)?;
+                let fill = pieces.into_iter().map(|piece| FillPiece { profile: Some(piece), ..FillPiece::default() }).collect();
+                (fill, report)
+            }
+            None => fill_zone(self, conn, stitch, drills, index),
+        })
+    }
+
+    /// Put every zone's solved fill in place, in order, and return the reports.
+    pub(super) fn take_fills(&mut self, solved: Vec<(Vec<FillPiece>, ZoneReport)>) -> Vec<ZoneReport> {
+        self.zones.iter_mut().zip(solved).map(|(zone, (fill, report))| {
+            zone.fill = fill;
+            report
+        }).collect()
     }
     /// Whether any zone's fill differs from what a fill now would make.
     pub fn zones_stale(&self, netlist: &Netlist) -> bool {
@@ -339,8 +448,7 @@ impl Board {
             return false;
         }
         let mut fresh = self.clone();
-        fresh.fill_zones(netlist);
-        fresh.zones != self.zones
+        fresh.try_fill_zones(netlist).is_err() || fresh.zones != self.zones
     }
     /// The vias with no net that zones of two or more nets hold, which the fill
     /// therefore stitches to none of them, in the order of [`Board::vias`].
@@ -402,6 +510,8 @@ impl Board {
 enum Obstacle {
     /// Other-net copper: keep `clearance` from the shape.
     Keep(Shape, f64),
+    /// A drill or slot: measure from the hole edge on every layer it reaches.
+    Drill(Shape, f64),
     /// Another zone's outline, taken whole: keep `clearance` from it.
     Zone(Vec<Point>, f64),
 }
@@ -488,7 +598,108 @@ fn item_net<'a>(conn: &'a Connectivity, i: usize) -> Option<&'a str> {
 
 /// Fill zone `index` of `board`. `conn` is the board's connectivity WITHOUT any
 /// zone's fill, so a stale fill never decides which net a track is on.
-fn fill_zone(board: &Board, conn: &Connectivity, stitch: &Stitching, index: usize) -> (Vec<FillPiece>, ZoneReport) {
+fn fill_zone(
+    board: &Board,
+    conn: &Connectivity,
+    stitch: &Stitching,
+    drills: &[super::drill_clearance::Drill<'_>],
+    index: usize,
+) -> (Vec<FillPiece>, ZoneReport) {
+    let (mut pieces, mut report, same_net) =
+        trace_zone(board, conn, stitch, drills, index, RefillBoundary::Polygon(board));
+    if report.empty_because.is_some() {
+        return (pieces, report);
+    }
+    let before = pieces.len();
+    pieces.retain(|piece| {
+        let (pmin, pmax) = piece.bounds();
+        same_net.iter().any(|&i| {
+            let (lo, hi) = conn.items[i].shape.bounds();
+            lo.x <= pmax.x && hi.x >= pmin.x && lo.y <= pmax.y && hi.y >= pmin.y
+                && piece.touches(&conn.items[i].shape)
+        })
+    });
+    // Largest first: the order a painter draws them in, and the one they are read in.
+    pieces.sort_by(|a, b| b.area().total_cmp(&a.area()));
+    finish_report(&mut report, &board.zones[index].net, before, pieces.len(), pieces.iter().map(FillPiece::area).sum::<f64>() + 0.);
+    (pieces, report)
+}
+
+fn finish_report(report: &mut ZoneReport, net: &str, before: usize, count: usize, area: f64) {
+    report.islands_removed = before - count;
+    report.pieces = count;
+    report.area = area;
+    if count == 0 {
+        report.empty_because = Some(if before > 0 {
+            format!("no piece of it reaches any {net} copper (a pad, track or via of {net}), and a piece that joins nothing is an island, which is removed")
+        } else {
+            "nothing is left of it once the clearances to other copper and to the board edge are kept".into()
+        });
+    }
+}
+
+enum RefillBoundary<'a> {
+    Polygon(&'a Board),
+    Profile(&'a ProfileBoundary),
+}
+
+impl RefillBoundary<'_> {
+    fn bounds(&self) -> (Point, Point) {
+        match self {
+            Self::Polygon(board) => board.outline_bounds(),
+            Self::Profile(profile) => profile.grid_bounds(),
+        }
+    }
+
+    fn edge_depth(&self, p: Point, clearance: f64, trace_slack: f64) -> f64 {
+        match self {
+            Self::Polygon(board) => polygon_depth(board.outline.polygon().expect("legacy polygon outline"), p) - clearance,
+            Self::Profile(profile) => {
+                // Trace slightly across the setback so the final analytic
+                // intersection retains its circle, backed by the true field.
+                profile.signed_distance(f64::from(p.x), f64::from(p.y)) - clearance + trace_slack
+            }
+        }
+    }
+
+    fn polygon_cutouts(&self) -> &[super::BoardCutout] {
+        match self {
+            Self::Polygon(board) => &board.cutouts,
+            Self::Profile(_) => &[],
+        }
+    }
+}
+
+
+fn solve_profile_zone(
+    board: &Board,
+    conn: &Connectivity,
+    stitch: &Stitching,
+    drills: &[super::drill_clearance::Drill<'_>],
+    boundary: &ProfileBoundary,
+    index: usize,
+) -> Result<(Vec<ProfileFill>, ZoneReport), String> {
+    let (traced, mut report, same_net) = trace_zone(board, conn, stitch, drills, index, RefillBoundary::Profile(boundary));
+    if report.empty_because.is_some() {
+        return Ok((vec![], report));
+    }
+    let mut clipped = boundary.clip_fill(&traced, board.rules.edge_clearance)
+        .map_err(|error| format!("Could not refill {}: {error}", describe(&board.zones[index], board.layer_count)))?;
+    let before = clipped.len();
+    clipped.retain(|piece| same_net.iter().any(|&i| piece.touches(&conn.items[i].shape)));
+    clipped.sort_by(|a, b| b.area().total_cmp(&a.area()));
+    finish_report(&mut report, &board.zones[index].net, before, clipped.len(), clipped.iter().map(|piece| piece.area()).sum::<f64>() + 0.);
+    Ok((clipped, report))
+}
+
+fn trace_zone(
+    board: &Board,
+    conn: &Connectivity,
+    stitch: &Stitching,
+    drills: &[super::drill_clearance::Drill<'_>],
+    index: usize,
+    boundary: RefillBoundary<'_>,
+) -> (Vec<FillPiece>, ZoneReport, Vec<usize>) {
     let zone = &board.zones[index];
     let mut report = ZoneReport {
         zone: zone.id,
@@ -498,6 +709,7 @@ fn fill_zone(board: &Board, conn: &Connectivity, stitch: &Stitching, index: usiz
         thermals: vec![],
         pitch: PITCH,
         empty_because: None,
+        error: None,
         unstitched: vec![],
     };
     let rules = &board.rules;
@@ -515,15 +727,15 @@ fn fill_zone(board: &Board, conn: &Connectivity, stitch: &Stitching, index: usiz
     let on_layer = |item: &CopperItem| item.layers.0 <= layer && layer <= item.layers.1;
 
     // The rectangle to sample: the zone's bounds within the outline's.
-    let (Some((zmin, zmax)), (omin, omax)) = (super::bounds_of(&zone.outline), board.outline_bounds()) else {
+    let (Some((zmin, zmax)), (omin, omax)) = (super::bounds_of(&zone.outline), boundary.bounds()) else {
         report.empty_because = Some("the zone has no outline".into());
-        return (vec![], report);
+        return (vec![], report, vec![]);
     };
     let min = Point::new(zmin.x.max(omin.x), zmin.y.max(omin.y));
     let max = Point::new(zmax.x.min(omax.x), zmax.y.min(omax.y));
     if min.x >= max.x || min.y >= max.y {
         report.empty_because = Some("the zone is outside the board".into());
-        return (vec![], report);
+        return (vec![], report, vec![]);
     }
     // A pitch fine enough that a clearance spans two samples, coarse enough that
     // the grid stays within MAX_SAMPLES.
@@ -576,6 +788,24 @@ fn fill_zone(board: &Board, conn: &Connectivity, stitch: &Stitching, index: usiz
             obstacles.push(Obstacle::Keep(item.shape.clone(), clearance_to(&conn.island_nets[island])));
         }
     }
+    let drill_clearance = f64::from(rules.hole_to_copper_clearance.max(0));
+    for drill in drills {
+        if !on_layer(&drill.hole) || drill.net == Some(zone.net.as_str()) {
+            continue;
+        }
+        let Shape::Capsule { radius: drill_radius, .. } = drill.hole.shape else {
+            unreachable!("round drills and slots are capsules");
+        };
+        // The drill offset can curve more sharply than the copper contour.
+        // For an offset smaller than a cell, use the cell size as the error bound.
+        let offset_radius = f64::from(drill_radius) + drill_clearance;
+        let extra_margin = if offset_radius < f64::from(h) {
+            f64::from(h)
+        } else {
+            (f64::from(h * h) / 4. * (1. / offset_radius - 1. / radius)).max(0.)
+        };
+        obstacles.push(Obstacle::Drill(drill.hole.shape.clone(), drill_clearance + extra_margin));
+    }
     for earlier in &board.zones[..index] {
         if earlier.layer == layer && earlier.net != zone.net && earlier.outline.len() >= 3 {
             let clearance = f64::from(rules.clearance_between(Some(zone.net.as_str()), Some(earlier.net.as_str())).0);
@@ -584,13 +814,14 @@ fn fill_zone(board: &Board, conn: &Connectivity, stitch: &Stitching, index: usiz
     }
     // A cutout is a hole in the board: the fill keeps the edge clearance from it
     // as it does from the outline.
-    for cutout in &board.cutouts {
-        obstacles.push(Obstacle::Zone(cutout.points.clone(), f64::from(rules.edge_clearance)));
+    for cutout in boundary.polygon_cutouts() {
+        let points = cutout.points.polygon().expect("legacy polygon cutout");
+        obstacles.push(Obstacle::Zone(points.to_vec(), f64::from(rules.edge_clearance)));
     }
     let clearance = obstacles
         .iter()
         .map(|o| match o {
-            Obstacle::Keep(_, c) | Obstacle::Zone(_, c) => *c,
+            Obstacle::Keep(_, c) | Obstacle::Drill(_, c) | Obstacle::Zone(_, c) => *c,
         })
         .fold(f64::from(own), f64::max);
     // Far from every obstacle the field only needs to be known up to a cap: past
@@ -600,7 +831,7 @@ fn fill_zone(board: &Board, conn: &Connectivity, stitch: &Stitching, index: usiz
     let mut buckets = Buckets::new(Point::new(x0, y0), Point::new(x0 + nx as i32 * h, y0 + ny as i32 * h), 1000);
     for (k, obstacle) in obstacles.iter().enumerate() {
         let (lo, hi) = match obstacle {
-            Obstacle::Keep(shape, _) => shape.bounds(),
+            Obstacle::Keep(shape, _) | Obstacle::Drill(shape, _) => shape.bounds(),
             Obstacle::Zone(outline, _) => super::bounds_of(outline).unwrap_or_default(),
         };
         buckets.insert(k as u32, Point::new(lo.x - reach, lo.y - reach), Point::new(hi.x + reach, hi.y + reach));
@@ -614,11 +845,13 @@ fn fill_zone(board: &Board, conn: &Connectivity, stitch: &Stitching, index: usiz
     // The base field: how far inside the fill region each sample is, before the
     // thermal gaps, and the thermal gaps.
     let edge_clearance = f64::from(rules.edge_clearance);
+    let trace_slack = 2. * f64::from(h) + f64::from(margin);
     let keep = |p: Point| -> f32 {
-        let mut v = polygon_depth(&zone.outline, p).min(polygon_depth(&board.outline, p) - edge_clearance) as f32;
+        let mut v = polygon_depth(&zone.outline, p).min(boundary.edge_depth(p, edge_clearance, trace_slack)) as f32;
         for &k in buckets.near(p) {
             let d = match &obstacles[k as usize] {
                 Obstacle::Keep(shape, c) => shape.distance_to_point(p) - c,
+                Obstacle::Drill(shape, c) => -shape.depth(p) - c,
                 Obstacle::Zone(outline, c) => -polygon_depth(outline, p) - c,
             };
             v = v.min(d as f32);
@@ -734,7 +967,7 @@ fn fill_zone(board: &Board, conn: &Connectivity, stitch: &Stitching, index: usiz
     }
     let mut pieces: Vec<FillPiece> = outers
         .into_iter()
-        .map(|outer| FillPiece { outer, holes: vec![] })
+        .map(|outer| FillPiece::polygon(outer, vec![]))
         .collect();
     // Each hole goes to the smallest outer ring that holds it.
     for hole in holes {
@@ -749,31 +982,7 @@ fn fill_zone(board: &Board, conn: &Connectivity, stitch: &Stitching, index: usiz
             pieces[k].holes.push(hole);
         }
     }
-    let before = pieces.len();
-    pieces.retain(|piece| {
-        let (pmin, pmax) = piece.bounds();
-        same_net.iter().any(|&i| {
-            let (lo, hi) = conn.items[i].shape.bounds();
-            lo.x <= pmax.x && hi.x >= pmin.x && lo.y <= pmax.y && hi.y >= pmin.y
-                && piece.touches(&conn.items[i].shape)
-        })
-    });
-    report.islands_removed = before - pieces.len();
-    // Largest first: the order a painter draws them in, and the one they are read in.
-    pieces.sort_by(|a, b| b.area().total_cmp(&a.area()));
-    report.pieces = pieces.len();
-    report.area = pieces.iter().map(FillPiece::area).sum::<f64>() + 0.;
-    if pieces.is_empty() {
-        report.empty_because = Some(if before > 0 {
-            format!(
-                "no piece of it reaches any {0} copper (a pad, track or via of {0}), and a piece that joins nothing is an island, which is removed",
-                zone.net
-            )
-        } else {
-            "nothing is left of it once the clearances to other copper and to the board edge are kept".into()
-        });
-    }
-    (pieces, report)
+    (pieces, report, same_net)
 }
 
 /// The zero contour of a field, as closed rings in board micrometres, the fill

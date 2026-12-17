@@ -58,6 +58,8 @@ mod section_rollover;
 mod extended_eave_rim;
 #[path = "fillet/sphere_rim.rs"]
 mod sphere_rim;
+#[path = "fillet/g2_turned.rs"]
+mod g2_turned;
 #[path = "fillet/torus_chart.rs"]
 mod torus_chart;
 #[path = "fillet/cone_sphere_chart.rs"]
@@ -94,6 +96,8 @@ pub use linear_asym::chamfer_edges_asymmetric_linear;
 mod chamfer_star;
 #[path = "fillet/edges.rs"]
 pub mod edges;
+#[path = "fillet/wider_crease.rs"]
+mod wider_crease;
 #[path = "fillet/convex_core.rs"]
 mod convex_core;
 #[path = "fillet/drafted_prism.rs"]
@@ -135,7 +139,7 @@ mod spine_first;
 
 pub use edges::{
     chamfer_edge, chamfer_edge_angle, chamfer_edge_asymmetric, chamfer_edges_angle,
-    chamfer_edges_asymmetric, fillet_edge, fillet_edge_conic, fillet_edges, fillet_edges_conic, fillet_edges_conic_distances, fillet_edges_conic_setback, fillet_edges_reported, fillet_edges_reported_at_offset,
+    chamfer_edges_asymmetric, chamfer_edges_asymmetric_as_selected, fillet_edge, fillet_edge_conic, fillet_edges, fillet_edges_conic, fillet_edges_conic_distances, fillet_edges_conic_setback, fillet_edges_reported, fillet_edges_reported_at_offset,
     fillet_edge_g2, fillet_edge_g2_quartic, fillet_edges_g2, fillet_edges_g2_quartic, fillet_edges_reentrant_miter, fillet_edges_radii, fillet_edges_setback, fillet_edges_variable, fillet_edges_variable_law, fillet_edges_variable_vertex_radii,
     BlendSelection,
 };

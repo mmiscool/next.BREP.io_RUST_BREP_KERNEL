@@ -129,6 +129,10 @@ pub struct SheetDrawing {
 /// writer transforms nothing.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ViewDrawing {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(rename = "stageVolumes", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub stage_volumes: std::collections::BTreeMap<String, f64>,
     /// The placed view's id (`SV2`).
     pub id: String,
     /// The saved PMI view it places (`VIEW1`).
@@ -242,6 +246,8 @@ impl ViewDrawing {
     /// row and a grab rect on the paper.
     fn empty(placed: &PlacedView, name: String) -> ViewDrawing {
         ViewDrawing {
+            stage: None,
+            stage_volumes: Default::default(),
             id: placed.id.clone(),
             view: placed.view.clone(),
             name,
@@ -906,6 +912,59 @@ pub fn project_sheet_with(
     context: &super::frame::FrameContext,
     mode: &mut LinesMode,
 ) -> SheetDrawing {
+    project_sheet_staged(model, sheet, views, report, context, mode, &Stages::default())
+}
+
+pub(crate) struct StageModel {
+    pub scene: RenderScene,
+    pub report: Option<brep_kernel::PmiReport>,
+    pub volumes: std::collections::BTreeMap<String, f64>,
+}
+
+pub(crate) type Stages = std::collections::BTreeMap<String, Result<StageModel, String>>;
+
+pub(crate) fn project_sheet_staged(
+    model: &Model,
+    sheet: &super::Sheet,
+    views: &[PmiView],
+    report: Option<&brep_kernel::PmiReport>,
+    context: &super::frame::FrameContext,
+    mode: &mut LinesMode,
+    stages: &Stages,
+) -> SheetDrawing {
+    let unposed = Unposed::new();
+    let mut project = |placed: &PlacedView, source: &PlacedView, derived: Option<Derived>, letter: Option<&str>| {
+        let saved = views.iter().find(|v| v.id == placed.view);
+        let Some(stage) = source.stage.as_ref() else {
+            return project_view_through(model, placed, saved, report.and_then(|r| r.view(&placed.view)), derived, letter, mode);
+        };
+        // Isolated handles are meaningful only inside this scene. Never send
+        // them to the document's deferred runner.
+        let mut out = match stages.get(stage) {
+            Some(Ok(snapshot)) if !source.three_d => {
+                let local = Model { scene: &snapshot.scene, unposed: &unposed, env: model.env };
+                let pmi = snapshot.report.as_ref().and_then(|r| r.view(&placed.view));
+                let mut out = project_view_through(&local, placed, saved, pmi, derived, letter, &mut LinesMode::Compute);
+                for name in &out.solids {
+                    if let Some(&volume) = snapshot.volumes.get(name) {
+                        out.stage_volumes.insert(name.clone(), volume);
+                    }
+                }
+                out
+            }
+            result => {
+                let mut out = ViewDrawing::empty(placed, saved.map(|v| v.name.clone()).unwrap_or_default());
+                out.error = match result {
+                    Some(Err(reason)) => reason.clone(),
+                    Some(Ok(_)) => "Live 3D requires the document stage".into(),
+                    None => "Fabrication stage unavailable".into(),
+                };
+                out
+            }
+        };
+        out.stage = Some(stage.clone());
+        out
+    };
     let (width_mm, height_mm) = sheet.millimetres();
     // PLAIN placements first, then the DERIVED ones: a section's camera and a
     // detail's circle are both read off where their anchors landed in the
@@ -927,7 +986,7 @@ pub fn project_sheet_with(
                 // row and a grab rect on the paper.
                 ViewDrawing::empty(placed, saved.map(|v| v.name.clone()).unwrap_or_default())
             } else {
-                project_view_through(model, placed, saved, report.and_then(|report| report.view(&placed.view)), None, letter.as_deref(), mode)
+                project(placed, placed, None, letter.as_deref())
             }
         })
         .collect();
@@ -936,15 +995,7 @@ pub fn project_sheet_with(
         match detail_setup(sheet, &drawn, circle, views) {
             Err(error) => drawn[index].error = error,
             Ok((setup, source, mark)) => {
-                drawn[index] = project_view_through(
-                    model,
-                    placed,
-                    views.iter().find(|view| view.id == placed.view),
-                    report.and_then(|report| report.view(&placed.view)),
-                    Some(Derived::Detail(setup)),
-                    None,
-                    mode,
-                );
+                drawn[index] = project(placed, &sheet.views[source], Some(Derived::Detail(setup)), None);
                 let mark = DetailMark { id: placed.id.clone(), ..mark };
                 drawn[source].detail_marks.push(mark);
                 let source_placed = &sheet.views[source];
@@ -957,15 +1008,7 @@ pub fn project_sheet_with(
         match section_setup(sheet, &drawn, placed, cut, views) {
             Err(error) => drawn[index].error = error,
             Ok((setup, source, mark)) => {
-                drawn[index] = project_view_through(
-                    model,
-                    placed,
-                    views.iter().find(|view| view.id == placed.view),
-                    report.and_then(|report| report.view(&placed.view)),
-                    Some(Derived::Section(setup)),
-                    None,
-                    mode,
-                );
+                drawn[index] = project(placed, &sheet.views[source], Some(Derived::Section(setup)), None);
                 // The LINE goes on the source, where it was picked. Its own
                 // bounds grow to take it in, so dragging that placement still
                 // grabs everything it draws.
@@ -983,9 +1026,13 @@ pub fn project_sheet_with(
         }
         let Some(label) = drawn[index].section.as_ref().map(|section| section.label.clone()) else { continue };
         let Some(view) = views.iter().find(|view| view.id == placed.view) else { continue };
+        let report = match &placed.stage {
+            None => report,
+            Some(stage) => stages.get(stage).and_then(|s| s.as_ref().ok()).and_then(|s| s.report.as_ref()),
+        };
         let Some((point, normal)) = view.section_plane_in(report.and_then(|report| report.view(&placed.view))) else { continue };
         for (other, source) in sheet.views.iter().enumerate() {
-            if other == index || source.section.is_some() || source.detail.is_some() {
+            if other == index || source.stage != placed.stage || source.section.is_some() || source.detail.is_some() {
                 continue;
             }
             if drawn[other].section.is_some() || !drawn[other].error.is_empty() {

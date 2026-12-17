@@ -398,20 +398,12 @@ pub(super) fn collect_step_solids(text: &str) -> Result<ImportedBodies, String> 
     collect_step_solids_with(text, false, true)
 }
 
-/// `BREP_IMPORT_LEAN`: an import whose caller drops the trim readings (the
+/// [`collect_step_solids`] for a caller that drops the trim readings (the
 /// IMPORT3D feature: it keeps the solids, appearances and closure notes, and
-/// has no channel for diagnostics) builds without them, and the Parasolid
-/// translation solves each exact intersection station once. Nothing a body is
-/// built from changes: the readings only read the chosen trims, and a station
-/// is the same solve at k/s and 2k/2s. Default on; `=0` builds the readings
-/// and solves every station as before.
-pub(crate) fn import_lean() -> bool {
-    switch!("BREP_IMPORT_LEAN", true)
-}
-
-/// [`collect_step_solids`] for a caller that drops the trim readings.
+/// has no channel for diagnostics): it builds without them. Nothing a body is
+/// built from changes: the readings only read the chosen trims.
 pub(super) fn collect_step_solids_dropping_readings(text: &str) -> Result<ImportedBodies, String> {
-    collect_step_solids_with(text, false, !import_lean())
+    collect_step_solids_with(text, false, false)
 }
 
 /// [`collect_step_solids`], with `sheets` building each OPEN_SHELL as a sheet
@@ -488,8 +480,7 @@ pub(super) fn collect_step_solids_with(text: &str, sheets: bool, readings: bool)
     // body is a MANIFOLD_SOLID_BREP (analytic/NURBS shell) or a FACETED_BREP
     // (planar polygon closed-shell); both wrap a CLOSED_SHELL as their shell arg.
     let mut bodies = flat_step_bodies(&resolver, &entities);
-    // ONE-FACE SURFACE MODELS (`BREP_STEP_SKIP_ONE_FACE_SURFACE_MODELS`, default
-    // on, =0 restores): a SHELL_BASED_SURFACE_MODEL shell of a single face is
+    // A SHELL_BASED_SURFACE_MODEL shell of a single face is
     // reference geometry, never a part. Closed, it was dropped after it built
     // (the one-face arm below); open, it failed as a sheet. Either way the
     // build was thrown away, so where sheets are not asked for it is now not
@@ -497,7 +488,7 @@ pub(super) fn collect_step_solids_with(text: &str, sheets: bool, readings: bool)
     // beside its 210 solids, and building them took most of its 19-minute
     // import.
     let mut sheets_skipped = 0usize;
-    if !resolver.sheets && crate::switch!("BREP_STEP_SKIP_ONE_FACE_SURFACE_MODELS", true) {
+    if !resolver.sheets {
         bodies.retain(|body| match *body {
             StepBody::SurfaceModelShell { shell_ref, .. } if shell_face_count(&resolver, shell_ref).is_some_and(|faces| faces <= 1) => {
                 sheets_skipped += 1;
@@ -1190,21 +1181,7 @@ impl<'a> StructureIndex<'a> {
 /// else `fallback` (its product's, or the file's). Both assembly lanes and the
 /// flat lane build every body at this scale, and key their build caches by it.
 pub(super) fn body_scale(units: &RepresentationUnits, body: StepBody, owners: &[usize], fallback: f64) -> f64 {
-    if per_representation_units() {
-        units.body(body, owners).unwrap_or(fallback)
-    } else {
-        fallback
-    }
-}
-
-/// `BREP_IMPORT_REPRESENTATION_UNITS`: a body is built at the unit of the
-/// representation that lists it ([`RepresentationUnits`]), not at one scale for
-/// its whole product (or, with no product structure, for the whole file), and
-/// a NAUO's placement frames and a mapped item's origin and target at their
-/// representations' units. Default on; `=0` restores the product (or file)
-/// scale for all of them.
-pub(super) fn per_representation_units() -> bool {
-    switch!("BREP_IMPORT_REPRESENTATION_UNITS", true)
+    units.body(body, owners).unwrap_or(fallback)
 }
 
 /// Solid-brep entity ids belonging to a PRODUCT_DEFINITION (in the part's own
@@ -1280,7 +1257,7 @@ pub(super) fn resolve_structure_edges(
                     // `mapping_origin` at the mapped representation's unit,
                     // `mapping_target` at the unit of the parent's
                     // representation that holds the mapped item.
-                    Some(item) if per_representation_units() => {
+                    Some(item) => {
                         let parent = Resolver::new(structure.entities, parent_scale);
                         let owners = node_representations(structure, &parent, edge.parent_pd);
                         let units = &structure.units;
@@ -1288,7 +1265,6 @@ pub(super) fn resolve_structure_edges(
                         let target = units.item(item.item, &owners).unwrap_or(parent_scale);
                         mapped_item_transform(structure.entities, item, origin, target)
                     }
-                    Some(item) => mapped_item_transform(structure.entities, item, child_scale, parent_scale),
                     // Unreachable: a Mapped edge is only built from a MappedItem.
                     None => Ok(mat4_identity()),
                 }
@@ -1359,10 +1335,7 @@ fn resolve_rep_rel_transform(
     // one, else at the unit of the product on that side.
     let (side1, side2) = if child_is_rep2 { (parent, child) } else { (child, parent) };
     let own = |representation: usize, fallback: f64| {
-        per_representation_units()
-            .then(|| units.representation(representation))
-            .flatten()
-            .unwrap_or(fallback)
+        units.representation(representation).unwrap_or(fallback)
     };
     let reader1 = side1.with_length_scale(own(rep1, side1.length_scale));
     let reader2 = side2.with_length_scale(own(rep2, side2.length_scale));
@@ -1516,12 +1489,10 @@ pub(super) fn resolve_assembly(
     // scale sizes and places every product of the other units wrong. A product
     // with no resolvable context falls back to the file-global scale, so a
     // single-context file reads every length exactly as before.
-    // `BREP_IMPORT_PRODUCT_UNITS=0` reads the whole file at the global scale.
     let structure = StructureIndex::new(entities);
     let global = resolver.length_scale;
-    let per_product = switch!("BREP_IMPORT_PRODUCT_UNITS", true);
     let mut scales = super::assembly::ProductScales::new(&structure, global);
-    let mut scale_of = |pd: usize| if per_product { scales.get(pd) } else { global };
+    let mut scale_of = |pd: usize| scales.get(pd);
     let ResolvedEdges {
         edges,
         transforms,

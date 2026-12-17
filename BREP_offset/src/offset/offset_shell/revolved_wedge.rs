@@ -840,7 +840,7 @@ fn build_region(
 /// Build the grown meridian first, then intersect its revolution with the cap
 /// half-spaces. Moving a retained cap destroys rotational symmetry; clipping
 /// after revolution preserves its true planar section through the fold.
-/// `BREP_OFFSET_TORUS_RETAINED_CAP` is default on; `=0` restores the refusal. Only convex azimuth wedges
+/// Only convex azimuth wedges
 /// with distinct cap planes are taken; reflex and half-turn sweeps retain the
 /// pipeline's existing behavior.
 pub(super) fn retained_cap_shell(
@@ -848,7 +848,7 @@ pub(super) fn retained_cap_shell(
     openings: &[u64],
     distance: f64,
 ) -> Option<OffsetShellResultRecord> {
-    if !switch!("BREP_OFFSET_TORUS_RETAINED_CAP", true) { return None; }
+
     match retained_cap_build(source, openings, distance) {
         Ok(result) => result,
         Err(error) => { os_debug!("retained torus cap declined: {error}"); None }

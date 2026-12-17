@@ -50,8 +50,8 @@ pub fn import_parasolid_report(text: &str) -> Result<ParasolidImportReport, Stri
 }
 
 /// [`import_parasolid_report`] for a caller that drops the report's
-/// diagnostics (the IMPORT3D feature): under `BREP_IMPORT_LEAN` the STEP
-/// build skips its trim readings. The bodies are the same.
+/// diagnostics (the IMPORT3D feature): the STEP build skips its trim
+/// readings. The bodies are the same.
 pub fn import_parasolid_bodies(text: &str) -> Result<ParasolidImportReport, String> {
     let file = parse_xt_text(text).map_err(|e| format!("parasolid_import: {e}"))?;
     import_file(&file, false)

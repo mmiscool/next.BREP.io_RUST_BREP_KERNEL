@@ -62,6 +62,7 @@ impl EngineState {
         }
         let had_pmi = self.pmi_selected_view.take().is_some() || had_pmi_annotation;
         let had_sheet = self.sheet_selected_object.take().is_some();
+        self.sheet_weld_callout = None;
         let had_datums = !self.emphasis.selected_datums.is_empty();
         let had = had_context
             || had_constraint
@@ -181,6 +182,40 @@ impl EngineState {
         }
         self.set_selection(&solids, &in_scene_faces, &[], &datums);
         self.selected_feature = Some((id.to_string(), FeatureSelection::of(&self.emphasis)));
+        true
+    }
+
+    /// Select a weld's geometry, or its current references for a weld marker.
+    pub fn select_weld_joint(&mut self, id: &str) -> bool {
+        let Some(index) = self.history.index_of(id) else { return false };
+        if self.run_pending() || !self.history.feature_type(index).is_some_and(|kind| brep_kernel::is_weld_type(&kind)) {
+            return false;
+        }
+        self.pmi_selected_view = None;
+        if self.pmi_selected_annotation.take().is_some() {
+            self.refresh_pmi_overlay();
+        }
+        self.select_feature(id);
+        if self.emphasis.selected_solids.is_empty() && self.emphasis.selected_faces.is_empty() {
+            if let Some(row) = self.weld_joint_rows().into_iter().find(|row| row.id == id) {
+                let mut solids = row.bodies;
+                solids.extend(row.participants.into_iter().filter(|part| part.present).map(|part| part.solid));
+                let mut faces = row.solved_faces;
+                let mut edges = Vec::new();
+                for reference in row.references.into_iter().filter(|_| row.kind != "WELD.CUSTOM") {
+                    match reference.kind {
+                        Some("FACE") => faces.push(reference.name),
+                        Some("EDGE") => edges.push(reference.name),
+                        Some("SOLID") => solids.push(reference.name),
+                        Some("COMPONENT") => solids.extend(self.component_member_solids(&reference.name)),
+                        Some("PATH") if self.scene.solid(&reference.name).is_some() => solids.push(reference.name),
+                        _ => {}
+                    }
+                }
+                self.set_selection(&solids, &faces, &edges, &[]);
+                self.selected_feature = Some((id.to_owned(), FeatureSelection::of(&self.emphasis)));
+            }
+        }
         true
     }
 

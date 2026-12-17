@@ -1,5 +1,4 @@
-//! A body grown by at least the radius of a straight bore through it
-//! (`BREP_OFFSET_BORE_DIMPLES`, default on; `=0` leaves the growth filled).
+//! A body grown by at least the radius of a straight bore through it.
 //!
 //! The parallel body closes the bore, but not flat: each end keeps a dimple
 //! where the rolling ball about the bore's rim reaches the axis, at
@@ -23,24 +22,6 @@ use crate::analytic_surface::AnalyticSurface;
 use crate::topology::{BrepSolid, FaceRecord};
 use crate::{boolean_operation, classify_point, make_arc, make_line, revolve_profile_brep_seamed, BooleanOperation, BooleanOptions, PointClass, Vec3};
 use std::f64::consts::PI;
-
-pub(super) fn bore_dimples_enabled() -> bool {
-    switch!("BREP_OFFSET_BORE_DIMPLES", true)
-}
-
-/// `BREP_OFFSET_DIMPLE_FAR_CAP` (default on; `=0` restores): a plane
-/// parallel to a bore's end plane, beyond the body from it, whose region
-/// misses the rim's disc, no longer bars the dimple, however near it stands
-/// (it is never nearer a dimple point than the rim; see `reach_of_others`).
-///
-/// Cause (brep-bench offset/wide-hole-plate-grown-by-its-hole, a plate 4 thick
-/// with a hole of radius 20 grown by 20): each end's dimple was declined for
-/// the plate's other face 4 away, and the grown body came out filled
-/// (volume +4819 over the closed form).
-fn dimple_far_cap_on() -> bool {
-    switch!("BREP_OFFSET_DIMPLE_FAR_CAP", true)
-}
-
 
 /// A straight bore: a point on its axis, the unit axis, its radius and the
 /// axial span its cylinder faces cover (from the point).
@@ -378,14 +359,14 @@ fn reach_of_others(source: &BrepSolid, bore: &Bore, t: f64, out: Vec3, distance:
             let straight = edges.iter().all(|edge| edge.curve.straight_segment(1e-9 * scale).is_some());
             square && below && within && straight
         };
-        // A far cap (`BREP_OFFSET_DIMPLE_FAR_CAP`): a plane parallel to the end
+        // A far cap: a plane parallel to the end
         // plane, below it, whose region holds no point of the rim's disc. A
         // dimple point P (over the disc, ρ < r, at height h > 0) and a cap
         // point Q (ρ ≥ r, height below 0) are at least r − ρ apart across and
         // h apart along, so |PQ| is at least P's distance to the rim. The
         // cap's region misses the disc when its boundary does (every edge
         // sample at ρ ≥ r) and it does not hold the axis's foot.
-        let far_cap = !side && planar && dimple_far_cap_on() && {
+        let far_cap = !side && planar && {
             let normal = match (face.surface.domain_u(), face.surface.domain_v()) {
                 (Ok([u0, u1]), Ok([v0, v1])) => face.surface.normal(0.5 * (u0 + u1), 0.5 * (v0 + v1)).ok(),
                 _ => None,
@@ -440,7 +421,7 @@ fn dimple(centre: Vec3, out: Vec3, r: f64, d: f64) -> Result<BrepSolid, String> 
 /// qualifying bore carved, or `None` when there is none to carve or any step
 /// declines.
 pub(super) fn carve_bore_dimples(source: &BrepSolid, grown: &BrepSolid, distance: f64) -> Option<BrepSolid> {
-    if !bore_dimples_enabled() || !(distance > 0.0) {
+    if !(distance > 0.0) {
         return None;
     }
     let scale = crate::solid_scale(source).max(1.0);
@@ -517,7 +498,7 @@ impl WideRim {
 /// rims whose rounding is the torus exactly. Ends that do not qualify are
 /// left out (their rims are rounded as any other join).
 pub(super) fn wide_bore_rims(source: &BrepSolid, distance: f64) -> Vec<WideRim> {
-    if !bore_dimples_enabled() || !(distance > 0.0) {
+    if !(distance > 0.0) {
         return Vec::new();
     }
     let scale = crate::solid_scale(source).max(1.0);

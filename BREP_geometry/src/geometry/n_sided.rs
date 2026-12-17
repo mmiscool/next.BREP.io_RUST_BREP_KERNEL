@@ -504,6 +504,7 @@ fn fill_at(
                 // the cut; it is removed where the curve is unchanged without
                 // it (within SLIVER_KNOT_TOLERANCE of its size), side and
                 // field alike (a field with a zero pole keeps its knots).
+                #[allow(deprecated)]
                 if sliver_knots_on() {
                     let size = polyline_extent(&oriented[index])?.max(f64::MIN_POSITIVE);
                     oriented[index] = without_sliver_knots(&oriented[index], SLIVER_KNOT_TOLERANCE * size);
@@ -1733,6 +1734,7 @@ fn interior_knots(curve: &NurbsCurve, mirrored: bool) -> Vec<f64> {
 
 /// `BREP_N_SIDED_SLIVER_KNOTS` (on by default; `=0` keeps every knot): see
 /// `without_sliver_knots`.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn sliver_knots_on() -> bool {
     crate::switch!(live "BREP_N_SIDED_SLIVER_KNOTS", true)
 }

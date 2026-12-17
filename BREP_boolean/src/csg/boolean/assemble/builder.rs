@@ -241,11 +241,6 @@ pub(super) fn source_edge(source: &FragmentEdgeSource, index: &AssembleIndex) ->
     }
 }
 
-/// Same-binary attribution for the identity index; never an acceptance switch.
-fn weld_index_on() -> bool {
-    switch!("BREP_ASSEMBLY_MEMO", true)
-}
-
 /// Index the exact identity exclusion already enforced by the weld. Keep
 /// every possible candidate (including duplicate keys) in insertion order;
 /// geometry, incidence and tangent-side acceptance still run unchanged.
@@ -261,7 +256,7 @@ pub struct WeldCandidates {
 
 impl WeldCandidates {
     pub(super) fn for_assembly() -> Self {
-        Self { vertex_candidates: switch!("BREP_ASSEMBLY_VERTEX_INDEX", true).then(Default::default), ..Self::default() }
+        Self { vertex_candidates: Some(Default::default()), ..Self::default() }
     }
 
     fn push(&mut self, key: Option<(u8, u64)>) {
@@ -271,7 +266,7 @@ impl WeldCandidates {
     }
 
     fn candidates(&mut self, source: Option<(u8, u64)>) -> Vec<usize> {
-        let mut result = if let Some(key) = source {
+        let result = if let Some(key) = source {
             let mut indices = self.by_key.get(&key).cloned().unwrap_or_default();
             for (operand, bucket) in &self.by_operand {
                 if *operand != Some(key.0) { indices.extend_from_slice(bucket); }
@@ -281,8 +276,6 @@ impl WeldCandidates {
         } else { (0..self.indexed).collect() };
         self.exhaustive += self.indexed;
         self.offered += result.len();
-        // Diagnostic attribution only; both paths retain identical ordering.
-        if !weld_index_on() { result = (0..self.indexed).collect(); }
         result
     }
 }

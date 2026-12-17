@@ -97,7 +97,7 @@ impl<'a> ConvexSweep<'a> {
     /// [`ConvexSweep::ring_harmonic`] with the pose at t and its second turn
     /// read once (`velocity` reads the same turn at each of the four).
     fn ring_harmonic_with(&self, pose: &Rigid, second: &Rigid, psi: f64) -> (f64, f64, f64) {
-        if !ring_radial_on() {
+        if !ring_radial_on_switch() {
             let g = |v: f64| pose.rotate(self.ring_normal(psi, v)).dot(self.motion.velocity_with(second, pose.apply(self.ring_at(psi, v))));
             let (g0, g1, g2, g3) = (g(0.0), g(0.5 * PI), g(PI), g(1.5 * PI));
             return (0.5 * (g0 - g2), 0.5 * (g1 - g3), 0.25 * (g0 + g1 + g2 + g3));
@@ -234,7 +234,7 @@ impl<'a> ConvexSweep<'a> {
                 Some(memo) => memo.read(self.motion, t),
                 None => self.motion.pose_and_second(t),
             };
-            if ring_radial_on() {
+            if ring_radial_on_switch() {
                 let radial = self.ring_radial(psi);
                 let (lower, upper) = Self::branches_of(self.ring_harmonic_radial(&pose, &second, radial))?;
                 let v = if branch == 0 { lower } else { upper };
@@ -641,7 +641,7 @@ impl<'a> ConvexSweep<'a> {
     /// `span` (a band takes its whole chart).
     pub(super) fn ring_sheet_surface_over(&self, sheet: SheetId, lo: f64, hi: f64, span: (f64, f64)) -> Result<SheetSurface, KernelRefusal> {
         match sheet {
-            SheetId::Envelope(..) | SheetId::Collar(..) if ring_adaptive_on() || matches!(sheet, SheetId::Collar(..)) => self.ring_envelope_adaptive(sheet, lo, hi, span),
+            SheetId::Envelope(..) | SheetId::Collar(..) if ring_adaptive_on_switch() || matches!(sheet, SheetId::Collar(..)) => self.ring_envelope_adaptive(sheet, lo, hi, span),
             SheetId::Envelope(..) => {
                 let (mut nu, mut nt) = (32usize, 16usize);
                 loop {
@@ -844,7 +844,12 @@ pub struct RingCollar {
 /// collar there ([`RingCollar`], `SheetId::Collar`) instead of declined by
 /// [`RING_BRANCH_MARGIN`]. A motion with no such point is still declined by
 /// the margin where its branches all but meet.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn ring_collar_on() -> bool {
+    ring_collar_on_switch()
+}
+
+pub(crate) fn ring_collar_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_RING_COLLAR", true)
 }
 
@@ -927,13 +932,23 @@ pub const RING_BRANCH_MARGIN: f64 = 0.015;
 
 /// `BREP_SWEEP_RING_RADIAL` (default on; `=0` reads them at each point): the
 /// grazing harmonic reads e(ψ) and the quarter angles' cosines and sines once.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn ring_radial_on() -> bool {
+    ring_radial_on_switch()
+}
+
+pub(crate) fn ring_radial_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_RING_RADIAL", true)
 }
 
 /// `BREP_SWEEP_RING_POSE_MEMO` (default on; `=0` reads each pose afresh): the
 /// trims' flux keeps, per scanline, the few poses its world reads share.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn ring_pose_memo_on() -> bool {
+    ring_pose_memo_on_switch()
+}
+
+pub(crate) fn ring_pose_memo_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_RING_POSE_MEMO", true)
 }
 
@@ -967,13 +982,23 @@ fn quarter_trig() -> &'static [(f64, f64); 4] {
 
 /// `BREP_SWEEP_RING_WORLD` (default on; `=0` reads the whole point): the
 /// trims' flux reads a ring envelope's world point alone (`ring_world`).
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn ring_world_on() -> bool {
+    ring_world_on_switch()
+}
+
+pub(crate) fn ring_world_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_RING_WORLD", true)
 }
 
 /// `BREP_SWEEP_RING_TRIM` (on unless =0): a ring tumbled by two turns that the
 /// lofted walls refuse is swept by the trim engine.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn ring_trim_on() -> bool {
+    ring_trim_on_switch()
+}
+
+pub(crate) fn ring_trim_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_RING_TRIM", true)
 }
 
@@ -990,11 +1015,10 @@ pub fn sweep_ring_tumbled(centre: Vec3, axis: Vec3, major: f64, minor: f64, moti
     }
     let torus = Torus::new(centre, axis, major, minor)?;
     let degrees = motion.rates.iter().fold(0.0f64, |a, r| a.max(r.abs())) * (to - from).to_degrees();
-    // Past about 200° of the fastest turn the pose grid grows past the time a
-    // caller can wait: refused before the work. A whole turn (about a minute)
-    // is taken under the tip switch, which closes the turn's self-meetings.
-    let longest = if tip_splice_on() { 360.0 } else { 200.0 };
-    if degrees > longest + 1e-9 {
+    // Past a whole turn of the fastest turn the pose grid grows past the time
+    // a caller can wait: refused before the work. A whole turn (about a
+    // minute) is taken: the tip splice closes the turn's self-meetings.
+    if degrees > 360.0 + 1e-9 {
         return Err(refuse("trim_ring_range", format!("a tumble of {degrees:.0}° is longer than the ring's trim route takes in time")));
     }
     // Branches all but meeting somewhere (the margin between the tube's
@@ -1018,7 +1042,7 @@ pub fn sweep_ring_tumbled(centre: Vec3, axis: Vec3, major: f64, minor: f64, moti
     let columns = 81;
     // Where the branches all but meet (`BREP_SWEEP_RING_MEETING`): the poses
     // stretched in time as the envelope chart's rows are.
-    let stretch = if ring_meeting_on() && !ring_collar_on() {
+    let stretch = if ring_meeting_on() && !ring_collar_on_switch() {
         let probe = PoseGrid::new(motion, &torus, from, to, 2);
         ConvexSweep::new_ring(&torus, motion, &probe).ok().and_then(|s| s.ring_meeting_warp(from, to, rows, columns)).map(|w| w.time)
     } else {
@@ -1031,7 +1055,7 @@ pub fn sweep_ring_tumbled(centre: Vec3, axis: Vec3, major: f64, minor: f64, moti
     let mut last = None;
     for seam in seams {
         let mut sweep = ConvexSweep::new_ring_with_seam(&torus, motion, &grid, seam.to_radians())?;
-        if ring_collar_on() {
+        if ring_collar_on_switch() {
             match sweep.ring_collars(from, to) {
                 Some(collars) => sweep.collars = collars,
                 None => {
@@ -1045,9 +1069,9 @@ pub fn sweep_ring_tumbled(centre: Vec3, axis: Vec3, major: f64, minor: f64, moti
         let mut arrangement = sweep.arrangement(rows, columns);
         let mut closure = arrangement.close(1e-2 * size, 2e-2 * size);
         // Each face through a double curve's two preimages cut between them
-        // (the switch) and closed again; cuts after which the sheets no
-        // longer close as before are undone.
-        if tip_splice_on() && closure.is_closed_surface() {
+        // and closed again; cuts after which the sheets no longer close as
+        // before are undone.
+        if closure.is_closed_surface() {
             let before = arrangement.clone();
             if sweep.cut_self_meeting_loops(&mut arrangement, 2e-2 * size) > 0 {
                 let again = arrangement.close(1e-2 * size, 2e-2 * size);
@@ -1077,7 +1101,7 @@ pub fn sweep_ring_tumbled(centre: Vec3, axis: Vec3, major: f64, minor: f64, moti
         // `BREP_SWEEP_RING_ONE_FLUX=0` keeps it always), its size checks the
         // built volume below.
         let raw = sweep.flux_volume_raw(&arrangement, &closure, 400);
-        let given = (ring_one_flux_on() && raw.abs() > 1e-3 * size.powi(3)).then_some(raw);
+        let given = (ring_one_flux_on_switch() && raw.abs() > 1e-3 * size.powi(3)).then_some(raw);
         let body = sweep.build_with_sign(&arrangement, &closure, &refined, &solved, given)?;
         let problems = body.validate();
         if !problems.is_empty() {
@@ -1115,7 +1139,7 @@ pub(super) fn ring_branches_declined(torus: &Torus, motion: &TwoTurnMotion, from
     // switch), against the largest swing. (least, most)
     let margin_on = |seam: f64| -> Result<(f64, f64), KernelRefusal> {
         let mut sweep = ConvexSweep::new_ring_with_seam(torus, motion, &probe, seam.to_radians())?;
-        if ring_collar_on() {
+        if ring_collar_on_switch() {
             if let Some(collars) = sweep.ring_collars(from, to) {
                 sweep.collars = collars;
             }
@@ -1137,7 +1161,7 @@ pub(super) fn ring_branches_declined(torus: &Torus, motion: &TwoTurnMotion, from
     };
     // Without the collar the seam changes nothing; with it, any seam on which
     // the margin holds is one the route can sweep on.
-    let seams: &[f64] = if ring_collar_on() { &RING_SEAMS } else { &RING_SEAMS[..1] };
+    let seams: &[f64] = if ring_collar_on_switch() { &RING_SEAMS } else { &RING_SEAMS[..1] };
     let mut first = None;
     for &seam in seams {
         let (least, most) = margin_on(seam)?;
@@ -1153,14 +1177,24 @@ pub(super) fn ring_branches_declined(torus: &Torus, motion: &TwoTurnMotion, from
 /// `BREP_SWEEP_RING_ONE_FLUX` (default on; `=0` restores build's own sign
 /// reading): the ring route reads its trims' flux once, for the faces'
 /// orientation and the volume check both.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn ring_one_flux_on() -> bool {
+    ring_one_flux_on_switch()
+}
+
+pub(crate) fn ring_one_flux_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_RING_ONE_FLUX", true)
 }
 
 /// `BREP_SWEEP_RING_ADAPTIVE` (default on; `=0` restores the uniform fit): a ring envelope's carrier
 /// refined only where it misses ([`ConvexSweep::ring_envelope_adaptive`])
 /// instead of doubling every interval.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn ring_adaptive_on() -> bool {
+    ring_adaptive_on_switch()
+}
+
+pub(crate) fn ring_adaptive_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_RING_ADAPTIVE", true)
 }
 

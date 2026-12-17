@@ -56,9 +56,13 @@ pub use brep_boolean::*;
 #[path = "construction/solid_sweep.rs"]
 #[doc(hidden)]
 pub mod solid_sweep;
+// `clip_less_on` is deprecated (always on) and still re-exported until 0.41.0.
+#[allow(deprecated)]
 pub use solid_sweep::{
     clip_less_on, screw_profile_brep, sweep_clip_less, sweep_solid_within, OutlinePiece, ScrewStep, SolidMotion, SweepClip, SweptTool, SOLID_SWEEP_REFUSAL,
 };
+// `region_cut_on` is deprecated (always on) and still re-exported until 0.41.0.
+#[allow(deprecated)]
 pub use planar_region::{cut_planar_sweep_from_prism, region_cut_on, swept_region_holds, target_outline_holds};
 #[path = "construction/turn_window.rs"]
 mod turn_window;
@@ -103,6 +107,8 @@ pub use solid_sweep_upright::sweep_upright_along;
 #[path = "construction/solid_sweep_notch.rs"]
 #[doc(hidden)]
 pub mod solid_sweep_notch;
+// `notch_less_on` is deprecated (always on) and still re-exported until 0.41.0.
+#[allow(deprecated)]
 pub use solid_sweep_notch::{notch_less, notch_less_on};
 #[path = "construction/planar_region.rs"]
 #[doc(hidden)]
@@ -154,7 +160,7 @@ pub use sweep_ellipsoid::sweep_ellipsoid_along_line;
 pub mod sweep_topology;
 pub use sweep_topology::is_sweep_tight_bend;
 pub use sweep_topology::{
-    extrude_profile_brep, extrude_profile_brep_draft, fit_helix_curve, helix_sample_points,
+    extrude_profile_brep, extrude_profile_brep_draft, extrude_profile_brep_per_curve, fit_helix_curve, helix_sample_points,
     profile_anchor, rib_from_profile, sweep_bend_profile, sweep_closure, BendStation,
     JointContinuity, PathJoint, SweepClosure,
     RibExtrusion, RibNames, SweepPath, MAX_JOINT_TANGENT_BREAK, SWEEP_TIGHT_BEND_REFUSAL,
@@ -167,6 +173,7 @@ pub use sweep_topology::{
     sweep_profile_along_path_anchored,
     sweep_profile_helix,
     sweep_profile_twisted, sweep_profile_twisted_anchored, sweep_profile_twisted_within, sweep_profile_twisted_scaled,
+    sweep_profile_twisted_with_smooth_side,
     ProfileAnchor, SectionPlacement,
     StationBudget, SweepStationReport, SweptChain, SWEEP_DEFAULT_TOLERANCE, SWEEP_MAX_STATIONS,
     SWEEP_REFINEMENT_ROUNDS,
@@ -189,6 +196,7 @@ pub mod loft_topology;
 pub use loft_topology::{
     loft_profile_brep, loft_profile_brep_closed, loft_profile_brep_guided,
     loft_profile_brep_guided_frame, loft_profile_brep_tangent,
+    loft_profile_brep_with_smooth_side,
 };
 pub use loft_topology::loft_profile_brep_closed_shifted;
 

@@ -294,7 +294,7 @@ pub fn rebuild_loop_pcurves(
                 };
                 let du = shift(old_start.x, new_start.x, periods[0]);
                 let dv = shift(old_start.y, new_start.y, periods[1]);
-                for control in &mut pcurve.control_points {
+                for control in pcurve.control_points_mut() {
                     control.x += du * control.w;
                     control.y += dv * control.w;
                 }

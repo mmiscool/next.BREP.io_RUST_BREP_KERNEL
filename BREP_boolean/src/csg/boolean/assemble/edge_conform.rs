@@ -400,19 +400,13 @@ fn conform_overlapping_one_use_edges_pass(
     let geometric_tolerance = assembler.tolerance.max(1e-3);
     // This only rejects guides whose FIRST existing narrow-phase sample is
     // provably too far from the carrier. Keep candidate order and every
-    // projection/split/weld decision for survivors unchanged.
-    // `BREP_CONFORM_GUIDE_BOUNDS` default on since 2026-12-03 (`=0` off): the
-    // check mode over the 602 bench cases found no rejection the full scan
-    // would have accepted and no STEP change; nist-ctc-02's 1503-face cavity
-    // arrangement conformed in 5 s instead of 89 s.
+    // projection/split/weld decision for survivors unchanged. A check over
+    // the bench cases found no rejection the full scan would have accepted.
     let bounds_check = crate::switch!("BREP_CONFORM_GUIDE_BOUNDS_CHECK", false);
-    let bounds_on = bounds_check || crate::switch!("BREP_CONFORM_GUIDE_BOUNDS", true);
-    let bounds: HashMap<_, _> = if bounds_on {
-        candidates.iter().filter_map(|e| guide_carrier_bounds(e, geometric_tolerance).map(|b| (e.id, b))).collect()
-    } else { HashMap::default() };
-    let guide_starts: HashMap<_, _> = if bounds_on {
-        candidates.iter().filter_map(|e| e.curve.evaluate(e.t0).ok().map(|p| (e.id, p))).collect()
-    } else { HashMap::default() };
+    let bounds: HashMap<_, _> =
+        candidates.iter().filter_map(|e| guide_carrier_bounds(e, geometric_tolerance).map(|b| (e.id, b))).collect();
+    let guide_starts: HashMap<_, _> =
+        candidates.iter().filter_map(|e| e.curve.evaluate(e.t0).ok().map(|p| (e.id, p))).collect();
 
     // A split landing within the assembler's WELD radius of an endpoint mints a
     // piece whose chordal length is ≤ that same radius — which `Assembler::edge`
@@ -509,16 +503,14 @@ fn conform_overlapping_one_use_edges_pass(
                 ) {
                     continue;
                 }
-                if bounds_on {
-                    if let (Some(bound), Some(point)) = (bounds.get(&edge.id), guide_starts.get(&other.id)) {
-                        if [point.x, point.y, point.z].iter().all(|v| v.is_finite()) && !bound.contains(*point) {
-                            bounds_rejected += 1;
-                            if bounds_check {
-                                assert!(!edge_lies_on(other, edge, geometric_tolerance)?,
-                                    "conform guide bounds disagrees with projection: guide {} carrier {}", other.id, edge.id);
-                            }
-                            continue;
+                if let (Some(bound), Some(point)) = (bounds.get(&edge.id), guide_starts.get(&other.id)) {
+                    if [point.x, point.y, point.z].iter().all(|v| v.is_finite()) && !bound.contains(*point) {
+                        bounds_rejected += 1;
+                        if bounds_check {
+                            assert!(!edge_lies_on(other, edge, geometric_tolerance)?,
+                                "conform guide bounds disagrees with projection: guide {} carrier {}", other.id, edge.id);
                         }
+                        continue;
                     }
                 }
                 let lies_on = edge_lies_on(other, edge, geometric_tolerance)?;
@@ -783,7 +775,7 @@ fn conform_overlapping_one_use_edges_pass(
             }
         }
     }
-    if bounds_on && crate::imprint::profile_enabled() {
+    if crate::imprint::profile_enabled() {
         profile_line!("conform.guide_bounds candidates={} rejected={} check={}", candidates.len(), bounds_rejected, bounds_check);
     }
     let mut applied = false;

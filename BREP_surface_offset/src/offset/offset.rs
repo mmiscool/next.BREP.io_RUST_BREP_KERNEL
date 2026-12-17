@@ -860,6 +860,7 @@ fn revolved_arc_offset_surface(
 /// restores the fit): a circular cylinder's offset carrier is built exactly
 /// ([`cylinder_offset_surface`]). The carve's certificate of the same factor
 /// is row 35a's own switch (`carriers.rs`).
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn exact_cylinder_offsets_on() -> bool {
     switch!("BREP_OFFSET_EXACT_CYLINDER", true)
 }
@@ -1007,6 +1008,7 @@ pub fn transpose_offset_surface(surface: &NurbsSurface) -> Result<NurbsSurface, 
 
 /// `BREP_OFFSET_APEX_END_REACH` (default on; `=0` restores): see the RULED EXTENSION
 /// block of `offset_surface_constructed`.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn apex_end_reach_enabled() -> bool {
     switch!("BREP_OFFSET_APEX_END_REACH", true)
 }
@@ -1025,6 +1027,7 @@ pub fn apex_end_reach_enabled() -> bool {
 /// rounding (one tangent plane; a cone's apex has a cone of directions, and
 /// its image ring stays however small) closes on that exact image, weights
 /// kept.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn pole_collapse_enabled() -> bool {
     switch!("BREP_OFFSET_POLE_COLLAPSE", true)
 }
@@ -1167,6 +1170,7 @@ fn offset_surface_constructed(
     sphere_reading: &mut Option<f64>,
 ) -> Result<(NurbsSurface, OffsetSurfaceLane, Option<NurbsSurface>), KernelRefusal> {
     let (surface, lane, extended) = offset_surface_constructed_fitted(face, distance, extension, sphere_reading)?;
+    #[allow(deprecated)]
     if !pole_collapse_enabled() {
         return Ok((surface, lane, extended));
     }
@@ -1463,6 +1467,7 @@ fn offset_surface_constructed_fitted(
             // base ring at z = 0.6 above the grown base plane z = -1, the pair
             // was skipped on bounds and the ring stayed one-use
             // (brep-bench offset/cone-grown, non-integral genus).
+            #[allow(deprecated)]
             let apex_end_reach = apex_end_reach_enabled();
             let mut min_ruling = f64::MAX;
             let mut back_allowance = f64::MAX;
@@ -1659,6 +1664,7 @@ fn offset_surface_constructed_fitted(
     // reference the extension above settled on (so every growth decision is
     // the fit's own) and measured before it is kept; any decline falls through
     // to the fit below, unchanged.
+    #[allow(deprecated)]
     if !reparameterised && exact_cylinder_offsets_on() {
         if let Some(surface) = cylinder_offset_surface(reference, face.same_sense, distance)? {
             return Ok((surface, OffsetSurfaceLane::Analytic, extended_source));
@@ -1694,6 +1700,7 @@ fn offset_surface_constructed_fitted(
         },
     );
     let refined = refine_offset_fit(reference, &reference_offsets, distance, fitted)?;
+    #[allow(deprecated)]
     if extended_source.is_none() && fit_over_trim_on() {
         // The cropped support is returned as the surface the carrier is the
         // offset of, so a measurement reads it over the crop, not past it.
@@ -1718,6 +1725,7 @@ fn offset_surface_constructed_fitted(
 /// 7e-5 to 1.1e-4 at u = 0.917, OFF the face, against a contract of 2e-6, at
 /// every seam position of that kind. The shell then refused, or built off its
 /// oracle. Over the trim the same offset fits to 5e-8.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn fit_over_trim_on() -> bool {
     switch!("BREP_OFFSET_FIT_OVER_TRIM", true)
 }
@@ -2577,17 +2585,13 @@ pub fn carrier_edge_curve(
 /// in-domain evaluation total. The collapse witness is an actual vertex of
 /// the old adaptive trace: its last point, or its midpoint when the first
 /// subdivision fires. Near-collapsed images and uncertified inputs stay eager.
-/// `BREP_OFFSET_LAZY_CARRIER_TRACE`; on by default since
-/// 2026-11-02, `0`/`off` restores the eager trace.
 pub fn lazy_carrier_trace(
     surface: &NurbsSurface,
     pcurve: &NurbsCurve,
     collapse_tolerance: f64,
     fit_tolerance: f64,
 ) -> Option<(Vec<Vec3>, (NurbsCurve, f64, f64))> {
-    if !switch!("BREP_OFFSET_LAZY_CARRIER_TRACE", true) {
-        return None;
-    }
+
     // A straight image costs only the initial five samples. Do not spend
     // certificate/ladder setup on those small traces.
     if pcurve.degree == 1 && pcurve.control_points.len() == 2 {
@@ -2873,24 +2877,6 @@ pub fn offset_face_carrier(
     )
 }
 
-/// [`offset_face_carrier`] with a per-side [`CarrierExtension`].
-/// `BREP_OFFSET_PINCH_SIDE_BY_SOURCE` (default on; `=0` restores the size rule): which end of an inverted
-/// ruled offset is past its pinch, read by direction rather than by size.
-///
-/// Cause (brep-bench probe, a cone r 3 h 4 shelled open at its base, walls 1.9
-/// to 2.5 refused "unwelded rim leaves a non-watertight shell"): the pinch
-/// retrim took the end with the SMALLER offset ring as the crossed one. Shrunk
-/// by t, the base ring offsets to radius 3 − 0.8 t and the apex ring, crossed
-/// through the axis, to 0.8 t; from t = 1.875 the true base ring is the smaller,
-/// so the retrim pulled the cavity wall back to the pinch and kept the mirrored
-/// sheet, which no weld can use. The crossed end is the one whose offset ring
-/// points opposite to the source's own radial direction (read at the source's
-/// wider ring, the other may be an apex). `None` when that reading does not
-/// single out one end; the size rule stands.
-fn pinch_side_by_source_enabled() -> bool {
-    switch!("BREP_OFFSET_PINCH_SIDE_BY_SOURCE", true)
-}
-
 fn pinch_side_by_source(
     source: &NurbsSurface,
     parameters_u: &[f64],
@@ -2899,7 +2885,7 @@ fn pinch_side_by_source(
     near_centroid: Vec3,
     far_centroid: Vec3,
 ) -> Result<Option<bool>, KernelRefusal> {
-    if !pinch_side_by_source_enabled() || parameters_v.len() != 2 {
+    if parameters_v.len() != 2 {
         return Ok(None);
     }
     let mut source_rows = [Vec::new(), Vec::new()];
@@ -3160,31 +3146,19 @@ fn offset_face_carrier_impl(
                 }
             };
             let within = |bar: f64| points.iter().all(|point| point.sub(points[0]).length() <= bar);
-            let distance_collapsed = within(collapse_tolerance);
-            // `BREP_OFFSET_OPEN_IMAGE_COLLAPSE` (default on, `0` restores; `check` logs
-            // each disagreement): the distance-scaled bar is for images whose
+            // The distance-scaled bar is for images whose
             // source closes on one vertex (a pole, an apex, a fold ring). An
             // open source edge keeps two image vertices, which a collapse
             // would leave on a zero-length "degenerate" edge no weld can pair;
             // its image collapses only within the model floor and a 1e-4 share
             // of the distance. A rounded corner shelled to within 6e-4 of its
             // radius keeps its 8.5e-4 arc.
-            let open_mode = crate::mode_switch!("BREP_OFFSET_OPEN_IMAGE_COLLAPSE", true);
-            let image_collapsed = if open_mode != crate::env_read::Mode::Off
-                && source_start != source_end
-                && !source_edge.degenerate
-            {
-                let open_collapsed = within(1e-6f64.max(distance.abs() * 1e-4));
-                if open_mode == crate::env_read::Mode::Check && open_collapsed != distance_collapsed {
-                    eprintln!(
-                        "OPEN_IMAGE_COLLAPSE differs: source face {face_id} edge {} distance {distance:.6e}: distance bar {collapse_tolerance:.3e} collapsed={distance_collapsed}, open rule {open_collapsed}",
-                        source_edge.id,
-                    );
-                }
-                if open_mode == crate::env_read::Mode::On { open_collapsed } else { distance_collapsed }
+            let bar = if source_start != source_end && !source_edge.degenerate {
+                1e-6f64.max(distance.abs() * 1e-4)
             } else {
-                distance_collapsed
+                collapse_tolerance
             };
+            let image_collapsed = within(bar);
             let (edge_id, forward) =
                 if let Some((edge_id, edge_start_vertex_id, creator_forward)) =
                     edge_images.get(&source_edge.id)

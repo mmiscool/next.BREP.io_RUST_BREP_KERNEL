@@ -32,8 +32,7 @@ pub fn point_in_polygon(point: Vec2, polygon: &[Vec2]) -> bool {
     crate::polygon::parity_inside([point.x, point.y], polygon.len(), |i| [polygon[i].x, polygon[i].y])
 }
 
-/// PARITY INDEX (lane O row 17, 2026-10-28; on by default since the batch 4
-/// promotion, `BREP_FRAGMENT_PARITY_INDEX=0` reads every edge). [`point_in_polygon`] toggles on exactly the edges whose
+/// PARITY INDEX. [`point_in_polygon`] toggles on exactly the edges whose
 /// half-open y-span `[min, max)` holds the query's y, and the toggles commute,
 /// so reading only those edges, each by the same predicate and the same
 /// crossing expression, returns the same answer. The interior-point search
@@ -98,11 +97,6 @@ impl<'a> PolygonParityIndex<'a> {
         inside
     }
 }
-
-pub(super) fn parity_index_enabled() -> bool {
-    switch!("BREP_FRAGMENT_PARITY_INDEX", true)
-}
-
 
 /// Interior points of the region, best-clearance first.  The first entry
 /// is the same point the single-point selection historically produced;
@@ -297,8 +291,7 @@ pub fn interior_points_in_polygons_indexed(
 ) -> Vec<Vec2> {
     let scale = area.abs().sqrt();
     let mut seen: Vec<(Vec2, f64)> = Vec::new();
-    let select = switch!("BREP_FRAGMENT_INTERIOR_SELECT", true)
-        && scale.is_finite() && scale <= 1e100
+    let select = scale.is_finite() && scale <= 1e100
         && outer_polygon.iter().chain(hole_polygons.iter().flatten())
             .all(|p| p.x.is_finite() && p.y.is_finite() && p.x.abs().max(p.y.abs()) <= 1e100);
     // Candidate, exact clearance if already read, and distance to its own
@@ -324,10 +317,9 @@ pub fn interior_points_in_polygons_indexed(
     // Check mode: the selection-split index answers every query beside the
     // sorted one, and any difference is reported.
     let check_index = (use_index && select_check).then(|| InteriorSegmentIndex::new(all_edges(), true));
-    let parity = parity_index_enabled();
-    let outer_parity = if parity { PolygonParityIndex::new(outer_polygon) } else { None };
+    let outer_parity = PolygonParityIndex::new(outer_polygon);
     let hole_parity: Vec<Option<PolygonParityIndex<'_>>> = hole_polygons.iter()
-        .map(|hole| if parity { PolygonParityIndex::new(hole) } else { None }).collect();
+        .map(|hole| PolygonParityIndex::new(hole)).collect();
     let inside_outer = |point: Vec2| outer_parity.as_ref().map_or_else(|| point_in_polygon(point, outer_polygon), |index| index.contains(point));
     let inside_hole = |hole: usize, point: Vec2| hole_parity[hole].as_ref().map_or_else(|| point_in_polygon(point, &hole_polygons[hole]), |index| index.contains(point));
     let distance = |candidate: Vec2| match &index {
@@ -350,15 +342,14 @@ pub fn interior_points_in_polygons_indexed(
             clearance
         }
     };
-    // THIN-REGION STEPS (`BREP_FRAGMENT_THIN_INTERIOR`, default on, `=0` off):
-    // the steps in from an edge scale with the region's area, the smallest
+    // THIN-REGION STEPS: the steps in from an edge scale with the region's area, the smallest
     // 4e-4·√area. A strip far narrower than that has no candidate inside it,
     // and the region was dropped with no fragment: a square tube 100 across
     // with walls 2e-5 thick (a ring of area 8e-3, its smallest step 3.6e-5)
     // lost both end rings and came back a valid solid a third of its volume.
     // Only where those steps found nothing, step in by a half and a quarter of
     // the region's mean width (2·area over its whole boundary's length).
-    let thin_steps: Vec<f64> = if switch!("BREP_FRAGMENT_THIN_INTERIOR", true) {
+    let thin_steps: Vec<f64> = {
         let perimeter: f64 = std::iter::once(&outer_edges)
             .chain(hole_edges.iter())
             .flatten()
@@ -378,21 +369,18 @@ pub fn interior_points_in_polygons_indexed(
         } else {
             Vec::new()
         }
-    } else {
-        Vec::new()
     };
     let standard = [0.25, 0.1, 0.05, 0.01, 0.002, 4e-4].map(|factor| scale * factor);
     // Whether the standard steps found the point (the loop may break out early).
     let mut found_by_standard = true;
-    // HOLE-EDGE STEPS (`BREP_FRAGMENT_INTERIOR_HOLE_EDGES`, default on, `=0` off): the
-    // steps start only from the outer cycle's edge midpoints. A plate whose
+    // HOLE-EDGE STEPS: the steps start only from the outer cycle's edge midpoints. A plate whose
     // sides each have a hole a hair inside them at their middle (holes in a
     // grid 1.1e-3 from the sides) has every step from every side land in a
     // hole, the smallest step 4e-4·√area being wider than that gap, and the
     // plate's whole face region was dropped with no fragment. Only where the
     // outer edges found nothing, the same steps start from every hole edge's
     // midpoint, to either side.
-    let hole_fallback = switch!("BREP_FRAGMENT_INTERIOR_HOLE_EDGES", true) && !hole_edges.is_empty();
+    let hole_fallback = !hole_edges.is_empty();
     let outer_sources: Vec<(Vec2, Vec2, f64)> = outer_edges.iter().map(|&(a, b)| (a, b, 1.0)).collect();
     for pass in 0..2 {
         if pass == 1 && (best.is_some() || !hole_fallback) {
@@ -519,9 +507,7 @@ fn chain_segment(usage: &crate::CycleUse) -> (u64, u64) {
     (tag_chain(tag).unwrap_or(u64::MAX), tag_seg(tag).unwrap_or(u64::MAX))
 }
 
-/// PACKED SEGMENT TAGS (lane O row 9, 2026-10-28; on by default since its
-/// promotion, `BREP_FRAGMENT_PACKED_TAGS=0` writes the object tags).
-/// Every arrangement piece and every cycle use clones its
+/// PACKED SEGMENT TAGS. Every arrangement piece and every cycle use clones its
 /// parent segment, tag included; the `{"chain", "seg"}` object allocates a map
 /// and two keys on each clone, and the D1 bench case's 272-segment faces paid
 /// for it ~1 100 times a face. The packed tag is ONE JSON number,
@@ -531,7 +517,7 @@ fn chain_segment(usage: &crate::CycleUse) -> (u64, u64) {
 pub fn segment_tag(chain: usize, segment: usize) -> serde_json::Value {
     // Compared as u64: on wasm32 a usize cannot hold 1 << 32 (the shift
     // overflowed there, failing the web build), and every usize fits.
-    if packed_tags_enabled() && chain < (1 << 20) && (segment as u64) < (1u64 << 32) {
+    if chain < (1 << 20) && (segment as u64) < (1u64 << 32) {
         serde_json::Value::from(((chain as u64) << 32) | segment as u64)
     } else {
         serde_json::json!({ "chain": chain, "seg": segment })
@@ -553,11 +539,6 @@ pub(super) fn tag_seg(tag: &serde_json::Value) -> Option<u64> {
         _ => tag.get("seg").and_then(serde_json::Value::as_u64),
     }
 }
-
-fn packed_tags_enabled() -> bool {
-    switch!("BREP_FRAGMENT_PACKED_TAGS", true)
-}
-
 
 /// A region's topological key (lane X row 9): the sorted (chain, segment)
 /// list of its outer loop, then the sorted lists of its holes. It reads no
@@ -594,13 +575,12 @@ fn chain_index(usage: &crate::CycleUse) -> Result<usize, KernelRefusal> {
 /// of its own, and nothing else meets it, so the run is moved to `holes`,
 /// starting at the chain's own start: the closed edge stays one edge on its
 /// own vertex and the loop count is the surface's. Returns the runs moved.
-/// `BREP_FRAGMENT_DETACH_TOUCHED_RING=0` keeps the single cycle.
 pub(super) fn detach_touched_closed_boundaries(
     region: &mut crate::ArrangementRegion,
     chains: &[Chain],
     tolerance: f64,
 ) -> Result<usize, KernelRefusal> {
-    if !switch!("BREP_FRAGMENT_DETACH_TOUCHED_RING", true) || region.outer.len() < 2 {
+    if region.outer.len() < 2 {
         return Ok(0);
     }
     let chain_of = |usage: &crate::CycleUse| chain_index(usage);
@@ -679,14 +659,11 @@ pub fn build_loop(
     tolerance: f64,
     surface: &NurbsSurface,
 ) -> Result<Option<FragmentLoop>, KernelRefusal> {
-    if loop_view_enabled() {
-        let views = cycle
-            .iter()
-            .map(|usage| Ok(UseView { a: usage.piece.a, b: usage.piece.b, forward: usage.forward, chain: chain_index(usage)? }))
-            .collect::<Result<Vec<_>, KernelRefusal>>()?;
-        return build_loop_uses(views, reverse, chains, tolerance, surface);
-    }
-    build_loop_uses(cycle.to_vec(), reverse, chains, tolerance, surface)
+    let views = cycle
+        .iter()
+        .map(|usage| Ok(UseView { a: usage.piece.a, b: usage.piece.b, forward: usage.forward, chain: chain_index(usage)? }))
+        .collect::<Result<Vec<_>, KernelRefusal>>()?;
+    build_loop_uses(views, reverse, chains, tolerance, surface)
 }
 
 /// What [`build_loop_uses`] reads of one arrangement use: its ends, its
@@ -699,14 +676,6 @@ trait LoopUse {
     fn a(&self) -> Vec2;
     fn b(&self) -> Vec2;
     fn chain(&self) -> Result<usize, KernelRefusal>;
-}
-
-impl LoopUse for crate::CycleUse {
-    fn forward(&self) -> bool { self.forward }
-    fn set_forward(&mut self, forward: bool) { self.forward = forward; }
-    fn a(&self) -> Vec2 { self.piece.a }
-    fn b(&self) -> Vec2 { self.piece.b }
-    fn chain(&self) -> Result<usize, KernelRefusal> { chain_index(self) }
 }
 
 #[derive(Clone, Copy)]
@@ -725,36 +694,11 @@ impl LoopUse for UseView {
     fn chain(&self) -> Result<usize, KernelRefusal> { Ok(self.chain) }
 }
 
-/// LOOP VIEW (lane O row 8, 2026-10-28; on by default since its promotion,
-/// `BREP_FRAGMENT_LOOP_VIEW=0` restores the cloned cycle):
-/// [`build_loop`] reads its cycle through [`UseView`] instead of
-/// cloning it. The loop it builds reads the same ends, directions and chains,
-/// so every coedge, pcurve and source is the clone path's to the byte.
-/// Measured on the filleted box's outward offset (D1), whose two arc regions
-/// hold ~270 uses each: the clone and the per-comparison tag parse were
-/// 0.43 of build_loop's 0.49 ms per attempt (release build, serial).
-fn loop_view_enabled() -> bool {
-    switch!("BREP_FRAGMENT_LOOP_VIEW", true)
-}
-
 /// `BREP_FRAGMENT_CLOSED_PARTIAL` (default on; `=0` restores the refusal):
 /// see CLOSED PARTIAL in the loop builder.
 fn closed_partial_enabled() -> bool {
     switch!("BREP_FRAGMENT_CLOSED_PARTIAL", true)
 }
-
-/// `BREP_FRAGMENT_CLOSED_PARTIAL_EXACT_ENDS` (default on; `=0` restores the
-/// snap): see CLOSED PARTIAL EXACT ENDS in the loop builder.
-fn closed_partial_exact_ends_enabled() -> bool {
-    switch!("BREP_FRAGMENT_CLOSED_PARTIAL_EXACT_ENDS", true)
-}
-
-/// `BREP_FRAGMENT_CLOSED_PARTIAL_ORDER` (default on; `=0` restores the
-/// reversal): see CLOSED PARTIAL ORDER in the loop builder.
-fn closed_partial_order_enabled() -> bool {
-    switch!("BREP_FRAGMENT_CLOSED_PARTIAL_ORDER", true)
-}
-
 
 fn build_loop_uses<U: LoopUse>(
     mut uses: Vec<U>,
@@ -953,42 +897,20 @@ fn build_loop_uses<U: LoopUse>(
                         (false, true) => vec![(0.0, f_start), (f_end, 1.0)],
                     };
                     let mut built = Vec::new();
-                    // The run's own ends, where the arrangement crossed the
-                    // other chains: every neighbour (the crossing chain's
-                    // partial run, the other face's edge) ends there, so the
-                    // arc does too. A fraction is the run end projected onto
-                    // the carrier, a chord's sag (~1e-5) off it.
-                    let (low_end, high_end) = if forward { (from, to) } else { (to, from) };
-                    let arc_count = arcs.len();
-                    for (arc_index, (low, high)) in arcs.into_iter().enumerate() {
+                    for (low, high) in arcs {
                         if high - low <= 1e-12 {
                             continue;
                         }
-                        let mut edge_curve = subcurve_by_fraction(carrier_curve, low, high)?;
-                        let mut pcurve = subcurve_by_fraction(carrier_pcurve, low, high)?;
-                        // Which of this arc's ends are run ends (not the seam).
-                        let snap_low = if forward { arc_index == 0 } else { arc_index + 1 == arc_count };
-                        let snap_high = if forward { arc_index + 1 == arc_count } else { arc_index == 0 };
-                        // CLOSED PARTIAL EXACT ENDS (`BREP_FRAGMENT_CLOSED_PARTIAL_EXACT_ENDS`,
-                        // default on, =0 restores the snap): the arc is cut from its
+                        // CLOSED PARTIAL EXACT ENDS: the arc is cut from its
                         // carrier at the run ends' projections, so it already ends
                         // on the carrier within a chord's sag of the run end, and the
-                        // assembler welds its neighbours there. Moving an end pole
-                        // onto the run end deforms an exact rational arc: on a plate
-                        // less a grid of overlapping holes the lens arcs moved the
-                        // volume by 4e-6 of itself and the area by twice the 1e-7 bar.
-                        let snap_ends = !closed_partial_exact_ends_enabled();
-                        for (snap, uv, at_start) in [(snap_low, low_end, true), (snap_high, high_end, false)] {
-                            if !snap || !snap_ends {
-                                continue;
-                            }
-                            let point = surface.evaluate(uv.x, uv.y).or_refuse(KernelStage::Fragment, "evaluate")?;
-                            for (curve, target) in [(&mut edge_curve, point), (&mut pcurve, Vec3::new(uv.x, uv.y, 0.0))] {
-                                let index = if at_start { 0 } else { curve.control_points.len() - 1 };
-                                let weight = curve.control_points[index].w;
-                                curve.control_points[index] = crate::Vec4::from_point(target, weight);
-                            }
-                        }
+                        // assembler welds its neighbours there. Its end poles are
+                        // left where the cut put them: moving one onto the run end
+                        // deforms an exact rational arc (on a plate less a grid of
+                        // overlapping holes the lens arcs moved the volume by 4e-6
+                        // of itself and the area by twice the 1e-7 bar).
+                        let edge_curve = subcurve_by_fraction(carrier_curve, low, high)?;
+                        let pcurve = subcurve_by_fraction(carrier_pcurve, low, high)?;
                         let [t0, t1] = edge_curve.domain().or_refuse(KernelStage::Fragment, "domain")?;
                         let start = edge_curve.evaluate(t0).or_refuse(KernelStage::Fragment, "evaluate")?;
                         let end = edge_curve.evaluate(t1).or_refuse(KernelStage::Fragment, "evaluate")?;
@@ -998,9 +920,7 @@ fn build_loop_uses<U: LoopUse>(
                             pcurve: if forward { pcurve } else { pcurve.reversed().or_refuse(KernelStage::Fragment, "reversed")? },
                         });
                     }
-                    // CLOSED PARTIAL ORDER (`BREP_FRAGMENT_CLOSED_PARTIAL_ORDER`,
-                    // default on, =0 restores reversing them for a backward
-                    // run): the coedges of a run over the chain's own start
+                    // CLOSED PARTIAL ORDER: the coedges of a run over the chain's own start
                     // follow the run, the first one beginning where the run
                     // begins. Whether the two arcs come out of the list in that
                     // order or reversed depends on how the chain runs along its
@@ -1008,7 +928,7 @@ fn build_loop_uses<U: LoopUse>(
                     // A plate's top face less a 2x2 block of mutually tangent
                     // holes walks each hole's arc across its circle's start,
                     // and the reversal left that loop open at every joint.
-                    if closed_partial_order_enabled() && built.len() == 2 {
+                    if built.len() == 2 {
                         let begins = |coedge: &FragmentCoedge| -> Result<f64, KernelRefusal> {
                             let [low, _] = coedge.pcurve.domain().or_refuse(KernelStage::Fragment, "domain")?;
                             let uv = coedge.pcurve.evaluate(low).or_refuse(KernelStage::Fragment, "evaluate")?;

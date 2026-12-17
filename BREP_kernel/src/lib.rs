@@ -146,9 +146,13 @@ pub use brep_boolean::mesh_segment::{
     SegmentOptions, UNASSIGNED_REGION,
 };
 pub use brep_boolean::spherical_union::reconstruct_spherical_mesh_union;
+// `clip_less_on` is deprecated (always on) and still re-exported until 0.41.0.
+#[allow(deprecated)]
 pub use brep_construction::solid_sweep::{
     clip_less_on, screw_profile_brep, sweep_clip_less, sweep_solid_within, OutlinePiece, ScrewStep, SolidMotion, SweepClip, SweptTool, SOLID_SWEEP_REFUSAL,
 };
+// `notch_less_on` is deprecated (always on) and still re-exported until 0.41.0.
+#[allow(deprecated)]
 pub use brep_construction::solid_sweep_notch::{notch_less, notch_less_on};
 pub use brep_construction::solid_sweep_upright::sweep_upright_along;
 pub use brep_construction::gears;
@@ -159,6 +163,8 @@ pub use brep_construction::solid_sweep_thread;
 pub use brep_construction::solid_sweep_apex::{sweep_pyramid_within, Pyramid, APEX_SWEEP_REFUSAL};
 pub use brep_construction::solid_sweep_caps::{sweep_solid, sweep_prism_along, sweep_solid_along, sweep_solid_clipped, sweep_solid_parts, sweep_solid_rising, sweep_solid_tumbled, sweep_tube_slid_across, FrameCurve, RisingTurn, TwoTurns, SolidTool, SOLID_SWEEP_WHOLE_REFUSAL};
 pub use brep_construction::closed_curves::{make_ellipse, make_ellipse_arc, make_ellipsoid_brep, make_periodic_bspline, make_periodic_bspline_on_knots};
+// `region_cut_on` is deprecated (always on) and still re-exported until 0.41.0.
+#[allow(deprecated)]
 pub use brep_construction::planar_region::{cut_planar_sweep_from_prism, region_cut_on, swept_region_holds, target_outline_holds};
 pub use brep_construction::surface_faces::{face_from_surface, face_from_surface_trimmed, sheet_from_sheets, solid_from_sheets, SURFACE_FACE_REFUSAL};
 pub use brep_construction::slab::{make_slab_brep, SLAB_REFUSAL};
@@ -171,7 +177,7 @@ pub use brep_construction::sweep_round_corners::{sweep_profile_round_corners, SW
 pub use brep_construction::sweep_ellipsoid::sweep_ellipsoid_along_line;
 pub use brep_construction::profile_holes::{extrude_profile_with_holes, revolve_profile_with_holes};
 pub use brep_construction::sweep_topology::{
-    extrude_profile_brep, extrude_profile_brep_draft, fit_helix_curve, helix_sample_points,
+    extrude_profile_brep, extrude_profile_brep_draft, extrude_profile_brep_per_curve, fit_helix_curve, helix_sample_points,
     profile_anchor, rib_from_profile, sweep_bend_profile, sweep_closure, BendStation,
     JointContinuity, PathJoint, SweepClosure,
     RibExtrusion, RibNames, SweepPath, MAX_JOINT_TANGENT_BREAK, SWEEP_TIGHT_BEND_REFUSAL,
@@ -184,6 +190,7 @@ pub use brep_construction::sweep_topology::{
     sweep_profile_along_path_anchored,
     sweep_profile_helix,
     sweep_profile_twisted, sweep_profile_twisted_anchored, sweep_profile_twisted_within, sweep_profile_twisted_scaled,
+    sweep_profile_twisted_with_smooth_side,
     ProfileAnchor, SectionPlacement,
     StationBudget, SweepStationReport, SweptChain, SWEEP_DEFAULT_TOLERANCE, SWEEP_MAX_STATIONS,
     SWEEP_REFINEMENT_ROUNDS,
@@ -192,6 +199,7 @@ pub use brep_construction::revolve_topology::{revolve_profile_brep, revolve_prof
 pub use brep_construction::loft_topology::{
     loft_profile_brep, loft_profile_brep_closed, loft_profile_brep_guided,
     loft_profile_brep_guided_frame, loft_profile_brep_tangent,
+    loft_profile_brep_with_smooth_side,
 };
 pub use brep_blend::blend::{
     take_blend_approximations, take_blend_notes,
@@ -201,7 +209,7 @@ pub use brep_blend::blend::{
 };
 pub use brep_blend::fillet::{
     chamfer_edge, chamfer_edge_angle, chamfer_edge_asymmetric, chamfer_edges_angle,
-    chamfer_edges_asymmetric, chamfer_edges_asymmetric_linear, fillet_edge, fillet_edge_conic, fillet_edges, fillet_edges_conic, fillet_edges_conic_distances, fillet_edges_conic_setback, fillet_edges_reported, fillet_edges_reported_at_offset,
+    chamfer_edges_asymmetric, chamfer_edges_asymmetric_as_selected, chamfer_edges_asymmetric_linear, fillet_edge, fillet_edge_conic, fillet_edges, fillet_edges_conic, fillet_edges_conic_distances, fillet_edges_conic_setback, fillet_edges_reported, fillet_edges_reported_at_offset,
     fillet_edge_g2, fillet_edge_g2_quartic, fillet_edges_g2, fillet_edges_g2_quartic, fillet_edges_reentrant_miter, fillet_faces, full_round, fillet_edges_radii, fillet_edges_setback, fillet_edges_setback_g2, fillet_edges_variable, fillet_edges_variable_law, fillet_edges_variable_stops, fillet_edges_variable_vertex_radii,
     BlendSelection,
 };
@@ -322,6 +330,7 @@ pub use brep_geometry::surface_surface_intersection::{
     intersect_surfaces, intersect_surfaces_supplemental, SurfaceIntersectionCurve,
     SurfaceIntersectionOptions,
 };
+#[allow(deprecated)]
 pub use brep_geometry::crossing_node::{crossing_node_split_enabled, split_at_crossing_nodes};
 pub use brep_geometry::tangent_curve::{
     classify_tangent_contact_at, find_tangent_contact, trace_tangent_curve, TangentContact,
@@ -381,7 +390,7 @@ pub use brep_topology::transform_topology::{mirror_brep, transform_brep, AffineT
 pub use brep_topology::mass_properties::{
     curve_arc_length, edge_arc_length, face_area, face_boundary_length, face_volume_contribution,
     face_set_identity, mass_caller, parameter_space_area, solid_edge_length_total,
-    solid_mass_properties,
+    solid_mass_properties_query as solid_mass_properties,
     solid_mass_properties_full, signed_volume_against, solid_signed_volume, solid_signed_volume_for_sign, trim_polygons,
     DensityMassProperties,
     FaceSetIdentity, FullMassProperties, MassCaller, MassProperties, MassPropertiesCache,
@@ -390,10 +399,15 @@ pub use brep_topology::carrier_dimensions::{curve_carrier_dimensions, surface_ca
 pub use brep_topology::tessellation::{tessellate_brep, tessellate_face, TessellationOptions};
 pub use brep_topology::watertight_tessellation::{
     sample_edge_polyline_checked, EdgeChordError, EdgeChordFailure, TessellationError,
-    tessellate_brep_watertight_checked,
+    tessellate_brep_for_export, tessellate_brep_watertight_checked, MAX_EXPORT_MESH_TRIANGLES,
     sample_edge_polylines, sample_edges_encoded, tessellate_brep_watertight,
     tessellate_brep_watertight_face_stride, tessellate_brep_watertight_face_stride_with_samples,
 };
+pub use brep_topology::watertight_tessellation::chord_audit::{
+    audit_mesh_chord, tessellate_brep_for_audited_export, ExportChordCapture, MeshChordAudit,
+};
+// The five `*_SWITCH` names are deprecated (always on) and still re-exported until 0.41.0.
+#[allow(deprecated)]
 pub use brep_topology::classification::{
     classify_point, containment_lane, horizon_cross_frame, parameter_point_in_face,
     trim_sample_count, trim_station, ContainmentLane, PointClass, PointClassification,
@@ -435,6 +449,8 @@ static RUSTY_ALLOC: wall_profile::Allocator<rusty_alloc_api::RustyAlloc> = wall_
 mod draft_roof;
 #[path = "blending/fillet_tangent_chains.rs"]
 mod fillet_tangent_chains;
+#[path = "blending/fillet_adaptive.rs"]
+mod fillet_adaptive;
 pub use fillet_tangent_chains::{chamfer_edges_with_options, fillet_edges_tangent_chains, fillet_edges_with_options, ChamferOptions, FilletCornerStyle, FilletOptions, FilletRim};
 pub use draft_roof::{extrude_profile_brep_draft_roof, DRAFT_ROOF_REFUSAL};
 // The Rust feature-history execution engine (migration-plan Stage 4/5 foundation).
@@ -754,4 +770,6 @@ pub(crate) fn clear_reading_memos() {
     crate::imprint::clear_window_memo();
     crate::imprint::clear_touch_memo();
     crate::imprint::clear_span_crossing_memo();
+    crate::imprint::clear_imprint_memo();
+    crate::imprint::clear_fit_memo();
 }

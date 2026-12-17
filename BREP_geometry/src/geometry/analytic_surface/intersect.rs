@@ -215,7 +215,6 @@ pub fn intersect_analytic_pair_with(
     gate: RuledGate,
 ) -> Option<Vec<NurbsCurve>> {
     // A ball and a cylinder tangent inside it: Viviani's curve, exact
-    // (`BREP_SPHERE_CYLINDER_TANGENT_SECTION`).
     if let Some(curves) = super::sphere_cylinder_tangent::intersect_sphere_cylinder_tangent(first, second, tolerance) {
         return Some(curves);
     }
@@ -227,17 +226,23 @@ pub fn intersect_analytic_pair_with(
     if let Some(curves) = intersect_recognized_pair(first, second, tolerance, gate) {
         return Some(curves);
     }
-    if crate::switch!("BREP_EXTRUSION_SECTIONS", true) {
-        for (plane, swept) in [(first,second),(second,first)] {
-            if matches!(swept.analytic(),Some(AnalyticSurface::Plane { .. })) { continue; }
-            if let (Some(plane),Some(extrusion)) = (plane.analytic().and_then(plane_data),swept.linear_extrusion()) {
-                if let Some(curves) = super::plane_extrusion_section(extrusion,plane.origin,plane.normal,tolerance) { return Some(curves); }
+    for (plane, swept) in [(first, second), (second, first)] {
+        if matches!(swept.analytic(), Some(AnalyticSurface::Plane { .. })) {
+            continue;
+        }
+        if let (Some(plane), Some(extrusion)) = (plane.analytic().and_then(plane_data), swept.linear_extrusion()) {
+            if let Some(curves) = super::plane_extrusion_section(extrusion, plane.origin, plane.normal, tolerance) {
+                return Some(curves);
             }
         }
-        if !matches!(first.analytic(),Some(AnalyticSurface::Plane { .. })) && !matches!(second.analytic(),Some(AnalyticSurface::Plane { .. })) {
-        if let (Some(a),Some(b)) = (first.linear_extrusion(),second.linear_extrusion()) {
-            if let Some(curves) = super::parallel_extrusion_sections(a,b,tolerance) { return Some(curves); }
-        }
+    }
+    if !matches!(first.analytic(), Some(AnalyticSurface::Plane { .. }))
+        && !matches!(second.analytic(), Some(AnalyticSurface::Plane { .. }))
+    {
+        if let (Some(a), Some(b)) = (first.linear_extrusion(), second.linear_extrusion()) {
+            if let Some(curves) = super::parallel_extrusion_sections(a, b, tolerance) {
+                return Some(curves);
+            }
         }
     }
     if let Some(curves) = intersect_plane_affine_sphere(first, second, tolerance) {
@@ -246,18 +251,16 @@ pub fn intersect_analytic_pair_with(
     if let Some(curves) = intersect_coaxial_revolutions(first, second, tolerance) {
         return Some(curves);
     }
-    if coaxial_iso_section_enabled() {
-        if let Some(curves) = intersect_cylinder_radius_invariant(first, second, tolerance) {
-            return Some(curves);
-        }
-        if let Some(curves) = intersect_cylinder_radius_invariant(second, first, tolerance) {
-            return Some(curves);
-        }
+    if let Some(curves) = intersect_cylinder_radius_invariant(first, second, tolerance) {
+        return Some(curves);
+    }
+    if let Some(curves) = intersect_cylinder_radius_invariant(second, first, tolerance) {
+        return Some(curves);
     }
     // Only under the production gate: the count gate is the escape hatch that
     // measures the old routing (`ruled_gate_admits_a_straight_generatrix_
     // whatever_it_counts` reads it sending a re-weighted cone to the marcher).
-    if gate == RuledGate::Geometry && plane_revolution_section_enabled() {
+    if gate == RuledGate::Geometry {
         if let Some(curves) = intersect_perpendicular_plane_revolution(first, second, tolerance) {
             return Some(curves);
         }
@@ -271,35 +274,9 @@ pub fn intersect_analytic_pair_with(
     intersect_axial_plane_revolution(second, first, tolerance)
 }
 
-/// `BREP_COAXIAL_ISO_SECTION` (default on; `=0` leaves the pair to the
-/// marcher): a cylinder against a surface
-/// whose radius about its axis is invariant along one parameter
-/// ([`intersect_cylinder_radius_invariant`]).
-fn coaxial_iso_section_enabled() -> bool {
-    crate::switch!("BREP_COAXIAL_ISO_SECTION", true)
-}
-
-/// PLANE x REVOLUTION SECTION (2026-11-06;
-/// `BREP_PLANE_REVOLUTION_SECTION`, default on, `=0` off). A plane square to the axis
-/// of a general surface of revolution (one no quadric arm reads: a revolved
-/// parabola, a revolved spline) meets it in one circle per height at which the
-/// generatrix crosses the plane, over the revolution's sweep. No arm read this
-/// pair, so it went to the marcher, which seeds on a grid and finds no loop
-/// much smaller than the faces: brep-bench
-/// `tangent/paraboloid-tip-a-ten-thousandth-high` (a size-8 paraboloid cut by
-/// z = 1e-4, a rim circle of radius 0.028) read "no boundary faces".
-///
-/// The lane answers only when every crossing is clean: each a sign change of
-/// the generatrix's height over the plane, transversal, and away from the
-/// generatrix's ends and from the axis, and the scan's crossings are as many
-/// as the generatrix's control points change sides of the plane (so none can
-/// hide between two stations). A touching height, a crossing at a
-/// rim the face already has as an edge, or no crossing at all keeps the pair
-/// on the paths it took before (`None`).
-fn plane_revolution_section_enabled() -> bool {
-    crate::switch!("BREP_PLANE_REVOLUTION_SECTION", true)
-}
-
+/// A plane square to the revolution's axis meets the carrier in one circle
+/// per clean crossing of the generatrix. Tangencies, crossings at a rim or
+/// the axis, and unaccounted crossings leave the pair to the general solver.
 fn intersect_perpendicular_plane_revolution(
     plane_surface: &NurbsSurface,
     revolution: &NurbsSurface,
@@ -966,10 +943,10 @@ fn intersect_cones_sharing_a_ruling(
     Some(curves)
 }
 
-/// `BREP_CONE_SHARED_APEX` (default off, `1` on): two cones with one apex
+/// `BREP_CONE_SHARED_APEX` (default on, `1` on): two cones with one apex
 /// whose axes are not parallel ([`intersect_cones_sharing_an_apex`]).
 fn cone_shared_apex_enabled() -> bool {
-    crate::switch!(live "BREP_CONE_SHARED_APEX", false)
+    crate::switch!(live "BREP_CONE_SHARED_APEX", true)
 }
 
 /// Two cones with ONE APEX and axes that are not parallel. Every point of
@@ -1053,12 +1030,6 @@ fn intersect_cones_sharing_an_apex(
     Some(curves)
 }
 
-/// `BREP_EQUAL_CYLINDER_SECTIONS` (default on, `0` off): two cylinders of one
-/// radius whose axes meet ([`intersect_equal_cylinders_meeting_axes`]).
-fn equal_cylinder_sections_enabled() -> bool {
-    crate::switch!(live "BREP_EQUAL_CYLINDER_SECTIONS", true)
-}
-
 /// Two cylinders of ONE radius whose axes meet at a point `C` (not parallel):
 /// a point at distance `r` from both axes lies on one of the two planes
 /// through `C` that bisect the axes (normals `a - b` and `a + b`), so the
@@ -1078,9 +1049,6 @@ fn intersect_equal_cylinders_meeting_axes(
     tolerance: f64,
     gate: RuledGate,
 ) -> Option<Vec<NurbsCurve>> {
-    if !equal_cylinder_sections_enabled() {
-        return None;
-    }
     let (frame_a, rho0_a, rho1_a, _) = ruled_revolution_data(a, tolerance, gate)?;
     let (frame_b, rho0_b, rho1_b, _) = ruled_revolution_data(b, tolerance, gate)?;
     // An absolute band at the caller's tolerance: one radius means one radius
@@ -1157,24 +1125,11 @@ fn intersect_equal_cylinders_meeting_axes(
                     return None;
                 }
             }
-            if equal_cylinder_tangent_split_enabled() {
-                curves.extend(split_at_points(curve, &tangent_points, band * 10.0)?);
-            } else {
-                curves.push(curve);
-            }
+            // Join both ellipses at their shared tangent vertices.
+            curves.extend(split_at_points(curve, &tangent_points, band * 10.0)?);
         }
     }
     Some(curves)
-}
-
-/// `BREP_EQUAL_CYLINDER_TANGENT_SPLIT` (default on; `=0` keeps them whole): each ellipse of
-/// [`intersect_equal_cylinders_meeting_axes`] is split at the two points where
-/// the surfaces are tangent, where it crosses the other ellipse, so the four
-/// arcs meet at shared vertices. Whole, the two closed ellipses of a Steinmetz
-/// pair at the origin crossed without a junction: every boolean of the pair
-/// left open loops, and the perturbation ladder then marched for minutes.
-fn equal_cylinder_tangent_split_enabled() -> bool {
-    crate::switch!(live "BREP_EQUAL_CYLINDER_TANGENT_SPLIT", true)
 }
 
 /// `curve` cut at each of `points` it passes within `reach` of (by its nearest
@@ -1663,10 +1618,7 @@ fn intersect_plane_quadric(
             let k = plane.origin.sub(apex).dot(plane.normal);
             if k.abs() <= tolerance {
                 // Plane through the apex: none, one (tangent) or two rulings.
-                if cone_apex_plane_rulings_enabled() {
-                    return cone_apex_plane_rulings(plane, frame, *rho0, *rho1, *height, apex, apex_t, tolerance);
-                }
-                return None;
+                return cone_apex_plane_rulings(plane, frame, *rho0, *rho1, *height, apex, apex_t, tolerance);
             }
             let normal = plane.normal;
             let project = |p: crate::Vec4| {
@@ -1815,12 +1767,6 @@ fn section_within_band(
     }
     // The control-point axial span overlaps the band.
     max_z >= band_low - margin && min_z <= band_high + margin
-}
-
-/// `BREP_CONE_APEX_PLANE_RULINGS` (default on, `=0` restores the marcher): a
-/// plane through a cone's apex is answered by [`cone_apex_plane_rulings`].
-fn cone_apex_plane_rulings_enabled() -> bool {
-    crate::switch!(live "BREP_CONE_APEX_PLANE_RULINGS", true)
 }
 
 /// A plane through the apex of a cone or frustum meets its double cone in

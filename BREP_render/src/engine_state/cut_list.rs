@@ -1,5 +1,6 @@
 //! Blank stock from the accepted history run. Machining does not shorten a blank.
 use super::EngineState;
+use brep_kernel::feature_pipeline::{MemberBend, MemberBendEndTrim, MemberBendProfile, MemberBendSection, MemberBendStations};
 use serde_json::{json, Value};
 
 pub(super) fn csv_text(text: &str) -> String {
@@ -8,8 +9,130 @@ pub(super) fn csv_text(text: &str) -> String {
     format!("\"{}{}\"", if protect { "'" } else { "" }, text.replace('"', "\"\""))
 }
 
+/// Fill the schedule's single-arc stations and uncut lengths for table exports.
+fn schedule_dimensions(bend: &MemberBend) -> (MemberBendStations, MemberBendEndTrim) {
+    let arc_length = bend.centerline_length_mm;
+    let stations = bend.stations.clone().unwrap_or(MemberBendStations {
+        bend_number: 1,
+        start_mm: 0.0,
+        end_mm: arc_length,
+        total_length_mm: arc_length,
+    });
+    let trim = bend.end_trim.unwrap_or(MemberBendEndTrim {
+        finished_length_mm: bend.stock_plan.map_or(stations.total_length_mm, |plan| plan.finished_length_mm),
+        start_offset_mm: 0.0,
+        end_offset_mm: 0.0,
+    });
+    (stations, trim)
+}
+
 impl EngineState {
     pub fn has_member_cuts(&self) -> bool { !self.member_cuts.is_empty() }
+
+    pub fn member_bends(&self) -> &[MemberBend] {
+        &self.member_bends
+    }
+
+    /// The fabrication dimensions of each bend for a drawing table.
+    pub(super) fn bend_schedule_table(&self) -> Vec<Vec<String>> {
+        let mut rows = vec![[
+            "Member", "Path", "Bend", "Section", "Radius (mm)", "Turn (deg)",
+            "Start station (mm)", "End station (mm)", "Start trim (mm)", "End trim (mm)",
+            "Finished (mm)", "Blank (mm)",
+        ].map(str::to_owned).to_vec()];
+        for bend in self.member_bends() {
+            let section = match &bend.profile {
+                MemberBendProfile::Hollow { section, wall_mm } => match section {
+                    MemberBendSection::Round { diameter_mm } => format!("Ø{diameter_mm} × {wall_mm}"),
+                    MemberBendSection::Rectangular { width_mm, height_mm, .. } => {
+                        format!("{width_mm} × {height_mm} × {wall_mm}")
+                    }
+                },
+                MemberBendProfile::Company { company_section } => {
+                    format!("{} · {}", company_section.code, company_section.revision)
+                }
+            };
+            let (stations, trim) = schedule_dimensions(bend);
+            rows.push(vec![
+                bend.id.clone(),
+                bend.path.clone(),
+                stations.bend_number.to_string(),
+                section,
+                bend.radius_mm.to_string(),
+                bend.angle_deg.to_string(),
+                stations.start_mm.to_string(),
+                stations.end_mm.to_string(),
+                trim.start_offset_mm.to_string(),
+                trim.end_offset_mm.to_string(),
+                trim.finished_length_mm.to_string(),
+                bend.stock_plan.map(|plan| plan.planned_blank_length_mm.to_string()).unwrap_or_default(),
+            ]);
+        }
+        rows
+    }
+
+    /// The panel's solved bends, in member history order and then directed path order.
+    pub fn export_bend_schedule_csv(&self) -> String {
+        use super::bom::csv_field;
+
+        let mut csv = concat!(
+            "Member,Path,Bend,Section,Section code,Section revision,Insertion datum,",
+            "Diameter (mm),Width (mm),Height (mm),Wall (mm),Section roll (deg),",
+            "Radius (mm),Turn (deg),Arc length (mm),Start station (mm),End station (mm),",
+            "Authored length (mm),Start trim offset (mm),End trim offset (mm),",
+            "Finished length (mm),Shop allowance (mm),Planned blank length (mm),",
+            "Start X (mm),Start Y (mm),Start Z (mm),End X (mm),End Y (mm),End Z (mm),",
+            "Axis X,Axis Y,Axis Z,Bend plane change (deg)\r\n",
+        ).to_owned();
+        for bend in self.member_bends() {
+            let [mut code, mut revision, mut insertion, mut diameter, mut width, mut height, mut wall, mut roll] =
+                std::array::from_fn(|_| String::new());
+            let section = match &bend.profile {
+                MemberBendProfile::Hollow { section, wall_mm } => {
+                    wall = wall_mm.to_string();
+                    match section {
+                        MemberBendSection::Round { diameter_mm } => {
+                            diameter = diameter_mm.to_string();
+                            "Round"
+                        }
+                        MemberBendSection::Rectangular { width_mm, height_mm, roll_deg } => {
+                            width = width_mm.to_string();
+                            height = height_mm.to_string();
+                            roll = roll_deg.to_string();
+                            "Rectangular"
+                        }
+                    }
+                }
+                MemberBendProfile::Company { company_section } => {
+                    code = csv_field(&company_section.code);
+                    revision = csv_field(&company_section.revision);
+                    insertion = csv_field(&company_section.insertion);
+                    roll = company_section.roll_deg.to_string();
+                    "Company"
+                }
+            };
+            let arc_length = bend.centerline_length_mm;
+            let (stations, trim) = schedule_dimensions(bend);
+            let MemberBendStations { bend_number: number, start_mm: start, end_mm: end, total_length_mm: authored } = stations;
+            let MemberBendEndTrim { start_offset_mm: start_trim, end_offset_mm: end_trim, finished_length_mm: finished } = trim;
+            let plan = bend.stock_plan;
+            let allowance = plan.map(|plan| plan.allowance_mm.to_string()).unwrap_or_default();
+            let blank = plan.map(|plan| plan.planned_blank_length_mm.to_string()).unwrap_or_default();
+            let plane_change = bend.company_frame.map(|frame| frame.plane_change_deg.to_string()).unwrap_or_default();
+            let [sx, sy, sz] = bend.start_mm;
+            let [ex, ey, ez] = bend.end_mm;
+            let [ax, ay, az] = bend.axis;
+            use std::fmt::Write;
+            write!(
+                csv,
+                "{},{},{number},{section},{code},{revision},{insertion},{diameter},{width},{height},{wall},{roll},\
+                 {},{},{arc_length},{start},{end},{authored},{start_trim},{end_trim},{finished},{allowance},{blank},\
+                 {sx},{sy},{sz},{ex},{ey},{ez},{ax},{ay},{az},{plane_change}\r\n",
+                csv_field(&bend.id), csv_field(&bend.path), bend.radius_mm, bend.angle_deg,
+            ).expect("writing to a String succeeds");
+        }
+        csv
+    }
 
     /// Both the native panel and automation consume the same rows, in first-use order.
     pub fn cut_list(&self) -> Value {
@@ -18,9 +141,16 @@ impl EngineState {
         for cut in &self.member_cuts {
             let material = self.metadata.attribute(&cut.id, "material").map(str::to_owned)
                 .or_else(|| self.owning_part_attributes(&cut.id)?["Material"].as_str().map(str::to_owned))
+                .filter(|name|!name.is_empty() || cut.company.is_none())
+                .or_else(||cut.company.as_ref().map(|s|s.material.clone()))
                 .unwrap_or_default();
             let density = self.solid_density(&cut.id).map(|(value,_)| value);
-            let key = (&cut.section, cut.length.to_bits(), cut.slopes.map(|s| s.map(f64::to_bits)),
+            // A reused code and revision must never merge distinct stock.
+            let company=cut.company.as_ref().map(|s|serde_json::json!(s.shape).to_string()+match s.units {
+                brep_kernel::feature_pipeline::frame_section::Units::Millimetres=>"mm",
+                brep_kernel::feature_pipeline::frame_section::Units::Inches=>"in",
+            });
+            let key = (&cut.section,company, cut.length.to_bits(), cut.slopes.map(|s| s.map(f64::to_bits)),
                 material.clone(), density.map(f64::to_bits));
             let index = *indices.entry(key).or_insert_with(|| {
                 groups.push((cut, material, density, Vec::new()));

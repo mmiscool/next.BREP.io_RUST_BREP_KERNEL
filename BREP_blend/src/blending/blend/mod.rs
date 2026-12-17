@@ -59,7 +59,12 @@ pub fn is_tangential_transverse_end(refusal: &crate::KernelRefusal) -> bool {
 /// Whether the open march's local station refinement runs. Escape hatch
 /// `BREP_BLEND_REFINE=0` restores the uniform ladder exactly; a test turns it
 /// off for its own thread with `set_refinement_off_for_test`.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn station_refinement_on() -> bool {
+    station_refinement_switch()
+}
+
+pub(crate) fn station_refinement_switch() -> bool {
     switch!(live "BREP_BLEND_REFINE", true)
 }
 
@@ -122,7 +127,12 @@ pub(in crate::blend) fn open_pad_network_on() -> bool {
 /// `BREP_BLEND_RIDGE_STAR=0` restores the ribbon fill.
 const RIDGE_STAR_DEFAULT: bool = true;
 
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn ridge_star_on() -> bool {
+    ridge_star_switch()
+}
+
+pub(crate) fn ridge_star_switch() -> bool {
     switch!(live "BREP_BLEND_RIDGE_STAR", RIDGE_STAR_DEFAULT)
 }
 
@@ -354,6 +364,14 @@ pub fn blend_approximations_truncate(mark: usize) {
     BLEND_APPROXIMATIONS.with(|reports| reports.borrow_mut().truncate(mark));
 }
 
+/// Takes every wall report this thread holds, leaving none: for a caller that
+/// builds several candidates and keeps the reports of the ones it ships
+/// (putting them back with [`record_wall_model_report`]), since each
+/// candidate's operation clears the ledger as it starts.
+pub fn take_wall_model_reports() -> Vec<WallModelReport> {
+    BLEND_APPROXIMATIONS.with(|reports| std::mem::take(&mut *reports.borrow_mut()))
+}
+
 
 /// Whether any wall-model report is waiting (the history loop reads the
 /// returned bodies only then).
@@ -566,7 +584,12 @@ pub use network::{body_carries_wrapped_corner, mitre_sharp_corners_on, reject_wr
 /// either way on a test's thread.
 const CLOSED_TRIM_READ_FIRST_DEFAULT: bool = true;
 
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn closed_trim_read_first_on() -> bool {
+    closed_trim_read_first_switch()
+}
+
+pub(crate) fn closed_trim_read_first_switch() -> bool {
     switch!(live "BREP_BLEND_CLOSED_TRIM_READ_FIRST", CLOSED_TRIM_READ_FIRST_DEFAULT)
 }
 
@@ -587,7 +610,12 @@ pub fn closed_trim_read_first_on() -> bool {
 /// `set_closed_wall_predict_for_test` forces either way on a test's thread.
 const CLOSED_WALL_PREDICT_DEFAULT: bool = true;
 
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn closed_wall_predict_on() -> bool {
+    closed_wall_predict_switch()
+}
+
+pub(crate) fn closed_wall_predict_switch() -> bool {
     switch!(live "BREP_BLEND_CLOSED_WALL_PREDICT", CLOSED_WALL_PREDICT_DEFAULT)
 }
 

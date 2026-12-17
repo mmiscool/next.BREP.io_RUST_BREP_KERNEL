@@ -457,14 +457,10 @@ pub fn flat_mill_region_prisms(moves: &[MillMove], radius: f64, bottom: f64, top
         part.extend(holes_of[outer].iter().map(|&h| loops[h].clone()));
         // Consecutive pieces of one carrier, running on from where the last ended, are one piece:
         // the prism then has one face per stretch of a line or circle, not one per crossing a
-        // covered move left on it (`BREP_MILL_MERGE_PIECES`, default on; `=0` keeps every piece).
-        // Joined only here, after the nesting above read the loops piece by piece.
-        if merge_pieces_on() {
-            let (joined, part) = merged_pieces(&carriers, pieces.clone(), part);
-            solids.push(prism(&carriers, &joined, &part, bottom, top, origin)?);
-        } else {
-            solids.push(prism(&carriers, &pieces, &part, bottom, top, origin)?);
-        }
+        // covered move left on it. Joined only here, after the nesting above read the loops piece
+        // by piece.
+        let (joined, part) = merged_pieces(&carriers, pieces.clone(), part);
+        solids.push(prism(&carriers, &joined, &part, bottom, top, origin)?);
     }
     Ok(solids)
 }
@@ -564,11 +560,6 @@ fn merge_carriers(carriers: Vec<Carrier>, tol: f64) -> Vec<Carrier> {
         }
     }
     out
-}
-
-/// `BREP_MILL_MERGE_PIECES` (default on; `=0` off): see [`merged_pieces`].
-fn merge_pieces_on() -> bool {
-    crate::switch!("BREP_MILL_MERGE_PIECES", true)
 }
 
 /// Each loop with its consecutive pieces of one carrier joined where the next starts exactly

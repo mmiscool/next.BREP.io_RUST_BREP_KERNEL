@@ -1509,7 +1509,7 @@ pub(super) fn heal_closed_transition(
                     } else {
                         0.0
                     };
-                    for control in &mut pcurve.control_points {
+                    for control in pcurve.control_points_mut() {
                         control.x += du * control.w;
                         control.y += dv * control.w;
                     }
@@ -1552,11 +1552,11 @@ pub(super) fn heal_closed_transition(
                 // Traversal start maps to the edge start when forward.
                 let start_index = if coedge.forward { 0 } else { 1 };
                 if start_moved {
-                    let control = &mut coedge.pcurve.control_points[start_index];
+                    let control = &mut coedge.pcurve.control_points_mut()[start_index];
                     control.y = v_new * control.w;
                 }
                 if end_moved {
-                    let control = &mut coedge.pcurve.control_points[1 - start_index];
+                    let control = &mut coedge.pcurve.control_points_mut()[1 - start_index];
                     control.y = v_new * control.w;
                 }
             }

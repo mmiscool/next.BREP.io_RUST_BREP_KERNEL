@@ -39,17 +39,11 @@ use super::*;
 use crate::{extrude_profile_brep, make_arc, make_line};
 use std::f64::consts::TAU;
 
-/// `BREP_OFFSET_PRISM_EROSION` (default on; `=0` restores): [`prism_erosion`].
-pub(super) fn prism_erosion_on() -> bool {
-    switch!("BREP_OFFSET_PRISM_EROSION", true)
-}
-
-
 /// The shrunk rounded parallel body of `source` by `distance` (< 0), or `None`
 /// when the lane does not apply. With `only_new_topology` it answers only
 /// where the erosion drops an edge or leaves more than one body.
 pub(super) fn prism_erosion(source: &BrepSolid, distance: f64, only_new_topology: bool) -> Option<OffsetShellResultRecord> {
-    if !prism_erosion_on() || !(distance < 0.0) || !distance.is_finite() {
+    if !(distance < 0.0) || !distance.is_finite() {
         return None;
     }
     match prism_erosion_impl(source, -distance, only_new_topology) {

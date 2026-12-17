@@ -60,22 +60,6 @@ fn through(points: &[Vec3], parameters: &[f64]) -> Result<NurbsCurve, String> {
     }
 }
 
-/// `BREP_MILL_EDGE_REFINE` (default on; `0` keeps every edge at the caller's
-/// spacing), for [`block_from_plan`] alone: an edge's curve is the cubic through the boundary's points a
-/// spacing apart, and between them it leaves the boundary by the
-/// interpolant's error. Where two balls meet, or a ball and a tube, that
-/// error was 1.2e-7 to 2.0e-7 on 212 edges of the five-axis dome: just over
-/// the 1e-7 a boolean's edge reconstruction holds an edge to, so each was
-/// offered a rebuild there (about 13 ms an edge, 3.3 of the case's 14 s; 101
-/// rebuilt, the rest declined). Each edge is now read against the boundary's
-/// own points at half its spacing, and one that stands more than
-/// [`EDGE_REFINE_BAR`] off them takes those points instead (the error falls
-/// sixteenfold a halving), up to [`EDGE_REFINE_ROUNDS`] times. An edge the
-/// plan cannot sample finer keeps what it has.
-fn edge_refine_on() -> bool {
-    crate::switch!("BREP_MILL_EDGE_REFINE", true)
-}
-
 /// The distance from `point` to `curve` near the parameter `seed` (both
 /// curves here run 0 to 1 by chord length, so a boundary point's own
 /// parameter on a finer sampling is a close seed): a few Gauss-Newton steps
@@ -119,22 +103,14 @@ fn distance_near(curve: &NurbsCurve, point: Vec3, seed: f64) -> f64 {
 const EDGE_REFINE_BAR: f64 = 1e-7;
 const EDGE_REFINE_ROUNDS: usize = 3;
 
-/// `BREP_MILL_INVERT_POLISH` (default on; `0` keeps the projector's foot): a
-/// trim point's surface parameters are polished by Newton from the
-/// projector's foot. The projector stops once its foot is within the linear
-/// tolerance, so along the surface a foot may sit that far from the point's
-/// own: every trim of the five-axis dome then tracked its edge at 1.08e-7,
-/// over the 1e-7 floor whatever the edge's spacing, and the boolean's operand
-/// refit rebuilt 372 trims (12.5 of the case's 28 s) only for its gate to
-/// roll them all back.
-fn invert_polish_on() -> bool {
-    crate::switch!("BREP_MILL_INVERT_POLISH", true)
-}
-
 /// `at` moved by Gauss-Newton onto the foot of `point` on `surface`, each
 /// step held in the domain: the nearest of the points it passes, where one
 /// is no farther from the point than `distance` (the projector's reading);
-/// else `at` as it was.
+/// else `at` as it was. Every trim point is polished so: the projector stops
+/// once its foot is within the linear tolerance, so along the surface a foot
+/// may sit that far from the point's own, and trims tracked their edges just
+/// over the 1e-7 floor whatever the edge's spacing (a boolean's operand refit
+/// then rebuilt them only for its gate to roll them back).
 fn polished(surface: &NurbsSurface, point: Vec3, at: [f64; 2], distance: f64) -> [f64; 2] {
     let (Ok([u0, u1]), Ok([v0, v1])) = (surface.domain_u(), surface.domain_v()) else { return at };
     let mut uv = at;
@@ -276,14 +252,23 @@ pub fn milled_block(envelope: &BallEnvelope, plan: &Plan, bottom: f64) -> Result
 /// read through `faces`), closed by `sides`; each edge's points again about
 /// `spacing` apart in the chart. This is the entry for a block that further
 /// cuts are taken from (the five-axis dome's seats and holes): an edge that
-/// stands over the bar a boolean will hold it to is sampled finer
-/// (`BREP_MILL_EDGE_REFINE`). [`milled_block`], a program's finished block,
+/// stands over the bar a boolean will hold it to is sampled finer (see
+/// [`EDGE_REFINE_BAR`]). [`milled_block`], a program's finished block,
 /// keeps every edge at its spacing.
 pub fn block_from_plan(field: &dyn Field, faces: &dyn Faces, plan: &Plan, sides: Sides, spacing: f64) -> Result<BrepSolid, KernelRefusal> {
-    block_from_plan_edges(field, faces, plan, sides, spacing, edge_refine_on())
+    block_from_plan_edges(field, faces, plan, sides, spacing, true)
 }
 
-/// [`block_from_plan`], refining the edges over the bar or not.
+/// [`block_from_plan`], refining the edges over the bar or not. An edge's
+/// curve is the cubic through the boundary's points a spacing apart, and
+/// between them it leaves the boundary by the interpolant's error: where two
+/// balls meet, or a ball and a tube, that error ran just over the 1e-7 a
+/// boolean's edge reconstruction holds an edge to, so each such edge was
+/// offered a rebuild there. Refined, each edge is read against the
+/// boundary's own points at half its spacing, and one that stands more than
+/// [`EDGE_REFINE_BAR`] off them takes those points instead (the error falls
+/// sixteenfold a halving), up to [`EDGE_REFINE_ROUNDS`] times. An edge the
+/// plan cannot sample finer keeps what it has.
 fn block_from_plan_edges(field: &dyn Field, faces: &dyn Faces, plan: &Plan, sides: Sides, spacing: f64, refine: bool) -> Result<BrepSolid, KernelRefusal> {
     let r = field.scale();
     let [x0, x1, y0, y1] = plan.bounds;
@@ -327,7 +312,7 @@ fn block_from_plan_edges(field: &dyn Field, faces: &dyn Faces, plan: &Plan, side
     let mut curves = Vec::with_capacity(plan.edges.len());
     for index in 0..plan.edges.len() {
         let mut edge = sampled(index, spacing)?;
-        // EDGE REFINE (`BREP_MILL_EDGE_REFINE`): the curve read against the
+        // Edge refinement: the curve read against the
         // boundary's own points at half its spacing; where they stand off it
         // by more than the bar, the finer points are the edge, and so on.
         let mut finer_spacing = 0.5 * spacing;
@@ -559,7 +544,7 @@ fn block_from_plan_edges(field: &dyn Field, faces: &dyn Faces, plan: &Plan, side
                     if !(distance <= 1e-6 * r) {
                         return Err(refuse("mill_invert", format!("a point {p:?} of the edge {edge} ({:?}|{:?}) lies {distance:e} off its face's surface (at {at:?})", plan.edges.get(edge).map(|e| e.left), plan.edges.get(edge).map(|e| e.right))));
                     }
-                    let at = if invert_polish_on() { polished(&surface, *p, at, distance) } else { at };
+                    let at = polished(&surface, *p, at, distance);
                     uv.push(Vec3::new(at[0], at[1], 0.0));
                 }
                 if same_sense.is_none() {

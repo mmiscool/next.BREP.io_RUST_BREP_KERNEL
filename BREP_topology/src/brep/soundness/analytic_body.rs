@@ -600,7 +600,12 @@ fn cells_apart(a: &Item, box_a: (Vec3, Vec3), b: &Item, box_b: (Vec3, Vec3), tau
 /// no edge and whose boxes overlap are apart when their CARRIERS are
 /// ([`carriers_apart`]): a bore beside a bore, a bore inside the bar it
 /// drills, a bore beside a flat it runs along.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn carriers_apart_enabled() -> bool {
+    carriers_apart_switch()
+}
+
+pub(crate) fn carriers_apart_switch() -> bool {
     crate::switch!("BREP_SOUNDNESS_CARRIERS_APART", true)
 }
 
@@ -820,7 +825,7 @@ fn verdict_with(solid: &BrepSolid, options: SelfIntersectionOptions, patches: bo
                     continue;
                 }
                 if let (Item::Native(a), Item::Native(b)) = (&faces[i], &faces[j]) {
-                    if carriers_apart_enabled() && carriers_apart(a, b, tau) {
+                    if carriers_apart_switch() && carriers_apart(a, b, tau) {
                         USED_CARRIERS_APART.with(|used| used.set(true));
                         continue;
                     }

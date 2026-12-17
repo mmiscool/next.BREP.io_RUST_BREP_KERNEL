@@ -1,7 +1,6 @@
 //! A disc's prism turned partway about an axis along it: the plane region it
 //! passes over is bounded by circular arcs alone, built exactly and extruded,
-//! without the level engine (`BREP_SWEEP_TURNED_DISC`, default on; `=0` restores
-//! the engine).
+//! without the level engine.
 //!
 //! A disc of radius r whose centre stands d from the pivot, turned through α < 2π:
 //! at distance ρ from the pivot the turned disc reaches the angles where the
@@ -23,11 +22,6 @@
 use crate::solid_sweep::{OutlinePiece, SolidMotion, SweepClip, SweptTool};
 use crate::{extrude_profile_brep, make_arc, BrepSolid, KernelRefusal, KernelStage, NurbsCurve, OrRefuse, Vec3};
 use std::f64::consts::{PI, TAU};
-
-/// The switch (default on; `BREP_SWEEP_TURNED_DISC=0` restores the level engine).
-pub(crate) fn turned_disc_on() -> bool {
-    crate::switch!("BREP_SWEEP_TURNED_DISC", true)
-}
 
 /// The arcs of the region's boundary, anticlockwise in the plane square to the
 /// turn's axis about the pivot, as (centre, radius, start, end) with end > start;
@@ -65,9 +59,6 @@ pub(crate) fn turned_disc_region(d: f64, phi0: f64, alpha: f64, r: f64) -> Optio
 /// turned partway about an axis along it and the clip holds all of it: the
 /// region, exactly, extruded. `None` leaves it to the caller's engine.
 pub(crate) fn turned_disc(tool: &SweptTool, motion: &SolidMotion, clip: &SweepClip) -> Result<Option<Vec<BrepSolid>>, KernelRefusal> {
-    if !turned_disc_on() {
-        return Ok(None);
-    }
     let SweptTool::Prism { origin, normal, x_axis, outline, from, to } = tool else { return Ok(None) };
     let [OutlinePiece::Arc { centre, radius, start, end }] = outline.as_slice() else { return Ok(None) };
     let r = *radius;

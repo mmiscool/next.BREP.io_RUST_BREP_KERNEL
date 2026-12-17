@@ -16,8 +16,10 @@
 
 use super::*;
 use crate::SurfaceIntersectionCurve;
+#[allow(deprecated)]
 pub use crate::carried_uv::{carried_uv_enabled, carried_uv_min_stations};
 #[allow(unused_imports)]
+#[allow(deprecated)]
 use crate::carried_uv::emission_refine_enabled;
 
 
@@ -25,12 +27,14 @@ use crate::carried_uv::emission_refine_enabled;
 /// On doubly closed carriers the emitted representation can leave a downstream
 /// folding-wall interval unreadable. Preserve fitting there until that chart
 /// family is qualified; check original carriers before march-window cropping.
+#[allow(deprecated)]
 pub(super) fn refinement_carriers_eligible(first: &NurbsSurface, second: &NurbsSurface) -> bool {
     !emission_refine_enabled() || [first, second].iter().all(|surface| {
         matches!(surface.closed_directions(), Ok((u, v)) if !(u && v))
     })
 }
 
+#[allow(deprecated)]
 pub(super) fn carried_uv_emission_budget(requested: Option<f64>, fit_budget: f64) -> Option<f64> {
     if carried_uv_enabled() {
         Some(requested.unwrap_or(fit_budget).min(crate::pcurve::PCURVE_REFINEMENT_TOLERANCE * 0.1))
@@ -77,56 +81,27 @@ fn key(point: Vec3) -> [u64; 3] {
     [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()]
 }
 
-/// The 3-D section lane for a marched run whose fit rings
-/// (`BREP_SECTION_HERMITE_3D`, default on; `=0` restores the fit). A plane meeting two swept walls
-/// along the G1 junction between them cuts the one wall in a section that
-/// arrives square to the plane's other section and turns through a right
-/// angle within a radius far below the run's own length (a drum screwed
-/// across a ring sector: radius about 7e-5 on a section 2 long). The march
-/// samples the turn densely and the rest coarsely; the station pool drops the
-/// tip stations under its near-duplicate floor, and no global interpolant
-/// through what is left can follow the turn: the quintic rings between
-/// stations by hundreds of units while it reproduces every station. The
-/// carried-UV lane above does not take such a run either when it crosses a
-/// carrier's crease line (a knot of multiplicity at least the degree; at a
-/// rational arc's double knot the wall is C1 but its second derivative jumps):
-/// a parameter Hermite across the line converges as h^2, not h^4, and the
-/// emission refiner's depth runs out first.
-///
-/// This lane keeps every march station with its march tangent, measures each
-/// span's cubic Hermite against both carriers at its quarter points, and
-/// bisects a span that misses onto a true intersection point (the march's own
-/// Newton) until every span holds `budget`. Only the 3-D curve is emitted;
-/// pcurves are built from it as for a fitted section. `None` when a span
-/// cannot be brought within the budget.
-pub fn hermite_3d_enabled() -> bool {
-    switch!("BREP_SECTION_HERMITE_3D", true)
-}
-
-/// `BREP_HERMITE_END_WELD` (default on, `=0` off): [`hermite_section_3d`] reads an
-/// interior station within the weld floor of the run's end as that end.
-fn end_weld_enabled() -> bool {
-    switch!("BREP_HERMITE_END_WELD", true)
-}
-
-/// `BREP_HERMITE_TANGENCY_CHORD` (default on since 2026-11-20; `=0` declines
-/// such a run to the fitted section as before): a [`hermite_section_3d`]
-/// station where the two carriers' normals are parallel (the section passes
-/// through a tangency point) takes the run's chord as its tangent instead of
-/// declining the run to the fitted section.
-fn tangency_chord_enabled() -> bool {
-    switch!("BREP_HERMITE_TANGENCY_CHORD", true)
-}
-
-/// `BREP_HERMITE_THIN_STATIONS` (default on since 2026-11-20; `=0` emits every
-/// march station): [`hermite_section_3d`] keeps
-/// only the march stations its spans need, each kept span held to the budget
-/// with the stations it drops lying within the budget of its cubic, so a
-/// densely marched section (a tangency's tiny steps) is emitted with as few
-/// knots as the budget allows.
-fn thin_stations_enabled() -> bool {
-    switch!("BREP_HERMITE_THIN_STATIONS", true)
-}
+// The 3-D section lane for a marched run whose fit rings. A plane meeting two swept walls
+// along the G1 junction between them cuts the one wall in a section that
+// arrives square to the plane's other section and turns through a right
+// angle within a radius far below the run's own length (a drum screwed
+// across a ring sector: radius about 7e-5 on a section 2 long). The march
+// samples the turn densely and the rest coarsely; the station pool drops the
+// tip stations under its near-duplicate floor, and no global interpolant
+// through what is left can follow the turn: the quintic rings between
+// stations by hundreds of units while it reproduces every station. The
+// carried-UV lane above does not take such a run either when it crosses a
+// carrier's crease line (a knot of multiplicity at least the degree; at a
+// rational arc's double knot the wall is C1 but its second derivative jumps):
+// a parameter Hermite across the line converges as h^2, not h^4, and the
+// emission refiner's depth runs out first.
+//
+// This lane keeps every march station with its march tangent, measures each
+// span's cubic Hermite against both carriers at its quarter points, and
+// bisects a span that misses onto a true intersection point (the march's own
+// Newton) until every span holds `budget`. Only the 3-D curve is emitted;
+// pcurves are built from it as for a fitted section. `None` when a span
+// cannot be brought within the budget. See `hermite_section_3d`.
 
 fn decline_3d(site: usize) {
     if brep_geometry::env_read::var("BREP_DEBUG_HERMITE_3D").is_ok() {
@@ -159,18 +134,36 @@ fn crease_lines(surface: &NurbsSurface) -> [Vec<f64>; 2] {
     [lines(&surface.knots_u, surface.degree_u), lines(&surface.knots_v, surface.degree_v)]
 }
 
-/// The C1 cubic of [`hermite_3d_enabled`] through `run` with its two pcurves
+/// The C1 cubic of the 3-D section lane through `run` with its two pcurves
 /// on the same knots, or `None`. A station is placed exactly on every crease
 /// line of either carrier the run crosses, and each span's parameter Hermites
 /// take their end velocities from inside the span, so no span's Hermite
 /// straddles a crease and a pcurve may turn at one where its carrier's
-/// parameterization does.
+/// parameterization does. A station where the two carriers' normals are
+/// parallel (the section passes through a tangency point) takes the run's
+/// chord as its tangent. Only the march stations the spans need are kept,
+/// each kept span held to the budget with the stations it drops lying within
+/// the budget of its cubic, so a densely marched section (a tangency's tiny
+/// steps) is emitted with as few knots as the budget allows.
 pub(super) fn hermite_section_3d(
     run: &[Vec3],
     branch: &SurfaceIntersectionCurve,
     first: &NurbsSurface,
     second: &NurbsSurface,
     budget: f64,
+) -> Result<Option<(NurbsCurve, [NurbsCurve; 2])>, String> {
+    hermite_section_3d_stations(run, branch, first, second, budget, true)
+}
+
+/// [`hermite_section_3d`], keeping every march station when `thin` is false
+/// (tests that read one station rule alone).
+fn hermite_section_3d_stations(
+    run: &[Vec3],
+    branch: &SurfaceIntersectionCurve,
+    first: &NurbsSurface,
+    second: &NurbsSurface,
+    budget: f64,
+    thin: bool,
 ) -> Result<Option<(NurbsCurve, [NurbsCurve; 2])>, String> {
     if run.len() < 2 || !(budget > 0.0 && budget.is_finite()) {
         { decline_3d(1); return Ok(None); }
@@ -191,11 +184,11 @@ pub(super) fn hermite_section_3d(
         if cross.length() <= 1e-9 {
             // The carriers touch here (parallel normals: a tangency point the
             // section passes through), so their normals name no direction.
-            // `BREP_HERMITE_TANGENCY_CHORD`: take the run's own chord through
-            // the station, when the run goes straight through it (`chord`,
-            // see the caller); the span checks below then hold every span to
-            // the budget or decline, as for any station.
-            if let Some(chord) = chord.filter(|_| tangency_chord_enabled()) {
+            // Take the run's own chord through the station, when the run goes
+            // straight through it (`chord`, see the caller); the span checks
+            // below then hold every span to the budget or decline, as for any
+            // station.
+            if let Some(chord) = chord {
                 let length = chord.length();
                 if length.is_finite() && length > 0.0 {
                     return Ok(Some((point, chord.scale(1.0 / length), [on_a.u, on_a.v], [on_b.u, on_b.v])));
@@ -219,10 +212,8 @@ pub(super) fn hermite_section_3d(
     // section meets the trim at a shallow angle. Kept, the pair is a span too
     // short for the corrector to place a midpoint on.
     let (head, tail) = (run[0], run[run.len() - 1]);
-    let end_weld = end_weld_enabled();
     for (k, point) in run.iter().enumerate() {
-        if end_weld
-            && k > 0
+        if k > 0
             && k + 1 < run.len()
             && (point.sub(head).length() <= crate::tolerance::WELD_FLOOR || point.sub(tail).length() <= crate::tolerance::WELD_FLOOR)
         {
@@ -385,13 +376,13 @@ pub(super) fn hermite_section_3d(
         }
         Ok(None)
     };
-    // `BREP_HERMITE_THIN_STATIONS`: keep only the stations a span needs. A
+    // Keep only the stations a span needs. A
     // span from station i reaches as far ahead as it holds the budget: the
     // five-point check below passes, no crease is crossed, and every march
     // station it drops (a true intersection point) lies within the budget of
     // its cubic. The loop below then holds every kept span to the budget
     // again, bisecting onto the section where one misses, as for any span.
-    let stations = if thin_stations_enabled() && stations.len() > 2 {
+    let stations = if thin && stations.len() > 2 {
         let holds = |i: usize, j: usize| -> Result<bool, String> {
             if j == i + 1 {
                 return Ok(true);
@@ -733,6 +724,7 @@ pub(super) fn hermite_section(
             _ => deduped.push(station),
         }
     }
+    #[allow(deprecated)]
     let stations = if emission_refine_enabled() {
         use crate::surface_surface_intersection::{EmissionSample, refine_emission_samples};
         let samples: Vec<_> = deduped.iter().map(|s| EmissionSample {
@@ -772,6 +764,7 @@ pub(super) fn hermite_section(
         // The curve readers snap knots within this existing identity band.
         // Do not emit distinct spans they would subsequently read as one.
         // Keep the original fit route, without changing any march station.
+        #[allow(deprecated)]
         if carried_uv_enabled() && next - knot <= crate::KNOT_IDENTITY_TOL {
             return Ok(Err(HermiteDecline::DegenerateChord));
         }
@@ -808,8 +801,10 @@ pub(super) fn hermite_section(
     // old stations that clipping may have made nonadjacent. In the older lane,
     // every span with an inserted end was never tested by the march: the
     // span test, as the march runs it, on the Hermites about to be emitted.
+    #[allow(deprecated)]
     let mut deviation = if emission_refine_enabled() { 0.0 } else { branch.span_deviation.unwrap_or(0.0) };
     for i in 0..stations.len() - 1 {
+        #[allow(deprecated)]
         if !carried_uv_enabled() && stations[i].marched && stations[i + 1].marched {
             continue;
         }

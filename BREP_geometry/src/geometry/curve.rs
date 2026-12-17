@@ -361,13 +361,10 @@ pub(crate) fn basis_derivatives_wide<const WIDTH: usize>(
     // The degree is already fixed below, but A2.3's inner k loop still
     // receives a runtime derivative count. Fix the common counts too,
     // without changing the recurrence or the higher-order fallback.
-    if switch!("BREP_BASIS_DERIVATIVE_COUNT_FIXED", true) {
-        match derivative_count {
-            0 => return basis_derivatives_count_fixed::<0, WIDTH>(knots, degree, span, parameter, out),
-            1 => return basis_derivatives_count_fixed::<1, WIDTH>(knots, degree, span, parameter, out),
-            2 => return basis_derivatives_count_fixed::<2, WIDTH>(knots, degree, span, parameter, out),
-            _ => {}
-        }
+    match derivative_count {
+        1 => return basis_derivatives_count_fixed::<1, WIDTH>(knots, degree, span, parameter, out),
+        2 => return basis_derivatives_count_fixed::<2, WIDTH>(knots, degree, span, parameter, out),
+        _ => {}
     }
     // Degrees 1..=5, 8 and 9 with degree and scratch size fixed at compile
     // time (see `basis_functions_into`): the same operations in the same
@@ -640,11 +637,10 @@ impl KnotVector {
 
 /// A rational B-spline curve.
 ///
-/// **Invariant: an in-place edit of the public fields must keep the curve
-/// valid.** The curve caches that it passed validation (finite values,
-/// positive weights, a clamped knot vector with a positive domain), and
-/// `Clone` copies that flag; nothing re-checks a field edited in place. Prefer
-/// building a new value with [`NurbsCurve::new`].
+/// Use [`NurbsCurve::control_points_mut`] or [`NurbsCurve::knots_mut`] for
+/// in-place edits. Direct writes bypass validation, including on a clone.
+/// Construct a new curve with [`NurbsCurve::new`] to change its degree or
+/// the number of controls.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NurbsCurve {
     pub degree: usize,
@@ -667,6 +663,18 @@ pub struct NurbsCurve {
 }
 
 impl NurbsCurve {
+    /// Mutably borrows the controls and requires validation on the next query.
+    pub fn control_points_mut(&mut self) -> &mut [Vec4] {
+        self.validated.set(false);
+        &mut self.control_points
+    }
+
+    /// Mutably borrows the knots and requires validation on the next query.
+    pub fn knots_mut(&mut self) -> &mut [f64] {
+        self.validated.set(false);
+        &mut self.knots
+    }
+
     /// Whether the one-time validation has run. For the boolean's
     /// operand-state instrument (`BREP_DEBUG_OPERAND_STATE`).
     pub fn is_validated(&self) -> bool {
@@ -746,14 +754,16 @@ impl NurbsCurve {
     pub fn evaluate_homogeneous(&self, parameter: f64) -> Result<Vec4, String> {
         let _reader = crate::reader_profile::Point::open(crate::reader_profile::CURVE, std::panic::Location::caller());
     let _wall = crate::wall_profile::Scope::enter(crate::wall_profile::POINT);
-        if crate::switch!("BREP_CURVE_POINT_FIXED", true) {
-            match self.degree {
-                1 => return self.evaluate_homogeneous_fixed::<1, 2>(parameter),
-                2 => return self.evaluate_homogeneous_fixed::<2, 3>(parameter),
-                3 => return self.evaluate_homogeneous_fixed::<3, 4>(parameter),
-                _ => {}
-            }
+        match self.degree {
+            1 => return self.evaluate_homogeneous_fixed::<1, 2>(parameter),
+            2 => return self.evaluate_homogeneous_fixed::<2, 3>(parameter),
+            3 => return self.evaluate_homogeneous_fixed::<3, 4>(parameter),
+            _ => {}
         }
+        self.evaluate_homogeneous_general(parameter)
+    }
+
+    fn evaluate_homogeneous_general(&self, parameter: f64) -> Result<Vec4, String> {
         self.ensure_valid()?;
         let span = knot_find_span(&self.knots, self.degree, parameter);
         let parameter = knot_clamp(&self.knots, self.degree, parameter);
@@ -920,6 +930,7 @@ impl NurbsCurve {
         parameter: f64,
         derivative_count: usize,
     ) -> Result<Vec<Vec3>, String> {
+        #[allow(deprecated)]
         if derivative_count <= 2 && small_curve_derivatives_enabled() {
             return Ok(self.derivatives_small(parameter, derivative_count)?[..=derivative_count].to_vec());
         }
@@ -1293,13 +1304,11 @@ impl NurbsCurve {
     /// Bit-identical to `derivatives(t, 1)` at indices `[0]` and `[1]`.
     #[inline]
     pub fn deriv1(&self, parameter: f64) -> Result<(Vec3, Vec3), String> {
-        if switch!("BREP_CURVE_DERIV1_FIXED", true) {
-            match self.degree {
-                1 => return self.deriv1_fixed::<1, 2>(parameter),
-                2 => return self.deriv1_fixed::<2, 3>(parameter),
-                3 => return self.deriv1_fixed::<3, 4>(parameter),
-                _ => {}
-            }
+        match self.degree {
+            1 => return self.deriv1_fixed::<1, 2>(parameter),
+            2 => return self.deriv1_fixed::<2, 3>(parameter),
+            3 => return self.deriv1_fixed::<3, 4>(parameter),
+            _ => {}
         }
         let d = self.derivatives_small(parameter, 1)?;
         Ok((d[0], d[1]))
@@ -1696,6 +1705,7 @@ fn binomial(n: usize, k: usize) -> f64 {
 /// two), and the hot callers — point-in-face's nearest-curve refinement, the
 /// imprint's parameter tolerance and its pierce tangents — read the twin
 /// directly. Same arithmetic, same bits.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn small_curve_derivatives_enabled() -> bool {
     switch!("BREP_CURVE_SMALL_DERIVATIVES", true)
 }
@@ -1704,6 +1714,16 @@ pub fn small_curve_derivatives_enabled() -> bool {
 
 /// Piegl–Tiller A5.6 with caller-selected homogeneous arithmetic.
 pub fn bezier_decompose_raw<T: Copy>(knots: &[f64], points: &[T], degree: usize, zero: T, blend: impl Fn(T, T, f64) -> T) -> Option<Vec<Vec<T>>> {
+    bezier_decompose_with_ratio(knots, points, degree, zero, 0.0,
+        |knot, lower, upper| Some((knot - lower) / (upper - lower)), blend)
+}
+
+/// A5.6 with caller-selected knot-ratio arithmetic as well as control arithmetic.
+pub(crate) fn bezier_decompose_with_ratio<T: Copy, R: Copy>(
+    knots: &[f64], points: &[T], degree: usize, zero: T, zero_ratio: R,
+    ratio: impl Fn(f64, f64, f64) -> Option<R>,
+    blend: impl Fn(T, T, R) -> T,
+) -> Option<Vec<Vec<T>>> {
     let p = degree;
     let n = points.len();
     if p == 0 || n < p + 1 || knots.len() != n + p + 1 || knots.iter().any(|k| !k.is_finite()) || knots.windows(2).any(|w| w[1] < w[0]) {
@@ -1717,7 +1737,7 @@ pub fn bezier_decompose_raw<T: Copy>(knots: &[f64], points: &[T], degree: usize,
     let (mut a, mut b) = (p, p + 1);
     let mut spans = Vec::with_capacity(n);
     let mut span: Vec<T> = points[..=p].to_vec();
-    let mut alphas = vec![0.; p];
+    let mut alphas = vec![zero_ratio; p];
     while b < m {
         let first = b;
         while b < m && knots[b + 1] == knots[b] {
@@ -1729,9 +1749,8 @@ pub fn bezier_decompose_raw<T: Copy>(knots: &[f64], points: &[T], degree: usize,
         }
         let mut next = vec![zero; p + 1];
         if mult < p {
-            let numer = knots[b] - knots[a];
             for j in (mult + 1..=p).rev() {
-                alphas[j - mult - 1] = numer / (knots[a + j] - knots[a]);
+                alphas[j - mult - 1] = ratio(knots[b], knots[a], knots[a + j])?;
             }
             let r = p - mult;
             for j in 1..=r {

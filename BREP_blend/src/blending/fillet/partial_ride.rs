@@ -17,6 +17,11 @@
 //! of that face, its legs on the supports and the end sections, added to a
 //! concave edge or taken from a convex one. `BREP_DEBUG_PARTIAL_RIDE=1`
 //! reports each site and build, and why a build declined.
+//! `BREP_FILLET_PARTIAL_RIDE_RING=1` (default off) builds a closed edge with a
+//! ride at more than one rim (a turned wall's foot) rather than declining it.
+//! `BREP_FILLET_PARTIAL_RIDE_REFUSE=1` (default off) refuses a declined site
+//! whose plain round is known wrong (`partial_ride_unbuilt`) rather than
+//! going on to it.
 use super::*;
 use crate::blend::stations::Station;
 use crate::PolygonClass;
@@ -24,6 +29,37 @@ use crate::PolygonClass;
 /// `BREP_FILLET_PARTIAL_RIDE` (default on), or the test override.
 pub(super) fn switch_on() -> bool {
     crate::switch!("BREP_FILLET_PARTIAL_RIDE", true)
+}
+
+/// `BREP_FILLET_PARTIAL_RIDE_REFUSE` (default on), or the test override: a site whose plain
+/// round is known wrong and that the ride does not build ([`plain_is_wrong`]) is refused
+/// (`partial_ride_unbuilt`) instead of going on to the plain round.
+pub(super) fn refuse_on() -> bool {
+    crate::switch!("BREP_FILLET_PARTIAL_RIDE_REFUSE", true)
+}
+
+/// `BREP_FILLET_PARTIAL_RIDE_RING` (default on), or the test override: a closed edge with a
+/// ride at more than one rim is built, its windows' legs on a carrier of revolution laid on that
+/// carrier turned about its axis (see [`sheets_of`]), instead of declined.
+pub(super) fn ring_on() -> bool {
+    crate::switch!("BREP_FILLET_PARTIAL_RIDE_RING", true)
+}
+
+/// A closed edge with a ride at more than one rim (a turned wall's foot): its windows' ring is
+/// declined unless [`ring_on`] (see [`build`]), and the plain round there is wrong. Elsewhere a
+/// declined site may still be rounded rightly by the plain round (a hole straddling the rail,
+/// trimmed away).
+pub(super) fn plain_is_wrong(found: &Site) -> bool {
+    found.closed && found.rims.len() > 1
+}
+
+/// The refusal of a site the ride found and could not build.
+pub(super) fn unbuilt(found: &Site, radius: f64) -> KernelRefusal {
+    KernelRefusal::unsupported(
+        KernelStage::Classify,
+        "partial_ride_unbuilt",
+        format!("fillet: at radius {radius} the ball leaves face {} at {} rims round the closed edge and its ride along them does not build; the plain round would not touch that face", found.face, found.rims.len()),
+    )
 }
 
 /// Where the plain ball's contact leaves one support and comes back: that
@@ -46,15 +82,20 @@ pub(super) struct Site {
 
 /// A parameter wrapped into a closed carrier's domain, so a periodic face
 /// classifies the point it holds.
-fn wrapped(face: &FaceRecord, mut uv: [f64; 2]) -> [f64; 2] {
-    if let Ok((closed_u, closed_v)) = face.surface.closed_directions() {
+fn wrapped(face: &FaceRecord, uv: [f64; 2]) -> [f64; 2] {
+    wrapped_on(&face.surface, uv)
+}
+
+/// A parameter wrapped into a closed surface's domain.
+fn wrapped_on(surface: &crate::NurbsSurface, mut uv: [f64; 2]) -> [f64; 2] {
+    if let Ok((closed_u, closed_v)) = surface.closed_directions() {
         if closed_u {
-            if let Ok([low, high]) = face.surface.domain_u() {
+            if let Ok([low, high]) = surface.domain_u() {
                 uv[0] = low + (uv[0] - low).rem_euclid(high - low);
             }
         }
         if closed_v {
-            if let Ok([low, high]) = face.surface.domain_v() {
+            if let Ok([low, high]) = surface.domain_v() {
                 uv[1] = low + (uv[1] - low).rem_euclid(high - low);
             }
         }
@@ -290,7 +331,14 @@ impl Ride<'_> {
     /// The plain ball's station at `t`, seeded by `seed` (uv1 then uv2).
     fn plain(&self, t: f64, seed: [f64; 4]) -> Option<Station> {
         let (point, tangent) = self.section(t)?;
-        let (uv, center) = crate::blend::stations::solve_station_centered(self.surfaces[0], self.surfaces[1], self.rho, seed, point, tangent, self.scale).ok()?;
+        let (mut uv, center) = crate::blend::stations::solve_station_centered(self.surfaces[0], self.surfaces[1], self.rho, seed, point, tangent, self.scale).ok()?;
+        // With the ring switch: a contact solved past a closed carrier's seam
+        // (seeded from the other side of it, near a closed edge's end) is read
+        // at its place in the chart, not at the chart's clamped edge.
+        if self.period.is_some() && ring_on() {
+            let (a, b) = (wrapped_on(self.surfaces[0], [uv[0], uv[1]]), wrapped_on(self.surfaces[1], [uv[2], uv[3]]));
+            uv = [a[0], a[1], b[0], b[1]];
+        }
         let p1 = self.surfaces[0].evaluate(uv[0], uv[1]).ok()?;
         let p2 = self.surfaces[1].evaluate(uv[2], uv[3]).ok()?;
         arc_station([uv[0], uv[1]], [uv[2], uv[3]], p1, p2, center, self.radius)
@@ -423,12 +471,12 @@ fn rim_edge<'a>(solid: &'a BrepSolid, face: &FaceRecord, edge_id: u64, near: Vec
 /// sections), added to a concave edge or taken from a convex one. `None` when
 /// it is not such an edge, or anything along the way declines.
 pub(super) fn build(solid: &BrepSolid, edge_id: u64, radius: f64, found: &Site) -> Option<BrepSolid> {
-    // A closed edge with a ride at more than one rim: the ring its windows'
-    // tools make does not apply yet (the boolean does not imprint the blend
-    // face's tangent contact with the supports round the ring, wherever the
-    // windows meet, nor with one window round the whole edge), so it is
-    // declined before the two tries, each a whole failing boolean.
-    if found.closed && found.rims.len() > 1 {
+    // A closed edge with a ride at more than one rim: without the ring switch
+    // its windows' legs on the turned wall are laid on the wall's own chart,
+    // where the window that ends at the chart's seam takes its leg reversed and
+    // the tool's boolean fails, so it is declined before the two tries, each a
+    // whole failing boolean.
+    if plain_is_wrong(found) && !ring_on() {
         crate::blend::record_count("count.partial_ride.closed_rides", 1);
         return why(None, &format!("{} rides on a closed edge", found.rims.len()));
     }
@@ -548,7 +596,7 @@ fn build_at(solid: &BrepSolid, edge_id: u64, radius: f64, dense: bool) -> Option
         };
         let corner = why(corner_pieces(edge, plain.period, w0, w1), "corner pieces")?;
         let ends = [ride.section(w0)?.0, ride.section(w1)?.0];
-        sheets.extend(why(sheets_of(&corner, ends, &rows, &stations, faces, plain.period.is_none()), "sheets")?);
+        sheets.extend(why(sheets_of(&corner, ends, &rows, &stations, faces, plain.period.is_none(), plain.period.is_some() && ring_on()), "sheets")?);
     }
     // One tool of every window's sheets, joined where they meet.
     let tool = match crate::solid_from_sheets(&sheets, 1e-6 * (1.0 + scale)) {
@@ -589,7 +637,7 @@ fn corner_pieces(edge: &EdgeRecord, period: Option<f64>, w0: f64, w1: f64) -> Op
 /// The sheets of a window's tool: the blend face, its legs on the two
 /// supports back to the edge (`corner`, from `ends[0]` to `ends[1]`), and,
 /// when `capped`, the end sections.
-fn sheets_of(corner: &[crate::NurbsCurve], ends: [Vec3; 2], rows: &crate::blend::stations::FittedRows, stations: &[Station], faces: [&FaceRecord; 2], capped: bool) -> Option<Vec<BrepSolid>> {
+fn sheets_of(corner: &[crate::NurbsCurve], ends: [Vec3; 2], rows: &crate::blend::stations::FittedRows, stations: &[Station], faces: [&FaceRecord; 2], capped: bool, turn: bool) -> Option<Vec<BrepSolid>> {
     let (first, last) = (stations.first()?, stations.last()?);
     let [u0, u1] = rows.u_domain;
     let [corner0, corner1] = ends;
@@ -607,12 +655,32 @@ fn sheets_of(corner: &[crate::NurbsCurve], ends: [Vec3; 2], rows: &crate::blend:
         curves.push(line(p0, corner0)?);
         Some(curves)
     };
+    // With `turn`, a leg on a full carrier of revolution is laid on that carrier
+    // turned about its own axis until its seam lies opposite the window's
+    // middle: the same surface, its trim inside one period of the chart. On the
+    // carrier's own chart a window ending at the seam reads its end there at
+    // the wrong end of the period and the leg comes out reversed.
+    let carrier = |face: &FaceRecord| -> Option<crate::NurbsSurface> {
+        let full = matches!(face.surface.analytic(), Some(crate::AnalyticSurface::RuledRevolution { .. } | crate::AnalyticSurface::Sphere { .. } | crate::AnalyticSurface::Torus { .. }));
+        let frame = face.surface.analytic().and_then(|a| a.frame()).filter(|_| turn && full);
+        let Some(frame) = frame else { return Some(face.surface.clone()) };
+        let piece = &corner[corner.len() / 2];
+        let middle = piece.evaluate(0.5 * (piece.knots[0] + piece.knots[piece.knots.len() - 1])).ok()?.sub(frame.origin);
+        let angle = middle.dot(frame.y_axis).atan2(middle.dot(frame.x_axis)) + std::f64::consts::PI;
+        let turned = |q: &crate::Vec4| -> Option<crate::Vec4> {
+            let point = q.point().ok()?.sub(frame.origin).rotate_about(frame.axis, angle);
+            Some(crate::Vec4::from_point(frame.origin.add(point), q.w))
+        };
+        let net = face.surface.control_points.iter().map(|row| row.iter().map(turned).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>()?;
+        crate::NurbsSurface::new(face.surface.degree_u, face.surface.degree_v, face.surface.knots_u.clone(), face.surface.knots_v.clone(), net).ok()
+    };
+    let carriers = [carrier(faces[0])?, carrier(faces[1])?];
     let mut sheets = Vec::new();
     // The blend face: rows cr (first support) and cs (second), the end arcs.
     sheets.push(sheet(crate::face_from_surface_trimmed(&rows.surface, &[vec![rows.cr.clone(), arc1.clone(), rows.cs.reversed().ok()?, arc0.reversed().ok()?]]), "blend sheet")?);
     // The legs: each support's carrier from the edge out to its row.
-    sheets.push(sheet(crate::face_from_surface_trimmed(&faces[0].surface, &[leg(&rows.cr, first.p1, last.p1)?]), "first leg")?);
-    sheets.push(sheet(crate::face_from_surface_trimmed(&faces[1].surface, &[leg(&rows.cs, first.p2, last.p2)?]), "second leg")?);
+    sheets.push(sheet(crate::face_from_surface_trimmed(&carriers[0], &[leg(&rows.cr, first.p1, last.p1)?]), "first leg")?);
+    sheets.push(sheet(crate::face_from_surface_trimmed(&carriers[1], &[leg(&rows.cs, first.p2, last.p2)?]), "second leg")?);
     // The end sections, each on the plane of its corner and arc; none where
     // two windows of a closed edge meet.
     for (point, station, arc) in [(corner0, first, &arc0), (corner1, last, &arc1)].into_iter().filter(|_| capped) {

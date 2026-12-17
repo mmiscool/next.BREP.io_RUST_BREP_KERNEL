@@ -88,6 +88,8 @@ pub fn paper_size(key: &str) -> Option<(f64, f64)> {
 /// The document's `sheets` block.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SheetState {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub shop: Option<crate::engine_state::marks::Ledger>,
     #[serde(default)]
     pub sheets: Vec<Sheet>,
     /// Mints every sheet AND placed-view id (`SHEET{n}`, `SV{n}`); monotonic,
@@ -158,6 +160,7 @@ pub enum TableSource {
     Parts,
     Cuts,
     Welds,
+    Bends,
 }
 
 impl TableSource {
@@ -271,6 +274,11 @@ pub struct PlacedView {
     /// foreshortened, rotated, and on an edge-on plane collapsed onto a line.
     #[serde(default = "default_true", rename = "flattenText")]
     pub flatten_text: bool,
+    /// Absent on document-following and derived placements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, rename = "stageTable", skip_serializing_if = "is_false")]
+    pub stage_table: bool,
     /// Draw this placement LIVE in the Sheets + 3D PDF as well: a 3D box over the
     /// drawing that Acrobat and Foxit turn and zoom, opening on this
     /// placement's camera and scale ([`pdf3d`]). Every other reader, and the
@@ -592,7 +600,7 @@ impl SheetState {
 
     /// Whether the block carries anything worth persisting.
     pub fn is_empty(&self) -> bool {
-        self.sheets.is_empty() && self.id_counter == 0
+        self.sheets.is_empty() && self.id_counter == 0 && self.shop.is_none()
     }
 }
 
@@ -706,6 +714,8 @@ pub fn sheet_view_schema(view_ids: &[String]) -> Value {
             "scale": { "type": "number", "label": "Scale (mm per model unit)", "default_value": DEFAULT_SCALE },
             "projection": { "type": "options", "label": "Projection", "options": [ORTHOGRAPHIC], "default_value": ORTHOGRAPHIC },
             "flattenText": { "type": "boolean", "label": "Flatten text to sheet", "default_value": true },
+            "stage": {"type":"options","label":"Fabrication stage","options":["DOCUMENT","AS_STOCK","PREPARED","AS_WELDED","AS_MACHINED"],"default_value":"DOCUMENT"},
+            "stageTable": {"type":"boolean","label":"Show stage volumes","default_value":false},
             "threeD": { "type": "boolean", "label": "Live 3D in PDF", "default_value": false, "hint": "In the Sheets + 3D (PDF) export, Acrobat and Foxit turn and zoom this view; other readers show the drawing" },
         }
     })
@@ -833,6 +843,8 @@ impl PlacedView {
             "flattenText": self.flatten_text,
         });
         if self.schema_type() == "sheetView" {
+            params["stage"] = json!(self.stage.as_deref().unwrap_or("DOCUMENT"));
+            params["stageTable"] = json!(self.stage_table);
             params.as_object_mut().expect("an object").insert("threeD".into(), json!(self.three_d));
         }
         let object = params.as_object_mut().expect("an object");
@@ -906,6 +918,26 @@ impl PlacedView {
         if let Some(flatten) = params.get("flattenText").and_then(Value::as_bool) {
             self.flatten_text = flatten;
         }
+        let stage = match params.get("stage") {
+            None => self.stage.clone(),
+            Some(v) => match v.as_str() {
+                Some("DOCUMENT") => None,
+                Some(s @ ("AS_STOCK" | "PREPARED" | "AS_WELDED" | "AS_MACHINED")) => Some(s.to_owned()),
+                _ => return Err("Unknown fabrication stage".into()),
+            },
+        };
+        let table = params.get("stageTable").and_then(Value::as_bool).unwrap_or(self.stage_table);
+        if stage.is_some() && self.schema_type() != "sheetView" {
+            return Err("Set the fabrication stage on the source placement".into());
+        }
+        if table && stage.is_none() {
+            return Err("Choose a specific fabrication stage for the volume table".into());
+        }
+        if stage.is_some() && params.get("threeD").and_then(Value::as_bool).unwrap_or(self.three_d) {
+            return Err("Live 3D requires the document stage".into());
+        }
+        self.stage = stage;
+        self.stage_table = table;
         // Live 3D is a PLAIN placement's: a section's clipped model and a
         // detail's circle are not what the 3D box would show, so asking for it
         // there is refused rather than drawn wrong.

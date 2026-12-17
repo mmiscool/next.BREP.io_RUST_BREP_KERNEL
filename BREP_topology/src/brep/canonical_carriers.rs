@@ -45,7 +45,12 @@ pub struct CanonicalReport {
 
 /// Whether the import lanes canonicalise carriers: on unless
 /// `BREP_CANONICAL_CARRIERS=0` restores the verbatim import.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn canonical_carriers_enabled() -> bool {
+    canonical_carriers_enabled_switch()
+}
+
+pub(crate) fn canonical_carriers_enabled_switch() -> bool {
     switch!(live "BREP_CANONICAL_CARRIERS", true)
 }
 

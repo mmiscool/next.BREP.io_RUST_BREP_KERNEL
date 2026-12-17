@@ -456,6 +456,33 @@ pub fn sweep_profile_twisted_within(
         .map_err(|error| error.with_message(|error| format!("sweep_profile_twisted: {error}")))
 }
 
+/// Opt-in version of [`sweep_profile_twisted_within`] that can join an untwisted
+/// open sweep's curvature-continuous profile patches into one side face.
+/// `BREP_LOFT_SWEEP_SMOOTH_SIDE` defaults on (`=0` off). The station report and the
+/// rim edges describe the same geometry in either mode.
+pub fn sweep_profile_twisted_with_smooth_side(
+    profile: &[NurbsCurve],
+    path: &NurbsCurve,
+    twist_angle: f64,
+    name: Option<&str>,
+    placement: SectionPlacement,
+    anchor: Option<ProfileAnchor>,
+    tolerance: Option<f64>,
+) -> Result<SweptChain, KernelRefusal> {
+    let swept = sweep_profile_twisted_within(
+        profile, path, twist_angle, name, placement, anchor, tolerance,
+    )?;
+    // A wide chart on a twisted side can change the classifier's ray crossings.
+    if twist_angle != 0.0 {
+        return Ok(swept);
+    }
+    use crate::loft_topology::smooth_side;
+    Ok(SweptChain {
+        solid: smooth_side::apply(swept.solid, smooth_side::mode()),
+        report: swept.report,
+    })
+}
+
 fn sweep_straight_twist(
     profile: &[NurbsCurve],
     path: &NurbsCurve,

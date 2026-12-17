@@ -1,3 +1,6 @@
+#[path = "polyhedral_moments.rs"]
+mod polyhedral_moments;
+
 pub use super::*;
 use super::mass_profile;
 use web_time::Instant;
@@ -53,8 +56,52 @@ fn emit_face_line(
 }
 
 pub fn solid_mass_properties(solid: &BrepSolid) -> Result<MassProperties, String> {
+    solid_mass_properties_with_mode(solid, crate::env_read::Mode::Off)
+}
+
+/// Area and volume for a public property query. A cold curved-body read can
+/// share its quadrature with the moments and keep both content-keyed results.
+pub fn solid_mass_properties_query(solid: &BrepSolid) -> Result<MassProperties, String> {
+    let mode = crate::mode_switch!("BREP_MASS_SCALAR_FILLS_MOMENTS", true);
+    solid_mass_properties_with_mode(solid, mode)
+}
+
+fn solid_mass_properties_with_mode(
+    solid: &BrepSolid,
+    query_mode: crate::env_read::Mode,
+) -> Result<MassProperties, String> {
+    use crate::env_read::Mode;
+    let mode = polyhedral_mode();
+    let trial = (mode != Mode::Off)
+        .then(|| polyhedral_full(solid, mode == Mode::On))
+        .flatten()
+        .map(|full| MassProperties { surface_area: full.surface_area, volume: full.volume });
+    if mode == Mode::On {
+        if let Some(properties) = trial {
+            return Ok(properties);
+        }
+    }
+    let reference = profiled_scalar_properties(solid, if mode == Mode::Check { Mode::Off } else { query_mode });
+    if let Some(trial) = trial {
+        let same = reference.as_ref().is_ok_and(|old| {
+            trial.volume.to_bits() == old.volume.to_bits()
+                && trial.surface_area.to_bits() == old.surface_area.to_bits()
+        });
+        eprintln!("mass.polyhedral_scalars same={same} legacy={reference:?} closed={trial:?}");
+    }
+    reference
+}
+
+pub(super) fn solid_mass_properties_reference(solid: &BrepSolid) -> Result<MassProperties, String> {
+    profiled_scalar_properties(solid, crate::env_read::Mode::Off)
+}
+
+fn profiled_scalar_properties(
+    solid: &BrepSolid,
+    query_mode: crate::env_read::Mode,
+) -> Result<MassProperties, String> {
     let token = super::profile::begin("solid_mass_properties");
-    let result = solid_mass_properties_cached(solid);
+    let result = solid_mass_properties_cached(solid, query_mode);
     super::profile::end(token);
     if result.is_ok() && sign_terms_oracle_enabled() && solid.kind == crate::BodyKind::Solid
         && !solid.shells.is_empty() && solid.shells.iter().all(|shell| !shell.faces.is_empty())
@@ -77,7 +124,11 @@ pub fn solid_mass_properties(solid: &BrepSolid) -> Result<MassProperties, String
 
 /// Validate the memo against the current geometry on EVERY read: topology
 /// records are publicly editable, and copies may have been transformed or healed.
-fn solid_mass_properties_cached(solid: &BrepSolid) -> Result<MassProperties, String> {
+fn solid_mass_properties_cached(
+    solid: &BrepSolid,
+    query_mode: crate::env_read::Mode,
+) -> Result<MassProperties, String> {
+    use crate::env_read::Mode;
     let identity = face_set_identity(solid);
     if let Some((cached_identity, properties)) = solid.mass_properties_cache.entry.get() {
         if cached_identity == identity {
@@ -97,10 +148,54 @@ fn solid_mass_properties_cached(solid: &BrepSolid) -> Result<MassProperties, Str
     }
     // Never retain a failed computation, nor an old entry for modified geometry.
     solid.mass_properties_cache.entry.set(None);
-    let properties = solid_mass_properties_inner(solid)?;
+    let eager = query_mode != Mode::Off && scalar_can_fill_moments(solid);
+    if eager && query_mode == Mode::On {
+        let caps = super::sphere_caps::sphere_caps_mode();
+        if let Some(full) = full_one_read_keep(solid, identity) {
+            solid.mass_properties_cache.full.set(Some((identity, caps, full)));
+            return Ok(MassProperties { volume: full.volume, surface_area: full.surface_area });
+        }
+    }
+    let reference = solid_mass_properties_inner(solid);
+    if eager && query_mode == Mode::Check {
+        check_scalar_fills_moments(solid, identity, &reference);
+    }
+    let properties = reference?;
     solid.mass_properties_cache.entry.set(Some((identity, properties)));
     super::operand_memo::record(solid, identity, properties);
     Ok(properties)
+}
+
+fn scalar_can_fill_moments(solid: &BrepSolid) -> bool {
+    use crate::env_read::Mode;
+    matches!(solid.kind, crate::BodyKind::Solid)
+        && solid.cells.is_empty()
+        && full_one_read_mode() == Mode::On
+        && moments_fill_allowed()
+        && moments_one_pass_mode() == Mode::On
+        && !super::profile::mass_profile_enabled()
+        && !sign_terms_oracle_enabled()
+        && super::profile::identity_dump().is_none()
+        && solid.shells.iter().flat_map(|shell| &shell.faces)
+            .any(|face| face.surface.degree_u > 1 || face.surface.degree_v > 1)
+}
+
+fn check_scalar_fills_moments(
+    solid: &BrepSolid,
+    identity: FaceSetIdentity,
+    reference: &Result<MassProperties, String>,
+) {
+    let Ok((scalar, Ok(full))) = solid_mass_properties_inner_with_moments(solid) else {
+        eprintln!("mass.scalar_fills_moments fallback faces={}", identity.faces);
+        return;
+    };
+    let same = reference.as_ref().is_ok_and(|base| {
+        scalar.volume.to_bits() == base.volume.to_bits()
+            && scalar.surface_area.to_bits() == base.surface_area.to_bits()
+            && solid_mass_properties_full_moments(solid, *base)
+                .is_ok_and(|reference| full_bits_equal(&full, &reference))
+    });
+    eprintln!("mass.scalar_fills_moments {} faces={}", if same { "same" } else { "DIFFER" }, identity.faces);
 }
 
 /// Whether a full reading may be read in one pass and kept:
@@ -197,7 +292,7 @@ pub fn solid_mass_properties_inner(solid: &BrepSolid) -> Result<MassProperties, 
 pub fn solid_signed_volume(solid: &BrepSolid) -> Result<f64, String> {
     let token = super::profile::begin("solid_signed_volume");
     let result = if solid.shells.len() == 1 && !solid.shells[0].faces.is_empty() {
-        match solid_mass_properties_cached(solid) {
+        match solid_mass_properties_cached(solid, crate::env_read::Mode::Off) {
             Ok(properties) => {
                 if super::profile::mass_profile_enabled() {
                     let original = solid_signed_volume_uncached(solid)
@@ -314,7 +409,12 @@ pub const COARSE_SIGN_DEPTH: usize = 1;
 /// instead of the coarse quadtree. The coarse pass reads nothing of such a
 /// face and bounds all of it by its net, so this only replaces a bound with
 /// the reading's own terms.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn sign_coarse_thin_enabled() -> bool {
+    sign_coarse_thin_switch()
+}
+
+pub(crate) fn sign_coarse_thin_switch() -> bool {
     crate::switch!("BREP_SEW_SIGN_COARSE_THIN", true)
 }
 
@@ -476,7 +576,7 @@ fn coarse_certificate(solid: &BrepSolid, depth: usize, exact_declined: bool) -> 
     }
     faces.sort_by(|a, b| b.3.total_cmp(&a.3));
     {
-        let thin_route = sign_coarse_thin_enabled();
+        let thin_route = sign_coarse_thin_switch();
         for &(face, local, reference, _) in &faces {
             let (terms, measure) = if thin_route && trim_holds_no_coarse_cell(face, depth) {
                 // Read whole by its exact route: bound zero, the reading's own terms.
@@ -1402,10 +1502,8 @@ pub(super) fn affine_moments_multi(face: &FaceRecord, kinds: &[Integrand]) -> Re
     let du = p10.sub(p00).scale(1.0 / (u1 - u0));
     let dv = p01.sub(p00).scale(1.0 / (v1 - v0));
     let weighted_normal = du.cross(dv);
-    let g = |kind: Integrand, u: f64, v: f64| {
-        let point = p00.add(du.scale(u - u0)).add(dv.scale(v - v0));
-        integrand_value(kind, point, weighted_normal)
-    };
+    let point_at = |u: f64, v: f64| p00.add(du.scale(u - u0)).add(dv.scale(v - v0));
+    let g = |kind: Integrand, u: f64, v: f64| integrand_value(kind, point_at(u, v), weighted_normal);
     let inner = |kind: Integrand, u: f64, v: f64| {
         let half = (u - u0) * 0.5;
         let middle = (u + u0) * 0.5;
@@ -1415,6 +1513,27 @@ pub(super) fn affine_moments_multi(face: &FaceRecord, kinds: &[Integrand]) -> Re
         }
         sum * half
     };
+    // Every kind visits the same eight world points. The switch keeps the
+    // per-kind reread available, with the arithmetic and sum order intact.
+    let hoist = crate::switch!("BREP_MASS_AFFINE_MOMENT_POINTS", true);
+    let add_station = |totals: &mut [f64], u: f64, v: f64, weight: f64, tangent_y: f64| {
+        if hoist {
+            let half = (u - u0) * 0.5;
+            let middle = (u + u0) * 0.5;
+            let points = GAUSS_X.map(|x| point_at(middle + half * x, v));
+            for (total, &kind) in totals.iter_mut().zip(kinds) {
+                let mut sum = 0.0;
+                for (weight, point) in GAUSS_W.into_iter().zip(points) {
+                    sum += weight * integrand_value(kind, point, weighted_normal);
+                }
+                *total += weight * (sum * half) * tangent_y;
+            }
+        } else {
+            for (total, &kind) in totals.iter_mut().zip(kinds) {
+                *total += weight * inner(kind, u, v) * tangent_y;
+            }
+        }
+    };
     let mut totals = vec![0.0f64; kinds.len()];
     for loop_record in &face.loops {
         for coedge in &loop_record.coedges {
@@ -1422,9 +1541,7 @@ pub(super) fn affine_moments_multi(face: &FaceRecord, kinds: &[Integrand]) -> Re
                 for panel in rule::curve_panels(&coedge.pcurve, pair[0], pair[1])? {
                     for (parameter, weight) in panel.stations() {
                         let (point, tangent) = coedge.pcurve.deriv1(parameter)?;
-                        for (total, kind) in totals.iter_mut().zip(kinds) {
-                            *total += weight * inner(*kind, point.x, point.y) * tangent.y;
-                        }
+                        add_station(&mut totals, point.x, point.y, weight, tangent.y);
                     }
                 }
             }
@@ -1439,9 +1556,7 @@ pub(super) fn affine_moments_multi(face: &FaceRecord, kinds: &[Integrand]) -> Re
             let fraction = 0.5 * (GAUSS_X[index] + 1.0);
             let u = end.x + (start.x - end.x) * fraction;
             let v = end.y + step * fraction;
-            for (total, kind) in totals.iter_mut().zip(kinds) {
-                *total += 0.5 * GAUSS_W[index] * inner(*kind, u, v) * step;
-            }
+            add_station(&mut totals, u, v, 0.5 * GAUSS_W[index], step);
         }
     }
     Ok(totals)
@@ -1581,16 +1696,20 @@ pub fn principal_frame(inertia: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
 }
 
 /// Area, volume, centroid, and centroidal inertia (unit density).  Area and
-/// volume use the same exact paths as `solid_mass_properties`; the moment
-/// integrals use divergence-theorem surface quadrature (exact for untrimmed
-/// spans, trim-polygon scanline accuracy for trimmed faces).
+/// volume use the same reader as `solid_mass_properties`. The standard
+/// path integrates the boundary with divergence-theorem quadrature. The
+/// opt-in polygon path shares its signed tetrahedra with scalar queries.
 pub fn solid_mass_properties_full(solid: &BrepSolid) -> Result<FullMassProperties, String> {
+    polyhedral_or(solid, true, || solid_mass_properties_full_reference(solid))
+}
+
+pub(super) fn solid_mass_properties_full_reference(solid: &BrepSolid) -> Result<FullMassProperties, String> {
     match moments_memo_mode() {
-        crate::env_read::Mode::Off => solid_mass_properties_full_read(solid),
-        crate::env_read::Mode::On => solid_mass_properties_full_memo(solid),
+        crate::env_read::Mode::Off => solid_mass_properties_full_quadrature(solid),
+        crate::env_read::Mode::On => full_memo_reference(solid),
         crate::env_read::Mode::Check => {
             // The memo's entry, if it is this solid's, against a fresh read.
-            let fresh = solid_mass_properties_full_read(solid);
+            let fresh = solid_mass_properties_full_quadrature(solid);
             if !moments_memo_holds() {
                 return fresh;
             }
@@ -1628,8 +1747,12 @@ pub fn moments_memo_mode() -> crate::env_read::Mode {
 /// when it succeeds (a failed read and an entry for other geometry are never
 /// kept). Where [`moments_memo_holds`] says no, a fresh read, kept nowhere.
 pub fn solid_mass_properties_full_memo(solid: &BrepSolid) -> Result<FullMassProperties, String> {
+    polyhedral_or(solid, true, || full_memo_reference(solid))
+}
+
+pub(super) fn full_memo_reference(solid: &BrepSolid) -> Result<FullMassProperties, String> {
     if !moments_memo_holds() {
-        return solid_mass_properties_full_read(solid);
+        return solid_mass_properties_full_quadrature(solid);
     }
     let identity = face_set_identity(solid);
     let caps = super::sphere_caps::sphere_caps_mode();
@@ -1639,7 +1762,7 @@ pub fn solid_mass_properties_full_memo(solid: &BrepSolid) -> Result<FullMassProp
         }
     }
     solid.mass_properties_cache.full.set(None);
-    let properties = solid_mass_properties_full_read(solid)?;
+    let properties = solid_mass_properties_full_quadrature(solid)?;
     solid.mass_properties_cache.full.set(Some((identity, caps, properties)));
     Ok(properties)
 }
@@ -1661,12 +1784,85 @@ pub(super) fn mass_memo_policy_is_stable(_permitted_switch: Option<&str>) -> boo
     true
 }
 
-/// The full reading, area and volume through their memo, the moments afresh.
+/// The full reading, with a fresh moments integration.
 pub fn solid_mass_properties_full_read(solid: &BrepSolid) -> Result<FullMassProperties, String> {
+    polyhedral_or(solid, false, || solid_mass_properties_full_quadrature(solid))
+}
+
+fn polyhedral_mode() -> crate::env_read::Mode {
+    use crate::env_read::Mode;
+    let mode = crate::mode_switch!("BREP_MASS_POLYHEDRAL_MOMENTS", true);
+    if mode != Mode::Off && (sign_terms_oracle_enabled() || super::profile::identity_dump().is_some()) {
+        return Mode::Off;
+    }
+    mode
+}
+
+fn polyhedral_full(solid: &BrepSolid, memo: bool) -> Option<FullMassProperties> {
+    // Leave curved and higher-degree bodies on their existing route without
+    // hashing their complete topology for the polygon memo.
+    if solid.kind != crate::BodyKind::Solid || !solid.cells.is_empty()
+        || solid.shells.iter().flat_map(|shell| &shell.faces)
+            .any(|face| face.surface.degree_u != 1 || face.surface.degree_v != 1)
+        || solid.edges.iter().any(|edge| edge.curve.degree != 1)
+    {
+        return None;
+    }
+    let key = (memo && moments_memo_mode() == crate::env_read::Mode::On
+        && mass_memo_policy_is_stable(Some("BREP_MASS_POLYHEDRAL_MOMENTS")))
+        .then(|| solid.validate_memo_key())
+        .flatten();
+    if let Some(identity) = key {
+        let hold = solid.mass_properties_cache.polyhedral.borrow();
+        if let Some(held) = hold.as_deref().filter(|held| held.identity == identity) {
+            return Some(held.properties);
+        }
+    }
+    let (base, sums, origin) = polyhedral_moments::read(solid)?;
+    let properties = full_from_moment_sums(base, &sums, Some(origin)).ok()?;
+    if properties.inertia.iter().flatten().chain(&properties.principal_moments)
+        .chain(properties.principal_axes.iter().flatten())
+        .any(|value| !value.is_finite())
+        || [properties.centroid.x, properties.centroid.y, properties.centroid.z]
+            .iter().any(|value| !value.is_finite())
+    {
+        return None;
+    }
+    if let Some(identity) = key {
+        solid.mass_properties_cache.polyhedral.replace(Some(Box::new(super::PolyhedralReading {
+            identity,
+            properties,
+        })));
+    }
+    Some(properties)
+}
+
+fn polyhedral_or(
+    solid: &BrepSolid,
+    memo: bool,
+    reference: impl FnOnce() -> Result<FullMassProperties, String>,
+) -> Result<FullMassProperties, String> {
+    use crate::env_read::Mode;
+    let mode = polyhedral_mode();
+    if mode != Mode::Off {
+        if let Some(trial) = polyhedral_full(solid, memo && mode == Mode::On) {
+            if mode == Mode::On {
+                return Ok(trial);
+            }
+            let legacy = reference();
+            let same = legacy.as_ref().is_ok_and(|result| full_bits_equal(result, &trial));
+            eprintln!("mass.polyhedral_moments same={same} legacy={legacy:?} closed={trial:?}");
+            return legacy;
+        }
+    }
+    reference()
+}
+
+pub(super) fn solid_mass_properties_full_quadrature(solid: &BrepSolid) -> Result<FullMassProperties, String> {
     if let Some(full) = full_one_read(solid) {
         return Ok(full);
     }
-    let base = solid_mass_properties(solid)?;
+    let base = solid_mass_properties_reference(solid)?;
     let token = super::profile::begin("solid_mass_properties_full.moments");
     let result = solid_mass_properties_full_moments(solid, base);
     super::profile::end(token);
@@ -1682,7 +1878,12 @@ pub fn solid_mass_properties_full_read(solid: &BrepSolid) -> Result<FullMassProp
 /// in full, so the centroid is off and moves by a multiple of any
 /// translation (a 107-face part with three such bands: 2.4e-3 of the offset
 /// along x and z, and hundreds of millimetres along the torus axis at 1000).
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn moment_band_route_on() -> bool {
+    moment_band_route_switch()
+}
+
+fn moment_band_route_switch() -> bool {
     crate::switch!("BREP_MASS_MOMENT_BAND_ROUTE", true)
 }
 
@@ -1694,7 +1895,12 @@ pub fn moment_band_route_on() -> bool {
 /// moves its centroid by `t²/2 · Σn / V` under a translation `t` (0.11 mm at
 /// 1000 on that part), and the inertia's parallel-axis step cancels digits.
 /// About a point that moves with the body, both are translation invariant.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn moment_local_frame_on() -> bool {
+    moment_local_frame_switch()
+}
+
+fn moment_local_frame_switch() -> bool {
     crate::switch!("BREP_MASS_MOMENT_LOCAL_FRAME", true)
 }
 
@@ -1729,7 +1935,7 @@ fn moment_kinds_for(solid: &BrepSolid) -> Result<(Option<Vec3>, [Integrand; 9]),
         Integrand::ProductXZ,
         Integrand::ProductYZ,
     ];
-    let origin = if moment_local_frame_on() {
+    let origin = if moment_local_frame_switch() {
         solid.shells.iter().find(|shell| !shell.faces.is_empty()).map(shell_volume_reference).transpose()?
     } else {
         None
@@ -1778,7 +1984,7 @@ impl MomentSums {
 /// kind (`BREP_MASS_MOMENTS_ONE_PASS`: in one pass).
 fn face_moments_full_route(face: &FaceRecord, kinds: &[Integrand; 9]) -> Result<Vec<f64>, String> {
     mass_profile(|p| p.faces += 1);
-    let band = if moment_band_route_on() {
+    let band = if moment_band_route_switch() {
         biperiodic_band_integral(face, kinds)?
     } else {
         None

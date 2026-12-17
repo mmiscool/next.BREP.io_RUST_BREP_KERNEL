@@ -577,6 +577,17 @@ impl BrepApp {
             log::warn!("brep-app: {} is not valid UTF-8; not opening it", path.display());
             return;
         };
+        if crate::panels::file::needs_project_signature(name) && crate::files_root::allowed(&path) {
+            let project_bytes = std::fs::read(&path).ok().filter(|bytes| {
+                crate::panels::file::import_kind_with_contents(name, bytes).is_some()
+            });
+            if let Some(bytes) = project_bytes {
+                if let Err(error) = self.import_file_into_new_tab(name, bytes) {
+                    log::warn!("brep-app: {error}");
+                }
+                return;
+            }
+        }
         match command_line_lane(name) {
             CommandLineLane::Open => {
                 // Field-by-field, because `open_document` borrows the documents

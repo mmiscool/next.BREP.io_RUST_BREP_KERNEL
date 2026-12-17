@@ -16,6 +16,8 @@ mod spline;
 pub(crate) mod groove;
 #[path = "weld_lap.rs"]
 pub(crate) mod lap;
+#[path = "weld_custom.rs"]
+pub(crate) mod custom;
 
 /// Rigid transport of the actual, verified root section. All vectors in model space.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -215,7 +217,7 @@ pub fn tack_schema() -> serde_json::Value {
     schema["ribbonPath"] = "Welding/Sheet metal and lap/Tack weld".into();
     schema["commandSize"] = "Compact".into();
     let fields = schema["inputParamsSchema"].as_object_mut().expect("fields");
-    for key in ["intermittent", "segmentLength", "pitch", "allAround", "contour", "contourHeight"] {
+    for key in ["intermittent", "splineSegments", "segmentLength", "pitch", "allAround", "contour", "contourHeight"] {
         fields.remove(key);
     }
     fields.insert("tackLength".into(), serde_json::json!({"type": "number", "label": "Tack length", "default_value": 5,
@@ -346,6 +348,22 @@ fn build(ctx: &FeatureContext, tacks: Option<Tacks>) -> Result<FeatureResult, St
             // continuous bead on one side, flat, fitted).
             let simple = sides == Sides::One && intermittent == Intermittent::Continuous && contour.is_none() && tacks.is_none();
             let spline = curves.len() == 1 && spline_seam && placement != Placement::Manual && simple;
+            if generate && curves.len()==1 && spline_seam && sides==Sides::One && contour.is_none()
+                && placement!=Placement::Manual && intermittent==Intermittent::Chain && tacks.is_none()
+                && ctx.param("splineSegments").and_then(serde_json::Value::as_bool)==Some(true)
+            {
+                let (segment,pitch)=pattern.ok_or("missing spline pattern")?;
+                let pieces=spline::chain(ctx.scene,&ctx.id,&curves[0],&joint_faces,legs,segment,pitch)?;
+                result.deposited_length=Some(segment*pieces.len() as f64);
+                for (name,bead) in pieces {
+                    for solid in bead.joints {
+                        if !result.weld_joint_solids.contains(&solid) { result.weld_joint_solids.push(solid); }
+                    }
+                    result.added.push(common::register_added(bead.body,&name));
+                    paint_bead(&name,&colour);
+                }
+                return Ok(finish(ctx,result,seam,curves,anchor));
+            }
             if generate && spline {
                 match spline::bead(ctx.scene, &ctx.id, &curves[0], &joint_faces, legs, &ctx.id)? {
                     Ok(bead) => {
@@ -973,6 +991,7 @@ pub fn is_weld_type(type_code: &str) -> bool {
 /// history cache must then treat every resident body as an input.
 pub(crate) fn fits_joint_faces(descriptor: &crate::feature_pipeline::FeatureDescriptor) -> bool {
     is_weld_type(&descriptor.feature_type)
+        && descriptor.feature_type != "WELD.CUSTOM"
         && descriptor.input_params.get("placement").and_then(|value| value.as_str()) != Some("MANUAL")
         && descriptor.input_params.get("generateSolid") != Some(&serde_json::Value::Bool(false))
 }
@@ -1003,6 +1022,9 @@ pub fn schema() -> serde_json::Value {
                 "hint": "ONE welds the corner the seam picks. BOTH also welds the mirror corner across the member standing on the joint (a T joint's far side), fitted and checked the same way."},
             "intermittent": {"type": "options", "label": "Intermittent", "options": ["CONTINUOUS", "CHAIN", "STAGGERED"], "default_value": "CONTINUOUS",
                 "hint": "CONTINUOUS runs the bead along the whole seam. CHAIN lays segments at a pitch, centred on the seam (opposite each other on both sides). STAGGERED moves the far side's segments half a pitch along."},
+            "splineSegments":{"type":"boolean","label":"Fit spline segments","default_value":false,
+                "appliesWhen":{"field":"intermittent","is":["CHAIN"]},
+                "hint":"For one planar spline, fit each flat, one-sided chain segment by arc length. Every segment must be backed and clear."},
             "segmentLength": {"type": "number", "label": "Segment length", "default_value": 10, "hint": "Length of each intermittent segment, in model units."},
             "pitch": {"type": "number", "label": "Pitch", "default_value": 25, "hint": "Centre-to-centre distance of intermittent segments; longer than the segment."},
             "allAround": {"type": "boolean", "label": "All around", "default_value": false,

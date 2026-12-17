@@ -266,7 +266,7 @@ fn into_base_period(pcurve: &NurbsCurve, surface: &crate::NurbsSurface) -> Resul
         let period = high - low;
         let laps = ((coordinate - low) / period).floor();
         if laps != 0.0 {
-            for point in shifted.control_points.iter_mut() {
+            for point in shifted.control_points_mut() {
                 if coordinate == middle.x {
                     point.x -= laps * period * point.w;
                 } else {

@@ -5,11 +5,16 @@ use crate::feature_pipeline::{FeatureContext, FeatureResult, Frame};
 use crate::{make_circle, make_line, NurbsCurve, Vec3};
 use serde_json::{json, Value};
 
+#[path = "member_cope.rs"]
+mod cope_profile;
+
 /// As-cut blank, before downstream machining. All lengths are in mm.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MemberCut {
     pub id: String,
     pub section: String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub company: Option<super::super::frame_section::Section>,
     pub length: f64,
     pub volume: f64,
     /// Axial change per unit width and height at the two ends.
@@ -23,8 +28,10 @@ pub fn schema() -> Value {
         "inputParamsSchema":{
             "id":{"type":"string","default_value":null},
             "path":{"type":"reference_selection","label":"Axis, limits and cope tools","selectionFilter":["EDGE","SKETCH","PLANE","FACE","SOLID"],"multiple":true,"default_value":null,
-                "hint":"Pick the axis, then one reference per active cut in start/end order. Pick cope tools last. AUTO accepts a pair of linked planes."},
-            "profile":{"type":"options","label":"Profile","options":["TUBE","PIPE","ANGLE","CHANNEL","I_BEAM","FLAT"],"default_value":"TUBE"},
+                "hint":"Pick the axis, then active start and end limits. Pick cope solids or profile faces last, start before end. AUTO accepts a pair of linked planes."},
+            "profile":{"type":"options","label":"Profile","options":["TUBE","PIPE","ANGLE","CHANNEL","I_BEAM","FLAT","COMPANY"],"default_value":"TUBE"},
+            "sectionData":{"type":"string","label":"Section JSON","default_value":"","hint":"Paste a version 1 company section. The definition stays with this member."},
+            "insertion":{"type":"string","label":"Insertion datum","default_value":"Center"},
             "width":{"type":"number","label":"Width or diameter","default_value":40},
             "height":{"type":"number","label":"Height","default_value":20},
             "wall":{"type":"number","label":"Wall thickness","default_value":2,"hint":"Uniform thickness including web and flanges."},
@@ -35,7 +42,10 @@ pub fn schema() -> Value {
             "endCut":{"type":"options","label":"End cut","options":["AUTO","LIMIT","MITER","THROUGH","BUTT"],"default_value":"AUTO","hint":"THROUGH runs this member through. BUTT stops it at the other member."},
             "startGap":{"type":"number","label":"Start gap","default_value":0},
             "endGap":{"type":"number","label":"End gap","default_value":0},
-            "cope":{"type":"options","label":"Cope to solid","options":["NONE","START","END","BOTH"],"default_value":"NONE","hint":"Select the cutter solids last, start before end. The cut list reports the blank before coping."},
+            "cope":{"type":"options","label":"Cope","options":["NONE","START","END","BOTH"],"default_value":"NONE","hint":"Select the cutter references last. The cut list reports the blank before coping."},
+            "copeSource":{"type":"options","label":"Cope source","options":["SOLID","PROFILE"],"default_value":"SOLID","hint":"PROFILE uses one rectangular or circular planar face per active end."},
+            "copeDepth":{"type":"number","label":"Profile cutter depth","default_value":0,"hint":"Signed distance in mm. Positive sweeps outward along the selected face normal."},
+            "copeClearance":{"type":"number","label":"Profile clearance","default_value":0,"hint":"Distance in mm added around the selected profile. Cutter depth stays as entered."},
             "start":{"type":"number","label":"Start extension","default_value":0,"hint":"Negative shortens the stock."},
             "end":{"type":"number","label":"End extension","default_value":0,"hint":"Negative shortens the stock."}
         }
@@ -43,11 +53,20 @@ pub fn schema() -> Value {
 }
 
 pub fn hidden_params(values: &Value) -> Vec<&'static str> {
-    match values["profile"].as_str() {
-        Some("PIPE") => vec!["height"],
-        Some("FLAT") => vec!["wall"],
-        _ => vec![],
+    let mut hidden = match values["profile"].as_str() {
+        Some("COMPANY") => vec!["height","wall","width"],
+        Some("PIPE") => vec!["height","sectionData","insertion"],
+        Some("FLAT") => vec!["wall","sectionData","insertion"],
+        _ => vec!["sectionData","insertion"],
+    };
+    let coping = matches!(values["cope"].as_str(), Some("START" | "END" | "BOTH"));
+    if !coping {
+        hidden.push("copeSource");
     }
+    if !coping || values["copeSource"] != "PROFILE" {
+        hidden.extend(["copeDepth", "copeClearance"]);
+    }
+    hidden
 }
 
 pub fn execute(ctx: &FeatureContext) -> FeatureResult {
@@ -104,13 +123,26 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     };
     let choice = |key:&str,default:&'static str| ctx.param(key).map_or(Ok(default),|v|v.as_str().ok_or_else(||format!("invalid {key}")));
     let profile = choice("profile","TUBE")?;
-    let ends = evaluated_ends(line,profile,number)?;
-    let first = ends[0];
+    let ends = evaluated_ends(line,profile,ctx.params,&number)?;
+    let first = &ends[0];
     let (axis,x,y,origin) = (first.inward,first.width_axis,first.height_axis,first.centre);
     let (w,h,t) = (first.width,first.height,first.wall);
     let mut modes = [choice("startCut","AUTO")?,choice("endCut","AUTO")?];
     let cope = choice("cope","NONE")?;
     let tools = match cope { "NONE"=>0,"START"|"END"=>1,"BOTH"=>2,_=>return Err("invalid cope end".into()) };
+    let source = if tools == 0 { "SOLID" } else { choice("copeSource", "SOLID")? };
+    let profile_cope = match source {
+        "SOLID" => None,
+        "PROFILE" => {
+            let depth = number("copeDepth", 0.)?;
+            let clearance = number("copeClearance", 0.)?;
+            if depth == 0. || clearance < 0. {
+                return Err("use a nonzero signed profile depth and nonnegative clearance".into());
+            }
+            Some((depth, clearance))
+        }
+        _ => return Err("invalid cope source".into()),
+    };
     let (limits,cutters) = refs.split_at(refs.len().checked_sub(tools).ok_or("select the cope tool last")?);
     // Original FRAME records with two linked end datums have no explicit modes.
     if modes==["AUTO","AUTO"] && limits.len()==2 { modes = ["LIMIT","LIMIT"]; }
@@ -141,10 +173,10 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
                 };
                 // Through and butt use the same section on both layout lines.
                 // A different section can instead supply its actual trim face.
-                let adjacent = evaluated_ends(axis_line(ctx,name)?,profile,number)?;
+                let adjacent = evaluated_ends(axis_line(ctx,name)?,profile,ctx.params,&number)?;
                 let other = adjacent.into_iter().find(|e|e.node.sub(line[i]).length()<=1e-7)
                     .ok_or("corner lines must share the selected endpoint")?;
-                solve_corner([ends[i],other],kind,gap)?[0]
+                solve_corner([ends[i].clone(),other],kind,gap)?[0]
             }
         };
         let n = frame.z_axis.normalized()?;
@@ -172,6 +204,12 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     let rect = |d| polygon(&[(d,d),(w-d,d),(w-d,h-d),(d,h-d)]);
     let mut holes = Vec::new();
     let (outer,area) = match profile {
+        "COMPANY" => {
+            let stock=&first.stock.as_ref().ok_or("Missing section")?.resolved;
+            let (outer,voids)=stock.contours(centre,x,y)?;
+            holes=voids;
+            (outer,stock.area)
+        }
         "FLAT" => (rect(0.)?, w*h),
         "TUBE" => {
             holes.push(rect(t)?);
@@ -204,12 +242,16 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     }
     // Integrate the affine cut separation exactly at the area centroid.
     let (cx,cy) = match profile {
+        "COMPANY" => {
+            let [cx,cy]=first.stock.as_ref().ok_or("Missing section")?.resolved.centroid;
+            (cx,cy)
+        }
         "ANGLE" => (-(w-t)*t*(h-t)/(2.*area),-(h-t)*t*(w-t)/(2.*area)),
         "CHANNEL" => (-(w-t)*t*(h-2.*t)/(2.*area),0.),
         _ => (0.,0.),
     };
     let expected = area*(centre_length+cx*(slopes[1][0]-slopes[0][0])+cy*(slopes[1][1]-slopes[0][1]));
-    let volume = crate::solid_mass_properties(&body)?.volume.abs();
+    let volume = brep_topology::solid_mass_properties(&body)?.volume.abs();
     if !expected.is_finite() || !volume.is_finite() || (volume-expected).abs() > expected*1e-7 {
         return Err("member volume disagrees with the profile and length".into());
     }
@@ -217,12 +259,16 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
     // remove positive volume at the requested end, never the opposite one.
     for (j,name) in cutters.iter().enumerate() {
         let end = if cope=="END" { 1 } else { j };
-        let tool = ctx.scene.resolve_solid(name).ok_or_else(||format!("missing cope tool {name}"))?;
-        let tool = crate::registered_solid_clone(tool)?;
-        let before = crate::solid_mass_properties(&body)?.volume.abs();
+        let tool = if let Some((depth, clearance)) = profile_cope {
+            cope_profile::from_face(ctx, name, depth, clearance)?
+        } else {
+            let handle = ctx.scene.resolve_solid(name).ok_or_else(|| format!("missing cope tool {name}"))?;
+            crate::registered_solid_clone(handle)?
+        };
+        let before = brep_topology::solid_mass_properties(&body)?.volume.abs();
         let removed = common::intersect_solid(body.clone(),tool.clone())
             .map_err(|e|format!("could not establish the cope at {name}: {e}"))?;
-        let volume = crate::solid_mass_properties(&removed)?.volume.abs();
+        let volume = brep_topology::solid_mass_properties(&removed)?.volume.abs();
         if !volume.is_finite() || !(volume>1e-9 && volume<before) {
             return Err("cope must remove only part of the blank".into());
         }
@@ -243,7 +289,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         }
         if !hits[end] || hits[1-end] { return Err("cope tool must reach only the selected end".into()); }
         body = common::subtract_solid(body,tool).map_err(|e|format!("cope to {name} failed: {e}"))?;
-        let after = crate::solid_mass_properties(&body)?.volume.abs();
+        let after = brep_topology::solid_mass_properties(&body)?.volume.abs();
         if body.shells.len()!=1 || !body.validate().is_empty() || !after.is_finite() || after<=0.
             || (before-after-volume).abs()>before*1e-7 {
             return Err("cope did not leave one sound member of the expected volume".into());
@@ -254,12 +300,17 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         face.name = Some(format!("{}:Face{}",ctx.id,i+1));
     }
     let mut result = FeatureResult::empty(&ctx.id,&ctx.feature_type);
+    let company=first.stock.as_ref().map(|s|s.section.clone());
     let section = match profile {
+        "COMPANY" => {
+            let s=company.as_ref().ok_or("Missing section")?;
+            format!("{} [{}]",s.code,s.revision)
+        }
         "PIPE" => format!("PIPE {w} x {t}"),
         "FLAT" => format!("FLAT {w} x {h}"),
         _ => format!("{profile} {w} x {h} x {t}"),
     };
-    result.member_cut = Some(MemberCut { id: ctx.id.clone(), section, length, slopes, volume: expected });
+    result.member_cut = Some(MemberCut { id: ctx.id.clone(), section, company, length, slopes, volume: expected });
     result.added.push(common::register_added(body,&ctx.id));
     Ok(result)
 }

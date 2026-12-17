@@ -188,7 +188,7 @@ fn thicken_profile(
             .first()
             .ok_or_else(|| "thicken: sketch profile region has no outer loop".to_string())
             .or_refuse(crate::KernelStage::Collect, "thicken_profile_outer")?;
-        let mut solid = crate::extrude_profile_brep(&outer.curves, direction, distance)?;
+        let mut solid = crate::extrude_profile_brep_per_curve(&outer.curves, direction, distance)?;
         for (loop_index, hole) in region.iter().enumerate().skip(1) {
             solid = common::subtract_hole_prism(
                 "thicken",
@@ -348,6 +348,12 @@ pub fn schema() -> serde_json::Value {
             "multiple": true,
             "default_value": [],
             "hint": "Select one or more open faces to thicken into individual solids."
+        },
+        "consumeProfileSketch": {
+            "type": "boolean",
+            "appliesWhen": { "field": "face", "empty": false },
+            "default_value": true,
+            "hint": "Remove a picked sketch from the scene after thickening it. Turn off to keep it (a face of a solid is never removed)."
         },
         "distance": {
             "type": "number",

@@ -1651,6 +1651,12 @@ pub(super) fn transform_display(
         let rotated = rotate(local);
         [rotated[0] + center[0] + translate[0], rotated[1] + center[1] + translate[1], rotated[2] + center[2] + translate[2]]
     };
+    let pose_normal = |normal: [f32; 3]| {
+        let rotated = rotate(std::array::from_fn(|i| normal[i] as f64 / scale[i]));
+        let length = rotated.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-20);
+        rotated.map(|v| (v / length) as f32)
+    };
+    display.transform_viewport(|p| pose(p.map(f64::from)).map(|v| v as f32), pose_normal);
     let mut bbox = crate::camera::Aabb::empty();
     for position in &mut display.mesh.positions {
         let posed = pose([position[0] as f64, position[1] as f64, position[2] as f64]);
@@ -1658,9 +1664,7 @@ pub(super) fn transform_display(
         bbox.expand(posed);
     }
     for normal in &mut display.mesh.normals {
-        let rotated = rotate(std::array::from_fn(|i| normal[i] as f64 / scale[i]));
-        let length = rotated.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-20);
-        *normal = rotated.map(|v| (v / length) as f32);
+        *normal = pose_normal(*normal);
     }
     for edge in &mut display.edges {
         for point in &mut edge.polyline {

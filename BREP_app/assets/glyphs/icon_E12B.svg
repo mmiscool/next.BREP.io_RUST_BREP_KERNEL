@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:brep="https://brep.io/icons"
+     viewBox="0 0 24 24" width="24" height="24" brep:glyph-name="cam_weld_path" brep:unicode="E12B">
+  <!-- Torch at the leading end of a run, with the next turn ahead. -->
+  <g stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M1.5 20.5H10" style="fill:none" stroke="#2fa469" stroke-width="3"/>
+    <path d="M10 20.5H15Q19 20.5 19 16.5V11M15.5 14.5 19 11 22.5 14.5" style="fill:none" stroke="#3d86c4" stroke-width="2.2"/>
+    <path d="M10 17.5V13" style="fill:none" stroke="#5c86a6" stroke-width="2"/>
+    <path d="M6.5 2H13.5V11L11.5 14H8.5L6.5 11Z" fill="#bcd7e8" stroke="#2b4c63"/>
+    <path d="M6.5 2H13.5V7H6.5Z" fill="#5c86a6" stroke="#2b4c63"/>
+    <circle cx="10" cy="20.5" r="2.2" fill="#a5e8c4" stroke="#125236"/>
+  </g>
+</svg>

@@ -1021,6 +1021,7 @@ use crate::view::mat4_mul_column_major;
 /// already on it), and the positions, normals, edge polylines, vertices and
 /// box follow for everything that reads them (picking, sheets, exports).
 fn pose_display_by_matrix(display: &mut SolidDisplay, m: &[f64; 16]) {
+    display.viewport = None;
     let column_major: [f32; 16] = std::array::from_fn(|k| {
         let (col, row) = (k / 4, k % 4);
         m[row * 4 + col] as f32

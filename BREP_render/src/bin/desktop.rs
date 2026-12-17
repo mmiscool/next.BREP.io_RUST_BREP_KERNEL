@@ -120,7 +120,7 @@ impl App {
         let Some(gpu) = &mut self.gpu else { return };
         let state = &mut self.state;
 
-        gpu.core.sync_scene(
+        gpu.core.sync_viewport_scene(
             &mut gpu.gpu_scene,
             &state.scene,
             &state.settings,

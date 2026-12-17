@@ -607,7 +607,7 @@ fn ends_uv(curve: &NurbsCurve) -> Result<[(f64, f64); 2], String> {
 /// `curve` (a pcurve, homogeneous poles) moved by `du` in u.
 fn shifted(curve: &NurbsCurve, du: f64) -> NurbsCurve {
     let mut moved = curve.clone();
-    for pole in &mut moved.control_points {
+    for pole in moved.control_points_mut() {
         pole.x += du * pole.w;
     }
     moved

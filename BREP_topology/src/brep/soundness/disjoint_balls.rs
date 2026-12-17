@@ -1,6 +1,5 @@
-//! Disjoint balls certificate (`BREP_SOUNDNESS_DISJOINT_BALLS`, default on since
-//! the 2026-11-21 promotion, `=0` restores the full scan;
-//! `BREP_SOUNDNESS_DISJOINT_BALLS_CHECK=1` runs the full scan as well, returns
+//! Disjoint balls certificate
+//! (`BREP_SOUNDNESS_DISJOINT_BALLS_CHECK=1` runs the full scan as well, returns
 //! ITS report, and says so on stderr when the scan flags a body the
 //! certificate passed).
 //!
@@ -38,14 +37,9 @@ macro_rules! decline {
 /// Recognition slack relative to the body's size.
 const DELTA: f64 = 1e-12;
 
-pub(super) fn enabled() -> bool {
-    crate::switch!("BREP_SOUNDNESS_DISJOINT_BALLS", true)
-}
-
 pub(super) fn check_mode() -> bool {
     crate::switch!("BREP_SOUNDNESS_DISJOINT_BALLS_CHECK", false)
 }
-
 
 pub fn certifies(solid: &BrepSolid, options: SelfIntersectionOptions) -> bool {
     // Any positive bands: the proof reads the scan's own straddle band (a

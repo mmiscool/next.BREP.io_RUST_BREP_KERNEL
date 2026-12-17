@@ -230,7 +230,9 @@ fn restore_native_bodies(ctx: &FeatureContext, payload: &str) -> Result<FeatureR
         let mut body = solid.solid;
         // Exactly analytic faces in a foreign parametrisation take the
         // kernel's canonical one (`analytic_surface/canonical.rs`).
-        if crate::canonical_carriers_enabled() {
+        #[allow(deprecated)]
+        let canonical_carriers = crate::canonical_carriers_enabled();
+        if canonical_carriers {
             let report = crate::canonicalise_carriers(&mut body);
             if crate::profile::profile_enabled() && !report.rewritten.is_empty() {
                 profile_line!("import3d.canonical_carriers solid={} rewritten={:?}", solid.name, report.rewritten);

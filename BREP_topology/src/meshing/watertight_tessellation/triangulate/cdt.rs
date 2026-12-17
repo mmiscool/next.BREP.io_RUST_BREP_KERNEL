@@ -560,7 +560,12 @@ pub(in crate::watertight_tessellation) fn surface_cdt(outer: &[FaceVertex], hole
         return decline("degenerate loop");
     }
     if !valid_planar_pslg(outer, holes) {
-        if holes.is_empty() && pinch_cdt_enabled() {
+        // An outer loop that is simple but for touching itself at vertices it
+        // visits twice (a wall pinched to a point, as where a tee's branch
+        // touches the main pipe's crown) is triangulated here rather than left
+        // to the ear clip, whose fan the flipper then spends hundreds of rounds
+        // converting.
+        if holes.is_empty() {
             if let Some(mesh) = pinched_cdt(outer, scale) {
                 return Some(mesh);
             }
@@ -748,16 +753,6 @@ pub(in crate::watertight_tessellation) fn surface_cdt(outer: &[FaceVertex], hole
     })
 }
 
-
-/// `BREP_TESS_PINCH_CDT` (default on; `=0` leaves a pinched loop to the ear
-/// clip): an outer loop that is simple but for touching itself at vertices it
-/// visits twice (a wall pinched to a point, as where a tee's branch touches
-/// the main pipe's crown) goes to the constrained Delaunay
-/// ([`pinched_cdt`]) instead of the ear clip, whose fan the flipper then
-/// spends hundreds of rounds converting.
-fn pinch_cdt_enabled() -> bool {
-    crate::switch!("BREP_TESS_PINCH_CDT", true)
-}
 
 /// The constrained Delaunay triangulation of an outer loop `outer` (no holes)
 /// that visits some uv points twice, touching itself there and nowhere else:

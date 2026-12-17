@@ -458,7 +458,7 @@ fn parameter_curve(
                 return Ok(None);
             }
             let scale = (t1 - t0) / (q1 - q0);
-            for knot in &mut curve.knots {
+            for knot in curve.knots_mut() {
                 *knot = t0 + (*knot - q0) * scale;
             }
             Ok(Some(curve))
@@ -477,6 +477,7 @@ fn write_surface(writer: &mut IgesWriter, surface: &NurbsSurface) -> Result<(i64
                 y_axis: frame.y_axis,
                 axis: frame.axis,
                 azimuth_sign: 1.0,
+                sector: None,
             };
             let carrier = match analytic {
                 AnalyticSurface::Plane { origin, u_dir, v_dir, .. } => {

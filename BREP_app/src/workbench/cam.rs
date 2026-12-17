@@ -85,7 +85,7 @@ static BUTTONS: [WorkbenchButton; 5] = [
         menu: &[],
     },
     WorkbenchButton {
-        id: WELD_PATH_ID, glyph: "\u{E0D6}", ribbon_path: "Home/CAM/Weld Path",
+        id: WELD_PATH_ID, glyph: "\u{E12B}", ribbon_path: "Home/CAM/Weld Path",
         size: crate::workbench::CommandSize::Compact,
         tooltip: "Review torch motion on a fitted fillet in a CAM setup",
         when: Some(|state| state.engine.settings.workbench != "all"),

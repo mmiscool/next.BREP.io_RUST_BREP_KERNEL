@@ -267,7 +267,7 @@ fn main() {
             println!("{}", serde_json::to_string_pretty(&out).unwrap());
             0
         }
-        Command::Test { scripts, backend, out, update_baselines, session_root: root, order_check, video_root } => {
+        Command::Test { scripts, backend, out, update_baselines, session_root: root, order_check, video_root, play_only } => {
             if backend != "headless" {
                 eprintln!("brep-mcp: backend `{backend}` is not available yet; using headless");
             }
@@ -402,6 +402,7 @@ fn main() {
                         update_baselines,
                         stop_on_fail: true,
                         video_root: video_root.clone(),
+                        play_only,
                         plm: plm.clone(),
                     };
                     timing.next("run");

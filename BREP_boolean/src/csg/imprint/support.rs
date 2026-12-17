@@ -1,5 +1,6 @@
 pub use super::*;
 use crate::{KernelRefusal, KernelStage, OrRefuse};
+use std::borrow::Cow;
 
 /// Split every iso-line of `surface` along one direction and keep the range
 /// [range\[0\], range\[1\]]. Knot insertion is exact, so the result is the same
@@ -178,11 +179,11 @@ pub fn seam_lifted_carrier(
     let mut strip = restrict_direction(surface, strip_range, direction_u).ok()?;
     let shift = if low_side { -period } else { period };
     if direction_u {
-        for knot in &mut strip.knots_u {
+        for knot in strip.knots_u_mut() {
             *knot += shift;
         }
     } else {
-        for knot in &mut strip.knots_v {
+        for knot in strip.knots_v_mut() {
             *knot += shift;
         }
     }
@@ -627,7 +628,7 @@ pub(super) fn face_bounds(
                 format!("missing edge {} on operand {operand}", coedge.edge_id),
             )
         })?;
-        let curve = edge_subcurve(edge)?;
+        let curve = edge_subcurve_ref(edge)?;
         for control in &curve.control_points {
             bounds.include_point(control.point().or_refuse(KernelStage::Intersect, "point")?);
             found = true;
@@ -785,7 +786,19 @@ pub(super) fn face_edges<'a>(
 }
 
 pub fn edge_subcurve(edge: &EdgeRecord) -> Result<NurbsCurve, KernelRefusal> {
-    let mut curve = edge.curve.clone();
+    edge_subcurve_impl(edge, Cow::Owned(edge.curve.clone())).map(Cow::into_owned)
+}
+
+/// Borrow the carrier when the edge already spans it. Only a trim that
+/// actually splits the carrier needs an owned curve.
+pub(super) fn edge_subcurve_ref(edge: &EdgeRecord) -> Result<Cow<'_, NurbsCurve>, KernelRefusal> {
+    edge_subcurve_impl(edge, Cow::Borrowed(&edge.curve))
+}
+
+fn edge_subcurve_impl<'a>(
+    edge: &EdgeRecord,
+    mut curve: Cow<'a, NurbsCurve>,
+) -> Result<Cow<'a, NurbsCurve>, KernelRefusal> {
     let [start, end] = curve.domain().or_refuse(KernelStage::Intersect, "domain")?;
     // NurbsCurve::split refuses parameters within its ABSOLUTE knot identity
     // tolerance (curve.rs KNOT_IDENTITY_TOL) of the domain ends; the skip
@@ -793,17 +806,13 @@ pub fn edge_subcurve(edge: &EdgeRecord) -> Result<NurbsCurve, KernelRefusal> {
     // guard and errors.
     let epsilon = (KNOT_IDENTITY_TOL * (end - start)).max(2e-9);
     if edge.t0 > start + epsilon && edge.t0 < end - epsilon {
-        curve = curve
-            .split(edge.t0)
-            .or_refuse(KernelStage::Intersect, "split")?
-            .1;
+        let (_, right) = curve.split(edge.t0).or_refuse(KernelStage::Intersect, "split")?;
+        curve = Cow::Owned(right);
     }
     let domain = curve.domain().or_refuse(KernelStage::Intersect, "domain")?;
     if edge.t1 < domain[1] - epsilon && edge.t1 > domain[0] + epsilon {
-        curve = curve
-            .split(edge.t1)
-            .or_refuse(KernelStage::Intersect, "split")?
-            .0;
+        let (left, _) = curve.split(edge.t1).or_refuse(KernelStage::Intersect, "split")?;
+        curve = Cow::Owned(left);
     } else if env_read!("BREP_DEBUG_SUBRANGE").is_some() && edge.t1 < domain[1] - epsilon {
         eprintln!("abnormal subrange skip in imprint edge_subcurve");
     }
@@ -831,6 +840,7 @@ pub(super) fn parameter_tolerance(
     parameter: f64,
     tolerance: f64,
 ) -> Result<f64, KernelRefusal> {
+    #[allow(deprecated)]
     let tangent = if crate::curve::small_curve_derivatives_enabled() {
         curve.derivatives_small(parameter, 1).or_refuse(KernelStage::Intersect, "derivatives")?[1].length()
     } else {
@@ -872,16 +882,11 @@ pub(super) fn snap_curve_ends(
         .or_refuse(KernelStage::Intersect, "NurbsCurve::new")
 }
 
-/// `BREP_LIES_ON_SPAN_CULL` (default on; =0 projects every sample):
-/// [`curve_lies_on_surface`] answers no at a sample the surface's span control
+/// Whether `curve` lies on `surface`. A sample the surface's span control
 /// boxes ([`brep_geometry::spatial::SurfaceSpanBoxes`]) already place beyond
-/// the carrier tolerance. A projection's distance is to a point of the
-/// surface, so it is at least that bound, and the projected sample would have
-/// answered no as well.
-fn lies_on_span_cull_enabled() -> bool {
-    crate::switch!("BREP_LIES_ON_SPAN_CULL", true)
-}
-
+/// the carrier tolerance answers no without a projection: a projection's
+/// distance is to a point of the surface, so it is at least that bound, and
+/// the projected sample would have answered no as well.
 pub fn curve_lies_on_surface(
     curve: &NurbsCurve,
     surface: &NurbsSurface,
@@ -892,7 +897,7 @@ pub fn curve_lies_on_surface(
     // grazing contact is not a shared section, and translating the operands
     // must not enlarge that geometric allowance.
     let carrier_tolerance = tolerance.max(1e-7);
-    let spans = if lies_on_span_cull_enabled() { surface.span_boxes() } else { None };
+    let spans = surface.span_boxes();
     // The quarter samples first, then — only for a curve every one of them
     // admitted — the odd eighths. The quarters alone are exactly where a
     // four-quadrant NURBS circle has its knots, so a circle that merely
@@ -1209,7 +1214,6 @@ pub fn tangent_hit_endpoint(
     let (along_low, along_high) = (along_low.min(along_high), along_low.max(along_high));
     let (other_low, other_high) = (other_low.min(other_high), other_low.max(other_high));
     let hit_point = along.evaluate(hit_parameter).or_refuse(KernelStage::Intersect, "evaluate")?;
-    let reach_bound = hug_reach_bound_enabled();
     // The endpoint's foot on the partner's LIVE trim, or None.
     let foot = |end_parameter: f64| -> Result<Option<(f64, Vec3)>, KernelRefusal> {
         let end_point = along.evaluate(end_parameter).or_refuse(KernelStage::Intersect, "evaluate")?;
@@ -1242,7 +1246,7 @@ pub fn tangent_hit_endpoint(
         if !(hit_parameter > along_low && hit_parameter < along_high) {
             break;
         }
-        if reach_bound && !hug_could_reach(along, hit_point, end_parameter, limit)? {
+        if !hug_could_reach(along, hit_point, end_parameter, limit)? {
             continue;
         }
         let Some((u, _)) = foot(end_parameter)? else {
@@ -1282,14 +1286,6 @@ fn hug_could_reach(along: &NurbsCurve, hit_point: Vec3, end_parameter: f64, limi
     Ok(!(distance > 4.0 * limit * hug_piece_cap() as f64))
 }
 
-/// `BREP_HUG_REACH_BOUND` (default on since 2026-11-19; `=0` restores the
-/// certificate at every endpoint): [`tangent_hit_endpoint`] skips the hug
-/// certificate for an endpoint too far from the hit for it ever to close
-/// ([`hug_could_reach`]); the answer is the same, without the bisection.
-fn hug_reach_bound_enabled() -> bool {
-    crate::switch!("BREP_HUG_REACH_BOUND", true)
-}
-
 /// The spans of an operand edge's `curve` that lie on the other operand's
 /// `face`, for the boundary-curve exchange: the whole curve when it lies on
 /// the face's surface ([`curve_lies_on_surface`]), and otherwise each span
@@ -1327,6 +1323,16 @@ pub fn curve_spans_on_face(
     tolerance: f64,
     whole_only: bool,
 ) -> Result<Vec<NurbsCurve>, KernelRefusal> {
+    curve_spans_on_face_impl(Cow::Owned(curve), face, face_edges, tolerance, whole_only)
+}
+
+pub(super) fn curve_spans_on_face_impl(
+    curve: Cow<'_, NurbsCurve>,
+    face: &FaceRecord,
+    face_edges: &[&EdgeRecord],
+    tolerance: f64,
+    whole_only: bool,
+) -> Result<Vec<NurbsCurve>, KernelRefusal> {
     let split_clock = profile_enabled().then(Instant::now);
     let whole = curve_lies_on_surface(&curve, &face.surface, tolerance)?;
     if let Some(started) = split_clock {
@@ -1334,12 +1340,12 @@ pub fn curve_spans_on_face(
         imprint_split_add(|split| { split.lies_whole += elapsed; split.lies_whole_calls += 1; split.lies_whole_hits += whole as u64; });
     }
     if whole {
-        return Ok(vec![curve]);
+        return Ok(vec![curve.into_owned()]);
     }
     if whole_only {
         return Ok(Vec::new());
     }
-    curve_spans_after_whole_miss(curve, face, face_edges, tolerance)
+    curve_spans_after_whole_miss_ref(&curve, face, face_edges, tolerance)
 }
 
 /// Continue the partial-span search after the caller proved this exact curve
@@ -1347,24 +1353,33 @@ pub fn curve_spans_on_face(
 pub fn curve_spans_after_whole_miss(
     curve: NurbsCurve, face: &FaceRecord, face_edges: &[&EdgeRecord], tolerance: f64,
 ) -> Result<Vec<NurbsCurve>, KernelRefusal> {
+    curve_spans_after_whole_miss_ref(&curve, face, face_edges, tolerance)
+}
+
+pub(super) fn curve_spans_after_whole_miss_ref(
+    curve: &NurbsCurve,
+    face: &FaceRecord,
+    face_edges: &[&EdgeRecord],
+    tolerance: f64,
+) -> Result<Vec<NurbsCurve>, KernelRefusal> {
     if env_read!("BREP_LIES_ON_SPANS").as_deref() == Some("0") {
         return Ok(Vec::new());
     }
     let split_clock = profile_enabled().then(Instant::now);
-    let (cull, check) = (span_hull_cull_enabled(), span_hull_cull_check());
-    let beyond = (cull || check) && curve_beyond_surface(&curve, &face.surface, tolerance);
-    let spans = if cull && beyond && !check {
+    let check = span_hull_cull_check();
+    let beyond = curve_beyond_surface(curve, &face.surface, tolerance);
+    let spans = if beyond && !check {
         Ok(Vec::new())
     } else {
         let full = curve_spans_after_whole_miss_impl(curve, face, face_edges, tolerance);
         if check {
             let found = match &full { Ok(spans) => spans.len().to_string(), Err(_) => "refused".into() };
             // One write per line: worker processes share the stream.
-            let line = format!("LIES_ON_SPAN_HULL_CULL beyond={beyond} full={found} disagree={} applied={cull}\n",
+            let line = format!("LIES_ON_SPAN_HULL_CULL beyond={beyond} full={found} disagree={} applied=true\n",
                 beyond && !matches!(&full, Ok(spans) if spans.is_empty()));
             let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
         }
-        if cull && beyond { Ok(Vec::new()) } else { full }
+        if beyond { Ok(Vec::new()) } else { full }
     };
     if let Some(started) = split_clock {
         let elapsed = started.elapsed();
@@ -1373,19 +1388,14 @@ pub fn curve_spans_after_whole_miss(
     spans
 }
 
-/// `BREP_LIES_ON_SPAN_HULL_CULL` (default on since 0.37.0, `=0` restores the old path): see [`curve_beyond_surface`].
-fn span_hull_cull_enabled() -> bool {
-    crate::switch!("BREP_LIES_ON_SPAN_HULL_CULL", true)
-}
-
 /// `BREP_LIES_ON_SPAN_HULL_CULL_CHECK=1`: the span search also runs where the
 /// cull holds, and one `LIES_ON_SPAN_HULL_CULL` line per search says what it
-/// found; the answer is the one `BREP_LIES_ON_SPAN_HULL_CULL` selects.
+/// found; the answer is the cull's.
 fn span_hull_cull_check() -> bool {
     crate::switch!("BREP_LIES_ON_SPAN_HULL_CULL_CHECK", false)
 }
 
-/// SPAN HULL CULL (`BREP_LIES_ON_SPAN_HULL_CULL`, default on since 0.37.0, `=0` restores the old path): whether no
+/// SPAN HULL CULL: whether no
 /// piece of `curve` can lie on `surface`, so that
 /// [`curve_spans_after_whole_miss`] has no span to find. A span is kept only
 /// when [`curve_lies_on_surface`] admits all its samples, each within the
@@ -1418,11 +1428,6 @@ thread_local! {
         std::cell::RefCell::new(HashMap::default());
 }
 
-/// `BREP_SPAN_CROSSING_MEMO` (default on since 0.37.0, `=0` restores the old path): see [`span_crossings`].
-fn span_crossing_memo_enabled() -> bool {
-    crate::switch!("BREP_SPAN_CROSSING_MEMO", true)
-}
-
 /// `BREP_SPAN_CROSSING_MEMO_CHECK=1`: every served reading is also computed
 /// afresh and compared; a `SPAN_CROSSING_MEMO disagree` line is printed for
 /// any difference, and the fresh reading is the one used.
@@ -1436,7 +1441,7 @@ pub fn clear_span_crossing_memo() {
     SPAN_CROSSING_MEMO.with(|memo| memo.borrow_mut().clear());
 }
 
-/// SPAN CROSSING MEMO (`BREP_SPAN_CROSSING_MEMO`, default on since 0.37.0, `=0` restores the old path): the span
+/// SPAN CROSSING MEMO: the span
 /// search's crossings of an operand curve with a face's boundary edge,
 /// [`intersect_curves`], served from a memo when the same two curves (by
 /// content) and tolerance were read before. The reading is a function of
@@ -1445,7 +1450,7 @@ pub fn clear_span_crossing_memo() {
 /// knurled-cap-threaded-inside 11,607 of the span search's 15,972 crossing
 /// reads repeated a pair already read (385 of its 694 ms).
 fn span_crossings(curve: &NurbsCurve, edge_curve: &NurbsCurve, tolerance: f64) -> Result<Vec<brep_geometry::CurveCurveIntersection>, String> {
-    if !(span_crossing_memo_enabled() && crate::reading_memo::memo_on()) {
+    if !crate::reading_memo::memo_on() {
         return intersect_curves(curve, edge_curve, tolerance);
     }
     let mut lane = crate::mass_properties::TwoLane::new();
@@ -1500,9 +1505,6 @@ impl Drop for EdgeHullScope {
         EDGE_HULLS.with(|cell| *cell.borrow_mut() = self.previous.take());
     }
 }
-pub(super) fn edge_hull_memo_enabled() -> bool {
-    switch!("BREP_IMPRINT_EDGE_HULL_MEMO", true)
-}
 fn control_hull(curve: &NurbsCurve) -> Result<Aabb, KernelRefusal> {
     let points = curve
         .control_points
@@ -1539,7 +1541,7 @@ fn edge_control_hull(edge: &EdgeRecord) -> Result<Aabb, KernelRefusal> {
 }
 
 fn curve_spans_after_whole_miss_impl(
-    curve: NurbsCurve, face: &FaceRecord, face_edges: &[&EdgeRecord], tolerance: f64,
+    curve: &NurbsCurve, face: &FaceRecord, face_edges: &[&EdgeRecord], tolerance: f64,
 ) -> Result<Vec<NurbsCurve>, KernelRefusal> {
     let [start, end] = curve.domain().or_refuse(KernelStage::Intersect, "domain")?;
     let split_tolerance = 2e-9f64.max((end - start) * KNOT_IDENTITY_TOL);
@@ -1547,16 +1549,16 @@ fn curve_spans_after_whole_miss_impl(
     const CROSSING_TOLERANCE: f64 = 1e-5;
     let start_point = curve.evaluate(start).or_refuse(KernelStage::Intersect, "evaluate")?;
     let end_point = curve.evaluate(end).or_refuse(KernelStage::Intersect, "evaluate")?;
-    let curve_hull = control_hull(&curve)?;
+    let curve_hull = control_hull(curve)?;
     let mut crossings = Vec::new();
     for edge in face_edges {
         if edge.degenerate
             || !curve_hull.intersects(edge_control_hull(edge)?, CROSSING_TOLERANCE)
-            || curve_overlaps_edge(&curve, edge, overlap_limit)?
+            || curve_overlaps_edge(curve, edge, overlap_limit)?
         {
             continue;
         }
-        let hits = span_crossings(&curve, &edge.curve, CROSSING_TOLERANCE)
+        let hits = span_crossings(curve, &edge.curve, CROSSING_TOLERANCE)
             .map_err(|error| format!("imprint span crossing on edge {}: {error}", edge.id))
             .or_refuse(KernelStage::Intersect, "csg.imprint.support")?;
         for hit in hits {
@@ -1589,7 +1591,7 @@ fn curve_spans_after_whole_miss_impl(
                 // crossing the corner's other edge gives, and the 1.26e-5 arc
                 // between them "lay on" the side plane and was exchanged as a
                 // span, planting a sliver split on the height edge.
-                if let Some((_, snapped)) = tangent_hit_endpoint(&edge.curve, edge.t0, edge.t1, hit.t, &curve, start, end, overlap_limit)? {
+                if let Some((_, snapped)) = tangent_hit_endpoint(&edge.curve, edge.t0, edge.t1, hit.t, curve, start, end, overlap_limit)? {
                     crossing = snapped;
                     if crossing <= start + split_tolerance || crossing >= end - split_tolerance {
                         continue;
@@ -1606,16 +1608,16 @@ fn curve_spans_after_whole_miss_impl(
     crossings.dedup_by(|a, b| (*a - *b).abs() <= split_tolerance);
     let crossing_count = crossings.len();
     let mut spans = Vec::new();
-    let mut rest = curve;
+    let mut rest = Cow::Borrowed(curve);
     for parameter in crossings {
         let (left, right) = rest.split(parameter).or_refuse(KernelStage::Intersect, "split")?;
         if curve_lies_on_surface(&left, &face.surface, tolerance)? {
             spans.push(left);
         }
-        rest = right;
+        rest = Cow::Owned(right);
     }
     if curve_lies_on_surface(&rest, &face.surface, tolerance)? {
-        spans.push(rest);
+        spans.push(rest.into_owned());
     }
     if brep_geometry::env_read::var("BREP_DEBUG_PAIRS").is_ok() {
         eprintln!("lies-on spans: face {} {crossing_count} crossing(s), {} span(s) on it", face.id, spans.len());
@@ -2336,7 +2338,7 @@ pub(super) fn planar_iso_section(
     if let Some(section) = plane_cone_section(first, second, tolerance)? {
         return Ok(Some(section));
     }
-    if plane_pair_section_enabled() {
+    if plane_pair_section_switch() {
         return plane_pair_section(first, second, tolerance);
     }
     Ok(None)
@@ -2360,7 +2362,12 @@ pub(super) fn planar_iso_section(
 /// crossing at under 1e-5 rad, a segment that does not run through the
 /// interior of both patches, or one no longer than the tolerance, is left to
 /// the paths below.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn plane_pair_section_enabled() -> bool {
+    plane_pair_section_switch()
+}
+
+fn plane_pair_section_switch() -> bool {
     crate::switch!("BREP_PLANE_PAIR_SECTION", true)
 }
 
@@ -2582,6 +2589,7 @@ fn iso_line_pcurve(curve: &NurbsCurve, fixed: f64, along_u: bool) -> Result<Nurb
     NurbsCurve::new(degree, curve.knots.clone(), controls)
 }
 
+#[allow(deprecated)] // calls a reader deprecated in 0.40.0 until it is removed
 fn coplanar_pair(
     first: &NurbsSurface,
     second: &NurbsSurface,

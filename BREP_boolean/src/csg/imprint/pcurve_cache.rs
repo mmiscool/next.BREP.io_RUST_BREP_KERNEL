@@ -126,7 +126,7 @@ pub(super) fn cached_build_pcurve(surface: &NurbsSurface, curve: &NurbsCurve) ->
     let fit = match hit {
         Some(fit) => fit,
         None => {
-            let result = crate::fit_pcurve_on_surface_marched(surface, curve);
+            let result = memo_fit(surface, curve);
             let fit = match result {
                 Ok(fit) => fit,
                 Err(error) => {
@@ -168,4 +168,133 @@ pub(super) fn cached_build_pcurve(surface: &NurbsSurface, curve: &NurbsCurve) ->
         });
     }
     Ok(fit.curve)
+}
+
+/// `BREP_PCURVE_FIT_MEMO` (default on, `=0` off; read once): a fit the imprint's own
+/// cache misses is looked up in a per-thread memo that outlives the imprint,
+/// keyed by every bit of the carrier's and the section's nets, never by
+/// identity. A board case runs about ten
+/// booleans on one operand pair (a ∪ b, a ∩ b, b ∩ a, a ∖ b, again, ...), and
+/// each re-imprints the pair and refits the same pcurves: on
+/// fillet-rides-a-hole-rim 240 fits held 30 distinct ones, on ball-beside-rod
+/// 331 held 48. The fit is a pure function of the two nets (it opens its own
+/// reject-bounds, stack-point and foot-memo scopes, and a surface's lazy
+/// recognitions are caches of the net), so a hit returns the curve and report
+/// a fresh fit would; the caller replays the report exactly as on an imprint
+/// cache hit. Bypassed while switches are read live (`BREP_ENV_READ_ONCE=0`),
+/// and the switches a test forces are part of the key.
+/// `BREP_PCURVE_FIT_MEMO_CHECK=1` (with the memo on) refits on every hit,
+/// reports each hit whose curve or report differs in any bit
+/// (`pcurve.fit_memo_check differs ...` on stderr), and returns the fresh fit,
+/// so the check arm's answers are the memo-off answers.
+fn fit_memo_enabled() -> bool {
+    switch!("BREP_PCURVE_FIT_MEMO", true)
+}
+
+fn fit_memo_check() -> bool {
+    switch!("BREP_PCURVE_FIT_MEMO_CHECK", false)
+}
+
+/// The memo's bounds: each thread keeps at most [`FIT_MEMO_ENTRIES`] fits, and
+/// all threads together at most [`FIT_MEMO_WORDS`] curve words (keys and
+/// fitted curves, 64 MB; one atomic count for the process, so a many-core app
+/// holds no more than one machine's worth). An insert that would pass either
+/// bound first clears this thread's fits, and is skipped if the process count
+/// still would. A thread's fits leave the count when the thread ends. Entries
+/// are keyed by content, never stale.
+const FIT_MEMO_ENTRIES: usize = 256;
+const FIT_MEMO_WORDS: usize = 1 << 23;
+
+static FIT_MEMO_USED_WORDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Default)]
+struct FitMemo {
+    fits: rustc_hash::FxHashMap<Vec<u64>, crate::PcurveFit>,
+    words: usize,
+}
+
+impl FitMemo {
+    fn clear(&mut self) {
+        FIT_MEMO_USED_WORDS.fetch_sub(self.words, std::sync::atomic::Ordering::Relaxed);
+        self.fits.clear();
+        self.words = 0;
+    }
+}
+
+impl Drop for FitMemo {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+thread_local! {
+    static FIT_MEMO: RefCell<FitMemo> = RefCell::new(FitMemo::default());
+}
+
+/// Empties this thread's pcurve fit memo (with the other reading memos).
+pub fn clear_fit_memo() {
+    FIT_MEMO.with(|memo| memo.borrow_mut().clear());
+}
+
+
+/// The memo key: every bit of both nets and the one fit switch read live
+/// ([`key`] without the carrier's identity), and (in tests) the switches
+/// forced on this thread. Never the carrier's cached content hash: that cell
+/// is cloned with the surface and goes stale if a clone's net is edited in
+/// place.
+fn memo_key(surface: &NurbsSurface, curve: &NurbsCurve) -> Vec<u64> {
+    let mut key = key(surface, curve);
+    key.remove(0);
+    key
+}
+
+fn same_fit(a: &crate::PcurveFit, b: &crate::PcurveFit) -> bool {
+    let bits = |p: &Vec4| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), p.w.to_bits()];
+    a.curve.degree == b.curve.degree
+        && a.curve.knots.len() == b.curve.knots.len()
+        && a.curve.knots.iter().zip(&b.curve.knots).all(|(x, y)| x.to_bits() == y.to_bits())
+        && a.curve.control_points.len() == b.curve.control_points.len()
+        && a.curve.control_points.iter().zip(&b.curve.control_points).all(|(x, y)| bits(x) == bits(y))
+        && a.report == b.report
+}
+
+/// [`crate::fit_pcurve_on_surface_marched`] through the memo when it is on.
+fn memo_fit(surface: &NurbsSurface, curve: &NurbsCurve) -> Result<crate::PcurveFit, String> {
+    if !fit_memo_enabled() || !crate::env_read::read_once_enabled() {
+        return crate::fit_pcurve_on_surface_marched(surface, curve);
+    }
+    let key = memo_key(surface, curve);
+    let hit = FIT_MEMO.with(|memo| memo.borrow().fits.get(&key).cloned());
+    if let Some(hit) = hit {
+        if !fit_memo_check() {
+            return Ok(hit);
+        }
+        let fresh = crate::fit_pcurve_on_surface_marched(surface, curve);
+        let identical = fresh.as_ref().is_ok_and(|fresh| same_fit(fresh, &hit));
+        if !identical {
+            eprintln!(
+                "pcurve.fit_memo_check differs controls={} fresh={} memo_report={:?} fresh_report={:?}",
+                hit.curve.control_points.len(),
+                if fresh.is_ok() { "ok" } else { "error" },
+                hit.report,
+                fresh.as_ref().map(|fit| fit.report).ok(),
+            );
+        }
+        return fresh;
+    }
+    let fit = crate::fit_pcurve_on_surface_marched(surface, curve)?;
+    let words = key.len() + fit.curve.knots.len() + 4 * fit.curve.control_points.len();
+    FIT_MEMO.with(|memo| {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut memo = memo.borrow_mut();
+        if memo.fits.len() >= FIT_MEMO_ENTRIES || FIT_MEMO_USED_WORDS.load(Relaxed) + words > FIT_MEMO_WORDS {
+            memo.clear();
+        }
+        if FIT_MEMO_USED_WORDS.load(Relaxed) + words <= FIT_MEMO_WORDS {
+            FIT_MEMO_USED_WORDS.fetch_add(words, Relaxed);
+            memo.words += words;
+            memo.fits.insert(key, fit.clone());
+        }
+    });
+    Ok(fit)
 }

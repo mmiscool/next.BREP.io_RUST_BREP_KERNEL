@@ -921,7 +921,7 @@ pub(super) fn build_exact_tool(
                     .iter()
                     .map(|curve| {
                         let mut shifted = curve.clone();
-                        for cp in shifted.control_points.iter_mut() {
+                        for cp in shifted.control_points_mut() {
                             // Homogeneous control points store (P·w, w); translate
                             // the point P by −start_pad·direction ⇒ subtract
                             // start_pad·direction·w from the (x,y,z) components.
@@ -1191,7 +1191,7 @@ fn clip_fill_by_face_outline(
                 curve.reversed().or_refuse(KernelStage::Fragment, "clip_reverse")?
             };
             // Homogeneous control points store (P·w, w): move P by −depth·normal.
-            for cp in curve.control_points.iter_mut() {
+            for cp in curve.control_points_mut() {
                 let delta = normal.scale(-depth * cp.w);
                 cp.x += delta.x;
                 cp.y += delta.y;

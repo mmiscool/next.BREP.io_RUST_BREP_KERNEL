@@ -147,16 +147,16 @@ struct Answer {
 /// The faces the pipeline's own scope reads, by the pipeline's own rules
 /// (`AssemblyScope::build` and `soundness_candidates`): the touched faces;
 /// every face sharing a vertex with one, where an edge the operation made
-/// ends at that vertex (any vertex with `BREP_SCOPE_CHANGED_RING=0`); and
+/// ends at that vertex; and
 /// (`reaching`) every other face whose control-net box reaches the other
 /// operand's bounds.
 fn examined(built: &Built, operands: [&BrepSolid; 2], reaching: Option<([crate::Aabb; 2], f64)>) -> HashSet<u64> {
-    use super::touch::{changed_ring_on, edge_content};
+    use super::touch::edge_content;
     let ends: crate::topology::HashMap<u64, (u64, u64)> =
         built.solid.edges.iter().map(|edge| (edge.id, (edge.start_vertex_id, edge.end_vertex_id))).collect();
     // An edge whose geometry no operand held, bit for bit, is one the
     // operation made.
-    let changed: Option<HashSet<u64>> = changed_ring_on().then(|| {
+    let changed: Option<HashSet<u64>> = Some({
         let held: HashSet<[u64; 2]> = operands.iter().flat_map(|solid| &solid.edges).map(edge_content).collect();
         built
             .solid

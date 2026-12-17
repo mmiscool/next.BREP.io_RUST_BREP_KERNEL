@@ -150,12 +150,20 @@ impl NurbsSurface {
         }
         let mut knots = knots.clone();
         let mut net = self.control_points.clone();
+        // Each insertion in place: the same blends of the same operands as
+        // building a fresh net per knot, without reallocating every row
+        // each time (2026-12-15).
+        let mut blended: Vec<Vec4> = Vec::with_capacity(degree);
         for &value in &snapped {
             let (alphas, span) = boehm_table(&knots, degree, value);
-            net = match direction {
-                KnotDirection::U => apply_u(&net, &alphas, span, degree),
-                KnotDirection::V => net.iter().map(|row| apply_line(row, &alphas, span, degree)).collect(),
-            };
+            match direction {
+                KnotDirection::U => insert_rows_in_place(&mut net, &alphas, span, degree),
+                KnotDirection::V => {
+                    for row in &mut net {
+                        insert_in_place(row, &alphas, span, degree, &mut blended);
+                    }
+                }
+            }
             knots.insert(span + 1, value);
         }
         let (knots_u, knots_v) = match direction {
@@ -193,32 +201,35 @@ fn blend(previous: Vec4, current: Vec4, alpha: f64) -> Vec4 {
     current.scale(alpha).add(previous.scale(1.0 - alpha))
 }
 
-fn apply_line(points: &[Vec4], alphas: &[f64], span: usize, degree: usize) -> Vec<Vec4> {
-    let mut out = Vec::with_capacity(points.len() + 1);
-    out.extend_from_slice(&points[..=span - degree]);
+/// One Boehm insertion on a line, in place: the old points up to
+/// `span - degree`, the `degree` blends, then the old points from `span` on.
+/// The blends are read from the old points before any is overwritten.
+fn insert_in_place(points: &mut Vec<Vec4>, alphas: &[f64], span: usize, degree: usize, blended: &mut Vec<Vec4>) {
+    blended.clear();
     for (i, alpha) in alphas.iter().enumerate() {
         let index = span - degree + i + 1;
-        out.push(blend(points[index - 1], points[index], *alpha));
+        blended.push(blend(points[index - 1], points[index], *alpha));
     }
-    out.extend_from_slice(&points[span..]);
-    out
+    // Old `points[span..]` move up one; the new slots are `span - degree + 1 ..= span`.
+    points.insert(span, points[span]);
+    points[span - degree + 1..=span].copy_from_slice(blended);
 }
 
-fn apply_u(net: &[Vec<Vec4>], alphas: &[f64], span: usize, degree: usize) -> Vec<Vec<Vec4>> {
-    let mut out = Vec::with_capacity(net.len() + 1);
-    out.extend(net[..=span - degree].iter().cloned());
-    for (i, alpha) in alphas.iter().enumerate() {
-        let index = span - degree + i + 1;
-        out.push(
-            net[index - 1]
-                .iter()
-                .zip(&net[index])
-                .map(|(previous, current)| blend(*previous, *current, *alpha))
-                .collect(),
-        );
+/// [`insert_in_place`] across the rows of `net` (an insertion in u): each new
+/// row is the blend of two old rows, point by point.
+fn insert_rows_in_place(net: &mut Vec<Vec<Vec4>>, alphas: &[f64], span: usize, degree: usize) {
+    let rows: Vec<Vec<Vec4>> = alphas
+        .iter()
+        .enumerate()
+        .map(|(i, alpha)| {
+            let index = span - degree + i + 1;
+            net[index - 1].iter().zip(&net[index]).map(|(previous, current)| blend(*previous, *current, *alpha)).collect()
+        })
+        .collect();
+    net.insert(span, net[span].clone());
+    for (i, row) in rows.into_iter().enumerate() {
+        net[span - degree + 1 + i] = row;
     }
-    out.extend(net[span..].iter().cloned());
-    out
 }
 
 impl NurbsSurface {
@@ -270,3 +281,4 @@ impl NurbsSurface {
         }
     }
 }
+

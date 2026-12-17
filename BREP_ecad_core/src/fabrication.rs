@@ -5,7 +5,7 @@
 //! flipped here and nowhere else. All layers are viewed from the top, as Gerber
 //! requires; bottom-side footprints are already mirrored by their placement.
 use crate::csv_field;
-use crate::board::{Board, Placement, Shape};
+use crate::board::{Board, Placement, Shape, layer_name};
 use crate::graphic::GraphicLayer;
 use crate::{Document, Point};
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,7 +79,7 @@ impl Document {
             &self.board
         } else {
             let mut copy = self.board.clone();
-            copy.fill_zones(&netlist);
+            copy.try_fill_zones(&netlist)?;
             refilled = copy;
             &refilled
         };
@@ -124,7 +124,7 @@ impl Document {
             let function = function.replace("{}", &(u32::from(layer) + 1).to_string());
             add(
                 &format!("{name}.{extension}"),
-                copper(board, &origin, layer).finish(&function, "Positive"),
+                copper(board, &origin, layer)?.finish(&function, "Positive"),
             );
         }
         for (top, side) in [(true, "F"), (false, "B")] {
@@ -150,8 +150,12 @@ impl Document {
         let mut profile = Gerber::default();
         profile.select(Aperture::Circle(OUTLINE_WIDTH), Some("Profile"));
         // The outline, then each cutout, each its own closed loop of the profile.
-        for ring in std::iter::once(&board.outline).chain(board.cutouts.iter().map(|c| &c.points)) {
-            profile.stroke(ring.iter().chain(&ring[..1]).map(|p| origin.point(*p)));
+        for ring in board.profile_rings() {
+            if let Some(points) = ring.polygon() {
+                profile.stroke(points.iter().chain(&points[..1]).map(|p| origin.point(*p)));
+            } else {
+                profile.analytic_contour(ring.segments()?, origin.offset_nm())?;
+            }
         }
         add("Edge_Cuts.gm1", profile.finish("Profile,NP", "Positive"));
 
@@ -359,23 +363,7 @@ impl Fabrication {
         let flashes = |t: &str| t.lines().filter(|l| l.starts_with('X') && l.ends_with("D03*")).count();
         let holes = |t: &str| t.lines().filter(|l| l.starts_with('X')).count();
         let rows = |t: &str| t.lines().count().saturating_sub(1);
-        let mut min = (i64::MAX, i64::MAX);
-        let mut max = (i64::MIN, i64::MIN);
-        for line in text("-Edge_Cuts.gm1").lines() {
-            let Some((x, rest)) = line.strip_prefix('X').and_then(|l| l.split_once('Y')) else {
-                continue;
-            };
-            let y = rest.split('D').next().unwrap_or("");
-            if let (Ok(x), Ok(y)) = (x.parse::<i64>(), y.parse::<i64>()) {
-                min = (min.0.min(x), min.1.min(y));
-                max = (max.0.max(x), max.1.max(y));
-            }
-        }
-        let outline_mm = if min.0 <= max.0 {
-            ((max.0 - min.0) as f64 / 1e6, (max.1 - min.1) as f64 / 1e6)
-        } else {
-            (0., 0.)
-        };
+        let outline_mm = profile_dimensions(text("-Edge_Cuts.gm1"));
         ReadBack {
             top_flashes: flashes(text("-F_Cu.gtl")),
             bottom_flashes: flashes(text("-B_Cu.gbl")),
@@ -385,6 +373,58 @@ impl Fabrication {
             placements: rows(text("-pos.csv")),
             bom_lines: rows(text("-bom.csv")),
         }
+    }
+}
+
+/// Read the reconstructed line and arc extrema of our profile Gerber. Gerber
+/// X/Y and I/J are nanometres and positive Y is up.
+fn profile_dimensions(text: &str) -> (f64, f64) {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+    let mut min = (f64::INFINITY, f64::INFINITY);
+    let mut max = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut include = |(x, y): (f64, f64)| {
+        min = (min.0.min(x), min.1.min(y));
+        max = (max.0.max(x), max.1.max(y));
+    };
+    let mut cursor: Option<(f64, f64)> = None;
+    let mut direction = 0.;
+    for line in text.lines() {
+        match line {
+            "G01*" => direction = 0.,
+            "G02*" => direction = -1.,
+            "G03*" => direction = 1.,
+            _ => {}
+        }
+        let Some((x, rest)) = line.strip_prefix('X').and_then(|l| l.split_once('Y')) else { continue };
+        let y = rest.split(['I', 'D']).next().unwrap_or("");
+        let (Ok(x), Ok(y)) = (x.parse::<i64>(), y.parse::<i64>()) else { continue };
+        let end = (x as f64, y as f64);
+        include(end);
+        if direction != 0.
+            && let Some(start) = cursor
+            && let Some((i, rest)) = rest.split_once('I').and_then(|(_, offsets)| offsets.split_once('J'))
+        {
+            let j = rest.split('D').next().unwrap_or("");
+            if let (Ok(i), Ok(j)) = (i.parse::<i64>(), j.parse::<i64>()) {
+                let center = (start.0 + i as f64, start.1 + j as f64);
+                let from = (start.1 - center.1).atan2(start.0 - center.0);
+                let to = (end.1 - center.1).atan2(end.0 - center.0);
+                let sweep = if start == end { TAU } else { (direction * (to - from)).rem_euclid(TAU) };
+                let radius = (i as f64).hypot(j as f64);
+                for (angle, (dx, dy)) in [(0., (1., 0.)), (FRAC_PI_2, (0., 1.)), (PI, (-1., 0.)), (-FRAC_PI_2, (0., -1.))] {
+                    if (direction * (angle - from)).rem_euclid(TAU) <= sweep {
+                        include((center.0 + radius * dx, center.1 + radius * dy));
+                    }
+                }
+            }
+        }
+        cursor = Some(end);
+    }
+    if min.0 <= max.0 {
+        ((max.0 - min.0) / 1e6, (max.1 - min.1) / 1e6)
+    } else {
+        (0., 0.)
     }
 }
 
@@ -424,6 +464,29 @@ fn readme(document: &Document, files: &[FabricationFile], warnings: &[String]) -
         "Units are millimetres. Every file shares one origin, the lower-left corner of the\n\
          board outline, with Y up. All layers are viewed from the top.\n\n",
     );
+    if let Some(stackup) = &board.stackup {
+        let layers = stackup.layers();
+        let mm = |nm: u64| nm as f64 / 1e6;
+        let _ = writeln!(out, "Physical stack (front to back), {:.6} mm finished.", mm(stackup.finished_nm()));
+        let _ = writeln!(out, "  F.Mask {:.6} mm", mm(layers.mask_nm[0]));
+        for (index, foil) in layers.copper_nm.iter().enumerate() {
+            let name = layer_name(index as u8, board.layer_count);
+            let _ = writeln!(out, "  {name} {:.6} mm", mm(*foil));
+            if let Some(dielectric) = layers.dielectric.get(index) {
+                use crate::board::stackup::DielectricKind;
+                let kind = match dielectric.kind {
+                    DielectricKind::Core => "Core",
+                    DielectricKind::Prepreg => "Prepreg",
+                };
+                let _ = write!(out, "  {kind} {:.6} mm", mm(dielectric.thickness_nm));
+                if let Some(material) = &dielectric.material { let _ = write!(out, ", {material}"); }
+                if let Some(value) = dielectric.epsilon_r { let _ = write!(out, ", epsilon_r {value}"); }
+                if let Some(value) = dielectric.loss_tangent { let _ = write!(out, ", loss tangent {value}"); }
+                out.push('\n');
+            }
+        }
+        let _ = writeln!(out, "  B.Mask {:.6} mm\n", mm(layers.mask_nm[1]));
+    }
     for file in files {
         let (_, suffix) = file.name.rsplit_once('-').unwrap_or(("", &file.name));
         let what = match suffix.split('.').next().unwrap_or("") {
@@ -487,6 +550,7 @@ impl Origin {
             (self.bottom - i64::from(p.y)) * 1000,
         )
     }
+    fn offset_nm(&self) -> [f64; 2] { [self.left as f64 * 1000., self.bottom as f64 * 1000.] }
     /// Midpoint of two board points.
     fn middle(&self, a: Point, b: Point) -> (i64, i64) {
         (
@@ -534,6 +598,60 @@ impl Gerber {
             let operation = if i == 0 { "D02" } else { "D01" };
             let _ = writeln!(self.body, "X{x}Y{y}{operation}*");
         }
+    }
+    fn circular(&mut self, (x, y): (i64, i64), (ex, ey): (i64, i64), (cx, cy): (i64, i64), clockwise: bool) {
+        let mode = if clockwise { "G02" } else { "G03" };
+        let _ = writeln!(self.body, "{mode}*\nX{ex}Y{ey}I{}J{}D01*\nG01*", cx - x, cy - y);
+    }
+
+    fn analytic_contour(&mut self, segments: impl IntoIterator<Item = crate::board::profile::ProfileSegment>, origin: [f64; 2]) -> Result<(), String> {
+        use crate::board::profile::ProfileSegment;
+
+        let point = |[x, y]: [f64; 2]| -> Result<(i64, i64), String> {
+            let x = (x - origin[0]).round();
+            let y = (origin[1] - y).round();
+            if x.abs() >= 1e10 || y.abs() >= 1e10 || !x.is_finite() || !y.is_finite() {
+                return Err("the profile exceeds the Gerber coordinate format".into());
+            }
+            Ok((x as i64, y as i64))
+        };
+        let mut start = None;
+        let mut previous = None;
+        for (index, segment) in segments.into_iter().enumerate() {
+            let (a, b) = match segment {
+                ProfileSegment::Line { start, end } | ProfileSegment::Arc { start, end, .. } => (point(start)?, point(end)?),
+            };
+            if index == 0 {
+                self.stroke([a]);
+                start = Some(a);
+            } else if previous != Some(a) {
+                return Err(format!("profile edge {} fails to meet the previous edge at Gerber coordinate precision", index + 1));
+            }
+            previous = Some(b);
+            if let ProfileSegment::Arc { center, sweep, .. } = segment {
+                let c = point(center)?;
+                let radial = |(x, y): (i64, i64)| ((x - c.0) as f64, (y - c.1) as f64);
+                let (ax, ay) = radial(a);
+                let (bx, by) = radial(b);
+                let radius = ax.hypot(ay);
+                let direction = -sweep.signum();
+                let written_sweep = (direction * (ax * by - ay * bx).atan2(ax * bx + ay * by)).rem_euclid(std::f64::consts::TAU);
+                // Rounding start, end and centre to the Gerber grid can change
+                // each radius by at most two coordinate units. Also check the
+                // sweep so a tiny arc cannot turn into almost a full circle.
+                if a == b || radius == 0. || (radius - bx.hypot(by)).abs() > 2.
+                    || (written_sweep - sweep.abs()).abs() * radius > 4.
+                {
+                    return Err(format!("profile edge {} cannot retain its circular sweep at Gerber coordinate precision", index + 1));
+                }
+                self.circular(a, b, c, direction < 0.);
+            } else {
+                if a == b { return Err(format!("profile edge {} is too short at Gerber coordinate precision", index + 1)); }
+                let _ = writeln!(self.body, "X{}Y{}D01*", b.0, b.1);
+            }
+        }
+        if start != previous { return Err("profile does not close at Gerber coordinate precision".into()); }
+        Ok(())
     }
     /// Draw a copper-style shape grown by `grow` on every side.
     fn shape(&mut self, origin: &Origin, shape: Shape, grow: i32, function: Option<&'static str>) {
@@ -584,9 +702,7 @@ impl Gerber {
                 for (line_end, arc_end, centre) in walk {
                     let (x, y) = origin.point(line_end);
                     let _ = writeln!(self.body, "X{x}Y{y}D01*");
-                    let (cx, cy) = origin.point(centre);
-                    let (ex, ey) = origin.point(arc_end);
-                    let _ = writeln!(self.body, "G02*\nX{ex}Y{ey}I{}J{}D01*\nG01*", cx - x, cy - y);
+                    self.circular((x, y), origin.point(arc_end), origin.point(centre), true);
                 }
                 self.body.push_str("G37*\n");
                 if function.is_some() {
@@ -653,17 +769,7 @@ fn millimetres(um: impl Into<i64>) -> String {
     format!("{sign}{}.{:03}", um.abs() / 1000, um.abs() % 1000)
 }
 
-/// A drilled pad with copper around the hole, or a plated one of any size.
-fn pad_has_copper(placement: &Placement, index: usize) -> bool {
-    let pad = &placement.footprint.pads[index];
-    match pad.hole_size() {
-        Some(hole) if !pad.plated => pad.size.x > hole.x && pad.size.y > hole.y,
-        _ => true,
-    }
-}
-
-fn copper(board: &Board, origin: &Origin, layer: u8) -> Gerber {
-    let last = board.layer_count - 1;
+fn copper(board: &Board, origin: &Origin, layer: u8) -> Result<Gerber, String> {
     let mut gerber = Gerber::default();
     // Zones first, as G36/G37 regions, each piece's holes joined to its outside by
     // cut-ins (`zones::fractured`): the layer stays all dark polarity, so nothing
@@ -673,24 +779,27 @@ fn copper(board: &Board, origin: &Origin, layer: u8) -> Gerber {
         let _ = writeln!(gerber.body, "%TA.AperFunction,Conductor*%");
         let _ = writeln!(gerber.body, "%TO.N,{}*%", zone.net.replace(['*', '%', ','], "_"));
         for piece in &zone.fill {
-            let ring = crate::board::zones::fractured(piece);
             gerber.body.push_str("G36*\n");
-            gerber.stroke(ring.iter().chain(ring.first()).map(|p| origin.point(*p)));
+            if let Some(contour) = piece.analytic_cut_ins()? {
+                gerber.analytic_contour(contour, origin.offset_nm())?;
+            } else {
+                let ring = crate::board::zones::fractured(piece);
+                gerber.stroke(ring.iter().chain(ring.first()).map(|p| origin.point(*p)));
+            }
             gerber.body.push_str("G37*\n");
         }
         gerber.body.push_str("%TD*%\n");
     }
     for placement in &board.placements {
-        for (index, pad) in placement.footprint.pads.iter().enumerate() {
+        for pad in &placement.footprint.pads {
             let (from, to) = placement.pad_layers(pad, board.layer_count);
-            if !(from..=to).contains(&layer) || !pad_has_copper(placement, index) {
+            if !(from..=to).contains(&layer) || !pad.has_copper_on(layer, board.layer_count) {
                 continue;
             }
             let function = match (pad.drill, pad.plated) {
                 (None, _) => "SMDPad,CuDef",
                 (Some(_), true) => "ComponentPad",
-                (Some(_), false) if layer == 0 || layer == last => "WasherPad",
-                (Some(_), false) => continue,
+                (Some(_), false) => "WasherPad",
             };
             gerber.shape(origin, placement.pad_shape(pad), 0, Some(function));
         }
@@ -712,7 +821,7 @@ fn copper(board: &Board, origin: &Origin, layer: u8) -> Gerber {
             Some("ViaPad"),
         );
     }
-    gerber
+    Ok(gerber)
 }
 
 /// Openings over pads on one side: every pad whose copper reaches that side,
@@ -1030,3 +1139,4 @@ pub fn zip_entries(archive: &[u8]) -> Vec<(String, usize)> {
     };
     read().unwrap_or_default()
 }
+

@@ -98,6 +98,13 @@ pub struct FilletOptions {
     pub refuse_pinch: bool,
     /// A concave round whose ball must ride its floor's rim.
     pub rim: FilletRim,
+    /// Build anyway where the requested radius refuses: after the ordinary
+    /// build (and every rescue it tries) refuses for anything but a caller
+    /// error, the chains that do not build at the radius are built at a
+    /// smaller one, or left sharp, and each reduction is recorded as a blend
+    /// note (`brep_blend::blend::take_blend_notes`). Off by default: a caller
+    /// graded on the requested radius gets the refusal.
+    pub adaptive_radius: bool,
 }
 
 /// [`fillet_edges`] read with `options`: the selection widened along its
@@ -136,15 +143,28 @@ fn fillet_edges_with_rim(
             return Err(refusal);
         }
     }
-    let refused = match fillet_edges(solid, &points, names.as_deref(), radius, false, name) {
+    let round = |base: &BrepSolid, points: &[Vec3], names: Option<&[String]>, radius: f64| {
+        let refused = match fillet_edges(base, points, names, radius, false, name) {
+            Ok(built) => return Ok(built),
+            Err(refused) => refused,
+        };
+        // A sliver the round swallows: answered where the plain build refuses.
+        match swallowed_face_route(base, points, names, radius, name) {
+            Some(Ok(built)) => Ok(built),
+            _ => Err(refused),
+        }
+    };
+    let notes_mark = brep_blend::blend::blend_notes_mark();
+    let refused = match round(solid, &points, names.as_deref(), radius) {
         Ok(built) => return Ok(built),
         Err(refused) => refused,
     };
-    // A sliver the round swallows: answered where the plain build refuses.
-    match swallowed_face_route(solid, &points, names.as_deref(), radius, name) {
-        Some(Ok(built)) => Ok(built),
-        _ => Err(refused),
+    if options.adaptive_radius && crate::fillet_adaptive::answers(&refused) {
+        if let Some(adapted) = crate::fillet_adaptive::adaptive_round(solid, &points, names.as_deref(), names.as_deref(), radius, notes_mark, &refused, &round) {
+            return adapted;
+        }
     }
+    Err(refused)
 }
 
 /// How [`chamfer_edges_with_options`] reads a selection.
@@ -173,7 +193,7 @@ pub fn chamfer_edges_with_options(
 ) -> Result<BrepSolid, KernelRefusal> {
     let walk = options.follow_tangent_chains.then_some(TangentWalk::Chamfer);
     let (points, names) = widen_along_tangent_chains(solid, edge_points, edge_names, walk)?;
-    crate::chamfer_edges_asymmetric(solid, &points, names.as_deref(), distance, distance, name)
+    crate::chamfer_edges_asymmetric_as_selected(solid, &points, names.as_deref(), distance, distance, name)
 }
 
 /// `edge_points` (and their names) plus, when following, a point on (and the
@@ -305,5 +325,6 @@ fn swallowed_face_route(solid: &BrepSolid, edge_points: &[Vec3], edge_names: Opt
     }
     Some(fillet_edges(&healed, &points, edge_names.map(|_| names.as_slice()), radius, false, name))
 }
+
 
 

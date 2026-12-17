@@ -1939,7 +1939,7 @@ fn closed_wall_interval_misses(
     let sections: Vec<f64> = (1..CLOSED_WALL_SECTIONS)
         .map(|k| v_low + (v_high - v_low) * k as f64 / CLOSED_WALL_SECTIONS as f64).collect();
     let samples = wall_samples::WallSamples::new(&rows.surface, &sections);
-    let predict = crate::blend::closed_wall_predict_on();
+    let predict = crate::blend::closed_wall_predict_switch();
     let mut jacobian: Option<[[f64; 4]; 4]> = None;
     (0..nodes.len().saturating_sub(1))
         .map(|interval| {
@@ -2860,7 +2860,7 @@ fn rim_with_clearance(
         crate::make_arc(center, x, axis.cross(x), d.dot(x), 0.0, std::f64::consts::TAU).ok()
     };
     let mut apex = circle(seat.apex)?;
-    for control in &mut apex.control_points {
+    for control in apex.control_points_mut() {
         *control = control.scale(seat.weight);
     }
     crate::blend::rows::surface_from_rows(2, &circle(seat.p1)?, &circle(seat.p2)?, Some(&apex), true).ok()
@@ -2961,7 +2961,7 @@ pub(super) fn exact_closed_revolution_rows(
                 let [low, high] = if axis == 0 { mate.face.surface.domain_u() } else { mate.face.surface.domain_v() }
                     .or_refuse(KernelStage::Refine, "sphere_contact_domain")?;
                 let shift = (high - low) * ((target - value) / (high - low)).round();
-                for control in &mut pcurve.control_points {
+                for control in pcurve.control_points_mut() {
                     if axis == 0 { control.x += shift * control.w; } else { control.y += shift * control.w; }
                 }
             }
@@ -3000,7 +3000,7 @@ pub(super) fn exact_closed_revolution_rows(
             let mapped = (|| -> Option<NurbsCurve> {
                 let mut pcurve = if is_plane { curve.clone() } else { fallback.clone() };
                 if is_plane {
-                    for control in &mut pcurve.control_points {
+                    for control in pcurve.control_points_mut() {
                         let weight = control.w;
                         let [u, v] = affine(Vec3::new(control.x / weight, control.y / weight, control.z / weight))?;
                         control.x = u * weight;

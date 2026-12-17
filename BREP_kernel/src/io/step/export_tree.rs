@@ -157,13 +157,13 @@ pub fn assembly_export_tree(
         }
         let id = library.get(&part_name).and_then(|entry| part_number(&entry.document)
             .or_else(|| Some(entry.source_key.clone()))).unwrap_or_default();
-        let welds = prepared.get(&designator).map(|welds| welds.join(", ")).unwrap_or_default();
+        let fabrication = &prepared[&designator];
         // The part's own PMI rides along: the annotations on faces the weld
         // did not cut name the same faces in the as-welded body.
         let pmi = library.get(&part_name).and_then(|entry| parts_library::document_pmi(&entry.document));
         let child = assembly.products.len();
         assembly.products.push(StepExportProduct {
-            name: format!("{part_name} (as welded by {welds})"),
+            name: format!("{part_name} ({fabrication})"),
             id,
             bodies,
             pmi,

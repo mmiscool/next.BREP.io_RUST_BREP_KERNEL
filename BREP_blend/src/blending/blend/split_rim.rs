@@ -42,7 +42,12 @@ use crate::{KernelRefusal, Vec3};
 
 /// Whether the split-rim canonicalisation runs: ON unless
 /// `BREP_SPLIT_RIM_MERGE=0` (or `off`), or a test's forced value.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn split_rim_merge_on() -> bool {
+    split_rim_merge_switch()
+}
+
+pub(crate) fn split_rim_merge_switch() -> bool {
     switch!("BREP_SPLIT_RIM_MERGE", true)
 }
 

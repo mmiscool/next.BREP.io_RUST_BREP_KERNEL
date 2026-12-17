@@ -105,6 +105,7 @@ fn solve_three(matrix: [[f64; 3]; 3], rhs: Vec3) -> Option<[f64; 3]> {
 /// curve = surface on its own, and the gap filter and duplicate guard read its
 /// answer as before. On a ray through a winding carrier the global stage was
 /// nine tenths of each Newton's cost.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn newton_local_start_enabled() -> bool {
     switch!("BREP_CS_NEWTON_LOCAL_START", true)
 }
@@ -231,13 +232,6 @@ pub struct CurveSurfaceIntersection {
     pub point: Vec3,
     pub gap: f64,
     pub tangential: bool,
-}
-
-/// Whether the duplicate guard's parameter tolerance is capped by the curve's
-/// domain. `BREP_CS_DUPLICATE_CAP=0` restores the uncapped tolerance, which at
-/// a stationary parameter is 1e6 and swallows every other hit on the curve.
-fn duplicate_cap_enabled() -> bool {
-    switch!("BREP_CS_DUPLICATE_CAP", true)
 }
 
 pub fn intersect_curve_surface(
@@ -380,9 +374,6 @@ pub fn intersect_ray_surface(
 ) -> Result<Vec<CurveSurfaceIntersection>, String> {
     let _lap = crate::projection_profile::Lap::enter(crate::projection_profile::LANE_INTERSECT_CURVE_SURFACE, surface);
     let seeds = sampled_seeds(curve, surface, tolerance)?;
-    if !ray_hull_seeds_enabled() {
-        return solve_counted(curve, surface, tolerance, &seeds, true);
-    }
     let Some(kept) = hull_seeds(curve, surface, tolerance, &seeds) else {
         return solve_counted(curve, surface, tolerance, &seeds, true);
     };
@@ -401,26 +392,12 @@ pub fn intersect_ray_surface(
     Ok(hits)
 }
 
-/// `BREP_RAY_HULL_SEEDS` (default on; `=0` keeps every seed): a straight ray's Newton seeds are kept
-/// only where the ray meets the surface's Bezier hulls. Each knot-span patch is
-/// halved (de Casteljau) while the ray passes through its control box, down to
-/// boxes whose stretch of the ray is under one seed segment; a seed whose
-/// segment meets none of those stretches cannot reach a hit there, since the
-/// surface lies in the hull of each piece's controls (positive weights). A
-/// classifier's ray across a height-field slab took 32 seeds, each a Newton
-/// opened by a point projection, for about one hit.
-/// `BREP_RAY_HULL_SEEDS_CHECK=1` turns it on and also solves from every seed,
-/// stopping where the hits differ.
-fn ray_hull_seeds_enabled() -> bool {
-    ray_hull_seeds_check() || switch!("BREP_RAY_HULL_SEEDS", true)
-}
-
 fn ray_hull_seeds_check() -> bool {
     switch!("BREP_RAY_HULL_SEEDS_CHECK", false)
 }
 
 /// The seeds of [`intersect_ray_surface`] whose segment meets the stretch of a
-/// straight `curve` inside a hull piece of `surface` ([`ray_hull_seeds_enabled`]);
+/// straight `curve` inside a hull piece of `surface`;
 /// `None` when the curve is not a straight segment or the patches cannot be
 /// read, and every seed stays.
 fn hull_seeds(curve: &NurbsCurve, surface: &NurbsSurface, tolerance: f64, seeds: &[f64]) -> Option<Vec<f64>> {
@@ -532,6 +509,7 @@ fn solve_counted(
     seeds: &[f64],
     ray: bool,
 ) -> Result<Vec<CurveSurfaceIntersection>, String> {
+    #[allow(deprecated)]
     if !ray || !newton_local_start_enabled() {
         return solve_from_seeds(curve, surface, tolerance, seeds, false, false);
     }
@@ -601,34 +579,12 @@ fn solve_from_seeds(
         // 1e-9 floor this rule already had) and drops the unbounded one. Two
         // seeds on the same cusp root can land further apart than that in
         // parameter, but not in space, and the chord test catches them.
-        // Escape hatch for tamper-verification:
-        // BREP_CS_DUPLICATE_CAP=0 restores the uncapped tolerance.
         let uncapped = ((tolerance / tangent.length().max(EPSILON)) * 10.0).max((t1 - t0) * 1e-9);
-        let capped = uncapped.min((t1 - t0) * 1e-6);
-        let parameter_tolerance = if duplicate_cap_enabled() { capped } else { uncapped };
-        if let Some(result) = results.iter().find(|result| {
+        let parameter_tolerance = uncapped.min((t1 - t0) * 1e-6);
+        if results.iter().any(|result| {
             (result.t - t).abs() <= parameter_tolerance
                 || result.point.sub(on_curve).length() <= tolerance * 10.0
         }) {
-            // The only drops the cap changes: a PARAMETER-only match (the two
-            // hits are apart in space) that the capped tolerance would keep. A
-            // hit dropped here leaves no trace anywhere else, so name it when
-            // asked: `BREP_DEBUG_CS_DUPLICATE=1`. With the cap on this prints
-            // nothing by construction; under `BREP_CS_DUPLICATE_CAP=0` it counts
-            // what the cap recovers.
-            let chord = result.point.sub(on_curve).length();
-            let gap = (result.t - t).abs();
-            if chord > tolerance * 10.0
-                && gap > capped
-                && crate::env_read::var("BREP_DEBUG_CS_DUPLICATE").is_ok()
-            {
-                eprintln!(
-                    "cs-duplicate: dropped t={t:.12} against t={:.12} gap={gap:.6e} ptol={parameter_tolerance:.6e} \
-                     chord={chord:.6e} |tangent|={:.6e} domain=[{t0:.6},{t1:.6}] tolerance={tolerance:.3e}",
-                    result.t,
-                    tangent.length(),
-                );
-            }
             continue;
         }
         let normal = surface.normal(u, v).ok();

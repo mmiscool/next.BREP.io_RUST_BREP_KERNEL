@@ -22,11 +22,6 @@
 use super::*;
 use crate::{KernelRefusal, KernelStage, NurbsCurve, OrRefuse};
 
-/// `BREP_OFFSET_PRISM_PARALLEL` (default on; `=0` restores the refusal).
-pub(super) fn prism_parallel_on() -> bool {
-    switch!("BREP_OFFSET_PRISM_PARALLEL", true)
-}
-
 /// How many stations the kept-parameter census reads around the profile.
 const STATIONS: usize = 2048;
 /// Where a piece's fit stops refining and the lane declines.
@@ -35,7 +30,7 @@ const MAX_FIT_STATIONS: usize = 8192;
 /// The shrunk parallel body of `source` by `distance` (< 0), or `None` when the
 /// lane does not apply. `Err` only for an erosion with nothing left.
 pub(super) fn prism_parallel(source: &BrepSolid, distance: f64) -> Result<Option<OffsetShellResultRecord>, KernelRefusal> {
-    if !prism_parallel_on() || !(distance < 0.0) || !distance.is_finite() {
+    if !(distance < 0.0) || !distance.is_finite() {
         return Ok(None);
     }
     match prism_parallel_impl(source, -distance) {

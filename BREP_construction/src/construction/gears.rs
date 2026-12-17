@@ -263,7 +263,7 @@ fn fit_planar(f: &dyn Fn(f64) -> [f64; 2], a: f64, b: f64, tolerance: f64) -> Re
 
 fn mirrored(curve: &NurbsCurve) -> NurbsCurve {
     let mut copy = curve.clone();
-    for point in &mut copy.control_points {
+    for point in copy.control_points_mut() {
         point.y = -point.y;
     }
     NurbsCurve::new(copy.degree, copy.knots, copy.control_points).expect("a mirrored curve is a valid curve")
@@ -781,7 +781,7 @@ pub fn rack_solid(rack: &Rack) -> Result<(BrepSolid, Vec<String>, GearData), Ker
     let c = beta.cos();
     let mut section = rack_section(rack)?;
     for piece in &mut section.curves {
-        for point in &mut piece.curve.control_points {
+        for point in piece.curve.control_points_mut() {
             point.x /= c;
         }
     }
@@ -812,7 +812,7 @@ fn snap_junctions(curves: &mut [SectionCurve]) {
         let curve = &mut curves[index].curve;
         let last = curve.control_points.len() - 1;
         let w = curve.control_points[last].w;
-        curve.control_points[last] = Vec4 { x: start.x / start.w * w, y: start.y / start.w * w, z: start.z / start.w * w, w };
+        curve.control_points_mut()[last] = Vec4 { x: start.x / start.w * w, y: start.y / start.w * w, z: start.z / start.w * w, w };
     }
 }
 
@@ -1932,7 +1932,7 @@ pub fn beveloid_solid(gear: &BeveloidGear) -> Result<(BrepSolid, Vec<String>, Ge
         for (role, role_breaks) in breaks.iter().enumerate() {
             let (mut curve, error) = fit_on_breaks(&|t| evaluate(&tooth[role], t), role_breaks)?;
             worst = worst.max(error);
-            for p in &mut curve.control_points {
+            for p in curve.control_points_mut() {
                 p.z = z * p.w;
             }
             curves.push(curve);
@@ -3154,7 +3154,7 @@ pub fn bevel_section(gear: &BevelGear, h: f64) -> Result<GearSection, KernelRefu
     }
     // Lift the section into the plane z = h.
     for piece in &mut curves {
-        for p in &mut piece.curve.control_points {
+        for p in piece.curve.control_points_mut() {
             p.z = p.w * h;
         }
     }
@@ -3331,7 +3331,7 @@ pub fn bevel_solid(gear: &BevelGear) -> Result<(BrepSolid, GearData), KernelRefu
         let breaks = adaptive_breaks(&uv, 1e-11)?;
         let (mut pcurve, _) = fit_on_breaks(&uv, &breaks)?;
         // On the edge's own parameter range.
-        pcurve.knots.iter_mut().for_each(|k| *k = t0 + (t1 - t0) * *k);
+        pcurve.knots_mut().iter_mut().for_each(|k| *k = t0 + (t1 - t0) * *k);
         cone_pcurves.push(NurbsCurve::new(pcurve.degree, pcurve.knots.clone(), pcurve.control_points.clone()).map_err(|e| refuse("gear_pcurve", e))?);
     }
     let seam_v = point_of(curves[0].curve.control_points[0]).x.hypot(point_of(curves[0].curve.control_points[0]).y) / reach;
@@ -4188,7 +4188,7 @@ fn wheel_tooth(plane: &WheelPlane, breaks: &[Vec<f64>], z: f64) -> Result<(Vec<N
     for (role, role_breaks) in breaks.iter().enumerate() {
         let (mut curve, error) = fit_on_breaks(&|t| plane.piece(role, t), role_breaks)?;
         worst = worst.max(error);
-        for p in &mut curve.control_points {
+        for p in curve.control_points_mut() {
             p.z = z * p.w;
         }
         curves.push(curve);
@@ -4754,7 +4754,7 @@ fn crown_walls(ring: &CrownRing, breaks: &[Vec<f64>]) -> Result<(Vec<NurbsCurve>
     for index in 0..4 {
         let start = curves[index + 1].control_points[0];
         let last = curves[index].control_points.len() - 1;
-        curves[index].control_points[last] = start;
+        curves[index].control_points_mut()[last] = start;
     }
     Ok((curves, worst))
 }

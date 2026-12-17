@@ -1337,7 +1337,7 @@ pub(super) fn outline_offset_carrier(
     if extension <= 0.0 || !face.surface.is_affine().or_refuse(KernelStage::Refine, "is_affine")? {
         return Ok(None);
     }
-    if !outline_has_free_element(source, face)? && !(convex_polygon_outline_enabled() && outline_is_convex_polygon(source, face)?) {
+    if !outline_has_free_element(source, face)? && !outline_is_convex_polygon(source, face)? {
         return Ok(None);
     }
     // Compared at the extension itself, built with the clearance.
@@ -1409,26 +1409,6 @@ pub(super) fn outline_offset_carrier(
     }
     Ok(Some(place(wall)?))
 }
-
-/// `BREP_OFFSET_CONVEX_POLYGON_OUTLINE` (default on; `=0` restores): a planar face whose
-/// outline is one CONVEX polygon of lines is trimmed by its outline offset too
-/// ([`outline_offset_carrier`]), not by the slid net's scaled trim.
-///
-/// Cause (a regular tetrahedron grown by 1, brep-bench
-/// offset/tetrahedron-grown): each triangle sits in a rectangular patch, and
-/// sliding the patch's net scales the triangle about the PATCH centre, not
-/// its own, so its corners grow by less than the 2.83 the grown triangle's
-/// corners move. Five of the six carrier pairs met in no piece and the sharp
-/// body refused (non-integral genus). A convex polygon's outline offset is the
-/// mitred larger polygon, with no reflex corner to trim, which is the case the
-/// notched box's two-shell split (a reflex notch) is not. Under the same
-/// switch the pipeline reads pads equal to 1e-9 as the uniform pad: the three
-/// turned sides' pads differed in their last bits, and only the base, whose
-/// pads were bit-equal, had reached this lane.
-pub(super) fn convex_polygon_outline_enabled() -> bool {
-    switch!("BREP_OFFSET_CONVEX_POLYGON_OUTLINE", true)
-}
-
 
 /// One loop, every element a line, every corner turning the same way by a
 /// clear margin (a convex polygon in the face's own plane frame).

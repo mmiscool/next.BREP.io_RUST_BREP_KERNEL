@@ -30,11 +30,6 @@
 use super::*;
 use crate::{KernelRefusal, KernelStage, NurbsSurface, OrRefuse, Vec4};
 
-/// `BREP_OFFSET_OUTWARD_SIDE_WIDEN` (default on; `=0` restores): see the module.
-pub(super) fn outward_side_widen_on() -> bool {
-    crate::switch!("BREP_OFFSET_OUTWARD_SIDE_WIDEN", true)
-}
-
 /// `BREP_OFFSET_SLID_TRIM_REFLEX_SIDES` (default on; `=0` restores): a face with a
 /// REFLEX junction is measured by [`slid_trim_falls_short`] too, on its convex
 /// sides only, instead of being kept on its slid trim unmeasured.
@@ -63,22 +58,6 @@ thread_local! {
     static CONCAVE_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Whether concave sides are continued round their arc on this thread.
     static CONCAVE_ARC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// `BREP_OFFSET_CONCAVE_ARC_RETRY` (default on; `=0` restores the refusal): an
-/// outward pass that refused after holding back a CONCAVE side (one whose
-/// surface bends into the material across it) is run once more with those
-/// sides continued round their arc, the OCCT convention for a concave sharp
-/// join. The first pass keeps the tangent connector wherever it builds (a
-/// box notched by a quarter cylinder, shelled outward: its pinned closed form
-/// is that convention), so only refusals change.
-///
-/// Cause (probe): a box with a spherical dimple, or with a cylindrical groove,
-/// grown sharp, refused at every distance (a vacated rim left open; a
-/// connector edge that left its plane): the concave face's offset stopped at
-/// its source rim, short of the moved plane it must meet.
-pub(super) fn concave_arc_retry_on() -> bool {
-    crate::switch!("BREP_OFFSET_CONCAVE_ARC_RETRY", true)
 }
 
 /// The concave sides held back on this thread so far.
@@ -136,7 +115,7 @@ pub(super) fn outward_sharp_side_widened_source(
     distance: f64,
     extension: &crate::CarrierExtension,
 ) -> Result<Option<BrepSolid>, KernelRefusal> {
-    if distance >= 0.0 || !outward_side_widen_on() || face.loops.len() != 1 || face.loops[0].coedges.len() != 4 {
+    if distance >= 0.0 || face.loops.len() != 1 || face.loops[0].coedges.len() != 4 {
         return Ok(None);
     }
     let surface = &face.surface;
@@ -521,7 +500,7 @@ pub(super) fn slid_trim_falls_short(
     distance: f64,
     pad: f64,
 ) -> Result<bool, KernelRefusal> {
-    if distance >= 0.0 || !outward_side_widen_on() || !(pad > 0.0) {
+    if distance >= 0.0 || !(pad > 0.0) {
         return Ok(false);
     }
     let edge_by_id = source.edges.iter().map(|edge| (edge.id, edge)).collect::<HashMap<_, _>>();

@@ -5,6 +5,9 @@
 mod crossing_sign;
 #[path = "certified_planar/ruling.rs"]
 pub mod ruling;
+#[path = "certified_planar/line_surface.rs"]
+#[doc(hidden)]
+pub mod line_surface;
 
 use crate::{CurveCurveIntersection, NurbsCurve};
 use std::ops::{Add, Sub, Mul, Neg};
@@ -103,21 +106,19 @@ impl Span {
         let middle=self.start*0.5+self.end*0.5;
         if middle<=self.start || middle>=self.end { return None; }
         let (mut dl,mut dr)=(Vec::new(),Vec::new());
-        if !self.tangents.is_empty() {
-            // Subdivide the derivative polynomial independently: subtracting
-            // deep position enclosures loses the small tangent to cancellation.
-            let mut work=self.tangents;
+        // Subdivide the derivative polynomial independently: subtracting
+        // deep position enclosures loses the small tangent to cancellation.
+        let mut work=self.tangents;
+        dl.push(work[0]);dr.push(*work.last()?);
+        while work.len()>1 {
+            work=work.windows(2).map(|p|half_blend(p[0],p[1])).collect();
             dl.push(work[0]);dr.push(*work.last()?);
-            while work.len()>1 {
-                work=work.windows(2).map(|p|half_blend(p[0],p[1])).collect();
-                dl.push(work[0]);dr.push(*work.last()?);
-            }
-            dr.reverse();
-            // Each child uses its own unit parameter, so its derivative is
-            // half the parent's derivative restricted to that half interval.
-            for point in dl.iter_mut().chain(&mut dr) {
-                for value in point { *value=half(*value); }
-            }
+        }
+        dr.reverse();
+        // Each child uses its own unit parameter, so its derivative is
+        // half the parent's derivative restricted to that half interval.
+        for point in dl.iter_mut().chain(&mut dr) {
+            for value in point { *value=half(*value); }
         }
         let mut work=self.controls;
         let mut left=vec![work[0]];let mut right=vec![*work.last()?];
@@ -138,22 +139,15 @@ impl Span {
             self.controls.iter().map(|p|p[i].hi).fold(f64::NEG_INFINITY,f64::max)))
     }
     fn derivative(&self)->P {
-        if !self.tangents.is_empty() {
-            return [0,1,2].map(|i|I::range(
-                self.tangents.iter().map(|p|p[i].lo).fold(f64::INFINITY,f64::min),
-                self.tangents.iter().map(|p|p[i].hi).fold(f64::NEG_INFINITY,f64::max)));
-        }
-        let n=I::point((self.controls.len()-1) as f64);
-        [0,1,2].map(|i| {
-            let d:Vec<_>=self.controls.windows(2).map(|p|n*(p[1][i]-p[0][i])).collect();
-            I::range(d.iter().map(|x|x.lo).fold(f64::INFINITY,f64::min),d.iter().map(|x|x.hi).fold(f64::NEG_INFINITY,f64::max))
-        })
+        [0,1,2].map(|i|I::range(
+            self.tangents.iter().map(|p|p[i].lo).fold(f64::INFINITY,f64::min),
+            self.tangents.iter().map(|p|p[i].hi).fold(f64::NEG_INFINITY,f64::max)))
     }
 }
 
 /// Bezier extraction with outward-rounded control arithmetic, including the
 /// knot ratios. Only constant positive weights are supported here.
-fn spans(curve:&NurbsCurve,derivative_net:bool,origin:Option<[f64;3]>)->Option<Vec<Span>> {
+fn spans(curve:&NurbsCurve,origin:Option<[f64;3]>)->Option<Vec<Span>> {
     curve.domain().ok()?;
     let p=curve.degree;let knots=&curve.knots;let n=curve.control_points.len();
     if p==0 || p>8 || n>4096 || knots.len()!=n+p+1 { return None; }
@@ -200,10 +194,8 @@ fn spans(curve:&NurbsCurve,derivative_net:bool,origin:Option<[f64;3]>)->Option<V
                 if b<m {next[r-j]=controls[p];}
             }
         }
-        let tangents=if derivative_net {
-            let n=I::point((controls.len()-1) as f64);
-            controls.windows(2).map(|pair|[0,1,2].map(|i|n*(pair[1][i]-pair[0][i]))).collect()
-        } else {Vec::new()};
+        let n=I::point((controls.len()-1) as f64);
+        let tangents=controls.windows(2).map(|pair|[0,1,2].map(|i|n*(pair[1][i]-pair[0][i]))).collect();
         result.push(Span{controls,tangents,start:knots[a],end:knots[b],parameters:None});
         if b>=m {break;}
         for i in p-mult..=p {next[i]=points[b-p+i];}
@@ -332,36 +324,8 @@ fn refine(first:&NurbsCurve,second:&NurbsCurve,a:&Span,b:&Span,k:[I;2],axes:[usi
 /// unresolved boundary roots and positive-dimensional overlaps. The caller
 /// must retain its ordinary path on `None`; a partial answer is never exposed.
 pub fn intersections(first:&NurbsCurve,second:&NurbsCurve,tolerance:f64)->Option<Vec<CurveCurveIntersection>> {
-    let enabled=crate::switch!("BREP_CERTIFIED_PROFILE_DERIVATIVE_NET",true);
-    let check=crate::switch!("BREP_CERTIFIED_PROFILE_DERIVATIVE_NET_CHECK",false);
-    let result=intersections_with_frames(first,second,tolerance,enabled);
-    if check {
-        let alternate=intersections_with_frames(first,second,tolerance,!enabled);
-        let signature=|roots:&Option<Vec<CurveCurveIntersection>>| roots.as_ref().map(|roots| {
-            roots.iter().map(|r| (r.s.to_bits(),r.t.to_bits(),r.point.x.to_bits(),
-                r.point.y.to_bits(),r.point.z.to_bits(),r.gap.to_bits(),r.tangential)).collect::<Vec<_>>()
-        });
-        if signature(&result)!=signature(&alternate) {
-            let (old,new)=if enabled {(&alternate,&result)} else {(&result,&alternate)};
-            eprintln!("CERTIFIED_PROFILE_DERIVATIVE_NET old={:?} new={:?} applied={enabled}",
-                old.as_ref().map(Vec::len),new.as_ref().map(Vec::len));
-        }
-    }
-    result
-}
-
-fn intersections_with_frames(first:&NurbsCurve,second:&NurbsCurve,tolerance:f64,derivative_net:bool)->Option<Vec<CurveCurveIntersection>> {
-    let base=intersections_impl(first,second,tolerance,derivative_net,false);
-    if base.is_some() {return base;}
-    let enabled=crate::switch!("BREP_CERTIFIED_PROFILE_LOCAL_FRAME",true);
-    let check=crate::switch!("BREP_CERTIFIED_PROFILE_LOCAL_FRAME_CHECK",false);
-    if !enabled && !check {return base;}
-    let candidate=intersections_impl(first,second,tolerance,derivative_net,true);
-    if check && candidate.is_some() {
-        eprintln!("CERTIFIED_PROFILE_LOCAL_FRAME old=None new={:?} applied={enabled}",
-            candidate.as_ref().map(Vec::len));
-    }
-    if enabled {candidate} else {base}
+    intersections_impl(first,second,tolerance,false)
+        .or_else(||intersections_impl(first,second,tolerance,true))
 }
 
 /// A complete-cover root together with outward parameter intervals of the
@@ -376,22 +340,20 @@ pub struct CertifiedCrossing {
 /// derivative interval reads. These certify the supplied curves only; a
 /// caller that projects or transforms them must account for those operations.
 pub fn intersections_with_certificates(first:&NurbsCurve,second:&NurbsCurve,tolerance:f64)->Option<Vec<CertifiedCrossing>> {
-    let derivative_net=crate::switch!("BREP_CERTIFIED_PROFILE_DERIVATIVE_NET",true);
-    let base=intersections_impl_records(first,second,tolerance,derivative_net,false,true);
-    if base.is_some() || !crate::switch!("BREP_CERTIFIED_PROFILE_LOCAL_FRAME",true) {return base;}
-    intersections_impl_records(first,second,tolerance,derivative_net,true,true)
+    intersections_impl_records(first,second,tolerance,false,true)
+        .or_else(||intersections_impl_records(first,second,tolerance,true,true))
 }
 
 pub(crate) fn certified_crossing_sign(first:&NurbsCurve,s_box:[f64;2],second:&NurbsCurve,t_box:[f64;2],axes:[usize;2])->Option<i8> {
     crossing_sign::crossing_sign(first,s_box,second,t_box,axes)
 }
 
-fn intersections_impl(first:&NurbsCurve,second:&NurbsCurve,tolerance:f64,derivative_net:bool,local_frame:bool)->Option<Vec<CurveCurveIntersection>> {
-    intersections_impl_records(first,second,tolerance,derivative_net,local_frame,false)
+fn intersections_impl(first:&NurbsCurve,second:&NurbsCurve,tolerance:f64,local_frame:bool)->Option<Vec<CurveCurveIntersection>> {
+    intersections_impl_records(first,second,tolerance,local_frame,false)
         .map(|roots|roots.into_iter().map(|root|root.intersection).collect())
 }
 
-fn intersections_impl_records(first:&NurbsCurve,second:&NurbsCurve,tolerance:f64,derivative_net:bool,local_frame:bool,certificates:bool)->Option<Vec<CertifiedCrossing>> {
+fn intersections_impl_records(first:&NurbsCurve,second:&NurbsCurve,tolerance:f64,local_frame:bool,certificates:bool)->Option<Vec<CertifiedCrossing>> {
     if !tolerance.is_finite() || tolerance<=0. {return None;}
     let mut low=[f64::INFINITY;3];let mut high=[f64::NEG_INFINITY;3];
     for p in first.control_points.iter().chain(&second.control_points) {
@@ -407,8 +369,8 @@ fn intersections_impl_records(first:&NurbsCurve,second:&NurbsCurve,tolerance:f64
         if certificates {span.parameters=Some([I::point(span.start),I::point(span.end)]);}
         span
     };
-    let a=spans(first,derivative_net,initial_origin)?;
-    let b=spans(second,derivative_net,initial_origin)?;
+    let a=spans(first,initial_origin)?;
+    let b=spans(second,initial_origin)?;
     let mut stack=Vec::new();
     let pairs=a.len().checked_mul(b.len())?;
     if pairs>65536 {return None;}
@@ -422,8 +384,8 @@ fn intersections_impl_records(first:&NurbsCurve,second:&NurbsCurve,tolerance:f64
             // through all descendants, preserving its equation and Jacobian.
             let px=midpoint(&x.controls);let py=midpoint(&y.controls);
             let origin=[0,1,2].map(|k|origin[k]+px[k].mid()*0.5+py[k].mid()*0.5);
-            let xs=spans(first,derivative_net,Some(origin))?;
-            let ys=spans(second,derivative_net,Some(origin))?;
+            let xs=spans(first,Some(origin))?;
+            let ys=spans(second,Some(origin))?;
             stack.push((track(xs[i].clone()),track(ys[j].clone()),0,Some(origin)));
         } else {
             stack.push((track(x.clone()),track(y.clone()),0,None));
@@ -460,14 +422,13 @@ fn intersections_impl_records(first:&NurbsCurve,second:&NurbsCurve,tolerance:f64
         }
         if depth>=80 {return None;}
         let size=|s:&Span|s.bounds().iter().map(|v|v.hi-v.lo).fold(0.0,f64::max);
-        // The two halves are searched nearer pair first (`BREP_CERTIFIED_PROFILE_NEAR_FIRST`,
-        // default on). The answer does not depend on the order: every way out of this loop
+        // The two halves are searched nearer pair first. The answer is independent
+        // of the order: every way out of this loop
         // but its end is `None`, a search that ends has read the same boxes whatever the
         // order, and the roots are sorted. What the order decides is how soon a contact
         // that cannot be certified (a tangency, a shared arc) is followed down to the depth
         // limit: half-first it was reached only after every box beside it had been split
         // apart, 19 000 to 43 000 boxes a pair on brep-bench's box screwed inside a rod.
-        let near_first=crate::switch!("BREP_CERTIFIED_PROFILE_NEAR_FIRST",true);
         let apart=|a:&Span,b:&Span| {
             let centre=|s:&Span,axis:usize| {let v=s.bounds()[axis];v.lo*0.5+v.hi*0.5};
             let (dx,dy)=(centre(a,axes[0])-centre(b,axes[0]),centre(a,axes[1])-centre(b,axes[1]));
@@ -477,7 +438,7 @@ fn intersections_impl_records(first:&NurbsCurve,second:&NurbsCurve,tolerance:f64
             else {let (x,y)=b.split()?;((a.clone(),x),(a,y))};
         // The pair pushed last is read next; as before that is the second half, unless
         // the first half's boxes are strictly nearer each other.
-        let swap=near_first && apart(&first_pair.0,&first_pair.1)<apart(&second_pair.0,&second_pair.1);
+        let swap=apart(&first_pair.0,&first_pair.1)<apart(&second_pair.0,&second_pair.1);
         let (later,sooner)=if swap {(second_pair,first_pair)} else {(first_pair,second_pair)};
         stack.push((later.0,later.1,depth+1,origin));stack.push((sooner.0,sooner.1,depth+1,origin));
     }

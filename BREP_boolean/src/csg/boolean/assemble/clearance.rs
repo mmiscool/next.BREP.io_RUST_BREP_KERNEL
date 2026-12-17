@@ -849,14 +849,15 @@ pub(super) fn motion_clear(
     // that needs them: a sweep whose every face is vertex-incident never
     // builds them, exactly as before the hoist.
     let mut prepared: Option<SweptEdge> = None;
-    let (indexed, check) = (motion_clear_edge_index_enabled(), motion_clear_edge_index_check());
-    // The first edge of each id, as `find` reads it.
+    let check = motion_clear_edge_index_check();
+    // The vertex-incidence test finds each coedge's edge in a map from id to
+    // the first edge of that id, built once per call, instead of scanning the
+    // edge list for every coedge of every face. The map holds what `find`
+    // returns, so every face reads the same incidence.
     let mut by_id: std::collections::HashMap<u64, &crate::topology::EdgeRecord> = Default::default();
-    if indexed || check {
-        by_id.reserve(edges.len());
-        for edge in edges {
-            by_id.entry(edge.id).or_insert(edge);
-        }
+    by_id.reserve(edges.len());
+    for edge in edges {
+        by_id.entry(edge.id).or_insert(edge);
     }
     let touches = |e: &crate::topology::EdgeRecord| {
         [e.start_vertex_id, e.end_vertex_id]
@@ -877,11 +878,9 @@ pub(super) fn motion_clear(
             let (scan, look) = (scanned(), looked_up());
             faces_read += 1;
             disagree += usize::from(scan != look);
-            if indexed { look } else { scan }
-        } else if indexed {
-            looked_up()
+            look
         } else {
-            scanned()
+            looked_up()
         };
         // Existing shared-vertex contacts cannot be excluded by disjoint hulls.
         // Carrier residual and assembler soundness checks cover those faces.
@@ -900,7 +899,7 @@ pub(super) fn motion_clear(
                             Ok::<(bool, usize, &str), String>((false, 0, reason))
                         );
                     }
-                    motion_clear_edge_index_report(check, faces_read, disagree, indexed);
+                    motion_clear_edge_index_report(check, faces_read, disagree);
                     return false;
                 }
             }
@@ -922,35 +921,25 @@ pub(super) fn motion_clear(
                     old.id, face.id
                 );
             }
-            motion_clear_edge_index_report(check, faces_read, disagree, indexed);
+            motion_clear_edge_index_report(check, faces_read, disagree);
             return false;
         }
     }
-    motion_clear_edge_index_report(check, faces_read, disagree, indexed);
+    motion_clear_edge_index_report(check, faces_read, disagree);
     true
 }
 
-/// `BREP_MOTION_CLEAR_EDGE_INDEX` (default on since 0.37.0, `=0` restores the old path): [`motion_clear`]'s
-/// vertex-incidence test finds each coedge's edge in a map from id to the
-/// first edge of that id, built once per call, instead of scanning the edge
-/// list for every coedge of every face. The map holds what `find` returns, so
-/// every face reads the same incidence.
-fn motion_clear_edge_index_enabled() -> bool {
-    crate::switch!("BREP_MOTION_CLEAR_EDGE_INDEX", true)
-}
-
-/// `BREP_MOTION_CLEAR_EDGE_INDEX_CHECK=1`: both readings for every face, and
-/// one `MOTION_CLEAR_EDGE_INDEX` line per call with the faces read and how
-/// many disagreed; the answer is the one `BREP_MOTION_CLEAR_EDGE_INDEX`
-/// selects.
+/// `BREP_MOTION_CLEAR_EDGE_INDEX_CHECK=1`: both readings (the edge-list scan
+/// and the id map) for every face, and one `MOTION_CLEAR_EDGE_INDEX` line per
+/// call with the faces read and how many disagreed; the answer is the map's.
 fn motion_clear_edge_index_check() -> bool {
     crate::switch!("BREP_MOTION_CLEAR_EDGE_INDEX_CHECK", false)
 }
 
-fn motion_clear_edge_index_report(check: bool, faces: usize, disagree: usize, applied: bool) {
+fn motion_clear_edge_index_report(check: bool, faces: usize, disagree: usize) {
     if check {
         // One write per line: worker processes share the stream.
-        let line = format!("MOTION_CLEAR_EDGE_INDEX faces={faces} disagree={disagree} applied={applied}\n");
+        let line = format!("MOTION_CLEAR_EDGE_INDEX faces={faces} disagree={disagree} applied=true\n");
         let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
     }
 }

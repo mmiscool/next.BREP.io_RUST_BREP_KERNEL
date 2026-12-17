@@ -1058,7 +1058,7 @@ fn rebuild_carrier_full_domain(
                 face.surface = crate::offset::transpose_offset_surface(&face.surface)?;
                 face.same_sense = !face.same_sense;
                 for coedge in face.loops.iter_mut().flat_map(|lp| &mut lp.coedges) {
-                    for control in &mut coedge.pcurve.control_points {
+                    for control in coedge.pcurve.control_points_mut() {
                         std::mem::swap(&mut control.x, &mut control.y);
                     }
                 }
@@ -1614,12 +1614,6 @@ pub(super) fn face_reflex_miter_tan(source: &BrepSolid, face: &FaceRecord) -> Re
     Ok(worst)
 }
 
-/// `BREP_OFFSET_REFLEX_PAD_CONVEX_SIDES` (default on; `=0` restores): see
-/// [`convex_box_sides`].
-pub(super) fn reflex_pad_convex_sides_on() -> bool {
-    switch!("BREP_OFFSET_REFLEX_PAD_CONVEX_SIDES", true)
-}
-
 /// The sides of `face`'s trim box (u_min, u_max, v_min, v_max) whose line
 /// holds only CONVEX rims (at least one): an inward carrier's reflex pad has
 /// nothing to reach there, its offset meeting the neighbour's inside the
@@ -1765,11 +1759,6 @@ pub(super) fn outward_miter_scale(worst_tan: Option<f64>) -> f64 {
     }
 }
 
-/// `BREP_OFFSET_OPENING_REACH` (default on; `=0` restores): see [`opening_reach_tan`].
-pub(super) fn opening_reach_on() -> bool {
-    switch!("BREP_OFFSET_OPENING_REACH", true)
-}
-
 /// How far, per unit offset, a face's OUTWARD offset must run along the face
 /// past its rim on an opening to reach the opening's plane: `−c/√(1 − c²)`
 /// with c the cosine between the face's and the opening's outward normals,
@@ -1871,7 +1860,7 @@ pub(super) fn outward_carrier_extension(
         // the offset crosses d·(−c)/√(1 − c²) along the face past the rim, c
         // the cosine between the two outward normals: more than d where the
         // face meets the opening at under 45° (`opening_reach_tan`).
-        if opening_reach_on() {
+        {
             if let Some((opening, _)) = raw_mate.filter(|(mate, _)| opening_set.contains(&mate.id)) {
                 if let Some(edge) = edge_by_id.get(&coedge.edge_id) {
                     let reach = junction_stations(face, coedge, edge, opening)?
@@ -3308,23 +3297,6 @@ pub(super) fn apex_corner_reach(
     Ok(reach)
 }
 
-/// `BREP_OFFSET_REFLEX_SIDE_DOMAIN_END` (default on; `=0` restores the
-/// decline): a reflex side whose asked reach (the carrier padding, 1.5 times
-/// the distance) would carry it past its surface's domain stops at the
-/// domain's end when the offset there still runs past the mitre with its
-/// neighbour (`REFLEX_SIDE_MITRE_MARGIN` times the distance times the widest
-/// station's `miter_tan`).
-///
-/// Cause (a reported stepped bar ending in a revolved disc, shelled through
-/// its start cap): the disc's concave rim fillet meets the bar's side plane
-/// at a reflex junction. Up to a wall of 0.745 the padded reach fit inside the
-/// fillet surface's domain; past it the side declined, the fillet's offset
-/// kept its source-sized trim, the side plane's offset no longer cut it, and
-/// the shell refused as a sealed hollow that does not exist.
-pub(super) fn reflex_side_domain_end_on() -> bool {
-    switch!("BREP_OFFSET_REFLEX_SIDE_DOMAIN_END", true)
-}
-
 /// The mitre reach a side stopped at its domain's end must clear, as a
 /// multiple of the exact mitre overshoot: a chord across a curved strip
 /// overstates how far the strip runs across the neighbour's offset.
@@ -3480,7 +3452,7 @@ pub(super) fn reflex_side_widened_source(
             let mut far_u = u_end + sense * delta;
             let past = far_u < u0 + band_u || far_u > u1 - band_u;
             if past {
-                if !reflex_side_domain_end_on() || !(needed > 0.0) {
+                if !(needed > 0.0) {
                     return Ok(None);
                 }
                 far_u = if slot == 0 { u0 + 2.0 * band_u } else { u1 - 2.0 * band_u };
@@ -3600,12 +3572,6 @@ pub(super) fn reflex_side_widened_source(
 }
 
 
-/// `BREP_OFFSET_BAND_REACH` (default on; `=0` restores): the band-reach lane below.
-pub(super) fn band_reach_enabled() -> bool {
-    switch!("BREP_OFFSET_BAND_REACH", true)
-}
-
-
 /// BAND-REACH lane: a curved retained face trimmed to a BAND of a u-closed
 /// surface (two uses of one seam edge along `u0`/`u1`, two full-period
 /// isolines `v = va`, `v = vb`), in an OUTWARD offset, whose v-sides the
@@ -3639,7 +3605,7 @@ pub(super) fn band_reach_continued_source(
     distance: f64,
     extension: &crate::CarrierExtension,
 ) -> Result<Option<BrepSolid>, KernelRefusal> {
-    if !band_reach_enabled() || distance >= 0.0 || face.loops.len() != 1 || face.loops[0].coedges.len() != 4 {
+    if distance >= 0.0 || face.loops.len() != 1 || face.loops[0].coedges.len() != 4 {
         return Ok(None);
     }
     if extension.v_min <= 0.0 && extension.v_max <= 0.0 {
@@ -3805,12 +3771,6 @@ pub(super) fn band_reach_continued_source(
     Ok(Some(solid))
 }
 
-/// `BREP_OFFSET_CURVED_RULED_REACH` (default on; `=0` restores): [`curved_fallshort_reach`].
-pub(super) fn curved_ruled_reach_enabled() -> bool {
-    switch!("BREP_OFFSET_CURVED_RULED_REACH", true)
-}
-
-
 /// [`fallshort_opening_reach`] for a CURVED opening: how far an inward v-ruled
 /// carrier must grow along its rulings, and at which v end, until its offset
 /// image crosses the curved opening face it falls short of. `None` where the
@@ -3835,7 +3795,7 @@ pub(super) fn curved_fallshort_reach(
     opening_set: &HashSet<u64>,
     distance: f64,
 ) -> Result<Option<(bool, f64)>, KernelRefusal> {
-    if !curved_ruled_reach_enabled() || distance <= 0.0 || face.surface.is_affine().or_refuse(KernelStage::Refine, "is_affine")? {
+    if distance <= 0.0 || face.surface.is_affine().or_refuse(KernelStage::Refine, "is_affine")? {
         return Ok(None);
     }
     let surface = &face.surface;

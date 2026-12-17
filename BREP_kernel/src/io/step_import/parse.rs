@@ -471,9 +471,8 @@ impl<'a> Resolver<'a> {
             .get_or_init(|| derive_angle_scale(self.entities))
     }
 
-    /// UNSTATED PRECISION (`BREP_STEP_UNSTATED_PRECISION_BAND`, default on, =0
-    /// restores): the vertex identity band, in mm, for a file that states no
-    /// usable precision, or `None` when it states one (or the switch is off).
+    /// The vertex identity band, in mm, for a file that states no usable
+    /// precision, or `None` when it states one.
     /// A file that states none, or only figures under
     /// [`UNSTATED_PRECISION_FRACTION`] of its model's size (Onshape writes
     /// `1.E-17` metres: no geometry in doubles meets that), says nothing the
@@ -489,9 +488,6 @@ impl<'a> Resolver<'a> {
     /// file read at this resolver's unit, so a mixed-unit file reads its
     /// diagonal at one unit; the ceiling bounds what that can widen.
     pub(super) fn unstated_identity_band(&self) -> Option<f64> {
-        if !crate::switch!("BREP_STEP_UNSTATED_PRECISION_BAND", true) {
-            return None;
-        }
         let (loosest, diagonal_raw) = self.identity_inputs();
         let diagonal = diagonal_raw * self.length_scale;
         if !(diagonal.is_finite() && diagonal > 0.0) {
@@ -912,7 +908,7 @@ impl<'a> Resolver<'a> {
             // 11.5 × 6.9 mm cone (+1.0e-4 of its volume). The end that crosses
             // is placed on the apex itself, where radius + c·tan = 0.
             let (mut base, mut height) = (base, height);
-            if switch!("BREP_STEP_CONE_EXACT_APEX", true) && tan != 0.0 {
+            if tan != 0.0 {
                 let c_apex = -radius / tan;
                 if radius_top < 0.0 {
                     height = c_apex - c_start;
@@ -1142,8 +1138,7 @@ impl<'a> Resolver<'a> {
                     Ok(near_interior(projection, point)? || (one_end_overrun && at_own_end(projection)))
                 };
                 let on_curve = (t_start.distance <= 1e-5 * scale && t_end.distance <= 1e-5 * scale)
-                    || (switch!("BREP_STEP_TRIM_NEAR_VERTICES", true)
-                        && !whole_healable
+                    || (!whole_healable
                         && in_sense
                         && vertex_names_range(&t_start, p_start)?
                         && vertex_names_range(&t_end, p_end)?
@@ -1217,10 +1212,8 @@ impl<'a> Resolver<'a> {
             };
         }
         if let Some(args) = entity.find("LINE") {
-            if switch!("BREP_STEP_LINE_CARRIER", true) {
-                if let Some(curve) = self.line_on_written_carrier(args, p_start, p_end)? {
-                    return Ok(curve);
-                }
+            if let Some(curve) = self.line_on_written_carrier(args, p_start, p_end)? {
+                return Ok(curve);
             }
             // The straight edge segment is exactly the chord between vertices.
             return make_line(p_start, p_end);
@@ -1479,10 +1472,8 @@ impl<'a> Resolver<'a> {
                 loops: Vec::new(),
                 name: None,
             };
-            if switch!("BREP_STEP_OFFSET_PRECISION", true) {
-                if let Ok(surface) = crate::offset::offset_surface_for_import(&carrier, -distance) {
-                    return Ok(surface);
-                }
+            if let Ok(surface) = crate::offset::offset_surface_for_import(&carrier, -distance) {
+                return Ok(surface);
             }
             return offset_surface(&carrier, -distance, 0.0).map_err(String::from);
         }
@@ -1750,8 +1741,7 @@ fn clamp_spline_start<T: SplineElement>(
     if knots.len() < 2 * (p + 1) || points.len() + p + 1 != knots.len() {
         return Ok(()); // let the constructor report the real shape error
     }
-    // OVER-CLAMPED START (`BREP_STEP_OVERCLAMPED_KNOTS`, default on, =0
-    // restores): more than `p + 1` leading knots within the identity
+    // OVER-CLAMPED START: more than `p + 1` leading knots within the identity
     // tolerance of the first make spans of no width (or of round-off width)
     // whose first control points weigh nothing anywhere else; their basis
     // there divides by below the guard and the point is evaluated with zero
@@ -1762,17 +1752,15 @@ fn clamp_spline_start<T: SplineElement>(
     // Read with the extra knot dropped the face measures 13.55 mm2 inside its
     // whole surface's 13.62 mm2; OpenCASCADE's 2514.87 mm2 for it is the zero
     // weight blowing up its integration, and the body otherwise agrees to 1e-5.
-    if crate::switch!("BREP_STEP_OVERCLAMPED_KNOTS", true) {
-        let first = knots[0];
-        let leading = knots.iter().take_while(|knot| (**knot - first).abs() <= crate::curve::KNOT_IDENTITY_TOL).count();
-        if leading > p + 1 && points.len() > leading - (p + 1) + p {
-            let extra = leading - (p + 1);
-            knots.drain(..extra);
-            points.drain(..extra);
-            let start = knots[p];
-            for knot in knots.iter_mut().take(p + 1) {
-                *knot = start;
-            }
+    let first = knots[0];
+    let leading = knots.iter().take_while(|knot| (**knot - first).abs() <= crate::curve::KNOT_IDENTITY_TOL).count();
+    if leading > p + 1 && points.len() > leading - (p + 1) + p {
+        let extra = leading - (p + 1);
+        knots.drain(..extra);
+        points.drain(..extra);
+        let start = knots[p];
+        for knot in knots.iter_mut().take(p + 1) {
+            *knot = start;
         }
     }
     let u0 = knots[p];
@@ -1990,8 +1978,7 @@ pub(super) fn reparameterize_collapsed_bezier_domain(
 }
 
 
-/// `BREP_STEP_CONE_CAP_TO_APEX` (default on, `=0` restores; `check` reports each cone it
-/// would extend and keeps the sampled band): a conical face whose boundary
+/// A conical face whose boundary
 /// samples all lie on one parallel is the cap between that circle and the
 /// apex (the other side is unbounded), so its carrier runs from the circle to
 /// the apex. The sampled extent alone is the pad `axial_extent` adds, a band
@@ -2006,10 +1993,6 @@ fn cone_cap_to_apex(
     tan: f64,
     sampled: (Vec3, f64, f64),
 ) -> (Vec3, f64, f64) {
-    let check = crate::env_read!("BREP_STEP_CONE_CAP_TO_APEX").as_deref() == Some("check");
-    if !check && !crate::switch!("BREP_STEP_CONE_CAP_TO_APEX", true) {
-        return sampled;
-    }
     if samples.is_empty() || tan == 0.0 || !tan.is_finite() {
         return sampled;
     }
@@ -2027,12 +2010,6 @@ fn cone_cap_to_apex(
     // The rim keeps the pad `axial_extent` gives it; the apex end is the apex.
     let pad = 1e-4 + 1e-9;
     let (low, high) = if c_apex < c_rim { (c_apex, c_rim + pad) } else { (c_rim - pad, c_apex) };
-    if check {
-        eprintln!(
-            "STEP_CONE_CAP_TO_APEX: a cone of radius {radius:.6} sampled on one parallel (c = {c_rim:.6}) would run to its apex at c = {c_apex:.6}; the switch extends it"
-        );
-        return sampled;
-    }
     (frame.origin.add(frame.z.scale(low)), high - low, low)
 }
 

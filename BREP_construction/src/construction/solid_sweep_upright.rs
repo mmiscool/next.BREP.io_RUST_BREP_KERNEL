@@ -24,7 +24,10 @@ use crate::{FrameCurve, OutlinePiece, SolidTool, Vec3};
 
 #[path = "solid_sweep_upright_direct.rs"]
 mod direct;
+// `upright_direct_on` is deprecated (always on) and still re-exported until 0.41.0.
+#[allow(deprecated)]
 pub use direct::upright_direct_on;
+pub(crate) use direct::upright_direct_on_switch;
 
 /// The envelope the reads hold in, checked by the gate before any arithmetic:
 /// the tool's height within `ENVELOPE` of its widest radius either way, the
@@ -41,7 +44,12 @@ pub const ENVELOPE: f64 = 1e6;
 /// turns tighter than the tool, which the general routes refuse, and leaves
 /// every other upright sweep to them; with it off, every upright sweep takes
 /// this route as before.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn upright_slot_on() -> bool {
+    upright_slot_on_switch()
+}
+
+pub(crate) fn upright_slot_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_UPRIGHT_SLOT", true)
 }
 
@@ -97,13 +105,6 @@ fn piece_extent(piece: &OutlinePiece) -> (f64, f64) {
         }
         OutlinePiece::Ellipse { .. } => (f64::INFINITY, f64::INFINITY),
     }
-}
-
-/// `BREP_UPRIGHT_SIGN_BOUND` (on unless =0): an upright slot's outline grid
-/// reads a node's sign from bounds where they decide it (see
-/// [`UprightSlot::level_loops`]).
-fn sign_bound_on() -> bool {
-    crate::switch!("BREP_UPRIGHT_SIGN_BOUND", true)
 }
 
 /// The convex hull of the points, counter-clockwise (monotone chain).
@@ -669,25 +670,21 @@ impl UprightSlot {
         // saddles' middles are read exactly): where the curve's control hull
         // stands farther than `rho` from the node, or one of its points
         // nearer, the sign is that bound's, and the closest point is not
-        // solved (`BREP_UPRIGHT_SIGN_BOUND`; a margin of 1e-9 of the scale
-        // leaves every node near the level to the exact distance).
-        let bound = sign_bound_on().then(|| {
-            let samples: Vec<[f64; 2]> = (0..=32).map(|k| self.point(k as f64 / 32.0)).collect();
-            let hull = convex_hull(&self.curve);
-            let scale = rho + (hi[0] - lo[0]).abs() + (hi[1] - lo[1]).abs();
-            (samples, hull, 1e-9 * scale)
-        });
+        // solved (a margin of 1e-9 of the scale leaves every node near the
+        // level to the exact distance).
+        let samples: Vec<[f64; 2]> = (0..=32).map(|k| self.point(k as f64 / 32.0)).collect();
+        let hull = convex_hull(&self.curve);
+        let scale = rho + (hi[0] - lo[0]).abs() + (hi[1] - lo[1]).abs();
+        let margin = 1e-9 * scale;
         let sign = |p: [f64; 2]| -> f64 {
-            if let Some((samples, hull, margin)) = &bound {
-                if hull_distance(hull, p) > rho + margin {
-                    return 1.0;
-                }
-                if samples.iter().any(|&c| {
-                    let r = sub(c, p);
-                    dot(r, r).sqrt() < rho - margin
-                }) {
-                    return -1.0;
-                }
+            if hull_distance(&hull, p) > rho + margin {
+                return 1.0;
+            }
+            if samples.iter().any(|&c| {
+                let r = sub(c, p);
+                dot(r, r).sqrt() < rho - margin
+            }) {
+                return -1.0;
             }
             f(p)
         };
@@ -1158,7 +1155,7 @@ impl UprightSlot {
         // where that build declines, or with it off, the route refuses
         // rather than guess the folded wall.
         if let Some(&(a, b, _)) = pieces.iter().find(|p| p.2) {
-            let declined = if direct::upright_direct_on() {
+            let declined = if direct::upright_direct_on_switch() {
                 match self.direct_solid() {
                     Ok(solid) => return Ok(solid),
                     Err(e) => format!(" (the direct build declined: {})", e.message),

@@ -53,7 +53,6 @@ mod pmi;
 mod precision;
 mod trim_readings;
 mod tessellated;
-pub(crate) use bodies::import_lean;
 /// The projected-foot refinement's body face cap (`0` = uncapped); the
 /// soundness fixture sweep reads it to know which trims the import refined.
 #[cfg_attr(not(test), allow(unused_imports))]
@@ -178,12 +177,63 @@ pub fn import_step_solid_set(text: &str) -> Result<BrepSolid, StepBodyError> {
         [] => Err(StepBodyError::Text("step_import: the file holds no solid".into())),
         [_] => Ok(solids.remove(0)),
         _ if solids.iter().all(|solid| solid.kind.is_solid()) => {
-            crate::boolean_operation_nary(&solids, crate::BooleanOperation::Union).map_err(Into::into)
+            let united = crate::boolean_operation_nary(&solids, crate::BooleanOperation::Union)?;
+            Ok(kept_apart(&solids, united))
         }
         _ => Err(KernelRefusal::unsupported(
             crate::KernelStage::Collect, "step_solid_set", "step_import: multiple sheets have no solid union",
         ).into()),
     }
+}
+
+/// `BREP_STEP_SOLID_SET_KEEP_APART` (default on; `check` reads both and
+/// keeps the union): components the union left as they were read are
+/// returned as they were read. When the union of the file's solids keeps every
+/// shell they hold and no two of them have an intersection with any shell, no
+/// two share interior or a face: the set is those solids side by side, and the
+/// union's own clean-up of a component nothing touched (a merge of two of its
+/// faces, say) is a change the file never asked for. Else the union, and the
+/// union for a file of more than [`KEPT_APART_MOST`] solids (the proof takes
+/// an intersection per pair).
+fn kept_apart(solids: &[BrepSolid], united: BrepSolid) -> BrepSolid {
+    kept_apart_in(crate::mode_switch!("BREP_STEP_SOLID_SET_KEEP_APART", true), solids, united)
+}
+
+/// The most solids [`kept_apart`] reads apart.
+const KEPT_APART_MOST: usize = 8;
+
+/// [`kept_apart`] in the given `mode`.
+fn kept_apart_in(mode: crate::env_read::Mode, solids: &[BrepSolid], united: BrepSolid) -> BrepSolid {
+    if mode == crate::env_read::Mode::Off {
+        return united;
+    }
+    let shells: usize = solids.iter().map(|solid| solid.shells.len()).sum();
+    if united.shells.len() != shells || solids.len() > KEPT_APART_MOST {
+        return united;
+    }
+    for (index, first) in solids.iter().enumerate() {
+        for second in &solids[index + 1..] {
+            match crate::boolean_operation(first, second, crate::BooleanOperation::Intersect, &Default::default()) {
+                Ok(common) if common.shells.is_empty() => {}
+                _ => return united,
+            }
+        }
+    }
+    let volume = |solid: &BrepSolid| brep_topology::solid_mass_properties(solid).ok().map(|props| props.volume);
+    let side_by_side = solids[1..].iter().fold(solids[0].clone(), |set, solid| crate::concatenate_disjoint_solids(&set, solid));
+    if mode == crate::env_read::Mode::Check {
+        let faces = |solid: &BrepSolid| solid.shells.iter().map(|shell| shell.faces.len()).sum::<usize>();
+        let (whole, parts) = (volume(&united), volume(&side_by_side));
+        if faces(&united) != faces(&side_by_side) || whole.map(f64::to_bits) != parts.map(f64::to_bits) {
+            eprintln!(
+                "step_import.solid_set_keep_apart CHANGE: union {} faces volume {whole:?}, as read {} faces volume {parts:?}",
+                faces(&united),
+                faces(&side_by_side),
+            );
+        }
+        return united;
+    }
+    side_by_side
 }
 
 /// [`import_step_with_appearance`] with the error TYPED: the lane the IMPORT3D
@@ -233,18 +283,14 @@ pub fn import_step_bodies(text: &str) -> Result<ImportedStep, StepBodyError> {
         })));
     }
     if imported.solids.is_empty() {
-        // A SURFACE MODEL and nothing else (`BREP_STEP_SURFACE_MODEL_SHEETS`,
-        // default on, =0 restores the refusal): a file whose only bodies are
+        // A file whose only bodies are
         // open SHELL_BASED_SURFACE_MODEL shells, which the solid lane skips,
         // reads as those sheets (`BodyKind::Sheet`), as the Parasolid and IGES
         // lanes already read theirs. Until 2026-11-26 such a file was refused as
         // having no body (step-conformance's bowl_01: five faces of a revolved
         // bowl, written by Open CASCADE). A file with any solid, or any body
         // that failed, is unchanged; so is a sheet read that fails or refuses.
-        if imported.failed == 0
-            && imported.sheets_skipped > 0
-            && crate::switch!("BREP_STEP_SURFACE_MODEL_SHEETS", true)
-        {
+        if imported.failed == 0 && imported.sheets_skipped > 0 {
             if let Ok(sheets) = bodies::collect_step_solids_with(text, true, false) {
                 if sheets.failed == 0 && sheets.refused_bodies.is_empty() && !sheets.solids.is_empty() {
                     return Ok(ImportedStep { solids: sheets.solids, appearances: sheets.appearances, approximations: Vec::new() });
@@ -444,7 +490,7 @@ fn closure_diagnostics(
                     crate::DiagnosticSeverity::Degraded,
                     crate::KernelStage::Validate,
                     CLOSURE_UNJUDGED,
-                    format!("body {index}: the closure guard is OFF (BREP_IMPORT_CLOSURE_GUARD=0); it would have refused: {}", refusal.message),
+                    format!("body {index}: held for capture; the closure guard would have refused: {}", refusal.message),
                 );
             }
         }
@@ -555,10 +601,10 @@ pub fn sew_step(text: &str, tolerance: f64) -> Result<crate::BrepSolid, crate::K
 }
 
 /// [`import_step_report`] (with `sheets` as [`import_step_report_with_sheets`])
-/// for a caller that drops the report's trim-reading diagnostics: under
-/// `BREP_IMPORT_LEAN` the build skips them.
+/// for a caller that drops the report's trim-reading diagnostics: the build
+/// skips them.
 pub(crate) fn import_step_report_dropping_readings(text: &str, sheets: bool) -> Result<StepImportReport, String> {
-    import_step_report_with(text, sheets, !bodies::import_lean())
+    import_step_report_with(text, sheets, false)
 }
 
 /// Every `EDGE_BASED_WIREFRAME_MODEL` of a Part 21 document, in file order,

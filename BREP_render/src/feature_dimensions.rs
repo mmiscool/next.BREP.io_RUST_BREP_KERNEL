@@ -68,6 +68,13 @@ pub struct FeatureDimAnnotation {
     /// have no negative (`Self::positive`). Signed dims (a cube side, an
     /// offset distance) leave it off.
     pub positive: bool,
+    /// LINEAR: the fraction of the way from `point_a` to `point_b` that stays
+    /// put while the value changes. `0.0` (the start) for a dimension measured
+    /// from a fixed anchor; `0.5` for one centred on its own value (a pyramid's
+    /// height and base side grow at both ends: `Self::centred`). A drag
+    /// measures the pointer from this point, so the arrowhead stays under the
+    /// pointer even though the drag reads the leader as it stood at its start.
+    pub fixed_at: f64,
 }
 
 impl FeatureDimAnnotation {
@@ -87,12 +94,19 @@ impl FeatureDimAnnotation {
             axis: [0.0; 3],
             ref_dir: [0.0; 3],
             positive: false,
+            fixed_at: 0.0,
         }
     }
 
     /// This dimension's value never goes through zero when dragged.
     pub(crate) fn positive(self) -> Self {
         Self { positive: true, ..self }
+    }
+
+    /// This dimension is centred on its value: its middle stays put and both
+    /// ends move by half the change (`fixed_at` 0.5).
+    pub(crate) fn centred(self) -> Self {
+        Self { fixed_at: 0.5, ..self }
     }
 
     /// An angular annotation: `value` DEGREES swept about `axis` from `ref_dir`,
@@ -135,6 +149,7 @@ impl FeatureDimAnnotation {
             axis,
             ref_dir,
             positive: false,
+            fixed_at: 0.0,
         }
     }
 
@@ -445,8 +460,8 @@ fn build_pyramid(params: &Value, transform: Option<&Value>) -> Vec<FeatureDimAnn
     let base_center = transform_point(transform, [0.0, base_y, 0.0]);
     let apex = transform_point(transform, [0.0, apex_y, 0.0]);
     vec![
-        FeatureDimAnnotation::linear("baseSideLength", base_start, base_end, side, "Side"),
-        FeatureDimAnnotation::linear("height", base_center, apex, height, "H"),
+        FeatureDimAnnotation::linear("baseSideLength", base_start, base_end, side, "Side").centred(),
+        FeatureDimAnnotation::linear("height", base_center, apex, height, "H").centred(),
     ]
 }
 

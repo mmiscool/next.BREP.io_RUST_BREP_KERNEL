@@ -11,8 +11,13 @@ mod basic;
 mod guided;
 #[path = "loft_topology/closed.rs"]
 mod closed;
+#[path = "loft_topology/smooth_side.rs"]
+pub(crate) mod smooth_side;
 
-pub use basic::{loft_profile_brep, loft_profile_brep_broken, loft_profile_brep_tangent};
+pub use basic::{
+    loft_profile_brep, loft_profile_brep_broken, loft_profile_brep_tangent,
+    loft_profile_brep_with_smooth_side,
+};
 pub(crate) use basic::loft_profile_brep_unscanned;
 #[path = "loft_topology/broken.rs"]
 mod broken;

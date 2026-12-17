@@ -304,24 +304,6 @@ pub struct CarvedSupport {
     pub(super) other_pieces: Vec<CarvedSupport>,
 }
 
-/// `BREP_OFFSET_WHOLE_BODY_FOLD_BAND` (default on since the 2026-11-18
-/// promotion; `=0` restores the band refusal): a whole-body
-/// offset of a face whose offset folds in a BAND keeps every regular piece,
-/// one carrier each, where every fold boundary's image is buried under the
-/// source's own offset.
-///
-/// The shell refuses a band because it keeps the source SKIN whole and over
-/// the band that skin has nothing to close against (below). A whole body has
-/// no skin: its boundary is the erosion's, the kept pieces' offsets trimmed
-/// against each other. Where every point of a fold boundary's image lies
-/// nearer than the distance to the source, that image is inside the erosion's
-/// complement, the pieces' offsets cross before reaching it, and the selection
-/// (which reads every fragment against the whole source, its own face
-/// included) drops the part past the crossing.
-pub(super) fn whole_body_fold_band_on() -> bool {
-    switch!("BREP_OFFSET_WHOLE_BODY_FOLD_BAND", true)
-}
-
 /// Lane O row 35a's switch, default on since batch 17 (`0`/`off` restores the scan): the carve certifies a
 /// circular cylinder's constant area factor instead of scanning it.
 fn cylinder_carve_cert_on() -> bool {
@@ -346,7 +328,7 @@ pub(super) fn carve_shell_support(
     openings: &[u64],
     whole_body: bool,
 ) -> Result<Option<CarvedSupport>, KernelRefusal> {
-    if whole_body && whole_body_fold_band_on() {
+    if whole_body {
         if let Some(pieces) = whole_body_band_pieces(source, face, distance)? {
             return Ok(Some(pieces));
         }
@@ -614,7 +596,7 @@ fn carve_folded_support_impl(
 
     // A PINCH ends the cavity at the point the offset collapses to, so its
     // boundary is re-carved at the collapse itself (`pinch_at_collapse`).
-    let carved = if !shielded && pinch_at_collapse_on() {
+    let carved = if !shielded {
         pinch_at_collapse(source, face, &loops, displacement, distance, carved)?
     } else {
         carved
@@ -742,23 +724,6 @@ fn support_from_piece(
         shielded_cusp: shielded,
         other_pieces: Vec::new(),
     })
-}
-
-/// `BREP_OFFSET_PINCH_AT_COLLAPSE` (default on; `=0` restores): a pinch's
-/// boundary is carved at `1 − δ·κ = 0`, not at [`COLLAPSE_FACTOR`].
-///
-/// The carve traces the factor's level `COLLAPSE_FACTOR` so that a generic
-/// fold's boundary keeps clear of the collapse; but a PINCH's boundary has one
-/// point for its offset image, and at that level the image is instead a circle
-/// of radius `ρ·COLLAPSE_FACTOR` short of it. The cavity then closed on a
-/// vertex beside its apex: brep-bench shell/tall-frustum-sealed-below-its-
-/// opening put it 2.7e-6 from the apex (1.33e-6 of the wall at every wall and
-/// scale), and a reader that integrates without pcurves cannot tell that loop
-/// reaches the apex — the bench's STEP measurer read the cavity as 10.5π, not
-/// 12π. At level 0 the boundary IS the collapse, and its image is the apex to
-/// the crossing's tolerance.
-fn pinch_at_collapse_on() -> bool {
-    switch!("BREP_OFFSET_PINCH_AT_COLLAPSE", true)
 }
 
 /// The carve of a PINCH re-read at the collapse level, or the carve at
@@ -1307,33 +1272,24 @@ pub(super) fn fragment_as_trim(fragment: &FaceFragmentRecord) -> FaceRecord {
 ///
 /// Past a TANGENT edge with another retained face there is no miter: the
 /// neighbour's offset carries the skin on from the junction, and the plane's
-/// distance there is the Euclidean one (see [`tangent_edge_euclid_on`]).
+/// distance there is the Euclidean one.
 fn skin_distance_to_trimmed_face(
     face: &FaceRecord,
     edges: &[&EdgeRecord],
     point: Vec3,
     retained_faces: &[(&FaceRecord, Vec<&EdgeRecord>)],
 ) -> Result<f64, KernelRefusal> {
-    let measured = if tangent_edge_euclid_on() {
-        let gauge = miter_neighbour_gauge_on();
-        miter_distance_with_neighbours(
-            face,
-            edges,
-            point,
-            &mut |edge| edge_is_tangent_to_a_retained_face(face, edge, retained_faces),
-            &mut |edge, at| if gauge { neighbour_outward_normal(face, edge, at, retained_faces) } else { Ok(None) },
-            &mut |edge| if miter_curved_neighbour_on() { curved_neighbour_height(face, edge, point, retained_faces) } else { Ok(None) },
-        )?
-    } else {
-        miter_distance_to_trimmed_face(face, edges, point)?
-    };
+    let measured = miter_distance_with_neighbours(
+        face,
+        edges,
+        point,
+        &mut |edge| edge_is_tangent_to_a_retained_face(face, edge, retained_faces),
+        &mut |edge, at| neighbour_outward_normal(face, edge, at, retained_faces),
+        &mut |edge| curved_neighbour_height(face, edge, point, retained_faces),
+    )?;
     match measured {
         Some(measured) => Ok(measured),
-        None => match if ruled_miter_on() {
-            ruled_miter_distance(face, edges, point, &retained_faces.iter().map(|(other, _)| *other).collect::<Vec<_>>())?
-        } else {
-            None
-        } {
+        None => match ruled_miter_distance(face, edges, point, &retained_faces.iter().map(|(other, _)| *other).collect::<Vec<_>>())? {
             Some(measured) => Ok(measured),
             None => distance_to_trimmed_face(face, edges, point),
         },
@@ -1394,25 +1350,6 @@ pub(super) fn sharp_opening_rims(source: &BrepSolid, opening_face_ids: &[u64]) -
         }
     }
     rims
-}
-
-/// `BREP_OFFSET_RULED_MITER` (default on; `=0` restores): a full cone or cylinder of
-/// revolution is read in the mitered metric the planar faces use, along its
-/// rulings: where the point's foot on the generatrix line runs past the trim's
-/// ruling range, the reading is `max(height, past)` — the height over the
-/// generatrix extended, and how far past the trim the foot went.
-///
-/// Cause (brep-bench probe, a frustum r 10 to 4, height 5, shelled open at its
-/// top with wall 4, refused "non-integral genus"): the slant's offset is
-/// extended up to the opening plane, so the shell is mitered there, but the
-/// skin test read the slant by its EUCLIDEAN distance to the trimmed face,
-/// which past the top rim is the distance to the rim. The grown base's skin at
-/// the axis, (0, 0, 4), read 4.12 from the rim and so On, though it is 3.33
-/// from the slant's extended plane and no cavity is left (the mitered cavity
-/// ends at wall 3.8); the slant read shadowed, was omitted, and the base's
-/// lone disk was assembled as a sealed skin.
-pub(super) fn ruled_miter_on() -> bool {
-    switch!("BREP_OFFSET_RULED_MITER", true)
 }
 
 pub(super) fn ruled_miter_distance(
@@ -1487,25 +1424,6 @@ pub(super) fn ruled_miter_distance(
     let normal_height = ((radius - rho0) * dz - axial * dr).abs() / length;
     Ok(Some(normal_height.max(past)))
 }
-
-/// `BREP_OFFSET_TANGENT_EDGE_EUCLID` (default on; `=0` restores): the skin
-/// test's mitered distance to a planar retained face reads the EUCLIDEAN
-/// distance where the foot leaves the trim across the interior of an edge the
-/// face shares TANGENTLY with another retained face.
-///
-/// Cause (user report, 2026-11-07, app 0.14.0): a Ø10 cylinder with a
-/// rectangular post through its side, the post's four junctions filleted r1.5,
-/// shelled 1 inward through the bottom. The mitered metric `max(height, past)`
-/// is the distance a SHARP join's offsets meet at; past a tangent edge the
-/// plane's offset does not continue as a miter, the fillet's offset does. Each
-/// point of the two side fillets' offsets (r2.5 arcs under the post walls)
-/// read the wall plane's height alone, 0.91–0.996 < 1, both fillets' skins were
-/// dropped as SHADOWED, and the assembly refused with twenty-odd one-use
-/// edges. Their true distance to the walls is `hypot(height, past)` ≥ 1.
-pub(super) fn tangent_edge_euclid_on() -> bool {
-    switch!("BREP_OFFSET_TANGENT_EDGE_EUCLID", true)
-}
-
 
 /// Is `edge` of `face` shared with another retained face, the two meeting
 /// TANGENTLY along it ([`super::smooth_sync::uses_are_tangent`], the smooth
@@ -1582,83 +1500,6 @@ fn miter_distance_with_tangent_edges(
     tangent: &mut dyn FnMut(&EdgeRecord) -> Result<bool, KernelRefusal>,
 ) -> Result<Option<f64>, KernelRefusal> {
     miter_distance_with_neighbours(face, edges, point, tangent, &mut |_, _| Ok(None), &mut |_| Ok(None))
-}
-
-/// `BREP_OFFSET_MITER_NEIGHBOUR_GAUGE` (default on; `=0` restores): past a SHARP edge
-/// (interior, not at a vertex) the mitered distance to a planar face reads
-/// `max(height, h_N)`, `h_N` the point's height over the neighbour's tangent
-/// plane at the nearest edge point, along the neighbour's outward normal.
-///
-/// Cause (brep-bench probe, a cone r 3 h 4 grown by 2 refused "completed shell
-/// has invalid topology"): `max(height, past)` is the sharp join's distance
-/// only where the neighbour is square to the plane. At the cone's base the
-/// slant meets the base at 53.13 degrees, and a point of the slant's offset
-/// skin at (rho 4.30, z 1.6) read `max(1.6, 1.30)` = 1.6 from the base face,
-/// under the distance 2: the true wall fragment was dropped as SHADOWED and the
-/// one below the grown base kept. Its height over the slant's tangent plane is
-/// 0.8 x 1.30 + 0.6 x 1.6 = 2.00, on the skin. A square neighbour keeps the
-/// old reading bit for bit (there `h_N` is `past`).
-pub(super) fn miter_neighbour_gauge_on() -> bool {
-    switch!("BREP_OFFSET_MITER_NEIGHBOUR_GAUGE", true)
-}
-
-/// `BREP_OFFSET_MITER_VERTEX_GAUGE` (default on; `=0` restores): the neighbour gauge of
-/// [`miter_neighbour_gauge_on`] at a convex VERTEX, over every neighbour across
-/// the face's edges that meet there.
-///
-/// Cause (the triangular prism (0,0), (3,0), (0,4) extruded 5, grown by 2.5 or
-/// 3, refused "a rim vacated by an omitted support was left open"): a skin
-/// point of the vertical side past the acute corner's vertex read `max(h,
-/// past)` = 1.92 from the slant, under 2.5, so the whole side read shadowed and
-/// was omitted. A vertex whose neighbours are all square keeps the old reading.
-pub(super) fn miter_vertex_gauge_on() -> bool {
-    switch!("BREP_OFFSET_MITER_VERTEX_GAUGE", true)
-}
-
-/// `BREP_OFFSET_MITER_TANGENT_VERTEX` (default on; `=0` restores): a point
-/// whose foot lies past a VERTEX of a planar face where every edge of the face
-/// meeting at that vertex is TANGENT to a retained face reads the Euclidean
-/// distance to the vertex, `hypot(height, past)`, as a tangent edge's interior
-/// already does. Around such a corner the face continues smoothly into its
-/// rounds, so the offset skin there is rounded too and no miter exists.
-///
-/// Cause (2026-11-26 report: a rounded-rectangle profile extruded, its end cap
-/// filleted r 1, shelled outward by 3.5 refused "completed shell has invalid
-/// topology"): each cap corner is where two r 1 quarter rounds meet a sphere
-/// corner (a degenerate torus) at its pole. A point of the sphere's offset
-/// skin at 45 degrees read `max(height, past)` = `(1 + d) / sqrt(2)` from the
-/// cap, under `d` once `d > 2.414`; all four sphere corners read shadowed, were
-/// omitted, and left four open holes. `hypot` reads 3.86 against 3.5 there.
-pub(super) fn miter_tangent_vertex_on() -> bool {
-    switch!("BREP_OFFSET_MITER_TANGENT_VERTEX", true)
-}
-
-/// `BREP_OFFSET_MITER_CURVED_NEIGHBOUR` (default on; `=0` restores): past a
-/// sharp edge whose neighbour is CURVED, the mitered distance to a planar face
-/// reads `max(height, h_S)`, `h_S` the point's signed height over the
-/// neighbour's own surface (at its foot there, along that face's outward
-/// normal), where it read the height over the neighbour's tangent plane at the
-/// edge, or `past` when that plane is square.
-///
-/// Cause: the hemisphere of radius 5 grown by 2 with sharp joins refused
-/// ("non-positive volume"). A point of the grown sphere's skin at (rho 6.72,
-/// z 1.97) lies 2 from the sphere, yet read `max(1.97, 1.72)` = 1.97 from the
-/// base disc: the square box past the rim is the mitre of a PLANAR neighbour,
-/// and the sphere's offset curves inside it. The wall fragment was dropped as
-/// shadowed and the strip under the grown base kept.
-pub(super) fn miter_curved_neighbour_on() -> bool {
-    switch!("BREP_OFFSET_MITER_CURVED_NEIGHBOUR", true)
-}
-
-/// The signed height of `point` over the CURVED retained face other than
-/// `face` that uses `edge` (along its outward normal at the point's foot), or
-/// `None` when that neighbour is planar, there is none, or the height cannot
-/// be read.
-/// `BREP_OFFSET_MITER_REFLEX_CURVED_NEIGHBOUR` (default on since the
-/// 2026-11-18 promotion; `=0` keeps max(height, past) there): see REFLEX edge
-/// with a CURVED neighbour in [`miter_distance_with_neighbours`].
-fn miter_reflex_curved_neighbour_on() -> bool {
-    switch!("BREP_OFFSET_MITER_REFLEX_CURVED_NEIGHBOUR", true)
 }
 
 fn curved_neighbour_height(
@@ -1799,11 +1640,11 @@ fn miter_distance_with_neighbours(
         }
         if !at_vertex && tangent(edge)? {
             best = best.min(height.hypot(past));
-        } else if at_vertex && miter_tangent_vertex_on() && vertex_edges_all_tangent(edge, foot, edges, tangent)? {
+        } else if at_vertex && vertex_edges_all_tangent(edge, foot, edges, tangent)? {
             best = best.min(height.hypot(past));
         } else {
             let mut reading = height.max(past);
-            // NEIGHBOUR GAUGE (`BREP_OFFSET_MITER_NEIGHBOUR_GAUGE`): across the interior of a
+            // Across the interior of a
             // convex sharp edge that is not square, the miter is the neighbour's offset plane.
             if !at_vertex && past > 0.0 {
                 let projection = crate::project_point_to_curve(&edge.curve, foot).or_refuse(KernelStage::Refine, "project_point_to_curve")?;
@@ -1813,7 +1654,7 @@ fn miter_distance_with_neighbours(
                     let beyond = foot.sub(at);
                     let square = across.dot(normal).abs() <= 1e-12;
                     if !planar && across.dot(beyond) > 0.0 {
-                        // A CURVED neighbour (`BREP_OFFSET_MITER_CURVED_NEIGHBOUR`): its offset
+                        // A curved neighbour’s offset
                         // is not its tangent plane's, and the miter is the point's height over
                         // the neighbour's own surface.
                         if let Some(over) = curved_height(edge)? {
@@ -1823,9 +1664,8 @@ fn miter_distance_with_neighbours(
                         }
                     } else if !square && across.dot(beyond) > 0.0 {
                         reading = height.max(point.sub(at).dot(across));
-                    } else if !planar && across.dot(beyond) <= 0.0 && miter_reflex_curved_neighbour_on() {
-                        // A REFLEX edge with a CURVED neighbour
-                        // (`BREP_OFFSET_MITER_REFLEX_CURVED_NEIGHBOUR`): past it the material is
+                    } else if !planar && across.dot(beyond) <= 0.0 {
+                        // Past a reflex edge with a curved neighbour the material is
                         // the INTERSECTION of the two faces' slabs (their offsets meet in the
                         // miter), so the point is inside this face's only as deep as it is
                         // also under the neighbour's own surface. A point of the neighbour's
@@ -1837,7 +1677,7 @@ fn miter_distance_with_neighbours(
                         }
                     }
                 }
-            } else if at_vertex && past > 0.0 && miter_vertex_gauge_on() {
+            } else if at_vertex && past > 0.0 {
                 // At a convex VERTEX the miter is every neighbour's offset plane across the
                 // face's edges that meet there (a triangular prism grown by 2.5: a skin point past
                 // the acute corner read max(h, past) = 1.92 from the slant and its face was
@@ -2232,7 +2072,7 @@ pub(super) fn coincident_offset_face(
     Ok(None)
 }
 
-/// `BREP_OFFSET_COINCIDE_OPPOSED` (default off; `=1` enables): a coincidence
+/// `BREP_OFFSET_COINCIDE_OPPOSED` (default on; `=0` off): a coincidence
 /// refuses the shell as a pinched cavity only where the faces lie on OPPOSITE
 /// sides of the point, their feet within [`CROSSING_OPPOSITION`] of
 /// antiparallel, as [`crossing_face_at`] reads a crossing; a selected fragment
@@ -2250,17 +2090,8 @@ pub(super) fn coincident_offset_face(
 /// read a dot product of -1e-19. The whole shell was refused as a cavity
 /// pinched to zero thickness, which it is not.
 pub(super) fn coincide_opposed_on() -> bool {
-    switch!("BREP_OFFSET_COINCIDE_OPPOSED", false)
+    switch!("BREP_OFFSET_COINCIDE_OPPOSED", true)
 }
-
-/// `BREP_OFFSET_TANGENT_TOUCH` (default on; `=0` restores): a coincidence that
-/// [`coincident_offset_face`] reads at a fragment's test point but that the
-/// fragment's other interior points do not share is a TANGENT TOUCH, not a
-/// sheet: refuse it by name rather than drop the fragment as shadowed.
-pub(super) fn tangent_touch_on() -> bool {
-    switch!("BREP_OFFSET_TANGENT_TOUCH", true)
-}
-
 
 /// Where `other`'s offset coincidence with a fragment is only a TOUCH: one of
 /// the fragment's extra interior points lies farther than `distance +
@@ -2301,24 +2132,6 @@ pub(super) fn tangent_touch(
     Ok(farther)
 }
 
-/// `BREP_OFFSET_COINCIDE_DEBRIS` (default on; `=0` restores the refusal): a selected
-/// fragment that reads coincident with another offset but is no wider than
-/// the skin band is corner debris, not a sheet, and is left out of the skin
-/// instead of refusing the shell.
-///
-/// Cause (a reported box and pin model at 2.24, 2.34, 2.36, 2.42-2.48): where the
-/// offsets of the tilted floor and of the wall or the bore cross at a shallow
-/// angle next to the trim line y = 2.5, the arrangement leaves a sliver
-/// narrower than the band between the crossing and that line (parameter areas
-/// 2e-8 to 2.3e-6; on the bore's carrier a band-squared area test misses it,
-/// since the sliver is long). Its test point sits
-/// within the band of the other offset, so the whole shell was refused as a
-/// cavity pinched to zero thickness. Selecting the sliver instead leaves
-/// zero-thickness membrane shells in the result, so it is dropped.
-pub(super) fn coincide_debris_on() -> bool {
-    switch!("BREP_OFFSET_COINCIDE_DEBRIS", true)
-}
-
 /// Whether `fragment` is no wider than `band`: twice its area in 3D over its
 /// boundary length in 3D. The area is its parameter-space area times the
 /// surface's area element at its test point, capped by the isoperimetric
@@ -2356,26 +2169,6 @@ pub(super) fn fragment_is_band_debris(fragment: &FaceFragmentRecord, band: f64) 
     os_debug!("  debris test: area {area:.3e} boundary {perimeter:.4} width {width:.3e} against band {band:.1e}");
     Ok(width <= band)
 }
-
-/// `BREP_OFFSET_SEALED_HOLLOW` (default on; `=0` restores): an assembly that
-/// fails while part of the cavity skin has no path to the opening is refused
-/// as a SEALED HOLLOW, naming the faces around it and the distance below
-/// which the cavity stays one, rather than as the first crossing found with
-/// the open-curved-rim class (whose feature message advises reordering the
-/// history, which cannot help).
-///
-/// Cause (user report follow-up, 2026-11-07): the reported box less a
-/// Ø12 bore, shelled inward through +X by 2.5. The −X and top walls beside
-/// the bore are 4.0 thick, so past 2.0 their offsets cross the bore's offset
-/// and cut the corner pockets beside the bore off the cavity. The pockets'
-/// skins did not close (23 one-use edges, S = 3), and the refusal named the
-/// tilted bottom against the bore — a pair that crosses at every distance
-/// above ~0.4, including 1.99, which builds — and the feature added the
-/// reorder advice.
-pub(super) fn sealed_hollow_on() -> bool {
-    switch!("BREP_OFFSET_SEALED_HOLLOW", true)
-}
-
 
 /// One part of the selected cavity skin that no chain of shared edges or
 /// edge ends links to an opening wall.

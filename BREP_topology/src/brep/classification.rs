@@ -9,6 +9,8 @@ pub mod face_containment;
 #[path = "classification/solid_classifier.rs"]
 mod solid_classifier;
 
+// The five `*_SWITCH` names are deprecated (always on) and still re-exported until 0.41.0.
+#[allow(deprecated)]
 pub use face_containment::{
     containment_lane, horizon_cross_frame, parameter_point_in_face, parameter_point_in_face_scan,
     trim_sample_count, trim_station, ContainmentLane, PolygonClass, COVERING_RIM_STRIP_SWITCH,

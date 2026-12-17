@@ -91,7 +91,7 @@ impl CreasedRimSplit {
 /// or its v direction: knot insertion to full multiplicity on every row of
 /// the net, each half clamped there.  Both halves keep the parameters of the
 /// whole, so a pcurve on the whole is a pcurve on the half its domain lies in.
-fn split_surface(surface: &NurbsSurface, in_u: bool, at: f64) -> Result<(NurbsSurface, NurbsSurface), String> {
+pub(crate) fn split_surface(surface: &NurbsSurface, in_u: bool, at: f64) -> Result<(NurbsSurface, NurbsSurface), String> {
     let rows = surface.control_points.len();
     let columns = surface.control_points.first().map_or(0, |row| row.len());
     if rows == 0 || columns == 0 {

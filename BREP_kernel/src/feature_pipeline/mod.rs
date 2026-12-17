@@ -66,6 +66,7 @@ pub mod part_pins;
 /// instance (see `part_mount.rs`).
 pub mod part_mount;
 pub mod frame_corner;
+pub mod frame_section;
 // Rename a feature and every name built from its id, in one document edit.
 pub mod rename;
 pub mod pmi;
@@ -83,6 +84,10 @@ pub use features::common::{first_reference_name, reference_names};
 pub use features::weld::{FilletJoint, FilletRun, FilletSide, JointRun};
 pub use features::weld::groove::{GrooveBand, GrooveFill};
 pub use features::member::MemberCut;
+pub use features::member_bend::{
+    CompanyBendFrame, CompanyBendSection, CompanyFrameRule, MemberBend, MemberBendEndTrim,
+    MemberBendProfile, MemberBendSection, MemberBendStations, MemberBendStockPlan,
+};
 pub use features::weld::is_weld_type;
 pub use features::gear::is_gear_type;
 /// The NURBS Solid's cage resolver, which the engine's cage editor reads its
@@ -178,6 +183,8 @@ pub struct FeatureDescriptor {
 /// parses as a request (extra top-level fields ignored).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weldment: Option<weldment::State>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<extension::PluginPin>,
     #[serde(default, deserialize_with = "de_string_lenient")]
@@ -494,6 +501,10 @@ pub struct FeatureResult {
     pub weld_source_seam: Option<String>,
     #[serde(skip)]
     pub member_cut: Option<MemberCut>,
+    #[serde(skip)]
+    pub member_bend: Option<MemberBend>,
+    #[serde(skip)]
+    pub member_bend_rows: Vec<MemberBend>,
     /// Sum of authored root stretches that actually produced bead solids.
     #[serde(skip)]
     pub deposited_length: Option<f64>,
@@ -508,6 +519,9 @@ pub struct FeatureResult {
     /// Unsupported CAM geometry does not invalidate an otherwise sound bead.
     #[serde(skip)]
     pub weld_path_limit: Option<String>,
+    /// Resident source selected for a custom weld, separate from generated beads.
+    #[serde(skip)]
+    pub weld_custom_filler: Option<String>,
     /// The solids whose faces a fitted weld bead was fitted to. Internal: the
     /// post-solve pass rebuilds the weld when they no longer move together.
     #[serde(skip)]
@@ -585,11 +599,14 @@ impl FeatureResult {
             path_labels: Vec::new(),
             weld_source_seam: None,
             member_cut: None,
+            member_bend: None,
+            member_bend_rows: Vec::new(),
             deposited_length: None,
             fillet_joint: None,
             fillet_runs: Vec::new(),
             groove_fill: None,
             weld_path_limit: None,
+            weld_custom_filler: None,
             weld_joint_solids: Vec::new(),
             path_segment_axes: Vec::new(),
             points: Vec::new(),
@@ -1157,7 +1174,10 @@ pub fn feature_ref_ids(value: &serde_json::Value, out: &mut Vec<String>) {
 /// One weld's preparation of a solid ([`SceneMap::weld_prepared`]).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Preparation {
-    /// The weld feature whose result replaced the solid.
+    /// True for an assembly-local finishing cut after welding.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub machined: bool,
+    /// The weld or finishing feature whose result replaced the solid.
     pub weld: String,
     /// The handle the name held before this weld: for a component member's
     /// first preparation, the component's own body (owned by its ACOMP entry).
@@ -1463,14 +1483,16 @@ impl SceneMap {
         // prepared it: remember the body it was cut from (once per weld, so a
         // re-applied posed result keeps it). Any other consumer of the name
         // ends its chain.
-        let weld = features::weld::is_weld_type(&result.feature_type);
+        let weld = features::weld::is_weld_type(&result.feature_type) || result.feature_type=="WELDMENT.CUT";
         for name in &result.removed {
             let replaced = result.added.iter().any(|added| &added.name == name);
             if weld && replaced {
                 if let Some(&prior) = self.solids.get(name) {
                     let chain = self.weld_prepared.entry(name.clone()).or_default();
                     if chain.last().is_none_or(|last| last.weld != result.id) {
-                        chain.push(Preparation { weld: result.id.clone(), prior });
+                        chain.push(Preparation {
+                            weld: result.id.clone(), prior, machined: result.feature_type=="WELDMENT.CUT",
+                        });
                     }
                 }
             } else if !replaced {
@@ -2017,9 +2039,12 @@ pub(crate) fn execute_feature_with_later(
         // --- Non-solid construction geometry: editor-drawn pass-throughs ---
         "SP" | "SPLINE" => features::spline::execute(&ctx),
         "FRAME" => features::member::execute(&ctx),
+        "FRAME.BEND" => features::member_bend::execute(&ctx),
         "FRAME.PLATE" => features::frame_plate::execute(&ctx),
+        "WELDMENT.CUT" => features::weldment_cut::execute(&ctx),
         "WELD" => features::weld::execute(&ctx),
         "WELD.GROOVE" => features::weld::groove::execute(&ctx),
+        "WELD.CUSTOM" => features::weld::custom::execute(&ctx),
         "GEAR.SPUR" => features::gear::spur::execute(&ctx),
         "GEAR.HELICAL" => features::gear::helical::execute(&ctx),
         "GEAR.HERRINGBONE" => features::gear::helical::execute_herringbone(&ctx),
@@ -2755,11 +2780,15 @@ pub fn execute_history_observed(
     history_pass(request, observe, None)
 }
 
+pub mod weldment;
+
 fn history_pass(
     request: &HistoryRequest,
     observe: &mut dyn FnMut(HistoryProgress<'_>) -> bool,
     solved: Option<links::Report>,
 ) -> HistoryResult {
+    let projection = weldment::project(request);
+    let request = projection.as_ref().ok().and_then(Option::as_ref).unwrap_or(request);
     let _plugin_scope = extension::enter(&request.plugins);
     // The Split Face and Emboss features whose pieces a later boolean keeps
     // apart: those saved with the `keepPieces` marker (face_merge.rs).
@@ -2774,7 +2803,11 @@ fn history_pass(
     // load; resident-wins rules keep a stale block from undoing kernel-side
     // heals/refreshes — see parts_library.rs).
     parts_library::ingest(&request.parts_library);
-    let prepared = if solved.is_none() { links::members::prepare(request) } else { Ok(None) };
+    let prepared = match projection.as_ref() {
+        Err(reason) => Err(reason.clone()),
+        Ok(_) if solved.is_none() => links::members::prepare(request),
+        Ok(_) => Ok(None),
+    };
     let request = prepared.as_ref().ok().and_then(Option::as_ref).unwrap_or(request);
     if matches!(&prepared, Ok(Some(_))) { parts_library::ingest(&request.parts_library); }
     let second_pass = solved.is_some();
@@ -2955,7 +2988,7 @@ fn history_pass(
         }
         // A fitted weld reads the faces that meet along its seam, which its
         // descriptor never names: it re-runs when any resident body changes.
-        if matches!(descriptor.feature_type.as_str(),"FRAME"|"FRAME.PLATE") || features::weld::fits_joint_faces(descriptor) {
+        if matches!(descriptor.feature_type.as_str(),"FRAME"|"FRAME.BEND"|"FRAME.PLATE") || features::weld::fits_joint_faces(descriptor) {
             consumed.extend(scene.solids.keys().cloned());
         }
         let reseat_references = if matches!(descriptor.feature_type.as_str(), "B" | "BOOLEAN") {
@@ -3117,8 +3150,17 @@ fn history_pass(
             early_cutoff::begin_trace();
         }
         let feat_start = web_time::Instant::now();
-        let mut result =
-            execute_feature_with_later(descriptor, &env, &scene, later_inputs, rejoin_references.as_deref());
+        // A finishing cutter lives in solved assembly coordinates. Reserve its
+        // normal cache slot here and populate it after every posed weld.
+        let mut result = if descriptor.feature_type=="WELDMENT.CUT" {
+            if request.features[index+1..].iter().any(|d| d.feature_type!="WELDMENT.CUT") {
+                FeatureResult::error(&id, &descriptor.feature_type, "Keep weldment bores together at the end of history")
+            } else {
+                FeatureResult::empty(&id,&descriptor.feature_type)
+            }
+        } else {
+            execute_feature_with_later(descriptor, &env, &scene, later_inputs, rejoin_references.as_deref())
+        };
         let feature_ms = feat_start.elapsed().as_secs_f64() * 1000.0;
         if !suppressed_refs.is_empty() {
             pass_through_suppressed(&mut result, &suppressed_refs, &suppressed, &suppressed_names);
@@ -3277,7 +3319,8 @@ fn history_pass(
                 cache.insert(
                     id.clone(),
                     CachedFeature {
-                        posed_externally: false,
+                        // Even rejection depends on the rest of the suffix.
+                        posed_externally: descriptor.feature_type=="WELDMENT.CUT",
                         fingerprint,
                         result: result.clone(),
                         consumed,
@@ -3334,8 +3377,18 @@ fn history_pass(
             }
         }
     }
-    let moved_welds = pose_weld_outputs(request, &env, &mut results, &mut scene, weld_poses);
-    if results.iter().any(|result| features::weld::is_weld_type(&result.feature_type)) {
+    let mut moved_welds = pose_weld_outputs(request, &env, &mut results, &mut scene, weld_poses);
+    // Replace a moved handle once, even for a succession of bores on one
+    // prepared occurrence. Only the final body belongs in the solve report.
+    for i in 0..results.len() {
+        let r = &results[i];
+        if r.feature_type!="WELDMENT.CUT" || r.suppressed_by.is_some() || r.error.is_some() { continue; }
+        for (name,handle) in rebuild_weld(request, &env, &mut results, &mut scene, i) {
+            moved_welds.retain(|(other,_)| *other!=name);
+            moved_welds.push((name,handle));
+        }
+    }
+    if results.iter().any(|result| result.feature_type=="WELDMENT.CUT" || features::weld::is_weld_type(&result.feature_type)) {
         assembly::publish_weld_scene(&scene, &moved_welds);
     }
     // Wire-harness tail: route the block's connections over the ports and
@@ -3487,8 +3540,17 @@ fn withdraw_weld(results: &mut [FeatureResult], scene: &mut SceneMap, index: usi
 }
 
 fn rebuild_weld(request: &HistoryRequest, env: &Env, results: &mut [FeatureResult], scene: &mut SceneMap, index: usize) -> Vec<(String, u32)> {
+    let descriptor = &request.features[index];
+    let mut fresh = if descriptor.feature_type == "WELDMENT.CUT"
+        && !features::common::reference_names(descriptor.input_params.get("deposits")).is_empty()
+    {
+        // Only the solved results can establish deposit ownership. Never
+        // infer it from a target name or accept it from a saved parameter.
+        features::weldment_cut::with_deposits(descriptor, env, scene, &results[..index])
+    } else {
+        execute_feature(descriptor, env, scene)
+    };
     let result = &mut results[index];
-    let mut fresh = execute_feature(&request.features[index], env, scene);
     if let Some(error) = &fresh.error {
         let named = fresh.zero_length_named(format!("weld placement after the assembly solve: {error}"));
         fresh.error = Some(named);

@@ -26,7 +26,12 @@ use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
 /// The switch, on unless =0.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn tube_boolean_on() -> bool {
+    tube_boolean_on_switch()
+}
+
+pub(crate) fn tube_boolean_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_TUBE_BOOLEAN", true)
 }
 
@@ -84,7 +89,7 @@ fn recorded(solid: &BrepSolid) -> Option<(Tube, bool)> {
 
 /// The dedicated route: `None` unless both operands are recorded tubes.
 fn route(first: &BrepSolid, second: &BrepSolid, operation: BooleanOperation) -> Option<Result<BrepSolid, KernelRefusal>> {
-    if !tube_boolean_on() {
+    if !tube_boolean_on_switch() {
         return None;
     }
     let ((a, first_by_tube), (b, second_by_tube)) = (recorded(first)?, recorded(second)?);
@@ -299,13 +304,10 @@ impl Member<'_> {
         let count = 160usize;
         let h = range / count as f64;
         let time = |k: usize| from + h * k as f64;
-        // (`BREP_TUBE_ORACLE_LEAN`: the same reads from poses kept per tube,
-        // and the two passes below that cannot change the answer left out.)
-        let mut kept = oracle_lean_on().then(|| KeptPoses::take(tube, count));
-        let values: Vec<f64> = match &kept {
-            Some(kept) => (0..=count).map(|k| reach_with(tube, &kept.samples[k], q)).collect(),
-            None => (0..=count).map(|k| reach_of(tube, q, time(k))).collect(),
-        };
+        // Read from poses kept per tube, the two passes below that cannot
+        // change the answer left out.
+        let mut kept = KeptPoses::take(tube, count);
+        let values: Vec<f64> = (0..=count).map(|k| reach_with(tube, &kept.samples[k], q)).collect();
         let speed = tube.reach_speed(q);
         let polish = |lo: f64, hi: f64| -> (f64, f64) {
             // Newton on the derivative by central differences, kept in the
@@ -364,7 +366,7 @@ impl Member<'_> {
             // A basin's least lies within one step of its sample, so no lower
             // than the sample less the speed bound over a step: above the
             // least found, its polish cannot be the answer.
-            if kept.is_some() && values[k] - speed * h * (1.0 + 1e-9) - 1e-9 * self.size() > best.0 {
+            if values[k] - speed * h * (1.0 + 1e-9) - 1e-9 * self.size() > best.0 {
                 continue;
             }
             let (value, t) = polish(lo, hi);
@@ -392,7 +394,7 @@ impl Member<'_> {
             // line by a margin that the one-ended test above meets before
             // the last level, nothing under the interval reads below the
             // line, so nothing there is polished and the answer stands.
-            if kept.is_some() && level < 24 {
+            if level < 24 {
                 let margin = 1e-9 * self.size() + speed * (b - a) / (1u64 << (24 - level)) as f64;
                 if 0.5 * (fa + fb) - speed * (b - a) * 0.5 >= best.0 - tolerance + margin {
                     continue;
@@ -407,7 +409,7 @@ impl Member<'_> {
                 continue;
             }
             let m = 0.5 * (a + b);
-            let fm = match kept.as_mut().and_then(|kept| kept.middle(tube, level, place, m)) {
+            let fm = match kept.middle(tube, level, place, m) {
                 Some(pose) => reach_with(tube, &pose, q),
                 None => reach_of(tube, q, m),
             };
@@ -420,9 +422,7 @@ impl Member<'_> {
             stack.push((a, m, fa, fm, level + 1, 2 * place));
             stack.push((m, b, fm, fb, level + 1, 2 * place + 1));
         }
-        if let Some(kept) = kept {
-            kept.give_back();
-        }
+        kept.give_back();
         (best.0, best.1)
     }
 
@@ -483,14 +483,6 @@ impl Member<'_> {
     }
 }
 
-/// Whether the global depth read keeps each tube's poses at its sample times
-/// and at the first halvings between them, and leaves out a basin's polish
-/// and an interval's halving where a bound shows they cannot change the
-/// answer (default on, `BREP_TUBE_ORACLE_LEAN=0` reads everything afresh; the
-/// same depth and time, bit for bit).
-fn oracle_lean_on() -> bool {
-    crate::switch!("BREP_TUBE_ORACLE_LEAN", true)
-}
 
 /// `Tube::reach` at a pose already built (the same arithmetic).
 fn reach_with(tube: &Tube, pose: &crate::solid_sweep_trim::Rigid, q: Vec3) -> f64 {

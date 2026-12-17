@@ -141,7 +141,7 @@ fn shift_edges(solid: &BrepSolid, edges: &[u64], delta: Vec3) -> BrepSolid {
         if !edges.contains(&edge.id) {
             continue;
         }
-        for control in &mut edge.curve.control_points {
+        for control in edge.curve.control_points_mut() {
             control.x += delta.x * control.w;
             control.y += delta.y * control.w;
             control.z += delta.z * control.w;

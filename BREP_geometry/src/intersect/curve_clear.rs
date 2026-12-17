@@ -509,6 +509,13 @@ impl PatchPieceReader {
         Some(Self { carrier, across_u: Vec::new(), polygon: Vec::new(), piece: Vec::new() })
     }
 
+    pub(crate) fn homogeneous_patch(&self, u_span: usize, v_span: usize) -> Option<&[Vec<Vec4>]> {
+        if v_span >= self.carrier.v_spans {
+            return None;
+        }
+        self.carrier.patches.get(u_span * self.carrier.v_spans + v_span).map(Vec::as_slice)
+    }
+
     /// [`patch_piece_box`]`(surface, u_span, v_span, range_u, range_v)`.
     pub fn piece_box(&mut self, u_span: usize, v_span: usize, [u0, u1]: [f64; 2], [v0, v1]: [f64; 2]) -> Option<([f64; 3], [f64; 3])> {
         let carrier = &*self.carrier;

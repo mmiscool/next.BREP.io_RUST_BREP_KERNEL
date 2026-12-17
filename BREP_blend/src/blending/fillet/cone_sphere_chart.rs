@@ -8,7 +8,7 @@ use super::{BrepSolid, FaceRecord, Vec3};
 use crate::{AnalyticSurface, KernelRefusal};
 
 pub(super) fn enabled() -> bool {
-    crate::switch!("BREP_FILLET_CONE_SPHERE_CHART_RETRY", false)
+    crate::switch!("BREP_FILLET_CONE_SPHERE_CHART_RETRY", true)
 }
 
 pub(super) fn retry(

@@ -11,6 +11,15 @@
 //! the shell. See `brep-app/README.md` → "Adding a panel".
 
 pub mod action_rail;
+pub mod procedures;
+pub mod weld_inspections;
+mod spot_point_sets;
+pub mod weld_joint_tree;
+pub(crate) mod weld_symbol_capabilities;
+#[cfg(feature = "automation")]
+pub(crate) mod weld_exchange;
+pub mod feet;
+pub(crate) mod gusset_pairs;
 
 /// Where the toolbar/ribbon ends this frame, recorded by the shell right after
 /// drawing it (`set_chrome_bottom`); [`below_chrome`] reads it.
@@ -69,6 +78,7 @@ pub mod mode_bar;
 pub mod mobile_bar;
 pub mod expressions;
 pub mod fabrication_export;
+pub(crate) mod kicad_export;
 pub mod ecad_parts;
 pub mod file;
 pub mod file_explorer;
@@ -77,6 +87,7 @@ pub mod info;
 pub mod info_windows;
 pub mod auto_constraints;
 pub mod links;
+mod stock;
 pub mod interference;
 /// The Draft Analysis window (Modeling > Blend > Draft Analysis).
 pub mod draft_analysis;

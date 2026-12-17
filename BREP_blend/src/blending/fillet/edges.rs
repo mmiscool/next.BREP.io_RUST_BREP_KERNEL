@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "post_transition.rs"]
+mod post_transition;
+
 #[path = "chamfer_retry.rs"]
 mod chamfer_retry;
 
@@ -129,7 +132,7 @@ fn apply_chamfer_offsets_profile(
         // the legs lie on the meridians, so the chordal setbacks are also the
         // distances along the faces, and the same section revolved about the
         // axis is the exact tool (`BREP_CHAMFER_ASYM_CURVED`, default on).
-        EdgePath::Circular { .. } if chamfer_asym_curved_on() => {
+        EdgePath::Circular { .. } if chamfer_asym_curved_switch() => {
             super::tool::build_exact_tool(cross, profile, 0.0, ToolEnds::default(), name)?
         }
         EdgePath::Circular { .. } => {
@@ -163,7 +166,12 @@ fn apply_chamfer_offsets_profile(
 /// Asymmetric chamfers on curved edges (two-distance and distance-angle):
 /// on by default; `BREP_CHAMFER_ASYM_CURVED=0` restores the refusal
 /// `asymmetric_curved_edge`.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn chamfer_asym_curved_on() -> bool {
+    chamfer_asym_curved_switch()
+}
+
+pub(crate) fn chamfer_asym_curved_switch() -> bool {
     switch!("BREP_CHAMFER_ASYM_CURVED", true)
 }
 
@@ -192,7 +200,7 @@ pub fn chamfer_edge_asymmetric(
     // the smaller setback keeps that probe inside both faces.
     let cross = match analyze_edge(solid, edge_id, d1.min(d2)) {
         Ok(cross) => cross,
-        Err(refusal) if chamfer_asym_curved_on() => {
+        Err(refusal) if chamfer_asym_curved_switch() => {
             let faces = setback_faces(solid, edge_id).map_err(|_| refusal)?;
             let law = crate::blend::setback::SetbackLaw::Distances { faces, distances: [d1, d2] };
             return chamfer_by_setback_law(solid, edge_id, law, name, "chamfer_edge_asymmetric", false);
@@ -328,7 +336,7 @@ pub fn fillet_edge_conic(
             ),
         )
     })?;
-    if matches!(cross.path, EdgePath::Circular { .. }) && !chamfer_asym_curved_on() {
+    if matches!(cross.path, EdgePath::Circular { .. }) && !chamfer_asym_curved_switch() {
         return Err(KernelRefusal::unsupported(
             KernelStage::Classify,
             "conic_edge",
@@ -436,7 +444,7 @@ pub fn fillet_edges_conic_distances(
                 ),
             )
         })?;
-        if matches!(cross.path, EdgePath::Circular { .. }) && !chamfer_asym_curved_on() {
+        if matches!(cross.path, EdgePath::Circular { .. }) && !chamfer_asym_curved_switch() {
             return Err(KernelRefusal::unsupported(KernelStage::Classify, "conic_edge", format!("{ENTRY}: circular edges are switched off (BREP_CHAMFER_ASYM_CURVED=0)")));
         }
         // Curved faces too: each contact on its own face, inside its trims
@@ -475,7 +483,23 @@ pub fn fillet_edge_g2(solid: &BrepSolid, edge_id: u64, offset: f64, center: f64,
     if !(offset > 0.0) || !offset.is_finite() || !center.is_finite() {
         return Err(KernelRefusal::input(KernelStage::Collect, "g2_size", "fillet_edge_g2: the offset must be positive and the centre radius finite"));
     }
-    g2_blend(solid, edge_id, offset, name, "fillet_edge_g2", |cross| super::tool::g2_cross_section(cross, offset, center))
+    let planar = g2_blend(solid, edge_id, offset, name, "fillet_edge_g2", |cross| super::tool::g2_cross_section(cross, offset, center));
+    // A circle where a ball meets a face of revolution about its axis (`BREP_FILLET_G2_TURNED`,
+    // default on): the turned order-2 blend, else the refusal as it was.
+    match planar {
+        Err(refusal)
+            if super::g2_turned::g2_turned_on()
+                && matches!(&refusal.class, RefusalClass::UnsupportedGeometry { what } if what == "g2_edge") =>
+        {
+            let _operation = crate::blend::BlendOperation::enter();
+            let shape = super::sphere_rim::Shape::G2 { offset, center };
+            match super::sphere_rim::build_shape(solid, edge_id, shape, name) {
+                Some(built) if refuse_invalid_result(&built, "fillet_edge_g2").is_ok() => Ok(built),
+                _ => Err(refusal),
+            }
+        }
+        other => other,
+    }
 }
 
 /// A curvature-continuous (order 2) fillet of a straight edge between two
@@ -621,6 +645,30 @@ pub fn fillet_edges_setback(
     if !(setback.is_finite() && setback > 0.0) {
         return Err(KernelRefusal::input(KernelStage::Collect, "setback_size", "fillet_edges_setback: the setback must be positive"));
     }
+    if setback_any_edges_enabled() {
+        return fillet_edges_setback_any(solid, edge_points, edge_names, radius, setback, name);
+    }
+    let three = fillet_edges_setback_three(solid, edge_points, edge_names, radius, setback, name);
+    if setback_any_edges_check() {
+        let any = fillet_edges_setback_any(solid, edge_points, edge_names, radius, setback, name);
+        let volume = |body: &Result<BrepSolid, KernelRefusal>| body.as_ref().ok().and_then(|body| crate::solid_mass_properties(body).ok()).map(|props| props.volume);
+        if volume(&three).map(f64::to_bits) != volume(&any).map(f64::to_bits) {
+            eprintln!("fillet.setback_any_edges CHANGE: three-edge corner {:?}, any selection {:?}", volume(&three), volume(&any));
+        }
+    }
+    three
+}
+
+/// [`fillet_edges_setback`] off `BREP_FILLET_SETBACK_ANY_EDGES`: three edges
+/// meeting at one vertex, else refused.
+fn fillet_edges_setback_three(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    radius: f64,
+    setback: f64,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
     if edge_points.len() != 3 {
         return Err(KernelRefusal::unsupported(KernelStage::Collect, "setback_selection", "fillet_edges_setback: three edges meeting at one corner are set back"));
     }
@@ -642,6 +690,66 @@ pub fn fillet_edges_setback(
     let point = solid.vertices.iter().find(|v| v.id == corner).map(|v| v.point).ok_or_else(|| KernelRefusal::input(KernelStage::Collect, "setback_vertex", "fillet_edges_setback: the corner vertex is missing"))?;
     let rounded = fillet_edges(solid, edge_points, edge_names, radius, false, name)?;
     let result = crate::blend::setback_corner::set_back_corner(&rounded, point, radius, setback, name)?;
+    refuse_invalid_result(&result, "fillet_edges_setback")?;
+    Ok(result)
+}
+
+/// `BREP_FILLET_SETBACK_ANY_EDGES` (default on, `=0` off): [`fillet_edges_setback`]
+/// takes any selection, as [`fillet_edges`] does. Off, it refuses a selection
+/// that is not three edges meeting at one vertex.
+fn setback_any_edges_enabled() -> bool {
+    switch!("BREP_FILLET_SETBACK_ANY_EDGES", true)
+}
+
+/// `BREP_FILLET_SETBACK_ANY_EDGES=check`: both readings are built, any
+/// difference printed, and the three-edge reading kept.
+fn setback_any_edges_check() -> bool {
+    crate::mode_switch!("BREP_FILLET_SETBACK_ANY_EDGES", true) == crate::env_read::Mode::Check
+}
+
+/// [`fillet_edges_setback`] with [`setback_any_edges_enabled`]: the selection
+/// is rounded as [`fillet_edges`] rounds it, and each vertex where three of the
+/// selected edges meet is set back. A selection with no such vertex (one edge,
+/// or a chain) is the fillet alone.
+fn fillet_edges_setback_any(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    radius: f64,
+    setback: f64,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
+    if !(setback > radius) {
+        return Err(KernelRefusal::input(KernelStage::Collect, "setback_size", format!("fillet_edges_setback: the setback {setback} must exceed the radius {radius}")));
+    }
+    let mut counts: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for point in edge_points {
+        let id = resolve_edge_by_point(solid, *point)?;
+        if !seen.insert(id) {
+            continue;
+        }
+        let edge = solid.edges.iter().find(|e| e.id == id).ok_or_else(|| KernelRefusal::input(KernelStage::Collect, "setback_edge", "fillet_edges_setback: an edge is missing"))?;
+        if edge.start_vertex_id == edge.end_vertex_id {
+            continue;
+        }
+        for v in [edge.start_vertex_id, edge.end_vertex_id] {
+            *counts.entry(v).or_insert(0) += 1;
+        }
+    }
+    let mut corners: Vec<u64> = counts.into_iter().filter(|(_, count)| *count == 3).map(|(v, _)| v).collect();
+    corners.sort_unstable();
+    let points = corners
+        .iter()
+        .map(|corner| solid.vertices.iter().find(|v| v.id == *corner).map(|v| v.point).ok_or_else(|| KernelRefusal::input(KernelStage::Collect, "setback_vertex", "fillet_edges_setback: the corner vertex is missing")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut result = fillet_edges(solid, edge_points, edge_names, radius, false, name)?;
+    if points.is_empty() {
+        return Ok(result);
+    }
+    for point in points {
+        result = crate::blend::setback_corner::set_back_corner(&result, point, radius, setback, name)?;
+    }
     refuse_invalid_result(&result, "fillet_edges_setback")?;
     Ok(result)
 }
@@ -833,7 +941,7 @@ pub fn chamfer_edge_angle(
     }
     let cross = match analyze_edge(solid, edge_id, d1) {
         Ok(cross) => cross,
-        Err(refusal) if chamfer_asym_curved_on() => {
+        Err(refusal) if chamfer_asym_curved_switch() => {
             let [first, _] = setback_faces(solid, edge_id).map_err(|_| refusal)?;
             if !(angle_rad > 1e-9) || !(angle_rad < std::f64::consts::PI) {
                 return Err(KernelRefusal::input(
@@ -1142,11 +1250,17 @@ pub fn fillet_edges(
                 if let Some(built) = super::partial_ride::build(solid, edge_id, radius, &found) {
                     return Ok(built);
                 }
+                // `BREP_FILLET_PARTIAL_RIDE_REFUSE` (default on): a declined site whose
+                // plain round is known wrong is refused rather than rounded plainly.
+                if super::partial_ride::plain_is_wrong(&found) && super::partial_ride::refuse_on() {
+                    crate::blend::record_count("count.partial_ride.refused", 1);
+                    return Err(super::partial_ride::unbuilt(&found, radius));
+                }
             }
         }
     }
     // A convex edge whose ball rides the concave edge at its short support's
-    // foot (`ridden_rim::convex_on`, `BREP_FILLET_CONVEX_RIDE`, default off):
+    // foot (`ridden_rim::convex_on`, `BREP_FILLET_CONVEX_RIDE`, default on):
     // asked before the periodic re-seam, whose stop would end a turned boss's
     // round first; anything it declines goes on as before.
     if outer && !chamfer && edge_points.len() == 1 && super::ridden_rim::convex_on() && super::ridden_rim::ride_on() {
@@ -1167,10 +1281,8 @@ pub fn fillet_edges(
             && matches!(&error.class, RefusalClass::NonConvergence { what } if what == "tangency_newton")
         {
             super::cone_sphere_chart::retry(solid, edge_points, build)
-        } else if conic && error.stage == KernelStage::Sew
-            && matches!(&error.class, RefusalClass::Internal { what } if what == "shell_not_closed")
-        {
-            super::conic_sphere_chart::retry(solid, edge_points, build)
+        } else if conic {
+            super::conic_sphere_chart::retry_after_refusal(solid, edge_points, error, build)
         } else {
             None
         }
@@ -1240,7 +1352,7 @@ pub fn fillet_edges(
             return Ok(built);
         }
     }
-    if switch!("BREP_FILLET_EAVE_SUPPORT", false) && plain.is_err() && outer && !chamfer && edge_points.len() == 1 {
+    if switch!("BREP_FILLET_EAVE_SUPPORT", true) && plain.is_err() && outer && !chamfer && edge_points.len() == 1 {
         if let Some(built) = super::g1_support::eave::retry(solid, edge_points[0], radius, |trial| {
             fillet_edges_plain(trial, edge_points, edge_names, radius, false, name, outer)
         }) {
@@ -1264,23 +1376,30 @@ pub fn fillet_edges(
     if let Some(built) = plain.as_ref().err().and_then(retry_spherical_chart) {
         return Ok(built);
     }
-    if switch!("BREP_FILLET_FLUSH_POINT", false) && outer && !chamfer && edge_points.len() == 1
+    if switch!("BREP_FILLET_FLUSH_POINT", true) && outer && !chamfer && edge_points.len() == 1
         && matches!(&plain, Err(e) if matches!(&e.class, RefusalClass::IllPosed { what } if what == "mixed_concavity"))
     {
         if let Some(built) = super::flush_point::build(solid, edge_points[0], radius, name) {
             return Ok(built);
         }
     }
-    if switch!("BREP_FILLET_TANGENT_GROOVE", false) && plain.is_err() && outer && !chamfer && edge_points.len() == 1 {
+    if switch!("BREP_FILLET_TANGENT_GROOVE", true) && plain.is_err() && outer && !chamfer && edge_points.len() == 1 {
         if let Some(built) = super::section_rollover::tangent_groove::retry(solid, edge_points[0], radius, name) {
             return Ok(built);
         }
     }
-    if switch!("BREP_FILLET_EXTENDED_EAVE_RIM", false) && outer && !chamfer && edge_points.len() == 1
+    if switch!("BREP_FILLET_EXTENDED_EAVE_RIM", true) && outer && !chamfer && edge_points.len() == 1
         && plain.as_ref().is_err_and(super::analyze::is_rollover_only)
     {
         if let Some(built) = super::extended_eave_rim::retry(solid, edge_points[0], radius, name) {
             return Ok(built);
+        }
+    }
+    if outer && !chamfer && plain.is_err() {
+        if let &[first, second] = edge_points {
+            if let Some(built) = super::wider_crease::retry(solid, [first, second], edge_names, radius, name) {
+                return Ok(built);
+            }
         }
     }
     plain
@@ -1308,14 +1427,14 @@ fn fillet_edges_plain(
     }
     // A pole inside the reach of several post feet can fold a contact
     // in parameter space. Retry the wrapped selection on the same sphere.
-    if switch!("BREP_FILLET_POST_CHART", false) && outer && !chamfer && edge_points.len() >= 2 {
+    if switch!("BREP_FILLET_POST_CHART", true) && outer && !chamfer && edge_points.len() >= 2 {
         if let Some(body) = super::sphere_rim::post_chart::retry(solid, edge_points, edge_names, radius, name, |scratch, points, names| {
             fillet_edges_plain(scratch, points, names, radius, false, name, outer).ok()
         }) {
             return Ok(body);
         }
     }
-    if switch!("BREP_FILLET_ARC_END", false) && outer && !chamfer && edge_points.len() == 1 {
+    if switch!("BREP_FILLET_ARC_END", true) && outer && !chamfer && edge_points.len() == 1 {
         if let Some(body) = arc_end::build(solid, edge_points[0], radius, per_edge_name(edge_names, name, 0)) {
             return Ok(body);
         }
@@ -1634,8 +1753,8 @@ fn fillet_edges_composed(
             // the ordinary path builds keeps its body and names.
             let answered = match ordinary {
                 Err(refusal)
-                    if crate::blend::split_rim::split_rim_merge_on()
-                        && matches!(&refusal.class, crate::RefusalClass::UnsupportedGeometry { what } if what == super::analyze::TANGENT_ROLLOVER_ONLY_WHAT) =>
+                    if crate::blend::split_rim::split_rim_merge_switch()
+                        && matches!(&refusal.class, RefusalClass::UnsupportedGeometry { what } if what == super::analyze::TANGENT_ROLLOVER_ONLY_WHAT) =>
                 {
                     match crate::blend::split_rim::merge_split_rims(solid, edge_points, edge_names, &resolve_edge_by_point) {
                         // The merged attempt's own reason is appended: the
@@ -1659,7 +1778,7 @@ fn fillet_edges_composed(
             // closed edge (`blend/turned_rim.rs`; default on,
             // `BREP_FILLET_TURNED_RIM=0` off). Only a refusal asks.
             let answered = match answered {
-                Err(refusal) if crate::blend::turned_rim::turned_rim_on() => {
+                Err(refusal) if crate::blend::turned_rim::turned_rim_switch() => {
                     match crate::blend::turned_rim::turn_rim_seams_together(solid, edge_points, edge_names, &resolve_edge_by_point) {
                         Some(turned) => fillet_edges_prepared(&turned.solid, &turned.points, turned.names.as_deref(), radius, chamfer, name)
                             .map_err(|turned_refusal| {
@@ -1679,7 +1798,7 @@ fn fillet_edges_composed(
             // Only a refused sheet selection asks; the refusal stands unless
             // the reopened sheet validates.
             match answered {
-                Err(refusal) if solid.kind == crate::BodyKind::Sheet && crate::blend::sheet_ends::sheet_free_end_on() => {
+                Err(refusal) if solid.kind == crate::BodyKind::Sheet && crate::blend::sheet_ends::sheet_free_end_switch() => {
                     let edge_ids = edge_points.iter().map(|point| resolve_edge_by_point(solid, *point)).collect::<Result<Vec<_>, _>>();
                     let Ok(edge_ids) = edge_ids else { return Err(refusal) };
                     let Some(closed) = crate::blend::sheet_ends::close_free_ends(solid, &edge_ids) else { return Err(refusal) };
@@ -4326,9 +4445,9 @@ fn fillet_edges_group_with_corner_policy(
     super::analyze::check_face_senses(&result, solid, entry)?;
     // A re-trimmed face's loops against each other (a rail past a hole).
     if let Err(refusal) = super::analyze::check_loop_nesting(&result, solid, entry) {
-        if !chamfer && edge_points.len() > 1 && switch!("BREP_FILLET_TOUCHING_CONSUMED_RING", false)
+        if !chamfer && edge_points.len() > 1 && switch!("BREP_FILLET_TOUCHING_CONSUMED_RING", true)
             && brep_geometry::env_read::var("BREP_NO_NETWORK").is_err()
-            && matches!(&refusal.class, crate::RefusalClass::UnsupportedGeometry { what } if what == "loop_nesting")
+            && matches!(&refusal.class, RefusalClass::UnsupportedGeometry { what } if what == "loop_nesting")
         {
             // Where both round contacts meet, the planar strip is gone.
             // Use the touching-ring construction only when its march proves
@@ -5120,7 +5239,7 @@ fn fillet_edges_group_lanes(
                 // fell through to the cutter composition, which closed each
                 // round on a web and a cap under the neighbouring blend (an
                 // undercut) in 9 minutes.
-                let pinched_taper = matches!(&refusal.class, crate::RefusalClass::UnsupportedGeometry { what }
+                let pinched_taper = matches!(&refusal.class, RefusalClass::UnsupportedGeometry { what }
                     if what == crate::blend::STRIPE_PINCH_TAPER_WHAT);
                 if !chamfer && pinched_taper && crate::blend::relief::radius_relief_on() {
                     let labels: Vec<String> =
@@ -7039,6 +7158,13 @@ pub fn fillet_edges_radii(
             return Ok(built);
         }
     }
+    if switch!("BREP_FILLET_POST_TRANSITION", true)
+        && rounded.is_err() && !chamfer && edge_points.len() == 4
+    {
+        if let Some(body) = post_transition::retry(solid, edge_points, edge_names, sizes, name) {
+            return Ok(body);
+        }
+    }
     rounded
 }
 
@@ -7112,12 +7238,12 @@ fn fillet_variable_law_on_chain(
             format!("{entry}: on a closed ring the law must end at the radius it starts with ({first} at the start, {last} at the end)"),
         ));
     }
-    if switch!("BREP_FILLET_ARC_LAW", false) && !chamfer && !ring && chain.len() == 1 {
+    if switch!("BREP_FILLET_ARC_LAW", true) && !chamfer && !ring && chain.len() == 1 {
         if let Some(body) = arc_law::build(solid, edge_points[0], edge_names, &chain[0], law, name, entry) {
             return Ok(body);
         }
     }
-    if switch!("BREP_FILLET_CREASE_LAW", false) && !chamfer && !ring && edge_points.len() == 1 && chain.len() == 1 {
+    if switch!("BREP_FILLET_CREASE_LAW", true) && !chamfer && !ring && edge_points.len() == 1 && chain.len() == 1 {
         if let Some(body) = crease_law::build(solid, edge_points[0], edge_names, &chain[0], law, name, entry) {
             return Ok(body);
         }
@@ -7155,6 +7281,34 @@ pub fn chamfer_edges_asymmetric(
     // One blend operation: the reports of an earlier one, never consumed, are
     // dropped as it starts (nested calls keep this operation's).
     let _operation = crate::blend::BlendOperation::enter();
+    if chamfer_asym_follow_chain_on() {
+        if let Some((points, names)) = chain_selection(solid, edge_points, edge_names)? {
+            return chamfer_edges_asymmetric_as_selected(solid, &points, names.as_deref(), d1, d2, name);
+        }
+    } else if chamfer_asym_follow_chain_check() {
+        let selected = chamfer_edges_asymmetric_as_selected(solid, edge_points, edge_names, d1, d2, name);
+        if let Ok(Some((points, names))) = chain_selection(solid, edge_points, edge_names) {
+            let chained = chamfer_edges_asymmetric_as_selected(solid, &points, names.as_deref(), d1, d2, name);
+            let volume = |body: &Result<BrepSolid, KernelRefusal>| body.as_ref().ok().and_then(|body| crate::solid_mass_properties(body).ok()).map(|props| props.volume);
+            eprintln!("chamfer.asym_follow_chain CHANGE: {} edges selected {:?}, {} on their chains {:?}", edge_points.len(), volume(&selected), points.len(), volume(&chained));
+        }
+        return selected;
+    }
+    chamfer_edges_asymmetric_as_selected(solid, edge_points, edge_names, d1, d2, name)
+}
+
+/// [`chamfer_edges_asymmetric`] of exactly the edges given, whatever
+/// `BREP_CHAMFER_ASYM_FOLLOW_CHAIN` says: for a caller that has chosen its
+/// selection itself (an explicit follow-the-chain option, a saved feature's
+/// edges), so that selection is what is chamfered.
+pub fn chamfer_edges_asymmetric_as_selected(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+    d1: f64,
+    d2: f64,
+    name: Option<&str>,
+) -> Result<BrepSolid, KernelRefusal> {
     chamfer_edges_asymmetric_once(solid, edge_points, edge_names, d1, d2, name).or_else(|first| {
         if let Some(retries) = chamfer_retry::Retries::enabled() {
             if let Some(body) = retries.build(solid, edge_points, edge_names, [d1, d2], name, &first) {
@@ -7163,6 +7317,63 @@ pub fn chamfer_edges_asymmetric(
         }
         Err(first)
     })
+}
+
+/// `BREP_CHAMFER_ASYM_FOLLOW_CHAIN` (default on, `=0` off): an asymmetric
+/// chamfer runs along the whole smooth chain of each selected edge, as a blend
+/// runs along its tangent chain, and not only along the edges selected.
+fn chamfer_asym_follow_chain_on() -> bool {
+    switch!("BREP_CHAMFER_ASYM_FOLLOW_CHAIN", true)
+}
+
+/// `BREP_CHAMFER_ASYM_FOLLOW_CHAIN=check`: where a chain adds edges, both
+/// chamfers are built and printed, and the edges selected are kept.
+fn chamfer_asym_follow_chain_check() -> bool {
+    crate::mode_switch!("BREP_CHAMFER_ASYM_FOLLOW_CHAIN", true) == crate::env_read::Mode::Check
+}
+
+/// The selection with a point added on every edge of each selected edge's
+/// smooth chain not already selected ([`chamfer_asym_follow_chain_on`]), each
+/// after the edges selected so the first selected edge of a chain keeps the
+/// side `d1` is measured on; an added edge takes the name of the edge whose
+/// chain it lies on. `None` when every chain is selected whole already.
+fn chain_selection(
+    solid: &BrepSolid,
+    edge_points: &[Vec3],
+    edge_names: Option<&[String]>,
+) -> Result<Option<(Vec<Vec3>, Option<Vec<String>>)>, KernelRefusal> {
+    let mut selected = Vec::with_capacity(edge_points.len());
+    for point in edge_points {
+        selected.push(resolve_edge_by_point(solid, *point)?);
+    }
+    let mut points = edge_points.to_vec();
+    let mut names = edge_names.map(|names| names.to_vec());
+    let mut taken: std::collections::HashSet<u64> = selected.iter().copied().collect();
+    for (index, edge_id) in selected.iter().enumerate() {
+        let Ok((members, _closed)) = crate::blend::smooth_chain_members(solid, *edge_id) else {
+            continue;
+        };
+        for member in members {
+            if !taken.insert(member) {
+                continue;
+            }
+            let Some(edge) = solid.edges.iter().find(|edge| edge.id == member) else { continue };
+            let Ok(point) = edge.curve.evaluate(0.5 * (edge.t0 + edge.t1)) else { continue };
+            if resolve_edge_by_point(solid, point).ok() != Some(member) {
+                continue;
+            }
+            points.push(point);
+            if let Some(names) = names.as_mut() {
+                if let Some(origin) = names.get(index).cloned() {
+                    names.push(origin);
+                }
+            }
+        }
+    }
+    if points.len() == edge_points.len() {
+        return Ok(None);
+    }
+    Ok(Some((points, names)))
 }
 
 fn chamfer_edges_asymmetric_once(
@@ -7199,7 +7410,7 @@ fn chamfer_edges_asymmetric_once(
         let edge_name = per_edge_name(edge_names, name, index);
         // A smooth chain the selection covers whole is chamfered as one unit
         // (its setbacks run on through the tangent joins).
-        if chamfer_asym_curved_on() {
+        if chamfer_asym_curved_switch() {
             if let Some(members) = selected_chain(&result, edge_id, edge_points, &done)? {
                 let faces = setback_faces(&result, edge_id)?;
                 let law = crate::blend::setback::SetbackLaw::Distances { faces, distances: [d1, d2] };
@@ -7261,7 +7472,7 @@ pub fn chamfer_edges_angle(
         let edge_name = per_edge_name(edge_names, name, index);
         // A smooth chain the selection covers whole is chamfered as one unit,
         // as `chamfer_edges_asymmetric` does.
-        if chamfer_asym_curved_on() && d1 > 0.0 && d1.is_finite() && angle_rad > 1e-9 && angle_rad < std::f64::consts::PI {
+        if chamfer_asym_curved_switch() && d1 > 0.0 && d1.is_finite() && angle_rad > 1e-9 && angle_rad < std::f64::consts::PI {
             if let Some(members) = selected_chain(&result, edge_id, edge_points, &done)? {
                 let [first, _] = setback_faces(&result, edge_id)?;
                 let law = crate::blend::setback::SetbackLaw::Angle { first, distance: d1, angle: angle_rad };

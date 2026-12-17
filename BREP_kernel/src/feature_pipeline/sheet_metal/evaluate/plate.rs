@@ -57,7 +57,7 @@ pub(super) fn build_flat_plate(flat: &Flat, thickness: f64, frame: Frame) -> Res
             )?);
         }
     }
-    let mut solid = extrude_profile_brep(&profile, Vec3::new(0.0, 0.0, 1.0), thickness)?;
+    let mut solid = crate::extrude_profile_brep_per_curve(&profile, Vec3::new(0.0, 0.0, 1.0), thickness)?;
 
     let faces = &mut solid
         .shells
@@ -123,7 +123,7 @@ fn apply_end_cuts(plate: BrepSolid, flat: &Flat, thickness: f64) -> Result<BrepS
         let profile = (0..4)
             .map(|k| make_line(ring[k], ring[(k + 1) % 4]))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut cutter = extrude_profile_brep(&profile, n, 2.0 * reach)?;
+        let mut cutter = crate::extrude_profile_brep_per_curve(&profile, n, 2.0 * reach)?;
         for face in cutter.shells.iter_mut().flat_map(|shell| shell.faces.iter_mut()) {
             face.name = Some(format!("{}:SIDE:cut{index}", flat.id));
         }
@@ -202,7 +202,7 @@ fn subtract_holes(
             profile.push(first);
             profile.push(second);
         }
-        let mut cutter = extrude_profile_brep(&profile, Vec3::new(0.0, 0.0, 1.0), top - bottom)?;
+        let mut cutter = crate::extrude_profile_brep_per_curve(&profile, Vec3::new(0.0, 0.0, 1.0), top - bottom)?;
         // Per-SEGMENT bore-wall identity: extrude emits one side face per
         // profile curve IN ORDER, then the caps (the contract `build_flat_plate`
         // relies on too). Side face k gets the loop-positional name
@@ -250,7 +250,7 @@ fn subtract_holes(
                 island_profile.push(first);
                 island_profile.push(second);
             }
-            let mut island_prism = extrude_profile_brep(
+            let mut island_prism = crate::extrude_profile_brep_per_curve(
                 &island_profile,
                 Vec3::new(0.0, 0.0, 1.0),
                 (top - bottom) + thickness,

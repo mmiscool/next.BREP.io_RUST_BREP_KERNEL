@@ -5,6 +5,7 @@
 //! the schematic netlist, so the schematic remains the single source of truth.
 use crate::graphic::{GraphicLayer, LayerGraphic};
 use crate::{Document, Netlist, Point, Uuid, footprint};
+use drill_clearance::CopperTarget;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,8 +18,15 @@ const PLACEMENT_SPACING: i32 = 2000;
 const SEAT_GAP: i32 = 1000;
 
 pub mod net_classes;
+mod drc_job;
+mod drill_clearance;
+mod piece_index;
+pub mod profile;
+pub mod stackup;
 pub mod zones;
+pub use drc_job::{DrcJob, DrcOutcome, DrcProgress};
 pub use net_classes::{ClassReason, DEFAULT_CLASS, NetClass};
+use profile::{ProfileBoundary, ProfileRing};
 pub use zones::{FillPiece, Zone};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,6 +363,16 @@ impl Pad {
     pub fn hole_size(&self) -> Option<Point> {
         let width = self.drill?;
         Some(Point::new(width, self.drill_height.unwrap_or(width)))
+    }
+    /// Whether the pad has a copper land on a layer it reaches. An unplated
+    /// pad can have washers on the outer layers, or be entirely mechanical.
+    pub(crate) fn has_copper_on(&self, layer: u8, layer_count: u8) -> bool {
+        match self.hole_size() {
+            Some(hole) if !self.plated => {
+                (layer == 0 || layer == layer_count.saturating_sub(1)) && self.size.x > hole.x && self.size.y > hole.y
+            }
+            _ => true,
+        }
     }
     /// The hole in footprint coordinates: a circle, or a slot's stadium.
     pub fn local_hole(&self) -> Option<Shape> {
@@ -920,6 +938,12 @@ pub struct DesignRules {
         skip_serializing_if = "is_default_min_hole_spacing"
     )]
     pub min_hole_spacing: i32,
+    /// Minimum distance from a drilled edge to copper of another net.
+    #[serde(
+        default = "default_hole_to_copper_clearance",
+        skip_serializing_if = "is_default_hole_to_copper_clearance"
+    )]
+    pub hole_to_copper_clearance: i32,
 }
 fn tented_by_default() -> bool {
     true
@@ -944,6 +968,14 @@ fn default_min_hole_spacing() -> i32 {
 }
 fn is_default_min_hole_spacing(v: &i32) -> bool {
     *v == DEFAULT_MIN_HOLE_SPACING
+}
+/// Default drill edge to foreign copper distance, in micrometres.
+pub const DEFAULT_HOLE_TO_COPPER_CLEARANCE: i32 = 200;
+fn default_hole_to_copper_clearance() -> i32 {
+    DEFAULT_HOLE_TO_COPPER_CLEARANCE
+}
+fn is_default_hole_to_copper_clearance(v: &i32) -> bool {
+    *v == DEFAULT_HOLE_TO_COPPER_CLEARANCE
 }
 
 /// How the autorouter trades vias against track length.
@@ -977,16 +1009,20 @@ impl Default for DesignRules {
             min_annular_ring: DEFAULT_MIN_ANNULAR_RING,
             tent_vias: true,
             min_hole_spacing: DEFAULT_MIN_HOLE_SPACING,
+            hole_to_copper_clearance: DEFAULT_HOLE_TO_COPPER_CLEARANCE,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Board {
-    /// Closed board outline polygon.
-    pub outline: Vec<Point>,
+    /// Closed perimeter, with lines and circular arcs.
+    pub outline: ProfileRing,
     /// Copper layers; layer 0 is the top (F.Cu), the last is the bottom (B.Cu).
     pub layer_count: u8,
+    /// Authored layer heights when the board carries a physical stack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stackup: Option<stackup::Stackup>,
     #[serde(default)]
     pub placements: Vec<Placement>,
     #[serde(default)]
@@ -1007,7 +1043,7 @@ pub struct Board {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub graphics: Vec<BoardGraphic>,
     /// Holes milled through the board inside its outline (KiCad's inner
-    /// Edge.Cuts loops): closed polygons, each wholly inside the outline and
+    /// Edge.Cuts loops): closed rings, each wholly inside the outline and
     /// apart from every other. Copper keeps the edge clearance from them as it
     /// does from the outline. Written only when there are some, as zones are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1017,16 +1053,15 @@ pub struct Board {
 pub const MAX_CUTOUT_CORNERS: usize = 1000;
 /// The most cutouts one board may have.
 pub const MAX_CUTOUTS: usize = 1000;
-/// A hole milled through the board: a closed polygon (its last corner joins
-/// its first), with the identity a selection and an undo step hold it by.
+/// A closed ring milled through the board, with a stable selection and undo id.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BoardCutout {
     pub id: Uuid,
-    pub points: Vec<Point>,
+    pub points: ProfileRing,
 }
 impl BoardCutout {
-    pub fn new(points: Vec<Point>) -> Self {
-        Self { id: Uuid::new_v4(), points }
+    pub fn new(points: impl Into<ProfileRing>) -> Self {
+        Self { id: Uuid::new_v4(), points: points.into() }
     }
 }
 /// The edges of a closed ring, edge `i` running from corner `i` to the next.
@@ -1035,7 +1070,7 @@ fn ring_edges(ring: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
     (0..n).map(move |i| (ring[i], ring[(i + 1) % n]))
 }
 /// True when two edges of `ring` that do not share a corner touch.
-fn ring_crosses_itself(ring: &[Point]) -> bool {
+pub(crate) fn ring_crosses_itself(ring: &[Point]) -> bool {
     let n = ring.len();
     (0..n).any(|i| {
         (i + 2..n).any(|j| {
@@ -1073,6 +1108,64 @@ impl BoardGraphic {
         self.graphic.problem().map(str::to_owned)
     }
 }
+/// The board-edge queries DRC needs. The polygon implementation preserves
+/// the existing distances and winding rules for saved linear profiles.
+trait BoardEdgeGeometry {
+    fn bounds(&self) -> (Point, Point);
+    fn contains_point(&self, point: Point) -> bool;
+    fn copper_gap(&self, shape: &Shape) -> f64;
+    fn fill_covers_cutout(&self, piece: &FillPiece) -> bool;
+    fn fill_gap(&self, piece: &FillPiece) -> f64;
+}
+
+impl BoardEdgeGeometry for Board {
+    fn bounds(&self) -> (Point, Point) {
+        self.outline_bounds()
+    }
+
+    fn contains_point(&self, point: Point) -> bool {
+        self.outline_contains(point)
+    }
+
+    fn copper_gap(&self, shape: &Shape) -> f64 {
+        self.polygon_edges()
+            .map(|(a, b)| shape.distance(&Shape::segment(a, b, 0)))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    fn fill_covers_cutout(&self, piece: &FillPiece) -> bool {
+        self.cutouts.iter().filter_map(|c| c.points.polygon()?.first()).any(|&point| piece.contains(point))
+    }
+
+    fn fill_gap(&self, piece: &FillPiece) -> f64 {
+        if let Some(ref fill) = piece.profile {
+            return profile::polygon_fill_edge_gap(self.polygon_edges(), fill);
+        }
+        piece.edges().map(|(a, b)| self.copper_gap(&Shape::segment(a, b, 0)))
+            .fold(f64::INFINITY, f64::min)
+    }
+}
+
+impl BoardEdgeGeometry for ProfileBoundary {
+    fn bounds(&self) -> (Point, Point) {
+        self.grid_bounds()
+    }
+
+    fn contains_point(&self, point: Point) -> bool {
+        self.signed_distance(f64::from(point.x), f64::from(point.y)) > 0.
+    }
+
+    fn copper_gap(&self, shape: &Shape) -> f64 {
+        self.shape_gap(shape)
+    }
+
+    fn fill_covers_cutout(&self, piece: &FillPiece) -> bool {
+        self.covers_cutout(piece)
+    }
+
+    fn fill_gap(&self, piece: &FillPiece) -> f64 { self.fill_edge_gap(piece) }
+}
+
 impl Board {
     /// Every item drawn on the board ITSELF on `layer`, as (pen width, filled,
     /// centre lines) in board coordinates — the board-level counterpart of
@@ -1089,8 +1182,9 @@ impl Board {
 impl Default for Board {
     fn default() -> Self {
         Self {
-            outline: rectangle(Point::new(0, 0), Point::new(60_000, 40_000)),
+            outline: rectangle(Point::new(0, 0), Point::new(60_000, 40_000)).into(),
             layer_count: 2,
+            stackup: None,
             placements: vec![],
             tracks: vec![],
             vias: vec![],
@@ -1102,22 +1196,17 @@ impl Default for Board {
     }
 }
 
-/// The substrate's thickness in board micrometres — 1.6 mm, the board every
-/// fabricator quotes by default.
-///
-/// A CONSTANT rather than a [`Board`] field on purpose. A field would serialize
-/// into the `pcb` block, and the eCAD host compares the block it holds against
-/// the stored one byte for byte to decide whether the editor is in step — a new
-/// always-serialized field puts every block written before it out of step (the
-/// `Pin::unit` lesson, 2026-09-20). Until a board needs its own stack-up, one
-/// number the app and the 3D build share is honest and costs nothing.
+/// Substrate thickness in micrometres for boards with the implicit stack.
 pub const SUBSTRATE_THICKNESS: i32 = 1_600;
 
 /// Copper foil thickness in board micrometres — 35 µm, "1 oz" copper. Also the
 /// wall thickness of a plated via barrel.
 pub const COPPER_THICKNESS: i32 = 35;
 
-/// The z of copper layer `layer`'s own plane, in board micrometres, with the
+/// Solder mask thickness in the legacy board view, in micrometres.
+pub const MASK_OVER_COPPER: i32 = 20;
+
+/// The implicit Z of copper layer `layer`'s own plane in micrometres, with the
 /// TOP copper plane at 0 and +z out of the board's top face — the frame
 /// [`Placement`] poses are already written in.
 ///
@@ -1133,6 +1222,9 @@ pub fn layer_z(layer: u8, layer_count: u8) -> i32 {
     let layer = layer.min(last);
     -(SUBSTRATE_THICKNESS as i64 * i64::from(layer) / i64::from(last)) as i32
 }
+
+/// The most copper layers a board may have.
+pub const MAX_COPPER_LAYERS: u8 = 32;
 
 /// KiCad-style copper layer name.
 pub fn layer_name(layer: u8, layer_count: u8) -> String {
@@ -1998,6 +2090,8 @@ pub enum ViolationKind {
     /// Two drilled holes nearer than [`DesignRules::min_hole_spacing`], or an
     /// unplated hole cutting copper of its own net.
     Hole,
+    /// A drill nearer foreign copper than the board's hole-to-copper clearance.
+    HoleToCopper,
     /// A via with no net that zones of two nets claim, and which is stitched to
     /// neither ([`Board::contested_vias`]).
     Stitching,
@@ -2068,6 +2162,31 @@ fn near_pairs(items: &[CopperItem], slack: i32, mut visit: impl FnMut(usize, usi
     }
 }
 
+/// A stage of the design rule check: see [`Board::drc_stages`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrcStage {
+    /// Shorts, and copper too near other copper.
+    Pairs,
+    /// One zone's fill against the copper, the other zones and the board edge.
+    Zone(usize),
+    /// Copper against the board edge, track widths and courtyards.
+    Edges,
+    /// Layers, annular rings and the drilled holes.
+    Holes,
+    /// Pins off their pads, stitching and unrouted connections.
+    Nets,
+}
+
+/// Each component's reference designator, by component, for the findings' words.
+fn drc_references(netlist: &Netlist) -> BTreeMap<Uuid, String> {
+    netlist.nets.iter().flat_map(|n| &n.pins).map(|p| (p.component_id, p.reference.clone())).collect()
+}
+
+/// The design rule check's findings in the order it reports them.
+fn sort_findings(violations: &mut [Violation]) {
+    violations.sort_by(|a, b| (a.kind, &a.message, a.at).cmp(&(b.kind, &b.message, b.at)));
+}
+
 /// Schematic net name for each (component, pin number).
 pub fn pin_nets(netlist: &Netlist) -> BTreeMap<(Uuid, String), String> {
     netlist
@@ -2082,30 +2201,61 @@ pub fn pin_nets(netlist: &Netlist) -> BTreeMap<(Uuid, String), String> {
 }
 
 impl Board {
+    /// Laminate depth between the two outer foils, in nanometres.
+    pub fn laminate_nm(&self) -> u64 {
+        self.stackup.as_ref().map_or(SUBSTRATE_THICKNESS as u64 * 1000, stackup::Stackup::laminate_nm)
+    }
+
+    pub fn copper_plane_mm(&self, layer: u8) -> f64 {
+        self.stackup.as_ref().and_then(|stack| stack.copper_plane_nm(layer)).map_or_else(
+            || f64::from(layer_z(layer, self.layer_count)) / 1000.,
+            |z| z / 1e6,
+        )
+    }
+
+    pub fn seating_z_mm(&self, bottom: bool) -> f64 {
+        if bottom { -(self.laminate_nm() as f64) / 1e6 } else { 0. }
+    }
+
+    pub fn profile_is_curved(&self) -> bool {
+        self.outline.is_curved() || self.cutouts.iter().any(|cutout| cutout.points.is_curved())
+    }
+
+    pub fn profile_rings(&self) -> impl Iterator<Item = &ProfileRing> {
+        std::iter::once(&self.outline).chain(self.cutouts.iter().map(|cutout| &cutout.points))
+    }
+
+    pub(crate) fn curved_boundary(&self) -> Result<Option<ProfileBoundary>, String> {
+        self.profile_is_curved()
+            .then(|| {
+                ProfileBoundary::from_rings(&self.outline, self.cutouts.iter().map(|c| &c.points))
+            })
+            .transpose()
+    }
+
     pub fn outline_bounds(&self) -> (Point, Point) {
-        bounds_of(&self.outline).unwrap_or_default()
+        self.outline.grid_bounds()
     }
     /// True when the outline is an axis-aligned rectangle.
     pub fn outline_is_rectangle(&self) -> bool {
         let (min, max) = self.outline_bounds();
-        self.outline.len() == 4
-            && self
-                .outline
-                .iter()
-                .all(|p| (p.x == min.x || p.x == max.x) && (p.y == min.y || p.y == max.y))
+        self.outline.polygon().is_some_and(|points| {
+            points.len() == 4
+                && points.iter().all(|p| {
+                    (p.x == min.x || p.x == max.x) && (p.y == min.y || p.y == max.y)
+                })
+        })
             && min.x < max.x
             && min.y < max.y
     }
     /// True when `p` is on the board: inside the outline (even-odd) and in no
     /// cutout.
     pub fn outline_contains(&self, p: Point) -> bool {
-        polygon_contains(&self.outline, p) && !self.cutouts.iter().any(|c| polygon_contains(&c.points, p))
+        self.outline.contains(p) && !self.cutouts.iter().any(|c| c.points.contains(p))
     }
-    /// Every edge of the board: the outline's, then each cutout's. Copper keeps
-    /// the edge clearance from all of them.
-    pub fn outline_edges(&self) -> impl Iterator<Item = (Point, Point)> + '_ {
-        std::iter::once(self.outline.as_slice())
-            .chain(self.cutouts.iter().map(|c| c.points.as_slice()))
+    /// Straight polygon edges, used by the legacy polygon-only calculations.
+    pub(crate) fn polygon_edges(&self) -> impl Iterator<Item = (Point, Point)> + '_ {
+        self.profile_rings().filter_map(ProfileRing::polygon)
             .flat_map(ring_edges)
     }
     /// Why `points` cannot be a cutout of this board, if it cannot: fewer than
@@ -2113,7 +2263,19 @@ impl Board {
     /// its outline, or touching another cutout. `except` is the index of the
     /// cutout being replaced, which is not checked against itself.
     pub fn cutout_problem(&self, points: &[Point], except: Option<usize>) -> Option<String> {
-        self.cutout_problem_among(points, &self.cutouts, except)
+        self.cutout_profile_problem(&ProfileRing::Polygon(points.to_vec()), except)
+    }
+
+    pub fn cutout_profile_problem(&self, ring: &ProfileRing, except: Option<usize>) -> Option<String> {
+        if !self.profile_is_curved() && let Some(points) = ring.polygon() {
+            return self.cutout_problem_among(points, &self.cutouts, except);
+        }
+        let mut cutouts: Vec<_> = self.cutouts.iter().map(|c| &c.points).collect();
+        match except.and_then(|index| cutouts.get_mut(index)) {
+            Some(old) => *old = ring,
+            None => cutouts.push(ring),
+        }
+        ProfileBoundary::from_rings(&self.outline, cutouts.into_iter()).err()
     }
     /// [`Board::cutout_problem`] against `others` only.
     fn cutout_problem_among(&self, points: &[Point], others: &[BoardCutout], except: Option<usize>) -> Option<String> {
@@ -2131,23 +2293,25 @@ impl Board {
         if ring_crosses_itself(points) {
             return Some("crosses itself".into());
         }
-        if points.iter().any(|&p| !polygon_contains(&self.outline, p)) || rings_touch(points, &self.outline) {
+        let outline = self.outline.polygon().expect("legacy polygon profile");
+        if points.iter().any(|&p| !polygon_contains(outline, p)) || rings_touch(points, outline) {
             return Some("is not wholly inside the board outline".into());
         }
         let bounds = bounds_of(points);
         for (k, other) in others.iter().enumerate() {
+            let other = other.points.polygon().expect("legacy polygon cutout");
             // Two cutouts whose boxes are apart can neither touch nor hold one
             // another: the edge-by-edge checks are only for the near ones.
-            let apart = match (bounds, bounds_of(&other.points)) {
+            let apart = match (bounds, bounds_of(other)) {
                 (Some((a0, a1)), Some((b0, b1))) => a1.x < b0.x || b1.x < a0.x || a1.y < b0.y || b1.y < a0.y,
                 _ => true,
             };
             if Some(k) == except || apart {
                 continue;
             }
-            if rings_touch(points, &other.points)
-                || polygon_contains(&other.points, points[0])
-                || polygon_contains(points, other.points[0])
+            if rings_touch(points, other)
+                || polygon_contains(other, points[0])
+                || polygon_contains(points, other[0])
             {
                 return Some(format!("overlaps cutout {}", k + 1));
             }
@@ -2158,7 +2322,10 @@ impl Board {
     /// changes that would strand inner-layer tracks, or leave a single-layer board
     /// with vias or bottom-side copper, are refused.
     pub fn set_layer_count(&mut self, count: u8) -> Result<(), String> {
-        if !(1..=32).contains(&count) {
+        if self.stackup.is_some() && count != self.layer_count {
+            return Err("Change the physical stack to change its layer count".into());
+        }
+        if !(1..=MAX_COPPER_LAYERS).contains(&count) {
             return Err("Boards need between 1 and 32 copper layers".into());
         }
         let old_last = self.layer_count.saturating_sub(1);
@@ -2309,6 +2476,7 @@ impl Board {
         } else {
             vec![]
         };
+        let indexes: Vec<piece_index::PieceIndex> = pieces.iter().map(|(_, piece)| piece_index::PieceIndex::new(piece)).collect();
         let mut dsu = Dsu::new(items.len() + pieces.len());
         near_pairs(&items, 0, |i, j| {
             if items[i].shape.distance(&items[j].shape) <= 0.5 {
@@ -2326,7 +2494,7 @@ impl Board {
                     && hi.x >= min.x
                     && lo.y <= max.y
                     && hi.y >= min.y
-                    && piece.touches(&item.shape)
+                    && piece_index::touches(&indexes[k], piece, &item.shape)
                 {
                     dsu.join(i, items.len() + k);
                 }
@@ -2481,12 +2649,9 @@ impl Board {
         }
     }
     /// Every drilled hole on the board, as a [`CopperItem`] whose shape is the
-    /// hole and whose layers are the DIELECTRIC gaps the drill passes through
-    /// (gap `k` lies between copper layers `k` and `k + 1`), so a blind via from
-    /// layer 0 to 1 and a buried one from 1 to 2 share no drilling. Pad holes
-    /// first, then [`Board::all_vias`] in its order, with whether each is plated.
+    /// hole and whose layers are the inclusive copper span. Pad holes first,
+    /// then [`Board::all_vias`] in its order, with whether each is plated.
     fn drilled_holes(&self) -> Vec<(CopperItem, bool)> {
-        let gaps = |(from, to): (u8, u8)| (from, to.saturating_sub(1).max(from));
         let mut holes = vec![];
         for (pi, placement) in self.placements.iter().enumerate() {
             for (pad_index, pad) in placement.footprint.pads.iter().enumerate() {
@@ -2494,7 +2659,7 @@ impl Board {
                 let item = CopperItem {
                     owner: CopperRef::Pad { placement: pi, pad: pad_index },
                     shape,
-                    layers: gaps(placement.pad_layers(pad, self.layer_count)),
+                    layers: placement.pad_layers(pad, self.layer_count),
                 };
                 holes.push((item, pad.plated));
             }
@@ -2503,7 +2668,7 @@ impl Board {
             let item = CopperItem {
                 owner: CopperRef::Via(vi),
                 shape: Shape::circle(via.at, via.drill / 2),
-                layers: gaps(via.layers(self.layer_count)),
+                layers: via.layers(self.layer_count),
             };
             holes.push((item, true));
         }
@@ -2517,7 +2682,13 @@ impl Board {
     /// that finding; a hole larger than its pad is measured itself, and held to
     /// the edge clearance from the outline and the cutouts as its pad is. The vias of
     /// one pad's grid too close together are one finding for the pad.
-    fn hole_findings(&self, conn: &Connectivity, references: &BTreeMap<Uuid, String>) -> Vec<Violation> {
+    fn hole_findings(
+        &self,
+        conn: &Connectivity,
+        references: &BTreeMap<Uuid, String>,
+        reported_copper: &mut BTreeSet<(CopperRef, CopperTarget)>,
+        boundary: &impl BoardEdgeGeometry,
+    ) -> Vec<Violation> {
         let holes = self.drilled_holes();
         let own_vias = self.vias.len();
         // The pad each of a pad's grid vias belongs to, by its index in all_vias.
@@ -2544,7 +2715,16 @@ impl Board {
         let spacing = f64::from(self.rules.min_hole_spacing);
         let mm = |v: f64| v / 1000.;
         let mut violations = vec![];
-        let items: Vec<CopperItem> = holes.iter().map(|(item, _)| item.clone()).collect();
+        // For hole spacing only, compare dielectric gaps. Two blind or buried
+        // holes ending on opposite sides of the same copper layer can share it.
+        let items: Vec<CopperItem> = holes
+            .iter()
+            .map(|(item, _)| {
+                let mut item = item.clone();
+                item.layers.1 = item.layers.1.saturating_sub(1).max(item.layers.0);
+                item
+            })
+            .collect();
         let mut grids_reported = BTreeSet::new();
         near_pairs(&items, self.rules.min_hole_spacing.max(1), |i, j| {
             let (a, b) = (&items[i], &items[j]);
@@ -2604,7 +2784,7 @@ impl Board {
             let mut reported = BTreeSet::new();
             for (i, item) in conn.items.iter().enumerate() {
                 let island = conn.islands[i];
-                if i == own || !(item.layers.0 <= hole.layers.1 + 1 && hole.layers.0 <= item.layers.1) {
+                if i == own || !item.shares_layer(hole) {
                     continue;
                 }
                 let related = island == own_island || own_net.is_some() && conn.island_net(island) == own_net;
@@ -2613,7 +2793,14 @@ impl Board {
                     continue;
                 }
                 let gap = hole.shape.distance(&item.shape);
-                if too_near(gap, required) && reported.insert(object_key(item.owner)) {
+                let target = object_key(item.owner);
+                // Let the stronger drill rule report this gap when both checks
+                // would flag it. A drill cutting copper is always a Hole.
+                if gap > 0. && required < self.rules.hole_to_copper_clearance {
+                    continue;
+                }
+                if too_near(gap, required) && reported.insert(target) {
+                    reported_copper.insert((hole.owner, CopperTarget::Item(target)));
                     violations.push(Violation {
                         kind: ViolationKind::Hole,
                         message: format!(
@@ -2632,11 +2819,8 @@ impl Board {
             // its pad is this check's.
             let edge_clearance = f64::from(self.rules.edge_clearance);
             let off_edge = |shape: &Shape| {
-                let gap = self
-                    .outline_edges()
-                    .map(|(a, b)| shape.distance(&Shape::segment(a, b, 0)))
-                    .fold(f64::INFINITY, f64::min);
-                !self.outline_contains(shape.center()) || gap + 0.5 < edge_clearance || gap == 0.
+                let gap = boundary.copper_gap(shape);
+                !boundary.contains_point(shape.center()) || gap + 0.5 < edge_clearance || gap == 0.
             };
             if off_edge(&hole.shape) && !off_edge(pad_copper) {
                 violations.push(Violation {
@@ -2657,7 +2841,11 @@ impl Board {
                         continue;
                     }
                     let gap = piece.distance(&hole.shape);
+                    if gap > 0. && required < self.rules.hole_to_copper_clearance {
+                        continue;
+                    }
                     if too_near(gap, required) {
+                        reported_copper.insert((hole.owner, CopperTarget::Zone(z)));
                         violations.push(Violation {
                             kind: ViolationKind::Hole,
                             message: format!(
@@ -2678,355 +2866,391 @@ impl Board {
     }
     /// Design rule check against exact copper geometry.
     pub fn drc(&self, netlist: &Netlist) -> Vec<Violation> {
+        match self.curved_boundary() {
+            Ok(Some(profile)) => self.drc_with_boundary(netlist, &profile),
+            Ok(None) => self.drc_with_boundary(netlist, self),
+            Err(message) => vec![Violation { kind: ViolationKind::BoardEdge, message, at: Point::default() }],
+        }
+    }
+
+    fn drc_with_boundary(&self, netlist: &Netlist, boundary: &impl BoardEdgeGeometry) -> Vec<Violation> {
         let conn = self.connectivity(netlist);
-        let references: BTreeMap<Uuid, String> = netlist
-            .nets
-            .iter()
-            .flat_map(|n| &n.pins)
-            .map(|p| (p.component_id, p.reference.clone()))
-            .collect();
+        let references = drc_references(netlist);
+        let mut violations = vec![];
+        for stage in self.drc_stages() {
+            self.drc_stage(stage, netlist, boundary, &conn, &references, &mut violations);
+        }
+        sort_findings(&mut violations);
+        violations
+    }
+
+    /// The design rule check's stages, in order: [`Self::drc_with_boundary`] runs
+    /// them all at once, and [`drc_job::DrcJob`] one at a time. Each stage keeps
+    /// its own record of what it reported (the hole checks, which share one, are
+    /// one stage), and the findings are sorted at the end, so running them apart
+    /// finds exactly what running them together does.
+    fn drc_stages(&self) -> Vec<DrcStage> {
+        std::iter::once(DrcStage::Pairs)
+            .chain((0..self.zones.len()).map(DrcStage::Zone))
+            .chain([DrcStage::Edges, DrcStage::Holes, DrcStage::Nets])
+            .collect()
+    }
+
+    fn drc_stage(
+        &self,
+        stage: DrcStage,
+        netlist: &Netlist,
+        boundary: &impl BoardEdgeGeometry,
+        conn: &Connectivity,
+        references: &BTreeMap<Uuid, String>,
+        violations: &mut Vec<Violation>,
+    ) {
         let object = |owner: CopperRef| match owner {
             CopperRef::Pad { placement, pad } => (0, placement, pad),
             CopperRef::Track { track, .. } => (1, track, 0),
             CopperRef::Via(v) => (2, v, 0),
         };
-        let mut violations = vec![];
-        for (island, nets) in conn.island_nets.iter().enumerate() {
-            if nets.len() > 1 {
-                let at = conn
-                    .islands
-                    .iter()
-                    .position(|&i| i == island)
-                    .map_or_else(Point::default, |i| conn.items[i].shape.center());
-                violations.push(Violation {
-                    kind: ViolationKind::Short,
-                    message: format!(
-                        "Short circuit between {}",
-                        nets.iter().cloned().collect::<Vec<_>>().join(", ")
-                    ),
-                    at,
-                });
-            }
-        }
-        // Each pair keeps the larger of its two nets' class clearances, so the
-        // prefilter must reach as far as the largest any class asks for.
         let nets_of = |island: usize| conn.island_nets[island].iter().map(String::as_str);
-        let mut reported = BTreeSet::new();
-        near_pairs(&conn.items, self.rules.max_clearance(), |i, j| {
-            let (island_i, island_j) = (conn.islands[i], conn.islands[j]);
-            if island_i == island_j {
-                return;
-            }
-            if let (Some(a), Some(b)) = (conn.island_net(island_i), conn.island_net(island_j))
-                && a == b
-            {
-                return;
-            }
-            let (a, b) = (&conn.items[i], &conn.items[j]);
-            let (required, class) = self.rules.clearance_between_nets(nets_of(island_i), nets_of(island_j));
-            let clearance = f64::from(required);
-            let gap = a.shape.distance(&b.shape);
-            let key = (object(a.owner), object(b.owner));
-            if gap + 0.5 < clearance && reported.insert(key) {
-                let (ca, cb) = (a.shape.center(), b.shape.center());
-                violations.push(Violation {
-                    kind: ViolationKind::Clearance,
-                    message: format!(
-                        "{} to {}: {:.3} mm gap, {} clearance {:.3} mm required",
-                        self.describe_on(a.owner, &conn.island_nets[island_i], &references),
-                        self.describe_on(b.owner, &conn.island_nets[island_j], &references),
-                        gap / 1000.,
-                        class.name,
-                        clearance / 1000.
-                    ),
-                    at: Point::new(
-                        ((i64::from(ca.x) + i64::from(cb.x)) / 2) as i32,
-                        ((i64::from(ca.y) + i64::from(cb.y)) / 2) as i32,
-                    ),
-                });
-            }
-        });
-        // A zone's fill is copper like any other: it keeps the clearance from every
-        // island it is not part of that does not carry its own net, and from the
-        // fill of any other zone of another net on its layer.
         let edge_clearance = f64::from(self.rules.edge_clearance);
-        for (z, zone) in self.zones.iter().enumerate() {
-            let label = zones::describe(zone, self.layer_count);
-            let mut reported = BTreeSet::new();
-            for (k, piece) in zone.fill.iter().enumerate() {
-                let island = conn.zone_islands[z][k];
-                let (min, max) = piece.bounds();
-                for (i, item) in conn.items.iter().enumerate() {
-                    if !(item.layers.0 <= zone.layer && zone.layer <= item.layers.1)
-                        || conn.islands[i] == island
-                    {
-                        continue;
+        match stage {
+            DrcStage::Pairs => {
+                for (island, nets) in conn.island_nets.iter().enumerate() {
+                    if nets.len() > 1 {
+                        let at = conn
+                            .islands
+                            .iter()
+                            .position(|&i| i == island)
+                            .map_or_else(Point::default, |i| conn.items[i].shape.center());
+                        violations.push(Violation {
+                            kind: ViolationKind::Short,
+                            message: format!(
+                                "Short circuit between {}",
+                                nets.iter().cloned().collect::<Vec<_>>().join(", ")
+                            ),
+                            at,
+                        });
                     }
-                    if conn.island_net(conn.islands[i]) == Some(zone.net.as_str())
-                        && conn.island_net(island) == Some(zone.net.as_str())
-                    {
-                        continue;
+                }
+                // Each pair keeps the larger of its two nets' class clearances, so the
+                // prefilter must reach as far as the largest any class asks for.
+                let mut reported = BTreeSet::new();
+                near_pairs(&conn.items, self.rules.max_clearance(), |i, j| {
+                    let (island_i, island_j) = (conn.islands[i], conn.islands[j]);
+                    if island_i == island_j {
+                        return;
                     }
-                    let (lo, hi) = item.shape.bounds();
-                    let slack = self.rules.max_clearance();
-                    if lo.x > max.x + slack
-                        || hi.x < min.x - slack
-                        || lo.y > max.y + slack
-                        || hi.y < min.y - slack
+                    if let (Some(a), Some(b)) = (conn.island_net(island_i), conn.island_net(island_j))
+                        && a == b
                     {
-                        continue;
+                        return;
                     }
-                    let (required, class) =
-                        self.rules.clearance_between_nets([zone.net.as_str()], nets_of(conn.islands[i]));
+                    let (a, b) = (&conn.items[i], &conn.items[j]);
+                    let (required, class) = self.rules.clearance_between_nets(nets_of(island_i), nets_of(island_j));
                     let clearance = f64::from(required);
-                    let gap = piece.distance(&item.shape);
-                    if gap + 0.5 < clearance && reported.insert(object(item.owner)) {
+                    let gap = a.shape.distance(&b.shape);
+                    let key = (object(a.owner), object(b.owner));
+                    if gap + 0.5 < clearance && reported.insert(key) {
+                        let (ca, cb) = (a.shape.center(), b.shape.center());
                         violations.push(Violation {
                             kind: ViolationKind::Clearance,
                             message: format!(
-                                "{label} to {}: {:.3} mm gap, {} clearance {:.3} mm required",
-                                self.describe_on(item.owner, &conn.island_nets[conn.islands[i]], &references),
+                                "{} to {}: {:.3} mm gap, {} clearance {:.3} mm required",
+                                self.describe_on(a.owner, &conn.island_nets[island_i], &references),
+                                self.describe_on(b.owner, &conn.island_nets[island_j], &references),
                                 gap / 1000.,
                                 class.name,
                                 clearance / 1000.
                             ),
-                            at: item.shape.center(),
+                            at: Point::new(
+                                ((i64::from(ca.x) + i64::from(cb.x)) / 2) as i32,
+                                ((i64::from(ca.y) + i64::from(cb.y)) / 2) as i32,
+                            ),
                         });
                     }
-                }
-                for (other_z, other) in self.zones.iter().enumerate().skip(z + 1) {
-                    if other.layer != zone.layer || other.net == zone.net {
-                        continue;
-                    }
-                    for (m, other_piece) in other.fill.iter().enumerate() {
-                        if conn.zone_islands[other_z][m] == island {
+                });
+            }
+            DrcStage::Zone(z) => {
+                // A zone's fill is copper like any other: it keeps the clearance from every
+                // island it is not part of that does not carry its own net, and from the
+                // fill of any other zone of another net on its layer.
+                let zone = &self.zones[z];
+                let label = zones::describe(zone, self.layer_count);
+                let mut reported = BTreeSet::new();
+                for (k, piece) in zone.fill.iter().enumerate() {
+                    let island = conn.zone_islands[z][k];
+                    let (min, max) = piece.bounds();
+                    let index = piece_index::PieceIndex::new(piece);
+                    for (i, item) in conn.items.iter().enumerate() {
+                        if !(item.layers.0 <= zone.layer && zone.layer <= item.layers.1)
+                            || conn.islands[i] == island
+                        {
+                            continue;
+                        }
+                        if conn.island_net(conn.islands[i]) == Some(zone.net.as_str())
+                            && conn.island_net(island) == Some(zone.net.as_str())
+                        {
+                            continue;
+                        }
+                        let (lo, hi) = item.shape.bounds();
+                        let slack = self.rules.max_clearance();
+                        if lo.x > max.x + slack
+                            || hi.x < min.x - slack
+                            || lo.y > max.y + slack
+                            || hi.y < min.y - slack
+                        {
                             continue;
                         }
                         let (required, class) =
-                            self.rules.clearance_between(Some(zone.net.as_str()), Some(other.net.as_str()));
+                            self.rules.clearance_between_nets([zone.net.as_str()], nets_of(conn.islands[i]));
                         let clearance = f64::from(required);
-                        let gap = piece.distance_to_piece(other_piece);
-                        if gap + 0.5 < clearance {
+                        let gap = piece_index::distance(&index, piece, &item.shape, slack);
+                        if gap + 0.5 < clearance && reported.insert(object(item.owner)) {
                             violations.push(Violation {
                                 kind: ViolationKind::Clearance,
                                 message: format!(
                                     "{label} to {}: {:.3} mm gap, {} clearance {:.3} mm required",
-                                    zones::describe(other, self.layer_count),
+                                    self.describe_on(item.owner, &conn.island_nets[conn.islands[i]], &references),
                                     gap / 1000.,
                                     class.name,
                                     clearance / 1000.
                                 ),
-                                at: other_piece.outer[0],
+                                at: item.shape.center(),
+                            });
+                        }
+                    }
+                    for (other_z, other) in self.zones.iter().enumerate().skip(z + 1) {
+                        if other.layer != zone.layer || other.net == zone.net {
+                            continue;
+                        }
+                        for (m, other_piece) in other.fill.iter().enumerate() {
+                            if conn.zone_islands[other_z][m] == island {
+                                continue;
+                            }
+                            let (required, class) =
+                                self.rules.clearance_between(Some(zone.net.as_str()), Some(other.net.as_str()));
+                            let clearance = f64::from(required);
+                            let gap = piece.distance_to_piece(other_piece);
+                            if gap + 0.5 < clearance {
+                                violations.push(Violation {
+                                    kind: ViolationKind::Clearance,
+                                    message: format!(
+                                        "{label} to {}: {:.3} mm gap, {} clearance {:.3} mm required",
+                                        zones::describe(other, self.layer_count),
+                                        gap / 1000.,
+                                        class.name,
+                                        clearance / 1000.
+                                    ),
+                                    at: other_piece.marker(),
+                                });
+                            }
+                        }
+                    }
+                    let edge_gap = boundary.fill_gap(piece);
+                    // Copper ON an edge (crossing the outline or a cutout) is a
+                    // finding even when the edge clearance is nil: the mill cuts it.
+                    // A cutout the fill wholly covers touches none of its edges: a
+                    // stale fill poured before the cutout was made.
+                    let covers_cutout = boundary.fill_covers_cutout(piece);
+                    if !boundary.contains_point(piece.marker())
+                        || edge_gap + 0.5 < edge_clearance
+                        || edge_gap == 0.
+                        || covers_cutout
+                    {
+                        violations.push(Violation {
+                            kind: ViolationKind::BoardEdge,
+                            message: format!(
+                                "{label} is outside the board or within {:.3} mm of its edge",
+                                edge_clearance / 1000.
+                            ),
+                            at: piece.marker(),
+                        });
+                    }
+                }
+            }
+            DrcStage::Edges => {
+                let mut reported = BTreeSet::new();
+                for item in &conn.items {
+                    let center = item.shape.center();
+                    let gap = boundary.copper_gap(&item.shape);
+                    if (!boundary.contains_point(center) || gap + 0.5 < edge_clearance || gap == 0.)
+                        && reported.insert(object(item.owner))
+                    {
+                        violations.push(Violation {
+                            kind: ViolationKind::BoardEdge,
+                            message: format!(
+                                "{} is outside the board or within {:.3} mm of its edge",
+                                self.describe(item.owner, &references),
+                                edge_clearance / 1000.
+                            ),
+                            at: center,
+                        });
+                    }
+                }
+                // Every track at least as wide as its net asks for; an island shorting two
+                // nets is already a finding, and asks for its widest.
+                let mut reported = BTreeSet::new();
+                for (i, item) in conn.items.iter().enumerate() {
+                    let CopperRef::Track { track, .. } = item.owner else { continue };
+                    let t = &self.tracks[track];
+                    let nets = &conn.island_nets[conn.islands[i]];
+                    let (required, rule) = match conn.island_net(conn.islands[i]) {
+                        Some(net) if self.rules.net_widths.contains_key(net) => {
+                            (self.rules.width_for(net), format!("{net}'s width"))
+                        }
+                        _ => {
+                            let class = self.rules.class_of_nets(nets.iter().map(String::as_str));
+                            let widest = nets
+                                .iter()
+                                .map(|n| self.rules.width_for(n))
+                                .max()
+                                .unwrap_or(class.track_width);
+                            (widest, format!("{} width", class.name))
+                        }
+                    };
+                    if t.width < required && reported.insert(track) {
+                        violations.push(Violation {
+                            kind: ViolationKind::TrackWidth,
+                            message: format!(
+                                "track on {}{}: {:.3} mm wide, {rule} {:.3} mm required",
+                                layer_name(t.layer, self.layer_count),
+                                if nets.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" ({})", nets.iter().cloned().collect::<Vec<_>>().join(", "))
+                                },
+                                f64::from(t.width) / 1000.,
+                                f64::from(required) / 1000.
+                            ),
+                            at: t.points.first().copied().unwrap_or_default(),
+                        });
+                    }
+                }
+                // Courtyards side by side: a part's own on the side it is mounted on,
+                // and a drawn back courtyard on the other.
+                let overlap = |a: Option<(Point, Point)>, b: Option<(Point, Point)>| match (a, b) {
+                    (Some((a0, a1)), Some((b0, b1))) => a0.x < b1.x && b0.x < a1.x && a0.y < b1.y && b0.y < a1.y,
+                    _ => false,
+                };
+                for (i, a) in self.placements.iter().enumerate() {
+                    for b in &self.placements[i + 1..] {
+                        if [true, false].into_iter().any(|top| overlap(a.courtyard_on(top), b.courtyard_on(top))) {
+                            violations.push(Violation {
+                                kind: ViolationKind::Courtyard,
+                                message: format!(
+                                    "Courtyards of {} and {} overlap",
+                                    references.get(&a.component).map_or("?", String::as_str),
+                                    references.get(&b.component).map_or("?", String::as_str)
+                                ),
+                                at: Point::new((a.at.x + b.at.x) / 2, (a.at.y + b.at.y) / 2),
                             });
                         }
                     }
                 }
-                let edge_gap = piece
-                    .edges()
-                    .flat_map(|(a, b)| {
-                        let edge = Shape::segment(a, b, 0);
-                        self.outline_edges()
-                            .map(move |(c, d)| edge.distance(&Shape::segment(c, d, 0)))
-                    })
-                    .fold(f64::INFINITY, f64::min);
-                // Copper ON an edge (crossing the outline or a cutout) is a
-                // finding even when the edge clearance is nil: the mill cuts it.
-                // A cutout the fill wholly covers touches none of its edges: a
-                // stale fill poured before the cutout was made.
-                let covers_cutout = self.cutouts.iter().any(|c| piece.contains(c.points[0]));
-                if !self.outline_contains(piece.outer[0])
-                    || edge_gap + 0.5 < edge_clearance
-                    || edge_gap == 0.
-                    || covers_cutout
-                {
+            }
+            DrcStage::Holes => {
+                // A one-layer board has no bottom copper: a surface-mount pad that would
+                // face the bottom (a back pad of a top part) has nowhere to go.
+                if self.layer_count == 1 {
+                    for placement in self.placements.iter().filter(|p| p.has_back_copper_pad()) {
+                        violations.push(Violation {
+                            kind: ViolationKind::MissingPad,
+                            message: format!(
+                                "{} has pads on the back copper, which a one-layer board does not have",
+                                references.get(&placement.component).map_or("?", String::as_str)
+                            ),
+                            at: placement.at,
+                        });
+                    }
+                    // Nor can a pad's vias go through to a layer that is not there.
+                    for placement in self.placements.iter().filter(|p| p.footprint.pads.iter().any(|pad| pad.vias.is_some())) {
+                        violations.push(Violation {
+                            kind: ViolationKind::MissingPad,
+                            message: format!(
+                                "{} has vias in its pads, which a one-layer board cannot carry",
+                                references.get(&placement.component).map_or("?", String::as_str)
+                            ),
+                            at: placement.at,
+                        });
+                    }
+                }
+                let ring = self.rules.min_annular_ring;
+                for placement in &self.placements {
+                    for pad in &placement.footprint.pads {
+                        if let Some(have) = pad.annular_ring().filter(|r| *r < ring) {
+                            let reference = references.get(&placement.component).map_or("?", String::as_str);
+                            let name = if pad.number.is_empty() { "unnumbered pad".to_owned() } else { format!("pad {}", pad.number) };
+                            violations.push(Violation {
+                                kind: ViolationKind::AnnularRing,
+                                message: format!(
+                                    "{reference} {name}: annular ring {:.3} mm, {:.3} mm required",
+                                    f64::from(have) / 1000.,
+                                    f64::from(ring) / 1000.
+                                ),
+                                at: placement.transform(pad.at),
+                            });
+                        }
+                    }
+                }
+                for via in &self.all_vias() {
+                    let have = (via.diameter - via.drill) / 2;
+                    if have < ring {
+                        violations.push(Violation {
+                            kind: ViolationKind::AnnularRing,
+                            message: format!(
+                                "Via: annular ring {:.3} mm, {:.3} mm required",
+                                f64::from(have) / 1000.,
+                                f64::from(ring) / 1000.
+                            ),
+                            at: via.at,
+                        });
+                    }
+                }
+                let mut reported_holes = BTreeSet::new();
+                violations.extend(self.hole_findings(&conn, &references, &mut reported_holes, boundary));
+                violations.extend(self.hole_to_copper_findings(netlist, &conn, &references, &reported_holes));
+            }
+            DrcStage::Nets => {
+                for net in netlist.nets.iter().filter(|n| n.pins.len() > 1) {
+                    for pin in &net.pins {
+                        if let Some(placement) = self.placement(pin.component_id)
+                            && !placement
+                                .footprint
+                                .pads
+                                .iter()
+                                .any(|p| p.number == pin.number)
+                        {
+                            violations.push(Violation {
+                                kind: ViolationKind::MissingPad,
+                                message: format!(
+                                    "{} pin {} (net {}) has no pad in footprint {}",
+                                    pin.reference, pin.number, net.name, placement.footprint.name
+                                ),
+                                at: placement.at,
+                            });
+                        }
+                    }
+                }
+                violations.extend(self.stitching_findings(netlist));
+                for wire in self.ratsnest(&conn) {
                     violations.push(Violation {
-                        kind: ViolationKind::BoardEdge,
-                        message: format!(
-                            "{label} is outside the board or within {:.3} mm of its edge",
-                            edge_clearance / 1000.
-                        ),
-                        at: piece.outer[0],
+                        kind: ViolationKind::Unrouted,
+                        message: format!("Unrouted connection in net {}", wire.net),
+                        at: Point::new((wire.a.x + wire.b.x) / 2, (wire.a.y + wire.b.y) / 2),
                     });
                 }
             }
         }
-        let mut reported = BTreeSet::new();
-        for item in &conn.items {
-            let center = item.shape.center();
-            let gap = self
-                .outline_edges()
-                .map(|(a, b)| item.shape.distance(&Shape::segment(a, b, 0)))
-                .fold(f64::INFINITY, f64::min);
-            if (!self.outline_contains(center) || gap + 0.5 < edge_clearance || gap == 0.)
-                && reported.insert(object(item.owner))
-            {
-                violations.push(Violation {
-                    kind: ViolationKind::BoardEdge,
-                    message: format!(
-                        "{} is outside the board or within {:.3} mm of its edge",
-                        self.describe(item.owner, &references),
-                        edge_clearance / 1000.
-                    ),
-                    at: center,
-                });
-            }
-        }
-        // Every track at least as wide as its net asks for; an island shorting two
-        // nets is already a finding, and asks for its widest.
-        let mut reported = BTreeSet::new();
-        for (i, item) in conn.items.iter().enumerate() {
-            let CopperRef::Track { track, .. } = item.owner else { continue };
-            let t = &self.tracks[track];
-            let nets = &conn.island_nets[conn.islands[i]];
-            let (required, rule) = match conn.island_net(conn.islands[i]) {
-                Some(net) if self.rules.net_widths.contains_key(net) => {
-                    (self.rules.width_for(net), format!("{net}'s width"))
-                }
-                _ => {
-                    let class = self.rules.class_of_nets(nets.iter().map(String::as_str));
-                    let widest = nets
-                        .iter()
-                        .map(|n| self.rules.width_for(n))
-                        .max()
-                        .unwrap_or(class.track_width);
-                    (widest, format!("{} width", class.name))
-                }
-            };
-            if t.width < required && reported.insert(track) {
-                violations.push(Violation {
-                    kind: ViolationKind::TrackWidth,
-                    message: format!(
-                        "track on {}{}: {:.3} mm wide, {rule} {:.3} mm required",
-                        layer_name(t.layer, self.layer_count),
-                        if nets.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" ({})", nets.iter().cloned().collect::<Vec<_>>().join(", "))
-                        },
-                        f64::from(t.width) / 1000.,
-                        f64::from(required) / 1000.
-                    ),
-                    at: t.points.first().copied().unwrap_or_default(),
-                });
-            }
-        }
-        // Courtyards side by side: a part's own on the side it is mounted on,
-        // and a drawn back courtyard on the other.
-        let overlap = |a: Option<(Point, Point)>, b: Option<(Point, Point)>| match (a, b) {
-            (Some((a0, a1)), Some((b0, b1))) => a0.x < b1.x && b0.x < a1.x && a0.y < b1.y && b0.y < a1.y,
-            _ => false,
-        };
-        for (i, a) in self.placements.iter().enumerate() {
-            for b in &self.placements[i + 1..] {
-                if [true, false].into_iter().any(|top| overlap(a.courtyard_on(top), b.courtyard_on(top))) {
-                    violations.push(Violation {
-                        kind: ViolationKind::Courtyard,
-                        message: format!(
-                            "Courtyards of {} and {} overlap",
-                            references.get(&a.component).map_or("?", String::as_str),
-                            references.get(&b.component).map_or("?", String::as_str)
-                        ),
-                        at: Point::new((a.at.x + b.at.x) / 2, (a.at.y + b.at.y) / 2),
-                    });
-                }
-            }
-        }
-        // A one-layer board has no bottom copper: a surface-mount pad that would
-        // face the bottom (a back pad of a top part) has nowhere to go.
-        if self.layer_count == 1 {
-            for placement in self.placements.iter().filter(|p| p.has_back_copper_pad()) {
-                violations.push(Violation {
-                    kind: ViolationKind::MissingPad,
-                    message: format!(
-                        "{} has pads on the back copper, which a one-layer board does not have",
-                        references.get(&placement.component).map_or("?", String::as_str)
-                    ),
-                    at: placement.at,
-                });
-            }
-            // Nor can a pad's vias go through to a layer that is not there.
-            for placement in self.placements.iter().filter(|p| p.footprint.pads.iter().any(|pad| pad.vias.is_some())) {
-                violations.push(Violation {
-                    kind: ViolationKind::MissingPad,
-                    message: format!(
-                        "{} has vias in its pads, which a one-layer board cannot carry",
-                        references.get(&placement.component).map_or("?", String::as_str)
-                    ),
-                    at: placement.at,
-                });
-            }
-        }
-        let ring = self.rules.min_annular_ring;
-        for placement in &self.placements {
-            for pad in &placement.footprint.pads {
-                if let Some(have) = pad.annular_ring().filter(|r| *r < ring) {
-                    let reference = references.get(&placement.component).map_or("?", String::as_str);
-                    let name = if pad.number.is_empty() { "unnumbered pad".to_owned() } else { format!("pad {}", pad.number) };
-                    violations.push(Violation {
-                        kind: ViolationKind::AnnularRing,
-                        message: format!(
-                            "{reference} {name}: annular ring {:.3} mm, {:.3} mm required",
-                            f64::from(have) / 1000.,
-                            f64::from(ring) / 1000.
-                        ),
-                        at: placement.transform(pad.at),
-                    });
-                }
-            }
-        }
-        for via in &self.all_vias() {
-            let have = (via.diameter - via.drill) / 2;
-            if have < ring {
-                violations.push(Violation {
-                    kind: ViolationKind::AnnularRing,
-                    message: format!(
-                        "Via: annular ring {:.3} mm, {:.3} mm required",
-                        f64::from(have) / 1000.,
-                        f64::from(ring) / 1000.
-                    ),
-                    at: via.at,
-                });
-            }
-        }
-        violations.extend(self.hole_findings(&conn, &references));
-        for net in netlist.nets.iter().filter(|n| n.pins.len() > 1) {
-            for pin in &net.pins {
-                if let Some(placement) = self.placement(pin.component_id)
-                    && !placement
-                        .footprint
-                        .pads
-                        .iter()
-                        .any(|p| p.number == pin.number)
-                {
-                    violations.push(Violation {
-                        kind: ViolationKind::MissingPad,
-                        message: format!(
-                            "{} pin {} (net {}) has no pad in footprint {}",
-                            pin.reference, pin.number, net.name, placement.footprint.name
-                        ),
-                        at: placement.at,
-                    });
-                }
-            }
-        }
-        violations.extend(self.stitching_findings(netlist));
-        for wire in self.ratsnest(&conn) {
-            violations.push(Violation {
-                kind: ViolationKind::Unrouted,
-                message: format!("Unrouted connection in net {}", wire.net),
-                at: Point::new((wire.a.x + wire.b.x) / 2, (wire.a.y + wire.b.y) / 2),
-            });
-        }
-        violations.sort_by(|a, b| (a.kind, &a.message, a.at).cmp(&(b.kind, &b.message, b.at)));
-        violations
     }
     pub fn validate(&self, components: &BTreeSet<Uuid>) -> Result<(), String> {
         let valid = |p: Point| p.x.abs_diff(0) <= 100_000_000 && p.y.abs_diff(0) <= 100_000_000;
         let size = |v: i32| (1..=100_000_000).contains(&v);
-        if !(1..=32).contains(&self.layer_count) {
+        if !(1..=MAX_COPPER_LAYERS).contains(&self.layer_count) {
             return Err("Boards need between 1 and 32 copper layers".into());
         }
-        if self.outline.len() < 3 || self.outline.iter().any(|p| !valid(*p)) {
+        if self.stackup.as_ref().is_some_and(|stackup| stackup.layer_count() != self.layer_count) {
+            return Err("The board's physical stack and copper layer count disagree".into());
+        }
+        if self.outline.polygon().is_some_and(|points| points.len() < 3 || points.iter().any(|&p| !valid(p))) {
             return Err("Board outline needs at least three valid points".into());
         }
         let r = &self.rules;
@@ -3041,6 +3265,7 @@ impl Board {
             || !(0..=10_000).contains(&r.mask_expansion)
             || !(0..=10_000).contains(&r.min_annular_ring)
             || !(0..=10_000).contains(&r.min_hole_spacing)
+            || !(0..=10_000).contains(&r.hole_to_copper_clearance)
         {
             return Err("Invalid design rules".into());
         }
@@ -3111,14 +3336,17 @@ impl Board {
         if !self.cutouts.iter().all(|c| ids.insert(c.id)) {
             return Err("Two board cutouts share an id".into());
         }
-        for (n, c) in self.cutouts.iter().enumerate() {
-            if c.points.iter().any(|q| !valid(*q)) {
-                return Err(format!("Cutout {} has a corner off the drawing area", n + 1));
-            }
-            // Each against the ones before it, so of two that overlap the later
-            // one, the one just drawn, is named.
-            if let Some(problem) = self.cutout_problem_among(&c.points, &self.cutouts[..n], None) {
-                return Err(format!("Cutout {} {problem}", n + 1));
+        if self.curved_boundary()?.is_none() {
+            for (n, c) in self.cutouts.iter().enumerate() {
+                let points = c.points.polygon().expect("legacy polygon cutout");
+                if points.iter().any(|&q| !valid(q)) {
+                    return Err(format!("Cutout {} has a corner off the drawing area", n + 1));
+                }
+                // Check each cutout against the preceding ones so the last
+                // addition is named when two cutouts overlap.
+                if let Some(problem) = self.cutout_problem_among(points, &self.cutouts[..n], None) {
+                    return Err(format!("Cutout {} {problem}", n + 1));
+                }
             }
         }
         for t in &self.tracks {
@@ -3219,7 +3447,7 @@ impl Document {
             // capacitor grew a fitted 40 × 19 mm board to 40 × 21 (the eCAD re-audit's
             // B10 and item 16).
             let homeless = self.seat_in_free_room(&added);
-            if !homeless.is_empty() {
+            if !homeless.is_empty() && !self.board.profile_is_curved() {
                 let (min, _) = self.board.outline_bounds();
                 let top = self
                     .board
@@ -3252,7 +3480,7 @@ impl Document {
     pub fn place_by_nets(&mut self) {
         let order = self.placement_order();
         let homeless = self.seat_in_free_room(&order);
-        if !homeless.is_empty() {
+        if !homeless.is_empty() && !self.board.profile_is_curved() {
             let (min, _) = self.board.outline_bounds();
             let top = self
                 .board
@@ -3275,6 +3503,13 @@ impl Document {
     /// side and its rotation. Returns the ones with no room anywhere, left where
     /// they were.
     fn seat_in_free_room(&mut self, ids: &[Uuid]) -> Vec<Uuid> {
+        match self.board.curved_boundary() {
+            Ok(profile) => self.seat_inside_boundary(ids, profile.as_ref().map(|p| p as &dyn BoardEdgeGeometry)),
+            Err(_) => ids.to_vec(),
+        }
+    }
+
+    fn seat_inside_boundary(&mut self, ids: &[Uuid], boundary: Option<&dyn BoardEdgeGeometry>) -> Vec<Uuid> {
         let mut pending: BTreeSet<Uuid> = ids.iter().copied().collect();
         let mut nets_of: BTreeMap<Uuid, Vec<usize>> = BTreeMap::new();
         for (n, net) in self.netlist().nets.iter().enumerate() {
@@ -3285,7 +3520,7 @@ impl Document {
                 }
             }
         }
-        let (min, max) = self.board.outline_bounds();
+        let (min, max) = boundary.unwrap_or(&self.board).bounds();
         let clearance = f64::from(self.board.rules.max_clearance());
         let gap = f64::from(SEAT_GAP);
         let mut homeless = vec![];
@@ -3376,11 +3611,9 @@ impl Document {
                     Point::new(c0.x, c1.y).offset(at),
                     Point::new(c1.x, c0.y).offset(at),
                 ];
-                corners.iter().all(|&p| self.board.outline_contains(p))
-                    && self
-                        .board
-                        .outline_edges()
-                        .all(|(a, b)| body.distance(&Shape::segment(a, b, 0)) >= gap)
+                let boundary = boundary.unwrap_or(&self.board);
+                corners.iter().all(|&p| boundary.contains_point(p))
+                    && boundary.copper_gap(&body) >= gap
                     && courtyards.iter().all(|c| body.distance(c) >= gap)
                     && back.is_none_or(|(b0, b1)| {
                         let back = Shape::Rect { min: b0.offset(at), max: b1.offset(at) };
@@ -3402,6 +3635,10 @@ impl Document {
     /// Pack all placements in rows inside the outline, keeping connected parts together.
     pub fn auto_place(&mut self) {
         let order = self.placement_order();
+        if self.board.profile_is_curved() {
+            self.seat_in_free_room(&order);
+            return;
+        }
         let (min, _) = self.board.outline_bounds();
         self.pack(&order, min.y + PLACEMENT_SPACING);
         let (min, max) = self.board.outline_bounds();
@@ -3521,11 +3758,14 @@ impl Document {
         }
         let bottom = cursor.y + row_height + PLACEMENT_SPACING;
         if bottom > max.y && self.board.outline_is_rectangle() {
-            self.board.outline = rectangle(min, Point::new(max.x, snap_up(bottom, 1000)));
+            self.board.outline = rectangle(min, Point::new(max.x, snap_up(bottom, 1000))).into();
         }
     }
     /// Resize a rectangular outline around all courtyards with a margin.
     pub fn fit_board_outline(&mut self, margin: i32) {
+        if self.board.outline.is_curved() {
+            return;
+        }
         let corners: Vec<Point> = self
             .board
             .placements
@@ -3536,7 +3776,10 @@ impl Document {
             })
             .chain(self.board.tracks.iter().flat_map(|t| t.points.clone()))
             .chain(self.board.vias.iter().map(|v| v.at))
-            .chain(self.board.cutouts.iter().flat_map(|c| c.points.clone()))
+            .chain(self.board.cutouts.iter().flat_map(|cutout| {
+                let (min, max) = cutout.points.grid_bounds();
+                [min, max]
+            }))
             .collect();
         if let Some((min, max)) = bounds_of(&corners) {
             self.board.outline = rectangle(
@@ -3545,7 +3788,7 @@ impl Document {
                     snap_down(min.y - margin, 1000),
                 ),
                 Point::new(snap_up(max.x + margin, 1000), snap_up(max.y + margin, 1000)),
-            );
+            ).into();
         }
     }
     /// The schematic net each drawn track carries, for the tracks whose copper island

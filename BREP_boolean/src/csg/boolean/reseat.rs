@@ -1,4 +1,4 @@
-//! Operand seam re-seat (lane X row 11b, `BREP_SEAM_RESEAT`).
+//! Operand seam re-seat (lane X row 11b).
 //!
 //! A cylinder grazing a planar wall of the other operand from inside touches
 //! it along one generatrix, and the boolean cuts the cylinder's wall there.
@@ -33,14 +33,6 @@ use crate::{NurbsCurve, NurbsSurface, Vec3, Vec4};
 use rustc_hash::FxHashMap as HashMap;
 use std::borrow::Cow;
 
-/// The re-seat is on by default; `BREP_SEAM_RESEAT=0` (or `off`) disables it.
-/// Promoted on the 239-document census (0 documents differ) and the tangent
-/// bore's paired timing (8.05 -> 7.67 ms, 9F/21E/12V -> 8F/18E/10V).
-pub(super) fn seam_reseat_enabled() -> bool {
-    switch!("BREP_SEAM_RESEAT", true)
-}
-
-
 /// Which contacts a re-seat reads: a plane of the other operand along a
 /// generatrix (the original re-seat), and a cylinder of the other operand
 /// tangent from outside (`BREP_SEAM_RESEAT_CYLINDERS`).
@@ -60,9 +52,14 @@ pub(super) struct ContactKinds {
 /// as the plane case does. Under it the raw API (no later references given)
 /// re-seats these cylinder walls only; the plane re-seat keeps its gate.
 /// `check` builds both ways, prints one `boolean.seam_reseat_cylinders`
-/// line, and returns the body built without it. With the retry
-/// ([`seam_reseat_retry_enabled`]) a boolean that builds as given is never
-/// re-seated, so on by default it acts only where the plain boolean refuses.
+/// line, and returns the body built without it. The boolean runs on the
+/// operands as given first, and the re-seat is computed and built (with
+/// `BREP_COSURFACE_TANGENT_CYLINDERS` on) only when that refuses, so a
+/// boolean that builds as given is never re-seated; `check` prints what the
+/// retry gives and returns the first attempt. Measured on the dense-holes
+/// grids, a re-seat applied at every cut moves seams that a later cut meets,
+/// and that cut then fails where the plain body would have built; every
+/// single step built from a plain operand.
 pub(super) fn seam_reseat_cylinders_mode() -> crate::env_read::Mode {
     crate::mode_switch!("BREP_SEAM_RESEAT_CYLINDERS", true)
 }
@@ -233,10 +230,11 @@ fn tangent_contact(wall: &FaceRecord, other: &BrepSolid, weld: f64) -> Option<Co
     }
 }
 
-/// The one cylinder face of `other` tangent to the cylinder `wall` from
+/// The seam line to re-seat the cylinder `wall` onto, chosen by
+/// [`ranked_seam_line`] over the cylinder faces of `other` tangent to it from
 /// outside along a generatrix (parallel axes, the axes the radii's sum apart
-/// within `weld`), or `None` (no such face, or two). The contact line runs
-/// through `wall`'s axis point toward the other's.
+/// within `weld`). Each contact line runs through `wall`'s axis point toward
+/// the other's.
 fn cylinder_contact(wall: &FaceRecord, other: &BrepSolid, weld: f64) -> Option<Contact> {
     let Some(crate::AnalyticSurface::RuledRevolution { frame, rho0, rho1, .. }) = wall.surface.analytic() else {
         return None;
@@ -274,13 +272,7 @@ fn cylinder_contact(wall: &FaceRecord, other: &BrepSolid, weld: f64) -> Option<C
         });
         contacts.push((Contact { point, axis: frame.axis }, edged));
     }
-    if edged_contact_choice_enabled() {
-        return ranked_seam_line(wall, frame.axis, *rho0, &contacts, other, weld);
-    }
-    match contacts.len() {
-        1 => contacts.pop().map(|(contact, _)| contact),
-        _ => None,
-    }
+    ranked_seam_line(wall, frame.axis, *rho0, &contacts, other, weld)
 }
 
 /// The seam line to re-seat a cylinder wall onto, ranked over the carrier's
@@ -346,26 +338,6 @@ fn ranked_seam_line(wall: &FaceRecord, axis: Vec3, radius: f64, contacts: &[(Con
     (score < current).then_some(Contact { point, axis })
 }
 
-/// `BREP_SEAM_RESEAT_CYLINDERS_RETRY` (default on; acts only under
-/// [`seam_reseat_cylinders_mode`]): the boolean runs on the operands as given
-/// first, and the re-seat is computed and built (with
-/// `BREP_COSURFACE_TANGENT_CYLINDERS` on) only when that refuses; `check`
-/// prints what the retry gives and returns the first attempt. Measured on
-/// the dense-holes grids, a re-seat applied at every cut moves seams that a
-/// later cut meets, and that cut then fails where the plain body would have
-/// built; every single step built from a plain operand.
-pub(super) fn seam_reseat_retry_enabled() -> bool {
-    switch!("BREP_SEAM_RESEAT_CYLINDERS_RETRY", true)
-}
-
-/// `BREP_SEAM_RESEAT_EDGED_CONTACT` (default on; acts only under
-/// [`seam_reseat_cylinders_mode`]): the cylinder re-seat chooses its line by
-/// [`ranked_seam_line`] instead of re-seating onto a lone contact. `=0`
-/// restores the lone-contact rule.
-fn edged_contact_choice_enabled() -> bool {
-    switch!("BREP_SEAM_RESEAT_EDGED_CONTACT", true)
-}
-
 // Re-seating changes carrier/curve/pcurve coordinates, never record order,
 // ids or coedge incidence. These readings therefore remain valid across all
 // admitted walls of one operand. Keep the first slot for duplicate face ids,
@@ -402,12 +374,8 @@ impl ReseatTopology {
     }
 }
 
-fn topology_memo_enabled() -> bool {
-    switch!("BREP_RESEAT_TOPOLOGY_MEMO", true)
-}
-
 fn reseat_operand(solid: &BrepSolid, other: &BrepSolid, later: &[String], weld: f64, kinds: ContactKinds) -> Option<BrepSolid> {
-    reseat_operand_indexed(solid, other, later, weld, topology_memo_enabled(), kinds)
+    reseat_operand_indexed(solid, other, later, weld, true, kinds)
 }
 
 fn reseat_operand_indexed(solid: &BrepSolid, other: &BrepSolid, later: &[String], weld: f64, indexed: bool, kinds: ContactKinds) -> Option<BrepSolid> {

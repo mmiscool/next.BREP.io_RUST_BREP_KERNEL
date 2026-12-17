@@ -32,8 +32,7 @@
 //!
 //! A span whose weights are all equal has no root, takes the 8-point rule on
 //! one panel, and so reads BIT FOR BIT what it read before this rule existed;
-//! that is most of every model. `BREP_MASS_RATIONAL_RULE=0` forces that path
-//! everywhere, which is the A/B switch for the cost.
+//! that is most of every model.
 use super::*;
 use crate::curve::knot_find_span;
 
@@ -143,13 +142,6 @@ impl Panel {
 /// bit for bit the rule the integrator had before this module.
 fn whole(lo: f64, hi: f64) -> Vec<Panel> {
     vec![Panel { lo, hi, order: GAUSS_COUNT }]
-}
-
-/// `BREP_MASS_RATIONAL_RULE=0` keeps one base-order panel per span
-/// everywhere — the A/B switch for this rule's cost, and the way a reading is
-/// compared against what the integrator read before it.
-pub(super) fn rational_rule_on() -> bool {
-    switch!("BREP_MASS_RATIONAL_RULE", true)
 }
 
 // --- the weight polynomial and its roots ------------------------------------
@@ -409,8 +401,7 @@ fn window(knots: &[f64], degree: usize, count: usize, parameter: f64) -> std::op
 
 /// The panels of one knot span `[lo, hi]` of `curve`, from its own weights.
 pub fn curve_panels(curve: &NurbsCurve, lo: f64, hi: f64) -> Result<Vec<Panel>, String> {
-    if !rational_rule_on()
-        || !(hi > lo)
+    if !(hi > lo)
         || curve.degree == 0
         || !inside_domain(&curve.knots, curve.degree, lo, hi)
     {
@@ -534,13 +525,23 @@ pub struct SurfaceRules {
     /// cell that asks; the inner `None` when there is none to read on.
     /// Owned (taken and restored around each read), so the rules stay `Send`.
     local_area: Option<Option<Box<FaceRecord>>>,
+    pub(super) ruled_area_mode: crate::env_read::Mode,
+    pub(super) ruled_area: super::ruled_revolution::AreaReader,
 }
 
 impl SurfaceRules {
     pub fn new(surface: &NurbsSurface) -> Result<Self, String> {
         let (u_breaks, v_breaks) = super::surface_breaks(surface)?;
         let cells = vec![None; u_breaks.len().saturating_sub(1) * v_breaks.len().saturating_sub(1)];
-        Ok(Self { u_breaks, v_breaks, cells, station_identity: super::cell_memo::identity(surface), local_area: None })
+        Ok(Self {
+            u_breaks,
+            v_breaks,
+            cells,
+            station_identity: super::cell_memo::identity(surface),
+            local_area: None,
+            ruled_area_mode: crate::env_read::Mode::Off,
+            ruled_area: super::ruled_revolution::AreaReader::default(),
+        })
     }
 
     /// `face` (whose carrier these rules were made for) translated to
@@ -551,7 +552,7 @@ impl SurfaceRules {
     /// next cell rebuilds it). The weights and knots are the carrier's own,
     /// so the cached roots and panels serve the translated copy unchanged.
     pub(super) fn take_local_area_face(&mut self, face: &FaceRecord) -> Option<Box<FaceRecord>> {
-        if !super::integration::area_local_frame_on() {
+        if !super::integration::area_local_frame_switch() {
             return None;
         }
         match self.local_area.take() {
@@ -591,7 +592,7 @@ impl SurfaceRules {
         cell: [f64; 4],
     ) -> Result<(Vec<Panel>, Vec<Panel>), String> {
         let [u_lo, u_hi, v_lo, v_hi] = cell;
-        if !rational_rule_on() || self.cells.is_empty() {
+        if self.cells.is_empty() {
             return Ok((whole(u_lo, u_hi), whole(v_lo, v_hi)));
         }
         let started = super::profile::profile_started();

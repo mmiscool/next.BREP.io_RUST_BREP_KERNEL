@@ -29,7 +29,12 @@ use crate::{KernelRefusal, NurbsCurve, Vec3};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 /// Whether the turned-rim canonicalisation runs.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn turned_rim_on() -> bool {
+    turned_rim_switch()
+}
+
+pub(crate) fn turned_rim_switch() -> bool {
     switch!("BREP_FILLET_TURNED_RIM", true)
 }
 

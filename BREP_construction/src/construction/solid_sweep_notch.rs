@@ -25,7 +25,12 @@ use crate::{NurbsCurve, NurbsSurface, Vec3, Vec4};
 use std::collections::{HashMap, HashSet};
 
 /// The switch for [`notch_less`] (default on; `=0` answers None).
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn notch_less_on() -> bool {
+    notch_less_on_switch()
+}
+
+pub(crate) fn notch_less_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_NOTCH", true)
 }
 
@@ -33,7 +38,7 @@ pub fn notch_less_on() -> bool {
 /// face plane of a convex workpiece (module docs); `None` elsewhere, or with
 /// `BREP_SWEEP_NOTCH=0`.
 pub fn notch_less(workpiece: &BrepSolid, sweep: &BrepSolid) -> Option<BrepSolid> {
-    if !notch_less_on() {
+    if !notch_less_on_switch() {
         return None;
     }
     // A decline below that names no reason reads as this one.

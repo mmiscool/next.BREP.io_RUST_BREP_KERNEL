@@ -224,6 +224,9 @@ pub(super) enum Shape {
     Round(f64),
     Chamfer { faces: [u64; 2], distances: [f64; 2] },
     Conic { setback: f64, rho: f64 },
+    /// `BREP_FILLET_G2_TURNED`: the order-2 blend at the tangent offset given, bending with
+    /// radius `center` at its middle ([`super::g2_turned`]).
+    G2 { offset: f64, center: f64 },
 }
 
 /// The lane's round of radius `r`.
@@ -266,6 +269,7 @@ pub(super) fn build_run(solid: &BrepSolid, edge_id: u64, picked: &[u64], shape: 
             }
             setback
         }
+        Shape::G2 { offset, .. } => offset,
     };
     if solid.shells.len() != 1 || !(r > 0.0) || !r.is_finite() {
         return None;
@@ -430,9 +434,10 @@ pub(super) fn build_run(solid: &BrepSolid, edge_id: u64, picked: &[u64], shape: 
         Arc(S, f64),
         Line,
         Conic(S, f64),
+        Quintic([S; 6]),
     }
     let (foot, touch, middle) = match shape {
-        Shape::Round(r) => {
+        Shape::Round(r) | Shape::G2 { offset: r, .. } => {
             let material_inside = ball_out.dot(corner3.sub(centre)) > 0.0;
             let reach = if material_inside == convex { big - r } else { big + r };
             if !(reach > 0.0) {
@@ -472,6 +477,16 @@ pub(super) fn build_run(solid: &BrepSolid, edge_id: u64, picked: &[u64], shape: 
         }
     };
     let _ = n;
+    // The order-2 section between the round's contacts.
+    let middle = match (shape, middle) {
+        (Shape::G2 { center, .. }, Middle::Arc(o, _)) => {
+            let p = |s: S| [s.rho, s.a];
+            let q = super::g2_turned::section(p(corner), p(foot), p(touch), p(o), big, center)?;
+            Middle::Quintic(q.map(|v| S { rho: v[0], a: v[1] }))
+        }
+        (Shape::G2 { .. }, _) => return None,
+        (_, middle) => middle,
+    };
     // Both contacts on their faces, in the middle section.
     if !inside(other, to3(foot, e0)) || !balls.iter().any(|b| inside(b, to3(touch, e0))) {
         return None;
@@ -498,6 +513,13 @@ pub(super) fn build_run(solid: &BrepSolid, edge_id: u64, picked: &[u64], shape: 
                 let pole = |p: Vec3, w: f64| crate::Vec4 { x: p.x * w, y: p.y * w, z: p.z * w, w };
                 NurbsCurve::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![pole(f3, 1.0), pole(a3, w), pole(t3, 1.0)]).ok()?
             }
+            Middle::Quintic(q) => {
+                let poles = q.iter().map(|s| {
+                    let p = to3(*s, along);
+                    crate::Vec4 { x: p.x, y: p.y, z: p.z, w: 1.0 }
+                });
+                NurbsCurve::new(5, [[0.0; 6], [1.0; 6]].concat(), poles.collect()).ok()?
+            }
         };
         Some(vec![crate::make_line(c3, f3).ok()?, wall, arc(centre, t3, c3, big)?])
     };
@@ -505,6 +527,7 @@ pub(super) fn build_run(solid: &BrepSolid, edge_id: u64, picked: &[u64], shape: 
     match middle {
         Middle::Arc(o, r) => section_points.extend([o.add(u.scale(r)), o.add(u.scale(-r)), o.add(S { rho: r, a: 0.0 }), o.add(S { rho: -r, a: 0.0 })]),
         Middle::Conic(apex, _) => section_points.push(apex),
+        Middle::Quintic(q) => section_points.extend(q),
         Middle::Line => {}
     }
     // The wall is the profile's second curve's face; the rest is scaffold.

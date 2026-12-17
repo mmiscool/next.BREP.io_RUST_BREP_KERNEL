@@ -400,7 +400,7 @@ impl<'a> SolidBuilder<'a> {
                 self.supplied_loop_pcurve(surface, surface_ref, *edge_id, *forward, pcurve_tol)?;
             let edge = self.edge_record(*edge_id).clone();
             let lap = loop_lap(4, lap);
-            let precision = if supplied.is_none() && switch!("BREP_STEP_MASS_TRIM_TRACKING", true) {
+            let precision = if supplied.is_none() {
                 improved_projected_analytic_trim(surface, &edge, *forward, pcurve_tol)
             } else {
                 None
@@ -827,13 +827,7 @@ impl<'a> SolidBuilder<'a> {
             // and the gap-fill then bridges the face's own half (measured: a
             // half cone read 242.35875 mm2 against pi r s / 2 = 242.26184).
             let leading = whole_jump(coord(placed[1].start), coord(placed[0].end));
-            let shift = if closing != 0.0 {
-                closing
-            } else if switch!("BREP_STEP_SEAM_LEADING_SHIFT", true) {
-                leading
-            } else {
-                0.0
-            };
+            let shift = if closing != 0.0 { closing } else { leading };
             if span > 1e-12 && shift != 0.0 {
                 let (du, dv) = if axis == 0 { (shift, 0.0) } else { (0.0, shift) };
                 let shifted = shift_pcurve(&placed[0].pcurve, du, dv)?;
@@ -863,7 +857,7 @@ impl<'a> SolidBuilder<'a> {
         // Mirror such a run onto the other copy of the seam when that removes
         // whole-period jumps at joints that are no pole. A loop with no such
         // jump is left as it is.
-        if switch!("BREP_STEP_POLE_SEAM_RUN", false) && joint.is_none() && closed_u && !closed_v && placed.len() >= 3 && u_span > 1e-12 {
+        if switch!("BREP_STEP_POLE_SEAM_RUN", true) && joint.is_none() && closed_u && !closed_v && placed.len() >= 3 && u_span > 1e-12 {
             let n = placed.len();
             let edge_tol = 1e-6 * u_span;
             let jump_tol = 1e-3 * u_span;
@@ -1334,8 +1328,7 @@ impl<'a> SolidBuilder<'a> {
         // Worst excursion of the bridged row (endpoints included) away from the
         // shared vertex it is supposed to collapse onto.
         //
-        // VERTEX FOOT (`BREP_STEP_BRIDGE_VERTEX_FOOT`, default on, =0 restores):
-        // the row lies on the surface, so it is measured against the vertex's
+        // The row lies on the surface, so it is measured against the vertex's
         // FOOT on the surface, and the vertex itself must lie within the same
         // band of the surface. Measured against the vertex, a vertex the vendor
         // left a few microns off this face adds its whole offset to every row
@@ -1344,9 +1337,6 @@ impl<'a> SolidBuilder<'a> {
         // 4.6e-4 mm artefact row read 5.009e-3 against a 5e-3 band and the
         // part was refused. Both conditions are within the band, as before.
         let foot = bridge_vertex.and_then(|vertex_id| {
-            if !switch!("BREP_STEP_BRIDGE_VERTEX_FOOT", true) {
-                return None;
-            }
             crate::project_point_to_surface(surface, self.vertex_point(vertex_id)).ok()
         });
         // The row's worst excursion from what stands for the vertex at `band`:

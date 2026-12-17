@@ -1,4 +1,4 @@
-//! `BREP_SECTION_CUBIC_FALLBACK` (default off): a marched section whose
+//! CUBIC FALLBACK: a marched section whose
 //! quintic fit the mid-span refinement could not bring onto its carriers is
 //! refitted once at degree 3, and the cubic stands only where it reads closer.
 //!
@@ -22,10 +22,6 @@ thread_local! {
     static DEGREE_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-pub(super) fn enabled() -> bool {
-    crate::switch!("BREP_SECTION_CUBIC_FALLBACK", false)
-}
-
 /// The fit degree this thread is held to, if any: only while
 /// [`with_cubic`] runs.
 pub(super) fn degree_override() -> Option<usize> {
@@ -35,7 +31,7 @@ pub(super) fn degree_override() -> Option<usize> {
 /// Whether a refinement that left with `stalled` (no progress) and `worst`
 /// is worth a cubic try.
 pub(super) fn wants_cubic(stalled: bool, worst: f64, fit_tolerance: f64) -> bool {
-    enabled() && stalled && worst.is_finite() && worst > STALL_MULTIPLE * fit_tolerance
+    stalled && worst.is_finite() && worst > STALL_MULTIPLE * fit_tolerance
 }
 
 /// Run `action` with every section fit on this thread held to degree 3.

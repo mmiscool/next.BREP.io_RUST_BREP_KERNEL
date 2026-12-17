@@ -39,7 +39,221 @@ pub fn profile_area(
     Ok(area)
 }
 
+/// `BREP_EXTRUDE_ONE_CONIC_WALL` (default on, `=0` off; `=check` builds both
+/// and prints an `extrude.one_conic_wall DISAGREE` line where their volume or
+/// area differ, the per-curve walls returned): a profile whose one loop is
+/// arcs of one and the same conic, joined smoothly all round (an ellipse given
+/// as its four quarters; a circle keeps its arcs), is extruded as that one closed curve, so its side is
+/// one face closed on a seam, as the side of the same ellipse given whole is.
+/// Faces that meet smoothly along an arc of one conic are one face.
+fn one_conic_wall_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_EXTRUDE_ONE_CONIC_WALL", true)
+}
+
 pub fn extrude_profile_brep(
+    input_curves: &[NurbsCurve],
+    direction: Vec3,
+    distance: f64,
+) -> Result<BrepSolid, KernelRefusal> {
+    extrude_profile_brep_in(one_conic_wall_mode(), input_curves, direction, distance)
+}
+
+/// [`extrude_profile_brep`] with a wall for each input curve, whatever
+/// `BREP_EXTRUDE_ONE_CONIC_WALL` says: for a caller that names each wall after
+/// the profile edge it came from (the feature pipeline's per-edge wall names,
+/// sheet-metal side walls, which never merge), so those names and counts stay
+/// as they were.
+pub fn extrude_profile_brep_per_curve(
+    input_curves: &[NurbsCurve],
+    direction: Vec3,
+    distance: f64,
+) -> Result<BrepSolid, KernelRefusal> {
+    extrude_profile_brep_in(crate::env_read::Mode::Off, input_curves, direction, distance)
+}
+
+/// [`extrude_profile_brep`] in the [`one_conic_wall_mode`] `mode`.
+pub(super) fn extrude_profile_brep_in(
+    mode: crate::env_read::Mode,
+    input_curves: &[NurbsCurve],
+    direction: Vec3,
+    distance: f64,
+) -> Result<BrepSolid, KernelRefusal> {
+    if mode != crate::env_read::Mode::Off && input_curves.len() >= 2 && distance.abs() > 1e-12 {
+        if let Some(joined) = one_conic_loop(input_curves) {
+            if crate::profile_crossing::crossing_refusal("extrudeSolid", input_curves).is_none() {
+                if let Ok(Some(prism)) = crate::closed_curves::extrude_closed_curve(&joined, direction, distance) {
+                    if crate::switch!("BREP_DEBUG_ONE_CONIC_WALL_FIRES", false) {
+                        let thread = std::thread::current();
+                        eprintln!("extrude.one_conic_wall FIRE {} curves on {}", input_curves.len(), thread.name().unwrap_or("?"));
+                    }
+                    if mode == crate::env_read::Mode::On {
+                        return Ok(prism);
+                    }
+                    let split = extrude_profile_brep_curves(input_curves, direction, distance)?;
+                    let read = |body: &BrepSolid| crate::solid_mass_properties(body).ok().map(|props| (props.volume, props.surface_area));
+                    match (read(&prism), read(&split)) {
+                        (Some((v1, a1)), Some((v0, a0))) if (v1 - v0).abs() <= 1e-9 * v0.abs().max(1.0) && (a1 - a0).abs() <= 1e-9 * a0.abs().max(1.0) => {}
+                        (one, split_reading) => eprintln!("extrude.one_conic_wall DISAGREE: one wall {one:?}, per-curve walls {split_reading:?}"),
+                    }
+                    return Ok(split);
+                }
+            }
+        }
+    }
+    extrude_profile_brep_curves(input_curves, direction, distance)
+}
+
+/// The loop `curves` as one closed curve ([`one_conic_wall_mode`]) when each is
+/// one rational quadratic span, each starts where the one before ends with its
+/// tangent in the same direction, the last ends where the first starts, and all
+/// lie in one plane on one conic; else `None`. The poles and weights are the
+/// arcs' own (each span's end weights brought to 1, which leaves its points as
+/// they are), joined at double knots: the curve is the loop point for point.
+fn one_conic_loop(curves: &[NurbsCurve]) -> Option<NurbsCurve> {
+    let mut spans: Vec<[Vec4; 3]> = Vec::with_capacity(curves.len());
+    for curve in curves {
+        if curve.degree != 2 || curve.control_points.len() != 3 {
+            return None;
+        }
+        let [a, b, c] = [curve.control_points[0], curve.control_points[1], curve.control_points[2]];
+        if !(a.w > 0.0 && b.w > 0.0 && c.w > 0.0) {
+            return None;
+        }
+        // standard form: end weights 1, the middle weight w1 / sqrt(w0 w2)
+        let point = |pole: Vec4| Vec3::new(pole.x / pole.w, pole.y / pole.w, pole.z / pole.w);
+        let w = b.w / (a.w * c.w).sqrt();
+        let [pa, pb, pc] = [point(a), point(b), point(c)];
+        spans.push([
+            Vec4 { x: pa.x, y: pa.y, z: pa.z, w: 1.0 },
+            Vec4 { x: pb.x * w, y: pb.y * w, z: pb.z * w, w },
+            Vec4 { x: pc.x, y: pc.y, z: pc.z, w: 1.0 },
+        ]);
+    }
+    let point = |pole: Vec4| Vec3::new(pole.x / pole.w, pole.y / pole.w, pole.z / pole.w);
+    let all: Vec<Vec3> = spans.iter().flat_map(|span| span.iter().map(|pole| point(*pole))).collect();
+    let centre = all.iter().fold(Vec3::new(0.0, 0.0, 0.0), |sum, p| sum.add(*p)).scale(1.0 / all.len() as f64);
+    let size = all.iter().map(|p| p.sub(centre).length()).fold(0.0, f64::max);
+    if !(size > 0.0) {
+        return None;
+    }
+    let tol = 1e-9 * size;
+    for (index, span) in spans.iter().enumerate() {
+        let next = &spans[(index + 1) % spans.len()];
+        let (end, start) = (point(span[2]), point(next[0]));
+        if end.sub(start).length() > tol {
+            return None;
+        }
+        let into = end.sub(point(span[1])).normalized().ok()?;
+        let out = point(next[1]).sub(start).normalized().ok()?;
+        if into.cross(out).length() > 1e-9 || into.dot(out) <= 0.0 {
+            return None;
+        }
+    }
+    // the plane, from the first span (its apex off its chord)
+    let [p0, p1, p2] = [point(spans[0][0]), point(spans[0][1]), point(spans[0][2])];
+    let e1 = p2.sub(p0).normalized().ok()?;
+    let normal = e1.cross(p1.sub(p0)).normalized().ok()?;
+    let e2 = normal.cross(e1);
+    if all.iter().any(|p| p.sub(centre).dot(normal).abs() > tol) {
+        return None;
+    }
+    // the conic through five points of the first span, in the plane, scaled to unit size
+    let flat = |p: Vec3| {
+        let d = p.sub(centre);
+        (d.dot(e1) / size, d.dot(e2) / size)
+    };
+    let row = |(x, y): (f64, f64)| [x * x, x * y, y * y, x, y, 1.0];
+    let on_span = |span: &[Vec4; 3], t: f64| {
+        let basis = [(1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t];
+        let mut sum = Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 };
+        for (pole, b) in span.iter().zip(basis) {
+            sum = Vec4 { x: sum.x + pole.x * b, y: sum.y + pole.y * b, z: sum.z + pole.z * b, w: sum.w + pole.w * b };
+        }
+        point(sum)
+    };
+    let rows: Vec<[f64; 6]> = [0.0, 0.25, 0.5, 0.75, 1.0].iter().map(|t| row(flat(on_span(&spans[0], *t)))).collect();
+    let conic = null_vector(&rows)?;
+    let norm = conic.iter().map(|c| c * c).sum::<f64>().sqrt();
+    if !(norm > 0.0) {
+        return None;
+    }
+    // A circle keeps its arcs: the kernel's own cutters and slabs are built
+    // on circles given in pieces, and a whole circle is already one curve.
+    if (conic[0] - conic[2]).abs() <= 1e-9 * norm && conic[1].abs() <= 1e-9 * norm {
+        return None;
+    }
+    for span in &spans {
+        for t in [0.125, 0.375, 0.5, 0.625, 0.875] {
+            let (x, y) = flat(on_span(span, t));
+            let value: f64 = row((x, y)).iter().zip(conic.iter()).map(|(a, b)| a * b).sum();
+            let gradient = ((2.0 * conic[0] * x + conic[1] * y + conic[3]).powi(2) + (conic[1] * x + 2.0 * conic[2] * y + conic[4]).powi(2)).sqrt();
+            if !(gradient > 1e-12 * norm) || (value / gradient).abs() > 1e-9 {
+                return None;
+            }
+        }
+    }
+    let mut poles = vec![spans[0][0]];
+    for span in &spans {
+        poles.push(span[1]);
+        poles.push(span[2]);
+    }
+    let n = spans.len();
+    let mut knots = vec![0.0; 3];
+    for i in 1..n {
+        knots.push(i as f64);
+        knots.push(i as f64);
+    }
+    knots.extend([n as f64; 3]);
+    NurbsCurve::new(2, knots, poles).ok()
+}
+
+/// A vector orthogonal to the five rows (the conic through five points): the
+/// signed 5x5 minors, `None` when the rows do not fix one.
+fn null_vector(rows: &[[f64; 6]]) -> Option<[f64; 6]> {
+    if rows.len() != 5 {
+        return None;
+    }
+    let mut out = [0.0; 6];
+    for skip in 0..6 {
+        let mut m: Vec<[f64; 5]> = rows
+            .iter()
+            .map(|row| {
+                let mut r = [0.0; 5];
+                let mut k = 0;
+                for (j, value) in row.iter().enumerate() {
+                    if j != skip {
+                        r[k] = *value;
+                        k += 1;
+                    }
+                }
+                r
+            })
+            .collect();
+        let mut det = 1.0;
+        for col in 0..5 {
+            let pivot = (col..5).max_by(|a, b| m[*a][col].abs().total_cmp(&m[*b][col].abs()))?;
+            if m[pivot][col] == 0.0 {
+                det = 0.0;
+                break;
+            }
+            if pivot != col {
+                m.swap(pivot, col);
+                det = -det;
+            }
+            det *= m[col][col];
+            for r in col + 1..5 {
+                let f = m[r][col] / m[col][col];
+                for c in col..5 {
+                    m[r][c] -= f * m[col][c];
+                }
+            }
+        }
+        out[skip] = if skip % 2 == 0 { det } else { -det };
+    }
+    out.iter().any(|c| *c != 0.0).then_some(out)
+}
+
+fn extrude_profile_brep_curves(
     input_curves: &[NurbsCurve],
     direction: Vec3,
     distance: f64,

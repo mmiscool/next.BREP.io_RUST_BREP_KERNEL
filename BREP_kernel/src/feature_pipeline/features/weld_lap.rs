@@ -69,7 +69,7 @@ fn outside(body: &BrepSolid, parts: &[&BrepSolid]) -> Result<f64, String> {
             Err(refusal) => return Err(format!("could not check the weld metal against the parts: {refusal}")),
         }
     }
-    crate::solid_mass_properties(&rest).map(|m| m.volume.abs()).map_err(|error| format!("could not measure the weld metal: {error}"))
+    brep_topology::solid_mass_properties(&rest).map(|m| m.volume.abs()).map_err(|error| format!("could not measure the weld metal: {error}"))
 }
 
 /// The weld metal shares no volume with any resident body.
@@ -233,11 +233,11 @@ fn plug(ctx: &FeatureContext) -> Result<FeatureResult, String> {
             if !joints.contains(body) { joints.push(body.clone()); }
         }
         if !generate { continue; }
-        let metal = crate::extrude_profile_brep(&hole.outline, hole.normal.scale(-1.0), fill).map_err(|error| error.to_string())?;
+        let metal = crate::extrude_profile_brep_per_curve(&hole.outline, hole.normal.scale(-1.0), fill).map_err(|error| error.to_string())?;
         clear(ctx.scene, &ctx.id, &metal).map_err(|reason| format!("hole '{name}': {reason}"))?;
         // The plate under it backs the whole bottom: a thin slab under it
         // lies wholly in that plate.
-        let slab = crate::extrude_profile_brep(&hole.outline, hole.normal, 100.0 * crate::tolerance::WELD_FLOOR).map_err(|error| error.to_string())?;
+        let slab = crate::extrude_profile_brep_per_curve(&hole.outline, hole.normal, 100.0 * crate::tolerance::WELD_FLOOR).map_err(|error| error.to_string())?;
         let under = crate::registered_solid_clone(ctx.scene.solids[&hole.under])?;
         let left = outside(&slab, &[&under])?;
         if left > 1e-9 {

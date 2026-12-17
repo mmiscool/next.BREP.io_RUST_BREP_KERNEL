@@ -15,6 +15,8 @@ use brep_ecad_core::{
 use egui::{Align2, Color32, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke, Vec2};
 
 mod actions;
+mod board_cache;
+mod pour_mesh;
 pub mod widgets;
 mod editor_core;
 
@@ -27,6 +29,7 @@ mod board_view;
 mod erc_panel;
 mod footprint_editor;
 mod grips;
+mod hierarchical_sheet;
 mod pin_functions;
 mod symbol_editor;
 pub use actions::{Action, ActionGroup, actions};
@@ -306,6 +309,7 @@ struct NetFlagEdit {
 
 pub struct Editor {
     pub document: Document,
+    hierarchy: hierarchical_sheet::HierarchyEditor,
     pub history: History,
     /// The parts the host offers to place, shown in the library panel. Components
     /// are placed from parts only: a part carries its symbol and pads.
@@ -431,6 +435,7 @@ impl Default for Editor {
     fn default() -> Self {
         Self {
             document: Document::default(),
+            hierarchy: Default::default(),
             history: History::default(),
             parts: vec![],
             parts_hint: "No parts to place.".into(),
@@ -488,6 +493,7 @@ impl Default for Editor {
 }
 impl Editor {
     pub fn replace_document(&mut self, document: Document) {
+        self.reset_schematic_page(&document);
         self.document = document;
         self.history = History::default();
         self.select_only(None);
@@ -518,6 +524,7 @@ impl Editor {
     pub fn set_document(&mut self, document: Document) {
         self.cancel();
         self.reset_board_gestures();
+        self.reset_schematic_page(&document);
         self.document = document;
         self.history = History::default();
         self.select_only(None);
@@ -575,6 +582,22 @@ impl Editor {
             self.document = before;
             self.notice = Some(refusal);
             return false;
+        }
+        if self.editing_schematic_page() {
+            return self.commit_schematic_page(before, coalesce, None);
+        }
+        if before.repeated_hierarchy.is_some() {
+            let remaining: std::collections::BTreeSet<_> =
+                self.document.components.iter().map(|part| part.id).collect();
+            let refusal = before.components.iter()
+                .filter(|part| !remaining.contains(&part.id))
+                .find_map(|part| before.repeated_component_removal_refusal(part.id))
+                .or_else(|| self.document.validate().err());
+            if let Some(refusal) = refusal {
+                self.document = before;
+                self.notice = Some(refusal);
+                return false;
+            }
         }
         // The board follows the sheet INSIDE the edit that moved it: recorded below as
         // one undo step and reported to the host as one change, with the edit's own
@@ -885,7 +908,7 @@ impl Editor {
         // An assembly occurrence is placed ONCE: the tool is put down after it.
         let labelled = part.is_some();
         let mut placed = Ok(None);
-        self.transaction(|d| {
+        if !self.transaction(|d| {
             placed = match part {
                 // A part is placed as the assembly component it IS: the host offers
                 // occurrences, and a card without one is not a part a sheet takes.
@@ -911,7 +934,9 @@ impl Editor {
                 // takes: a copy of a legacy free symbol is refused here.
                 None => d.place_power_symbol(symbol, at, rotation).map(Some),
             }
-        });
+        }) {
+            return None;
+        }
         // On a sheet, the harness tools place a part off the board.
         if let Ok(Some(id)) = placed
             && self.document.kind == DocumentKind::Sheet
@@ -973,7 +998,7 @@ impl Editor {
     pub fn undo(&mut self) {
         self.cancel();
         if self.history.can_undo() {
-            self.history.undo(&mut self.document);
+            self.history_on_page(false);
             self.select_only(None);
             self.changed = true;
             self.note_change(None);
@@ -982,13 +1007,16 @@ impl Editor {
     pub fn redo(&mut self) {
         self.cancel();
         if self.history.can_redo() {
-            self.history.redo(&mut self.document);
+            self.history_on_page(true);
             self.select_only(None);
             self.changed = true;
             self.note_change(None);
         }
     }
     pub fn cancel(&mut self) {
+        self.on_schematic_page(Self::cancel_current_view);
+    }
+    fn cancel_current_view(&mut self) {
         self.terminal_drag = None;
         if let Some((before, _, _, _)) = self.path_drag.take() {
             self.document = before;
@@ -1014,6 +1042,9 @@ impl Editor {
         if self.view == View::Board {
             return self.board_toolbar(ui);
         }
+        self.on_schematic_page(|editor| editor.schematic_toolbar(ui));
+    }
+    fn schematic_toolbar(&mut self, ui: &mut egui::Ui) {
         let wiring = self.wiring();
         ui.horizontal_wrapped(|ui| {
             self.view_switch(ui);
@@ -1248,6 +1279,9 @@ impl Editor {
     /// with only the list below them scrollable. Inside this area the inner
     /// lists grow to their content and scroll with everything else.
     pub fn inspector(&mut self, ui: &mut egui::Ui) {
+        self.on_schematic_page(|editor| editor.current_inspector(ui));
+    }
+    fn current_inspector(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .id_salt("ecad-inspector")
             .auto_shrink([false, false])
@@ -1519,7 +1553,7 @@ impl Editor {
             return;
         }
         ui.heading("Connectivity");
-        let netlist = self.document.netlist();
+        let netlist = self.active_netlist();
         ui.label(format!(
             "{} · {}",
             count(self.document.components.len(), "component", "components"),
@@ -1939,6 +1973,7 @@ impl Editor {
             .collect();
         points.extend(self.document.wires.iter().flat_map(|w| w.points()));
         points.extend(self.document.labels.iter().map(|l| l.at));
+        points.extend(self.repeated_sheet_bounds());
         if points.is_empty() {
             self.pan = Vec2::ZERO;
             self.zoom = 0.012;
@@ -2064,17 +2099,17 @@ impl Editor {
     /// FOR, and says so without the alarm: the 2026-09-23 re-audit counted 12 of
     /// its 18 intended placements drawing the red line.
     fn label_joins(&self, what: &str, name: &str, at: Point) -> Option<(String, bool)> {
-        let before = self.document.netlist();
+        let before = self.active_netlist();
         let mut after = self.document.clone();
         after.labels.push(Label {
             flag: false,
             rotation: 0,
             terminal: None,
-            id: Uuid::nil(),
+            id: if self.editing_schematic_page() { Uuid::new_v4() } else { Uuid::nil() },
             name: name.to_owned(),
             at,
         });
-        let after = after.netlist();
+        let after = self.projected_netlist(after)?;
         let net = after.nets.iter().find(|n| n.points.contains(&at))?;
         let joined: Vec<_> = before
             .nets
@@ -2132,7 +2167,7 @@ impl Editor {
             self.note = Some(format!("{name}: no-connect taken off."));
             return;
         }
-        let joined = self.document.netlist().nets.into_iter().find(|n| {
+        let joined = self.active_netlist().nets.into_iter().find(|n| {
             n.pins.len() > 1
                 && n.pins.iter().any(|p| p.component_id == terminal.component && p.number == terminal.pin)
         });
@@ -2158,8 +2193,7 @@ impl Editor {
             }
         });
         let net = self
-            .document
-            .netlist()
+            .active_netlist()
             .nets
             .into_iter()
             .find(|n| n.pins.iter().any(|p| p.component_id == terminal.component && p.number == terminal.pin))
@@ -2188,10 +2222,13 @@ impl Editor {
             .iter()
             .find(|w| w.points().windows(2).any(|s| brep_ecad_core::on_segment(q, s[0], s[1])))
             .map_or(q, |w| w.a);
-        let net = self.document.netlist().nets.into_iter().find(|n| n.points.contains(&anchor))?;
+        let net = self.active_netlist().nets.into_iter().find(|n| n.points.contains(&anchor))?;
+        let available: Vec<_> = net.pins.iter().filter(|pin| {
+            !self.editing_schematic_page()
+                || self.document.components.iter().any(|component| component.id == pin.component_id)
+        }).collect();
         // A pin already flagged on the net is the one a second click takes off.
-        let pin = net
-            .pins
+        let pin = available
             .iter()
             .find(|p| {
                 self.document
@@ -2199,8 +2236,8 @@ impl Editor {
                     .iter()
                     .any(|t| t.component == p.component_id && t.pin == p.number)
             })
-            .or_else(|| net.pins.iter().find(|p| p.electrical_type == "power_in"))
-            .or_else(|| net.pins.first())?;
+            .or_else(|| available.iter().find(|p| p.electrical_type == "power_in"))
+            .or_else(|| available.first())?;
         Some(Terminal {
             component: pin.component_id,
             pin: pin.number.clone(),
@@ -2437,13 +2474,16 @@ impl Editor {
         if self.view == View::Board {
             return self.board_hits();
         }
+        let page = self.schematic_drawing_for_hits();
+        let document = page.as_ref().unwrap_or(&self.document);
+        let canvas = self.hierarchy_canvas().unwrap_or(canvas);
         // The canvas's empty corners, `canvas:corner` and `canvas:far`: a drag
         // from one to the other draws a box over everything Fit shows.
         let mut out = vec![
             ("canvas:corner".to_string(), Rect::from_min_size(canvas.min + Vec2::splat(4.), Vec2::splat(8.))),
             ("canvas:far".to_string(), Rect::from_min_size(canvas.max - Vec2::splat(12.), Vec2::splat(8.))),
         ];
-        for c in &self.document.components {
+        for c in &document.components {
             // A component whose gates are placed apart is one rect per gate, by
             // the name the sheet gives it (`component:U1B`), and `component:U1`
             // is its first gate: a point the editor answers with U1, where the
@@ -2460,7 +2500,7 @@ impl Editor {
                 out.push((format!("pin:{}.{}", c.reference, pin.number), Rect::from_center_size(tip, Vec2::splat(12.))));
             }
         }
-        for (i, w) in self.document.wires.iter().enumerate() {
+        for (i, w) in document.wires.iter().enumerate() {
             let points = w.points();
             let longest = points
                 .windows(2)
@@ -2470,16 +2510,16 @@ impl Editor {
                 out.push((format!("wire:{i}"), Rect::from_center_size(a.lerp(b, 0.5), Vec2::splat(8.))));
             }
         }
-        for (i, l) in self.document.labels.iter().enumerate() {
+        for (i, l) in document.labels.iter().enumerate() {
             out.push((format!("label:{i}"), Rect::from_center_size(self.screen(l.at, canvas), Vec2::splat(12.))));
         }
-        for (i, j) in self.document.junctions.iter().enumerate() {
+        for (i, j) in document.junctions.iter().enumerate() {
             out.push((format!("junction:{i}"), Rect::from_center_size(self.screen(*j, canvas), Vec2::splat(8.))));
         }
         // The markers, by the pin they mark, where each is drawn.
-        for (prefix, marks) in [("no_connect", &self.document.no_connects), ("power_flag", &self.document.power_flags)] {
+        for (prefix, marks) in [("no_connect", &document.no_connects), ("power_flag", &document.power_flags)] {
             for t in marks {
-                if let Some(at) = self.document.terminal_position(t) {
+                if let Some(at) = document.terminal_position(t) {
                     let r = Rect::from_center_size(self.screen(at, canvas), Vec2::splat(12.));
                     out.push((format!("{prefix}:{}", self.document.terminal_name(t)), r));
                 }
@@ -2487,6 +2527,7 @@ impl Editor {
         }
         out.extend(self.erc.hits.shown(self.canvas_pass));
         out.extend(self.properties_hits.shown(self.canvas_pass));
+        out.extend(self.hierarchy_hits());
         out
     }
     /// Draw and interact inside any egui Ui; no global panels or file dialogs.
@@ -2498,8 +2539,13 @@ impl Editor {
         if self.view == View::Board {
             return self.show_board(ui);
         }
+        self.schematic_navigation(ui);
+        self.on_schematic_page(|editor| editor.show_schematic(ui));
+    }
+    fn show_schematic(&mut self, ui: &mut egui::Ui) {
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let rect = response.rect;
+        self.record_hierarchy_canvas(rect);
         self.canvas_size = rect.size();
         self.canvas_pass = ui.ctx().cumulative_pass_nr();
         let pointer = ui.input(|i| i.pointer.hover_pos());
@@ -2889,6 +2935,7 @@ impl Editor {
             }
             x += spacing;
         }
+        self.paint_sheet_symbols(ui, &painter, rect);
         for w in &self.document.wires {
             let color = if members.contains(&Selection::Wire(w.id)) {
                 ACCENT

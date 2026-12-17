@@ -422,7 +422,7 @@ pub(super) fn merge_supports(solid: &BrepSolid, edge_points: &[Vec3], radius: f6
                             face.same_sense = !face.same_sense;
                         }
                         for coedge in face.loops.iter_mut().flat_map(|lp| &mut lp.coedges) {
-                            for control in &mut coedge.pcurve.control_points {
+                            for control in coedge.pcurve.control_points_mut() {
                                 control.y = scale * control.y + offset * control.w;
                             }
                         }

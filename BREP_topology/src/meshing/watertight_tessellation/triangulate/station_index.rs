@@ -231,6 +231,30 @@ impl BoundaryIndex {
     /// crowding test [`seed_interior_grid`] rejects a station on.
     pub(in crate::watertight_tessellation) fn near_segment(&self, uv: [f64; 2]) -> bool {
         let [su, sv] = self.scale;
+        self.near_segment_by(uv, |a, b| {
+            // The original scaled point-to-segment distance, expression for
+            // expression: `(uv - a) * s`, never `uv * s - a * s`.
+            let ax = (uv[0] - a[0]) * su;
+            let ay = (uv[1] - a[1]) * sv;
+            let bx = (b[0] - a[0]) * su;
+            let by = (b[1] - a[1]) * sv;
+            let dot = ax * bx + ay * by;
+            let len2 = (bx * bx + by * by).max(1e-30);
+            let t = (dot / len2).clamp(0.0, 1.0);
+            let dx = ax - bx * t;
+            let dy = ay - by * t;
+            (dx * dx + dy * dy).sqrt() < self.margin
+        })
+    }
+
+    /// Test nearby segments with a caller's distance predicate. Its accepted
+    /// distance in scaled coordinates must be no greater than the index margin.
+    pub(in crate::watertight_tessellation) fn near_segment_by(
+        &self,
+        uv: [f64; 2],
+        accept: impl Fn([f64; 2], [f64; 2]) -> bool,
+    ) -> bool {
+        let [su, sv] = self.scale;
         let point = [uv[0] * su, uv[1] * sv];
         let centre = [
             (((point[0] - self.origin[0]) / self.cell[0]).floor().max(0.0) as usize)
@@ -247,20 +271,7 @@ impl BoundaryIndex {
                 }
                 tested += 1;
                 let (a, b) = self.segments[index as usize];
-                // The original scaled point-to-segment distance, expression for
-                // expression: `(uv - a) * s`, never `uv * s - a * s`.
-                let ax = (uv[0] - a[0]) * su;
-                let ay = (uv[1] - a[1]) * sv;
-                let bx = (b[0] - a[0]) * su;
-                let by = (b[1] - a[1]) * sv;
-                let dot = ax * bx + ay * by;
-                let len2 = (bx * bx + by * by).max(1e-30);
-                let t = (dot / len2).clamp(0.0, 1.0);
-                let dx = ax - bx * t;
-                let dy = ay - by * t;
-                if (dx * dx + dy * dy).sqrt() < self.margin {
-                    hit = true;
-                }
+                hit = accept(a, b);
             };
             for iy in centre[1].saturating_sub(1)..=(centre[1] + 1).min(self.dims[1] - 1) {
                 for ix in centre[0].saturating_sub(1)..=(centre[0] + 1).min(self.dims[0] - 1) {

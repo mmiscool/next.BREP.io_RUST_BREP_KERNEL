@@ -23,11 +23,9 @@
 use crate::{KernelRefusal, KernelStage};
 
 pub(super) const NO_RETAINED_FACE: &str = "offset_shell_no_retained_face";
-/// Two offsets touch tangentially, so the cavity would pinch to a line
-/// (`BREP_OFFSET_TANGENT_TOUCH`).
+/// Two offsets touch tangentially, so the cavity would pinch to a line.
 pub(super) const TANGENT_OFFSETS: &str = "offset_shell_tangent_offsets";
-/// A cavity skin is sealed off from the opening and the assembly failed
-/// (`BREP_OFFSET_SEALED_HOLLOW`).
+/// A cavity skin is sealed off from the opening and the assembly failed.
 pub(super) const SEALED_HOLLOW: &str = "offset_shell_sealed_hollow";
 /// A shadowed re-run would omit nothing new: a carrier riding an already
 /// omitted support read shadowed again.
@@ -35,10 +33,10 @@ pub(super) const SHADOW_RETRY_STALLED: &str = "offset_shell_shadow_retry_stalled
 /// The nested passes passed `MAXIMUM_PASS_DEPTH` without settling.
 pub(super) const PASS_BUDGET: &str = "offset_shell_pass_budget";
 /// Two offset carriers on one surface kept the same piece of it: the body
-/// would carry that wall twice (`BREP_OFFSET_COINCIDENT_OFFSETS`).
+/// would carry that wall twice.
 pub(super) const COINCIDENT_OFFSETS: &str = "offset_shell_coincident_offsets";
 /// A rim welded into a cap as a hole runs along a loop the cap already has:
-/// the face between them has no area (`BREP_OFFSET_COINCIDENT_OFFSETS`).
+/// the face between them has no area.
 pub(super) const ZERO_AREA_FACE: &str = "offset_shell_zero_area_face";
 pub(super) const UNWELDED_CURVED_RIM: &str = "offset_shell_unwelded_curved_rim";
 pub(super) const EMPTY_SHELL: &str = "offset_shell_empty_shell";
@@ -185,7 +183,7 @@ pub fn is_offset_shell_open_curved_rim(refusal: &KernelRefusal) -> bool {
     }
 }
 
-/// A whole-body band carve (`BREP_OFFSET_WHOLE_BODY_FOLD_BAND`) whose fold
+/// A whole-body band carve whose fold
 /// boundary's image is not buried under the source's own offset: the kept
 /// pieces' offsets would end on a cusp edge of the erosion boundary.
 pub(super) fn fold_band_uncovered(face_id: u64, distance: f64, pieces: usize) -> KernelRefusal {

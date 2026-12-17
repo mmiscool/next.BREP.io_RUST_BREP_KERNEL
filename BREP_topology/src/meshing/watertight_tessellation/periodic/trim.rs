@@ -25,6 +25,23 @@ pub(super) fn seam_meridian_samples(
             (false, true) => face.surface.evaluate_extended(q, p_seam),
         }
     };
+    let turn = export_angle()
+        .map(|angle| {
+            let [u0, u1] = face.surface.domain_u()?;
+            let [v0, v1] = face.surface.domain_v()?;
+            Ok::<_, String>((angle.cos(), [u0, u1, v0, v1]))
+        })
+        .transpose()?;
+    let normal = |q: f64, domain: [f64; 4]| {
+        let [lo, hi] = if p_is_u { [domain[2], domain[3]] } else { [domain[0], domain[1]] };
+        let q = if wrap_q && !(lo..=hi).contains(&q) {
+            lo + (q - lo).rem_euclid(hi - lo)
+        } else {
+            q
+        };
+        let uv = if p_is_u { [p_seam, q] } else { [q, p_seam] };
+        face_normal_at(face, uv, domain)
+    };
     let mut qs = vec![q_lo, q_hi];
     loop {
         let mut refined = Vec::with_capacity(qs.len() * 2);
@@ -32,13 +49,25 @@ pub(super) fn seam_meridian_samples(
         for pair in qs.windows(2) {
             refined.push(pair[0]);
             let mid = (pair[0] + pair[1]) * 0.5;
-            if deflection_to_chord(eval(mid)?, eval(pair[0])?, eval(pair[1])?) > chord_tolerance {
+            let sags = deflection_to_chord(eval(mid)?, eval(pair[0])?, eval(pair[1])?) > chord_tolerance;
+            let turns = if let Some((cos, domain)) = turn.filter(|_| !sags) {
+                let a = normal(pair[0], domain)?;
+                let b = normal(pair[1], domain)?;
+                let m = normal(mid, domain)?;
+                a.dot(b).min(a.dot(m)).min(m.dot(b)) < cos
+            } else {
+                false
+            };
+            if sags || turns {
                 refined.push(mid);
                 split = true;
             }
         }
         refined.push(*qs.last().unwrap());
         qs = refined;
+        if qs.len() > MAX_EDGE_SPANS && turn.is_some() {
+            return Err("export quality exceeds the seam sampling budget; choose a coarser quality".into());
+        }
         if !split || qs.len() > MAX_EDGE_SPANS {
             break;
         }
@@ -88,6 +117,9 @@ pub(in crate::watertight_tessellation) fn tessellate_full_biperiodic_face(
         return Err("watertight tessellation: under-sampled full periodic face".into());
     }
     let (nu, nv) = (u_stations.len(), v_stations.len());
+    if export_angle().is_some() && 2 * nu * nv > super::super::orient::MAX_EXPORT_MESH_TRIANGLES {
+        return Err(super::super::orient::EXPORT_MESH_LIMIT_ERROR.into());
+    }
     let base = (mesh.positions.len() / 3) as u32;
     for &u in &u_stations {
         for &v in &v_stations {
@@ -197,17 +229,6 @@ pub(in crate::watertight_tessellation) fn close_periodic_trim(
         }
     }
     Ok(None)
-}
-
-/// `BREP_TESS_WAVY_BIPERIODIC_RIMS` (default on, `=0` restores the generic path for these walls):
-/// see the wavy rim in `close_periodic_trim_dir`.
-fn wavy_biperiodic_rims_enabled() -> bool {
-    crate::switch!("BREP_TESS_WAVY_BIPERIODIC_RIMS", true)
-}
-
-/// `BREP_TESS_UNALIGNED_RIMS` (default on, `=0` restores the seam-cut rectangle for these walls).
-fn unaligned_rims_enabled() -> bool {
-    crate::switch!("BREP_TESS_UNALIGNED_RIMS", true)
 }
 
 /// A wall between two full rims whose pcurves run past the periodic domain (a rim given on
@@ -489,16 +510,15 @@ fn close_periodic_trim_dir(
             // here. Collect it as a hole to bridge into the seam-cut rectangle.
             // A hole whose parametric span reaches the seam is rejected (the
             // straddle path owns it) so we never mis-bridge across u0/u1.
-            // WAVY RIM of a doubly closed wall (`BREP_TESS_WAVY_BIPERIODIC_RIMS`, default
-            // on, `=0` restores): a loop that winds the periodic parameter exactly once
-            // but wanders in the cross one, as the cut of a ring by a plane off its axis
-            // does (ABC 00007866, a torus with a wedge cut out: the two cuts wander 8% of
+            // WAVY RIM of a doubly closed wall: a loop that winds the periodic parameter
+            // exactly once but wanders in the cross one, as the cut of a ring by a plane
+            // off its axis does (a torus with a wedge cut out: the two cuts wander 8% of
             // the turn, both fell here as holes that reach the seam, and the generic path
             // meshed the wedge for the ring). It is a rim like any other; only its wall
             // cannot be the level rectangle, so it is marked and built from the chains.
             let cross_continuous = chain.windows(2).all(|pair| (coord(&pair[1]).1 - coord(&pair[0]).1).abs() < 0.25 * q_extent)
                 && (coord(&chain[chain.len() - 1]).1 - coord(&chain[0]).1).abs() < 0.25 * q_extent;
-            if q_closed && direction != 0 && (net.abs() - period).abs() <= 0.05 * period && cross_continuous && wavy_biperiodic_rims_enabled() {
+            if q_closed && direction != 0 && (net.abs() - period).abs() <= 0.05 * period && cross_continuous {
                 let level = chain.iter().map(|vertex| coord(vertex).1).sum::<f64>() / chain.len() as f64;
                 rings.push(PeriodicRing { level, points: chain.clone(), pole: false, raw: chain.clone(), direction, wavy: true });
                 continue;
@@ -606,7 +626,7 @@ fn close_periodic_trim_dir(
         };
         return Ok(unaligned_rim_wall(face, pair, &holes, p_is_u, p0, period, chord_tolerance, true)?.map(|polygon| (polygon, true)));
     }
-    if !wraps_cross_seam && rings.iter().all(|ring| !ring.pole) && unaligned_rims_enabled() {
+    if !wraps_cross_seam && rings.iter().all(|ring| !ring.pole) {
         let outside = rings.iter().any(|ring| {
             ring.raw.iter().any(|vertex| {
                 let p = coord(vertex).0;

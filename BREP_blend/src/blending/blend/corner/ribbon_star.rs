@@ -332,7 +332,12 @@ pub(in crate::blend) struct NSidedStar {
 /// the stations they are held from. On by default; `BREP_BLEND_N_SIDED_STAR=0`
 /// restores the refusal of an unequal tapered star and the laws held with a
 /// slope break.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn n_sided_star_on() -> bool {
+    n_sided_star_switch()
+}
+
+pub(crate) fn n_sided_star_switch() -> bool {
     switch!(live "BREP_BLEND_N_SIDED_STAR", true)
 }
 
@@ -343,7 +348,12 @@ pub fn n_sided_star_on() -> bool {
 /// corner-twist bumps shortened and its spokes kept 15 degrees off their sides
 /// (`n_sided_fill_shortening_reach`), and every patch of a star takes the
 /// sense of its most decisive one.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn n_sided_fold_reach_on() -> bool {
+    n_sided_fold_reach_switch()
+}
+
+pub(crate) fn n_sided_fold_reach_switch() -> bool {
     switch!(live "BREP_BLEND_N_SIDED_FOLD_REACH", true)
 }
 
@@ -502,7 +512,7 @@ pub(in crate::blend) fn build_n_sided_star_with(
     // alone do not fill it: that moves the fill further (a 1 -> 3 star's by
     // about 0.02 in volume, against 0.002 for the bumps alone).
     // (the centre-solved fill is not retried: the retries take the plain centre)
-    let (patches, report) = if !centre_solved && n_sided_fold_reach_on() && !(meets_bars(&report) && regular(&patches)) {
+    let (patches, report) = if !centre_solved && n_sided_fold_reach_switch() && !(meets_bars(&report) && regular(&patches)) {
         let retries: [fn(&[crate::NurbsCurve], &[crate::NurbsCurve]) -> Result<(Vec<crate::NurbsSurface>, crate::NSidedReport), crate::NSidedRefusal>; 2] =
             [crate::n_sided_fill_shortening_reach, crate::n_sided_fill_shortening_reach_spokes_off_sides];
         let refilled = retries.into_iter().find_map(|retry| {
@@ -653,7 +663,7 @@ pub(in crate::blend) fn build_n_sided_star_with(
                 pcurve: crate::sweep_topology::parameter_line(a, b, c, d).or_refuse(KernelStage::Refine, "parameter_line")?,
             });
         }
-        let leaning = if n_sided_fold_reach_on() { decisive } else { leanings[k].0 };
+        let leaning = if n_sided_fold_reach_switch() { decisive } else { leanings[k].0 };
         let same_sense = (leaning > 0.0) == outward;
         let loop_id = next_id();
         faces.push(FaceRecord {

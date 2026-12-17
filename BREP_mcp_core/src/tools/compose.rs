@@ -1910,6 +1910,8 @@ pub fn document_tools(slot: SessionSlot, describe: &Value) -> Vec<ToolSpec> {
                     let path = s(&args, "path").ok_or("missing `path`")?;
                     let bytes = session.host.platform.read_bytes(path.clone()).await?;
                     let name = file_name(&path).unwrap_or_default();
+                    // Native project import resolves companion files beside the selected project.
+                    let name = if name.to_ascii_lowercase().ends_with(".kicad_pro") { path } else { name };
                     let mut r = session.host.call_ok("doc_open_with", json!({ "name": name, "base64": base64_encode(&bytes) })).await?.result.unwrap_or(Value::Null);
                     r["after"] = after_wait(&session, u(&args, "timeout_ms", 120_000)).await?;
                     session.record("document_open_with", &args, true, json!({}));
@@ -1920,8 +1922,30 @@ pub fn document_tools(slot: SessionSlot, describe: &Value) -> Vec<ToolSpec> {
         ToolSpec::new(
             "document_export",
             "document",
-            "Export the active document to a file (a filesystem path natively; in the browser a download under that name, where the Export dialog's goes): brep (native JSON), step, stl (binary STL, for slicers) and stl_ascii (the same triangles as text), obj, iges, parasolid (a Parasolid .x_t part, the route to SolidWorks, NX and Solid Edge) and parasolid_binary (.x_b), glb (binary glTF 2.0 of the display mesh), 3mf (a 3MF package of the display mesh, one object per body with the model's colours as base materials), 3mf_bambu (the same package shaped for Bambu Studio: touching bodies as one multipart object, each body a part on its own filament number, one per colour, in Metadata/model_settings.config), the sheet-metal flat pattern as dxf / svg, the open drawing sheet as sheet_svg, every drawing sheet as sheet_pdf (one PDF, a page per sheet in sheet order), or that drawing set with the live 3D model as sheet_pdf_3d (a 3D box over every placement marked `threeD`, and a last page given over to the model), or, for a document whose PCB board has parts, its manufacturing files: fabrication (a zip of Gerber X2 layers, Excellon drills, pick-and-place and parts-BOM CSVs and a README), pick_place_csv or ecad_bom_csv, or, for a document with components or harness wires, its BOM as bom_csv / bom_json (each part row with its quantity, material, densityGcm3, volumeMm3, massKg and totalMassKg, read off the PART). The reply carries the file's size and first bytes, for the sheet formats `texts`: every text string the file shows, read back from what was written, and for sheet_pdf_3d `model3d`: its 3D boxes, views, view buttons and U3D size, read back likewise, and for fabrication `files` (each file in the zip), `readBack` (copper flashes, drill hits, outline size and CSV rows, counted from the files) and `warnings`; the CSVs answer `rows`, and the BOM formats `bomRows`: every row read back from the file written.",
-            object_schema(json!({ "format": { "type": "string", "enum": ["brep", "step", "stl", "stl_ascii", "obj", "iges", "parasolid", "parasolid_binary", "glb", "3mf", "3mf_bambu", "dxf", "svg", "sheet_svg", "sheet_pdf", "sheet_pdf_3d", "fabrication", "pick_place_csv", "ecad_bom_csv", "bom_csv", "bom_json"] }, "path": { "type": "string" } }), &["format", "path"]),
+            "Export the active document to a file (a filesystem path natively; in the browser a download under that name, where the Export dialog's goes): brep (native JSON), step, stl (binary STL, for slicers) and stl_ascii (the same triangles as text), obj, iges, parasolid (a Parasolid .x_t part, the route to SolidWorks, NX and Solid Edge) and parasolid_binary (.x_b), glb (binary glTF 2.0), 3mf (a 3MF package, one object per body with the model's colours as base materials), 3mf_bambu (the same package shaped for Bambu Studio: touching bodies as one multipart object, each body a part on its own filament number, one per colour, in Metadata/model_settings.config), the sheet-metal flat pattern as dxf / svg, the open drawing sheet as sheet_svg, every drawing sheet as sheet_pdf (one PDF, a page per sheet in sheet order), or that drawing set with the live 3D model as sheet_pdf_3d (a 3D box over every placement marked `threeD`, and a last page given over to the model), or, for a document whose PCB board has parts, its manufacturing files: fabrication (a zip of Gerber X2 layers, Excellon drills, pick-and-place and parts-BOM CSVs and a README), pick_place_csv or ecad_bom_csv, or, for a document with components or harness wires, its BOM as bom_csv / bom_json (each part row with its quantity, material, densityGcm3, volumeMm3, massKg and totalMassKg, read off the PART). The kicad_project format exports an editable project and its local libraries as a ZIP. KiCad 10 is the default. KiCad 9 supports flat schematics and direct single or repeated child sheets on boards with two copper layers or an explicit rigid four-layer stack. It supports top- and bottom-side placements and line-and-arc board outlines and cutouts. Both editions preserve named net classes with explicit net assignments, clearance, track width, and through-via diameter and drill. Use bend_schedule_csv for the same solved rows and full-precision millimetre and degree values as File > Export > Bend schedule (CSV). A native project ZIP or Bend schedule CSV is written atomically and requires a new destination. Mesh formats accept quality presets or a custom chord tolerance and angle. The reply carries the file's size and first bytes, for the sheet formats `texts`: every text string the file shows, read back from what was written, and for sheet_pdf_3d `model3d`: its 3D boxes, views, view buttons and U3D size, read back likewise, and for fabrication `files` (each file in the zip), `readBack` (copper flashes, drill hits, outline size and CSV rows, counted from the files) and `warnings`; the CSVs answer `rows`, and the BOM formats `bomRows`: every row read back from the file written.",
+            object_schema(json!({ "format": { "type": "string", "enum": ["brep", "step", "stl", "stl_ascii", "obj", "iges", "parasolid", "parasolid_binary", "glb", "3mf", "3mf_bambu", "dxf", "svg", "sheet_svg", "sheet_pdf", "sheet_pdf_3d", "fabrication", "pick_place_csv", "ecad_bom_csv", "bom_csv", "bom_json", "kicad_project", "bend_schedule_csv"] }, "path": {
+                "type": "string",
+                "description": "Native KiCad project ZIP and Bend schedule CSV exports require a new destination. An existing file is refused by name."
+            }, "kicad_version": {
+                "type": "string",
+                "enum": ["9", "10"],
+                "default": "10",
+                "description": "KiCad project exports only. KiCad 9 supports flat schematics and direct single or repeated child sheets with two copper layers or an explicit rigid four-layer stack."
+            }, "quality": {
+                "description": "Mesh formats only. Omit for the current mesh. Named presets scale the chord with the model.",
+                "oneOf": [
+                    {"type": "object", "properties": {"preset": {"enum": ["current", "draft", "fine", "extra_fine"]}},
+                     "required": ["preset"], "additionalProperties": false},
+                    {"type": "object", "properties": {"preset": {"const": "custom"},
+                       "chord_mm": {"type": "number", "exclusiveMinimum": 0},
+                       "angle_degrees": {"type": "number", "exclusiveMinimum": 0, "maximum": 180}},
+                     "required": ["preset", "chord_mm", "angle_degrees"], "additionalProperties": false}
+                ]
+            }, "report_accuracy": {
+                "type": "boolean",
+                "default": false,
+                "description": "With explicit mesh quality, return a prepared-mesh chord audit in mesh_accuracy."
+            } }), &["format", "path"]),
             Annotations { read_only: false, destructive: false, idempotent: true, waits: false },
             move |args| {
                 let slot = export_slot.clone();
@@ -1929,7 +1953,17 @@ pub fn document_tools(slot: SessionSlot, describe: &Value) -> Vec<ToolSpec> {
                     let session = current(&slot).await?;
                     let path = s(&args, "path").ok_or("missing `path`")?;
                     let format = s(&args, "format").ok_or("missing `format`")?;
-                    let r = session.host.call_ok("doc_export", json!({ "format": format })).await?.result.unwrap_or(Value::Null);
+                    let mut request = json!({ "format": format });
+                    if let Some(quality) = args.get("quality") {
+                        request["quality"] = quality.clone();
+                    }
+                    if let Some(report_accuracy) = args.get("report_accuracy") {
+                        request["report_accuracy"] = report_accuracy.clone();
+                    }
+                    if let Some(version) = args.get("kicad_version") {
+                        request["kicad_version"] = version.clone();
+                    }
+                    let r = session.host.call_ok("doc_export", request).await?.result.unwrap_or(Value::Null);
                     // A BINARY format (glb, 3mf, a PDF) answers in `base64` and leaves
                     // `text` empty; everything else answers in `text`. The
                     // FIELD says which, so no format list has to be kept here.
@@ -1937,15 +1971,17 @@ pub fn document_tools(slot: SessionSlot, describe: &Value) -> Vec<ToolSpec> {
                         Some(b64) => base64_decode(b64)?,
                         None => r["text"].as_str().unwrap_or("").as_bytes().to_vec(),
                     };
-                    let path = session.host.platform.write_file(path, bytes.clone(), true).await?;
+                    // The first bytes let a script check the format's magic
+                    // without reading the file separately.
+                    let size = bytes.len();
+                    let head = String::from_utf8_lossy(&bytes[..size.min(16)]).into_owned();
+                    let path = match format.as_str() {
+                        "kicad_project" => session.host.platform.write_kicad_archive(path, bytes).await?,
+                        "bend_schedule_csv" => session.host.platform.write_bend_schedule_csv(path, bytes).await?,
+                        _ => session.host.platform.write_file(path, bytes, true).await?,
+                    };
                     session.record("document_export", &args, true, json!({}));
-                    // `head` is the file's first bytes as text: what a script
-                    // needs to assert that a format's MAGIC is there (`%PDF-1.4`,
-                    // `solid `, `glTF`) without a second tool to read the file
-                    // back. Lossy, because a binary format's first bytes are not
-                    // text — the point is the prefix that is.
-                    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(16)]).into_owned();
-                    let mut out = json!({ "path": path, "format": format, "bytes": bytes.len(), "head": head });
+                    let mut out = json!({ "path": path, "format": format, "bytes": size, "head": head });
                     // Whatever else the app said ABOUT the file (a paged
                     // format's `pages`) rides through; the content fields do
                     // not, because the file on disk is the content.

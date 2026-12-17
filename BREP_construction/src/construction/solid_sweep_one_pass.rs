@@ -1,6 +1,5 @@
 //! A ball screwed about an axis passes over each point at most once: a proof
-//! from its centre's helix alone, in place of the sampled one-pass walk
-//! (`BREP_SWEEP_BALL_ONE_PASS`, default on; `=0` walks).
+//! from its centre's helix alone, in place of the sampled one-pass walk.
 //!
 //! A ball of radius r under a rigid motion covers at time t exactly the points
 //! within r of its centre γ(t); its sweep folds (passes over a point twice)
@@ -26,11 +25,6 @@
 use crate::solid_sweep::OutlinePiece;
 use crate::solid_sweep_caps::{Screw, SolidTool};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
-
-/// The switch (default on; `BREP_SWEEP_BALL_ONE_PASS=0` walks every ball sweep).
-pub(crate) fn ball_one_pass_on() -> bool {
-    crate::switch!("BREP_SWEEP_BALL_ONE_PASS", true)
-}
 
 /// The ball a solid of revolution is (its meridian a half disc on its axis:
 /// one semicircle about a point of the axis and the axis segment between its
@@ -153,9 +147,6 @@ pub(crate) fn ball_on_cubic_covered(control: [crate::Vec3; 4], t0: f64, t1: f64,
 /// most once (so the sampled one-pass check has nothing to find). `false` for
 /// any other tool or motion, or where the proof does not reach.
 pub(crate) fn ball_screw_one_pass(screw: &Screw, tool: &SolidTool) -> bool {
-    if !ball_one_pass_on() {
-        return false;
-    }
     // One plain screw: a turn with a steady advance along its axis.
     if screw.frame.is_some() || screw.turns.is_some() || screw.c2 != 0.0 || screw.omega == 0.0 || screw.c == 0.0 {
         return false;

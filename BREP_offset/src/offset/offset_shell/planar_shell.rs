@@ -1,6 +1,4 @@
-//! Lane O row 32 (`BREP_OFFSET_PLANAR_SHELL`, default on since batch 14; `0`/`off`
-//! restores the pipeline): the outward shell
-//! of a convex polyhedron, built directly.
+//! The outward shell of a convex polyhedron, built directly.
 //!
 //! The pipeline grows every retained face, imprints the grown carriers on the
 //! source and assembles the fragments. For a convex source whose faces are all
@@ -33,22 +31,15 @@ use crate::{make_line, AnalyticSurface, NurbsSurface, Vec4};
 /// `LINEAR_BAR · scale`, the same bar as the revolved-wedge lane.
 const LINEAR_BAR: f64 = 1e-9;
 
-/// The switch, default on: `0`/`off` sends every shell to the pipeline.
-fn planar_shell_on() -> bool {
-    switch!("BREP_OFFSET_PLANAR_SHELL", true)
-}
 
 
-/// The lane's answer, or `None` when it declines (or the switch is off) and
-/// the pipeline takes the shell.
+/// The lane's answer, or `None` when it declines and the pipeline takes the shell.
 pub(super) fn planar_shell(
     source: &BrepSolid,
     opening_face_ids: &[u64],
     distance: f64,
 ) -> Option<OffsetShellResultRecord> {
-    if !planar_shell_on() {
-        return None;
-    }
+
     let polyhedron = match Polyhedron::read(source, opening_face_ids, distance) {
         Ok(polyhedron) => polyhedron,
         Err(reason) => {

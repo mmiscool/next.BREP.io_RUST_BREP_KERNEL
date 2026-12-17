@@ -24,6 +24,7 @@
 
 pub use super::*;
 use crate::{KernelRefusal, KernelStage, OrRefuse};
+use std::borrow::Cow;
 
 /// Samples of an edge (interval count) for the coarse closest-approach scan.
 const SCAN_SAMPLES: usize = 16;
@@ -49,14 +50,17 @@ pub fn self_touch_band(tolerance: f64, scale: f64) -> f64 {
     (tolerance * 100.0).max(WELD_FLOOR).max(2e-6 * scale)
 }
 
-struct EdgeScan<'a> {
-    edge: &'a EdgeRecord,
-    curve: NurbsCurve,
+struct EdgeScan<'edge, 'curve> {
+    edge: &'edge EdgeRecord,
+    curve: Cow<'curve, NurbsCurve>,
     minimum: Vec3,
     maximum: Vec3,
 }
 
-fn edge_scan<'a>(edge: &'a EdgeRecord, curve: NurbsCurve) -> EdgeScan<'a> {
+fn edge_scan<'edge, 'curve>(
+    edge: &'edge EdgeRecord,
+    curve: Cow<'curve, NurbsCurve>,
+) -> EdgeScan<'edge, 'curve> {
     let mut minimum = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut maximum = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for control in &curve.control_points {
@@ -75,7 +79,7 @@ fn edge_scan<'a>(edge: &'a EdgeRecord, curve: NurbsCurve) -> EdgeScan<'a> {
     }
 }
 
-pub fn boxes_overlap(a: &EdgeScan<'_>, b: &EdgeScan<'_>, pad: f64) -> bool {
+pub fn boxes_overlap(a: &EdgeScan<'_, '_>, b: &EdgeScan<'_, '_>, pad: f64) -> bool {
     a.minimum.x <= b.maximum.x + pad
         && b.minimum.x <= a.maximum.x + pad
         && a.minimum.y <= b.maximum.y + pad
@@ -179,12 +183,6 @@ thread_local! {
     static PAIR_READS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
-/// `BREP_SELF_TOUCH_PAIR_MEMO` (default on, `0` off): serve a repeated edge pair's
-/// closest approach from [`PAIR_MEMO`]. Off with the face memo's hatches.
-fn pair_memo_on() -> bool {
-    switch!("BREP_SELF_TOUCH_PAIR_MEMO", true)
-}
-
 /// Pair readings (served, read) since the thread started.
 pub fn pair_reads() -> [usize; 2] {
     PAIR_READS.with(|reads| reads.get())
@@ -209,7 +207,7 @@ pub fn touch_scans() -> usize {
 }
 
 /// The content key of one face's self-touch scan (see [`TOUCH_MEMO`]).
-fn touch_key(edges: &[&EdgeRecord], scans: &[EdgeScan<'_>], band: f64) -> [u64; 2] {
+fn touch_key(edges: &[&EdgeRecord], scans: &[EdgeScan<'_, '_>], band: f64) -> [u64; 2] {
     let mut lane = crate::mass_properties::TwoLane::new();
     lane.f64(band);
     lane.usize(edges.len());
@@ -242,6 +240,18 @@ pub fn face_self_touches<'a>(
     band: f64,
     subcurve: &dyn Fn(&EdgeRecord) -> Result<NurbsCurve, KernelRefusal>,
 ) -> Result<Vec<(&'a EdgeRecord, f64)>, KernelRefusal> {
+    face_self_touches_ref(operand, face_id, edges, band, &|edge| {
+        subcurve(edge).map(Cow::Owned)
+    })
+}
+
+fn face_self_touches_ref<'edge, 'curve>(
+    operand: u8,
+    face_id: u64,
+    edges: &[&'edge EdgeRecord],
+    band: f64,
+    subcurve: &dyn Fn(&'edge EdgeRecord) -> Result<Cow<'curve, NurbsCurve>, KernelRefusal>,
+) -> Result<Vec<(&'edge EdgeRecord, f64)>, KernelRefusal> {
     if edges.len() < 2 {
         return Ok(Vec::new());
     }
@@ -280,7 +290,9 @@ pub fn face_self_touches<'a>(
     // at 8.4 ms each, citrus's 178 of 492; none of either within the band).
     let span_cull = switch!(live "BREP_SELF_TOUCH_SPAN_CULL", true);
     let mut spans: Vec<Option<Option<Vec<crate::spatial::Aabb>>>> = vec![None; scans.len()];
-    let pair_memo = memo && pair_memo_on();
+    // A repeated edge pair's closest approach is served from `PAIR_MEMO`,
+    // off with the face memo's hatches.
+    let pair_memo = memo;
     let mut curve_keys: Vec<Option<[u64; 2]>> = vec![None; scans.len()];
     for (index, first) in scans.iter().enumerate() {
         for (other, second) in scans.iter().enumerate().skip(index + 1) {
@@ -399,7 +411,7 @@ pub fn self_touch_edge_splits(
             }
         }
         for (edge, parameter) in
-            face_self_touches(operand, face.id, &edges, band, &edge_subcurve)?
+            face_self_touches_ref(operand, face.id, &edges, band, &edge_subcurve_ref)?
         {
             push_edge_split(
                 splits.entry(edge.id).or_default(),
@@ -430,16 +442,16 @@ impl ImprintBuilder<'_> {
     /// of either (see the module doc).  Both edges receive the split, at the
     /// parameter of their closest approach; `add_edge_split`'s near-endpoint
     /// guard drops the half that already ends at a vertex there.
-    pub(super) fn split_self_touching_loops(
+    pub(super) fn split_self_touching_loops<'curve>(
         &mut self,
         faces: &[TaggedFace<'_>],
         face_edge_lists: &HashMap<FaceKey, Vec<&EdgeRecord>>,
-        subcurve: &dyn Fn(u8, &EdgeRecord) -> Result<NurbsCurve, KernelRefusal>,
+        subcurve: &dyn Fn(u8, &EdgeRecord) -> Result<Cow<'curve, NurbsCurve>, KernelRefusal>,
     ) -> Result<(), KernelRefusal> {
         let band = self_touch_band(self.tolerance, self.scale);
         for face in faces {
             let operand = face.operand;
-            let touches = face_self_touches(
+            let touches = face_self_touches_ref(
                 operand,
                 face.face.id,
                 &face_edge_lists[&face.key()],

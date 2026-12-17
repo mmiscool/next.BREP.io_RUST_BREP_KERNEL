@@ -207,7 +207,7 @@ impl RenderCore {
                 pass.set_pipeline(&self.mesh_pipeline);
                 for (solid, gpu_solid) in &visible_solids {
                     // A wholly see-through solid has nothing for this pass.
-                    if solid.mesh.indices.is_empty() || all_translucent(gpu_solid) {
+                    if gpu_solid.index_count == 0 || all_translucent(gpu_solid) {
                         continue;
                     }
                     bind_pose(&mut pass, gpu_scene.models.as_ref(), &self.identity_model, gpu_solid.model_slot);
@@ -250,7 +250,7 @@ impl RenderCore {
                     let any_face_colored = !gpu_solid.face_styles.is_empty();
                     if !has_emphasis && !any_face_hidden && !any_face_colored && !any_translucent(gpu_solid) {
                         pass.set_bind_group(1, &gpu_solid.base_style.bind, &[]);
-                        pass.draw_indexed(0..solid.mesh.indices.len() as u32, 0, 0..1);
+                        pass.draw_indexed(0..gpu_solid.index_count, 0, 0..1);
                         continue;
                     }
                     // The run key is (emphasis state, face-colour slot). A
@@ -330,7 +330,7 @@ impl RenderCore {
             if let (Some(look), false) = (&scene.line_art, params.settings.wireframe) {
                 pass.set_pipeline(&self.hull_pipeline);
                 for (solid, gpu_solid) in &visible_solids {
-                    if solid.mesh.indices.is_empty() || all_translucent(gpu_solid) {
+                    if gpu_solid.index_count == 0 || all_translucent(gpu_solid) {
                         continue;
                     }
                     let style = if look.placed.contains(&solid.name) { &self.styles.line_art_placed_outline } else { &self.styles.line_art_adding_outline };
@@ -639,7 +639,7 @@ impl RenderCore {
             // hovered one keeps its own look; its outline marks it.
             if !params.settings.wireframe && params.settings.show_faces {
                 let mut any = false;
-                for (solid, gpu_solid) in visible_solids.iter().filter(|(solid, gpu_solid)| any_translucent(gpu_solid) && !solid.mesh.indices.is_empty()) {
+                for (solid, gpu_solid) in visible_solids.iter().filter(|(_, gpu_solid)| any_translucent(gpu_solid) && gpu_solid.index_count != 0) {
                     // A Line art step drew a part-opaque solid whole, flat.
                     if scene.line_art.is_some() && !all_translucent(gpu_solid) {
                         continue;
@@ -702,7 +702,7 @@ impl RenderCore {
                     pass.set_vertex_buffer(0, gpu.vertex_buf.slice(..));
                     pass.set_index_buffer(gpu.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                     if !solid.visibility.any_face_hidden() {
-                        pass.draw_indexed(0..solid.mesh.indices.len() as u32, 0, 0..1);
+                        pass.draw_indexed(0..gpu.index_count, 0, 0..1);
                         continue;
                     }
                     for (index, face) in gpu.faces.iter().enumerate() {
@@ -1049,7 +1049,7 @@ enum EdgeFilter {
 /// left out (contiguous visible faces drawn as one range).
 fn draw_visible_faces(pass: &mut wgpu::RenderPass<'_>, solid: &SolidDisplay, gpu_solid: &GpuSolid) {
     if !solid.visibility.any_face_hidden() {
-        pass.draw_indexed(0..solid.mesh.indices.len() as u32, 0, 0..1);
+        pass.draw_indexed(0..gpu_solid.index_count, 0, 0..1);
         return;
     }
     let mut run: Option<(u32, u32)> = None; // first_index, count

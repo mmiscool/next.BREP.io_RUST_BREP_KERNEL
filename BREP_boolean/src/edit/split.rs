@@ -15,6 +15,11 @@ use crate::{
 };
 use serde::Deserialize;
 
+#[path = "split/section_seams.rs"]
+mod section_seams;
+#[doc(hidden)]
+pub use section_seams::{complete_section_lens, repair_section_area_cap, CompleteSectionLens, SectionAreaCapRepair, SectionLensCylinder, SectionPierces};
+
 /// Axis-aligned bounding box of a solid: its vertices, and the control points
 /// of every face's surface and every edge's curve.
 ///

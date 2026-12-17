@@ -87,7 +87,7 @@ fn build(
         .iter()
         .map(|curve| {
             let mut out = curve.clone();
-            for cp in out.control_points.iter_mut() {
+            for cp in out.control_points_mut() {
                 cp.x = apex.x * cp.w + k * (cp.x - apex.x * cp.w);
                 cp.y = apex.y * cp.w + k * (cp.y - apex.y * cp.w);
                 cp.z = apex.z * cp.w + k * (cp.z - apex.z * cp.w);

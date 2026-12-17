@@ -358,7 +358,7 @@ fn ladder_cycle_key(segments: &[ChainSegment<'_>], radius: f64, chamfer: bool, b
     order.sort_by_key(|index| segments[*index].edge.id);
     let mut key = vec![0x6379_636c_65, radius.to_bits(), chamfer as u64, bar.to_bits(), segments.len() as u64, signed.is_some() as u64];
     key.extend([
-        crate::blend::station_refinement_on() as u64,
+        crate::blend::station_refinement_switch() as u64,
         crate::blend::chain_arc_stations_on() as u64,
         wall_verdict_on() as u64,
         local_continue_on() as u64,
@@ -424,7 +424,7 @@ pub(super) fn ladder_memo_key(segments: &[ChainSegment<'_>], radius: f64, chamfe
         radius.to_bits(),
         chamfer as u64,
         bar.to_bits(),
-        crate::blend::station_refinement_on() as u64,
+        crate::blend::station_refinement_switch() as u64,
         crate::blend::chain_arc_stations_on() as u64,
         wall_verdict_on() as u64,
         local_continue_on() as u64,

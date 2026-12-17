@@ -311,9 +311,9 @@ pub(super) fn build(
                     // The clamped B-spline endpoint derivative is p*(P1-P0)/Δt.
                     // Moving these two controls commits the same derivative at
                     // both seam uses; the residual/refinement below gates it.
-                    curve.control_points[1] =
+                    curve.control_points_mut()[1] =
                         crate::Vec4::from_point(start.add(tangent.scale(first_step)), 1.0);
-                    curve.control_points[last - 1] =
+                    curve.control_points_mut()[last - 1] =
                         crate::Vec4::from_point(end.sub(tangent.scale(last_step)), 1.0);
                     curve
                 } else {

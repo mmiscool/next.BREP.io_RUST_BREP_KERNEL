@@ -700,7 +700,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         for (step_index, step) in steps.iter().enumerate() {
             // The profile copy this segment sweeps.
             let outer_curves = common::translate_curves(&outer.curves, step.offset)?;
-            let mut solid = extrude_profile_brep(&outer_curves, step.direction, step.distance)
+            let mut solid = crate::extrude_profile_brep_per_curve(&outer_curves, step.direction, step.distance)
                 .map_err(|error| {
                     format!("sweep: path segment '{}': {error}", step.name)
                 })?;

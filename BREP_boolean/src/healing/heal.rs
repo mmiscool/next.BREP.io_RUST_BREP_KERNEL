@@ -152,17 +152,25 @@ pub fn heal_operands(
         return Ok(());
     }
 
-    let original = solid.clone();
-
-    let moved = heal_operands_inner(solid, heal_tol, policy.model)?;
-    let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok();
-    if !moved {
+    let Some(positions) = healed_operand_positions(solid, heal_tol, policy.model) else {
         // Nothing was dirty enough to touch — output is byte-identical.
-        if debug {
+        if brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok() {
             eprintln!("heal: no-op (0 vertices moved, heal_tol={heal_tol:.3e})");
         }
         return Ok(());
+    };
+
+    // The proposal only reads the operand. Take the rollback copy at the first
+    // commit so clean operands never copy their shells or carrier nets here.
+    let original = solid.clone();
+    for (vertex, position) in solid.vertices.iter_mut().zip(positions) {
+        vertex.point = position;
     }
+    // Reuse the boolean's committed geometry mutator to re-anchor the incident
+    // edge curves at their snapped vertices.
+    crate::boolean::commit_nearby_edge_endpoints(solid, heal_tol)?;
+    let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok();
+
     // The original's issue count is read only to judge a heal that moved
     // something; on a clean operand (the common case) that validation was
     // the whole cost of this pass, 1.6 ms of a disjoint box union's 7.2.
@@ -193,8 +201,8 @@ pub fn heal_operands(
     Ok(())
 }
 
-/// Returns `true` iff at least one vertex position actually changed.
-fn heal_operands_inner(solid: &mut BrepSolid, heal_tol: f64, model: f64) -> Result<bool, KernelRefusal> {
+/// Propose vertex positions, returning `None` when every position stays put.
+fn healed_operand_positions(solid: &BrepSolid, heal_tol: f64, model: f64) -> Option<Vec<Vec3>> {
     let n = solid.vertices.len();
 
     // ----- incident planar planes, per vertex id -----
@@ -357,20 +365,7 @@ fn heal_operands_inner(solid: &mut BrepSolid, heal_tol: f64, model: f64) -> Resu
         }
     }
 
-    if !any_move {
-        return Ok(false);
-    }
-
-    // ----- commit moved vertex positions -----
-    for (i, vertex) in solid.vertices.iter_mut().enumerate() {
-        vertex.point = new_point[i];
-    }
-
-    // ----- re-anchor incident edge-curve endpoints onto the moved vertices --
-    // Reuse the boolean's committed geometry mutator; a radius of heal_tol is
-    // enough to pull the terminal control point onto the snapped vertex.
-    crate::boolean::commit_nearby_edge_endpoints(solid, heal_tol)?;
-    Ok(true)
+    any_move.then_some(new_point)
 }
 
 /// Map each vertex id to the list of `(unit normal, offset)` planes of the
@@ -813,9 +808,9 @@ pub fn refit_inherited_trims(
     }
     // An operand that carries an edge as halves (a vertex put on it by an
     // earlier imprint) is read as the operand with that edge whole: see
-    // [`UnsplitView`]. `BREP_TRIM_REFIT_UNSPLIT=0` reads the solid as it
-    // stands (the behaviour before the 2026-11-05 promotion).
-    let view = if unsplit_view_enabled() { UnsplitView::of(solid) } else { None };
+    // [`UnsplitView`]. Without it a boolean reads differently on its own
+    // split operands.
+    let view = UnsplitView::of(solid);
     // The gate reads its BEFORE scan on the operand as it is carried, which
     // the pass never writes, so whether that scan measures is known before
     // any candidate is read; read once, at the first trim off the floor.
@@ -847,12 +842,6 @@ pub fn refit_inherited_trims(
         *solid = candidate;
     }
     Ok(report)
-}
-
-/// `BREP_REFIT_SOLID_MEMO` (default on; `=0` refits every operand afresh):
-/// [`refit_inherited_trims_reused`] serves an operand this thread refit before.
-fn refit_solid_memo_enabled() -> bool {
-    switch!("BREP_REFIT_SOLID_MEMO", true)
 }
 
 /// Most operands [`REFIT_SOLID_MEMO`] keeps, and most faces over all of them.
@@ -928,11 +917,12 @@ fn refit_memo_key(solid: &BrepSolid, policy: &KernelTolerances) -> [u64; 2] {
     // Whether switches are read once or on every call decides which of the
     // environment's values they see (a test can force either).
     lane.bool(crate::env_read::read_once_enabled());
-    // The hint-first foot's setting as the switch reads it (default or forced).
-    lane.bool(claim_hint_first());
-    lane.bool(claim_hint_floor());
-    lane.bool(claim_hint_boundary());
-    lane.bool(claim_replay_near());
+    // The hint-first foot, the hint floor, a boundary hint foot and the near
+    // replay, always taken: kept so the keys keep their values.
+    lane.bool(true);
+    lane.bool(true);
+    lane.bool(true);
+    lane.bool(true);
     lane.usize(environment.len());
     for (name, value) in &environment {
         for text in [name, value] {
@@ -1027,7 +1017,7 @@ pub fn refit_inherited_trims_reused(solid: &mut BrepSolid, policy: &KernelTolera
         .iter()
         .any(|name| brep_geometry::env_read::var_os(name).is_some());
     let counts = refit_memo_counts(solid);
-    if !refit_solid_memo_enabled() || diagnostics || counts[3] > REFIT_SOLID_MEMO_FACES {
+    if diagnostics || counts[3] > REFIT_SOLID_MEMO_FACES {
         return refit_inherited_trims(solid, policy).map(|_| ());
     }
     let key = refit_memo_key(solid, policy);
@@ -1089,25 +1079,6 @@ pub fn clear_refit_memo() {
 /// in it on this thread.
 pub fn refit_memo_counts_served_stored() -> (u64, u64) {
     REFIT_MEMO_COUNTS.with(|counts| counts.get())
-}
-
-/// `BREP_TRIM_REFIT_UNSPLIT`: read split halves through [`UnsplitView`].
-/// Default on since 2026-11-05, promoted together with
-/// `BREP_TRIM_REFIT_GATE_ERROR_BAR` (owner decision): either alone
-/// leaves a boolean reading differently on its own split operands (fixture
-/// 21 without this one, fixture 26's union without the other). `=0` restores
-/// the earlier reading.
-fn unsplit_view_enabled() -> bool {
-    switch!("BREP_TRIM_REFIT_UNSPLIT", true)
-}
-
-/// `BREP_TRIM_REFIT_GATE_ERROR_BAR`: the whole-transaction gate reads a
-/// worsening against the closure scans' own error bars (see
-/// [`trim_refit_gate_with_budget`]). Default on since 2026-11-05, promoted
-/// together with `BREP_TRIM_REFIT_UNSPLIT`; `=0` restores the gate that rolls
-/// back on any increase.
-fn gate_error_bar_enabled() -> bool {
-    switch!("BREP_TRIM_REFIT_GATE_ERROR_BAR", true)
 }
 
 /// The operand with every edge it carries as HALVES read whole again.
@@ -1443,7 +1414,7 @@ thread_local! {
 
 /// Runs `action` with the inherited-trim refit reading only the coedges of
 /// `faces` (by face id) on this thread: a trim of any other face is left as
-/// it is, unread. The n-ary boolean's `BREP_NARY_SCOPED` passes the faces of
+/// it is, unread. The n-ary boolean's scoped refit passes the faces of
 /// an operand that are not separated from every other operand.
 pub fn with_refit_face_scope<T>(faces: std::collections::HashSet<u64>, action: impl FnOnce() -> T) -> T {
     struct Restore(Option<std::collections::HashSet<u64>>);
@@ -1886,19 +1857,13 @@ fn claim_memo_key(solid: &BrepSolid, uses: &[CoedgeIndex], edge: &crate::topolog
     salted(crate::mass_properties::edge_claim_identity(&keys, &ranks, model))
 }
 
-/// The salt the candidacy and claim memo keys take from the hint-first
-/// settings (`BREP_HEAL_CLAIM_HINT_FIRST`, `BREP_HEAL_CLAIM_HINT_BOUNDARY`,
-/// `BREP_HEAL_CLAIM_REPLAY_NEAR`, `BREP_HEAL_CLAIM_HINT_FLOOR`): none with all off, a hash of the bits otherwise, so a reading taken
-/// under one setting is never served under another and no tolerance can
-/// stand in for a setting.
+/// The salt the candidacy and claim memo keys take: a hash of the hint-first
+/// reads' bits (the hint-first foot, a boundary hint foot, the near replay and
+/// the hint floor, all always taken; see [`scope_foot`]), kept set so the keys
+/// keep their values.
 fn memo_salt() -> [u64; 2] {
-    let bits = u64::from(claim_hint_first()) | (u64::from(claim_hint_boundary()) << 1) | (u64::from(claim_replay_near()) << 2)
-        | (u64::from(claim_hint_floor()) << 3);
-    if bits == 0 {
-        [0, 0]
-    } else {
-        [brep_geometry::identity_hash::mix64(bits ^ 0x6865_616c_6869_6e74), brep_geometry::identity_hash::mix64(bits.wrapping_mul(0x9e37_79b9_7f4a_7c15))]
-    }
+    let bits: u64 = 0b1111;
+    [brep_geometry::identity_hash::mix64(bits ^ 0x6865_616c_6869_6e74), brep_geometry::identity_hash::mix64(bits.wrapping_mul(0x9e37_79b9_7f4a_7c15))]
 }
 
 /// `key` salted by the hint-first settings ([`memo_salt`]).
@@ -2302,7 +2267,7 @@ pub fn joints_not_worse(solid: &BrepSolid, working: &BrepSolid, (s, f, l, c): Co
 /// claim's, and `old` IS this claim. It is read again only when they differ,
 /// replaying from `record` (the old claim's feet) every station whose fraction
 /// and incoming hint are the old read's bit for bit ([`edge_standoff_replay`]),
-/// and under `BREP_HEAL_CLAIM_REPLAY_NEAR` a station whose fraction only is
+/// and a station whose fraction only is
 /// the old read's when its recorded foot lies within the hint-first bar
 /// ([`near_replay_foot`]).
 /// Returns the claim and whether `old` was taken.
@@ -2541,7 +2506,7 @@ fn construct_refit(
     let old_end_uv = uv_at(&coedge.pcurve, 1.0).ok_or(TrimRefitDecline::Unreadable)?;
     let last = pcurve.control_points.len() - 1;
     for (index, uv) in [(0, old_start_uv), (last, old_end_uv)] {
-        let point = &mut pcurve.control_points[index];
+        let point = &mut pcurve.control_points_mut()[index];
         point.x = uv[0] * point.w;
         point.y = uv[1] * point.w;
     }
@@ -2664,7 +2629,7 @@ pub fn trim_refit_gate_with_budget(
     let (shells_before, unreadable_before) = summary(report_before);
     let (shells_after, unreadable_after) = summary(report_after);
     let mut verdict = vector_areas_not_worse((&shells_before, &unreadable_before), (&shells_after, &unreadable_after));
-    // `BREP_TRIM_REFIT_GATE_ERROR_BAR` (default on): a residual that reads
+    // A residual that reads
     // larger by no more than the two scans' own quadrature error bars
     // (`ShellVectorArea::quadrature_error`: "a residual is a measurement only
     // while it is far above this") is not a MEASURED worsening. Every other
@@ -2673,7 +2638,7 @@ pub fn trim_refit_gate_with_budget(
     // a shell that closes to rounding either way is the sign of rounding
     // (fixture 26: 8.7502e-11 -> 8.7546e-11 rolls back, bar 7.4e-4), and no
     // two representations of one operand need agree on it.
-    if verdict == Some(TrimRefitRollback::VectorAreaWorsened) && gate_error_bar_enabled() {
+    if verdict == Some(TrimRefitRollback::VectorAreaWorsened) {
         use crate::ClosureReading::{Measured, Open};
         let within: Vec<(u64, crate::ClosureReading)> = shells_after
             .iter()
@@ -3203,8 +3168,8 @@ fn same_hint(a: Option<[f64; 2]>, b: Option<[f64; 2]>) -> bool {
 /// hint) ([`unclamped_foot`]), and the point is a pure function of the
 /// station's fraction; so a station whose fraction bits AND incoming hint
 /// bits equal a recorded one has that record's foot uv, and the foot is
-/// rebuilt from it ([`foot_at_uv`]) bit for bit. Under
-/// `BREP_HEAL_CLAIM_REPLAY_NEAR`, a station whose fraction only matches takes
+/// rebuilt from it ([`foot_at_uv`]) bit for bit. A station whose fraction
+/// only matches takes
 /// the recorded foot when it lies within the hint-first bar
 /// ([`near_replay_foot`]); that foot reads the verdicts, not the bits, of the
 /// station's own read. Nothing else is skipped: the extension test, the
@@ -3311,61 +3276,6 @@ pub fn edge_standoff_read(
     Some(read)
 }
 
-/// Distance from `point` to the EXTENDED patch: `surface` inside its domain
-/// and [`crate::NurbsSurface::derivatives_extended`]'s C1 continuation past
-/// it (ruled/bilinear from the boundary), with no clamp on `(u, v)`.
-/// Gauss–Newton from the global projector's foot and from `hint` (the
-/// previous station's foot); a 9×9 grid's best few seeds are added only when
-/// neither gives a finite start. Every evaluated point lies on the extended
-/// patch, so the smallest distance seen is an upper bound on the standoff
-/// from the extended patch whether or not an iteration converged. Past the
-/// domain in a CURVED direction the continuation is the tangent extension,
-/// not the carrier's analytic continuation; the returned `beyond_u` /
-/// `beyond_v` say how far past (in 3D) the winning foot lies, so the caller
-/// can read it through a carrier point instead ([`extension_kind`], [`carrier_witness`]). `None` when no finite
-/// reading exists.
-///
-/// The public projectors clamp to the patch (and an analytic cylinder's
-/// closed form clamps its axial coordinate), so a point beside the patch
-/// reads its overshoot there; this one reads the extended patch.
-/// `BREP_HEAL_CLAIM_HINT_FIRST` (default on, `0` off): a scope foot with a
-/// hint (the previous station's foot) is first read by Newton from the hint
-/// alone, and that foot is taken when it lies within a thousandth of the
-/// smaller of the claim's model tolerance and the refit floor of the point and
-/// inside the carrier's domain. Its setting rides in the candidacy and claim
-/// memo keys ([`memo_salt`]) and the operand refit memo's. The global
-/// minimum is then no farther than it, and neither foot reads past the domain,
-/// so every standoff verdict and extension class reads as the full read does;
-/// anything else takes the full read (a global projection plus the hint). On
-/// a swept torus union the global projection was 28% of the boolean.
-fn claim_hint_first() -> bool {
-    crate::switch!("BREP_HEAL_CLAIM_HINT_FIRST", true)
-}
-
-/// `BREP_HEAL_CLAIM_HINT_BOUNDARY` (default on, `0` off): with the hint-first
-/// read on, a hint foot a rounding past a boundary edge (3D overshoot within
-/// the bar) is taken as well: half of the swept bull-nose cut's stations and a
-/// tenth of the torus union's lie on a boundary edge and fell to the full read.
-fn claim_hint_boundary() -> bool {
-    crate::switch!("BREP_HEAL_CLAIM_HINT_BOUNDARY", true)
-}
-
-/// `BREP_HEAL_CLAIM_HINT_FLOOR` (default on since 2026-11-23, `0` off): with the hint-first read on,
-/// a hint foot is admitted within the smaller of the model tolerance and the
-/// refit floor, not a thousandth of it. That is the general projector's own
-/// on-surface floor (`LINEAR_TOLERANCE`, the model default): a query whose
-/// local answer lies within it is settled and searched no further, so for
-/// such a station the full read is itself a local Newton answer, seeded from
-/// the projector's nearest lattice sample and from the hint. An imported body
-/// whose edges stand 1e-8 off their carriers never met the 1e-10 bar, and every
-/// one of its stations took the full read (the helmet operand's refit: 2.03M
-/// projector calls, 72 of its 75 s in the scope reads). The two reads differ
-/// only where a second basin lies nearer than the hint's foot, which
-/// `BREP_HEAL_CLAIM_HINT_CHECK` counts, still at twice the strict bar.
-fn claim_hint_floor() -> bool {
-    crate::switch!("BREP_HEAL_CLAIM_HINT_FLOOR", true)
-}
-
 /// Whether `(u, v)` lies in the surface's domain as it stands, unwrapped.
 fn in_raw_domain(surface: &crate::NurbsSurface, u: f64, v: f64) -> bool {
     let (Ok([u0, u1]), Ok([v0, v1])) = (surface.domain_u(), surface.domain_v()) else { return false };
@@ -3389,20 +3299,6 @@ thread_local! {
     pub static CLAIM_HINT_DISAGREEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// `BREP_HEAL_CLAIM_REPLAY_NEAR` (default on; `0` sends such a station to a
-/// search): with the hint-first read on,
-/// a final-claim station whose fraction the old claim read, but whose
-/// incoming hint differs from the old read's (a station the new trims
-/// inserted earlier moved it), takes the old claim's foot when that foot lies
-/// within the hint-first bar of the point ([`near_replay_foot`]). Exact replay
-/// needs the hint bits too, so one inserted station sent every later station
-/// of the edge to a search; taking the recorded foot puts the hints back in
-/// step and exact replay resumes. On the swept bull-nose cut and torus union,
-/// over nine in ten such stations had a recorded foot within the bar.
-fn claim_replay_near() -> bool {
-    crate::switch!("BREP_HEAL_CLAIM_REPLAY_NEAR", true)
-}
-
 /// `BREP_HEAL_CLAIM_REPLAY_CHECK` (default off): every foot
 /// [`near_replay_foot`] takes is also read as [`scope_foot`] reads it from the
 /// station's own hint; readings (as the claim reads them) more than twice the
@@ -3420,26 +3316,29 @@ thread_local! {
 }
 
 /// The recorded foot `uv` of a station whose incoming hint differs from the
-/// recorded read's, taken when it is a foot the hint-first read would take:
+/// recorded read's (a station the new trims inserted earlier moved it), taken
+/// when it is a foot the hint-first read would take. Exact replay needs the
+/// hint bits too, so one inserted station would send every later station of
+/// the edge to a search; taking the recorded foot puts the hints back in step
+/// and exact replay resumes. Taken when
 /// within the bar of `point` (`1e-3 × min(model, refit floor)`) and inside the
-/// domain, or a rounding past a boundary edge under
-/// `BREP_HEAL_CLAIM_HINT_BOUNDARY`: the foot the old claim took for this same
+/// domain, or a rounding past a boundary edge: the foot the old claim took for this same
 /// point (final claims replay their own edge on the same carrier, forward)
 /// from another hint, under the acceptance hint-first itself applies. Its
 /// distance and any witness stay within about twice the bar, far under the
 /// model tolerance, so the standoff and extension verdicts read as the
 /// station's own read does; the diagnostic outside and witnessed counts may
-/// differ (an inside foot against one a rounding past a boundary). `None` with `BREP_HEAL_CLAIM_REPLAY_NEAR`
-/// or the hint-first read off, or when the foot is not that close.
+/// differ (an inside foot against one a rounding past a boundary). `None`
+/// when the foot is not that close.
 fn near_replay_foot(surface: &crate::NurbsSurface, point: Vec3, uv: [f64; 2], hint: Option<[f64; 2]>, model: f64) -> Option<ScopeFoot> {
-    if !(claim_replay_near() && claim_hint_first() && model.is_finite() && model > 0.0) {
+    if !(model.is_finite() && model > 0.0) {
         return None;
     }
     let bar = 1e-3 * model.min(crate::PCURVE_REFINEMENT_TOLERANCE);
     let foot = foot_at_uv(surface, point, uv).filter(|foot| {
         foot.distance <= bar
             && ((foot.beyond_u == 0.0 && foot.beyond_v == 0.0)
-                || (claim_hint_boundary() && foot.beyond_u <= bar && foot.beyond_v <= bar))
+                || (foot.beyond_u <= bar && foot.beyond_v <= bar))
     })?;
     if claim_replay_check() {
         // What the claim reads from a foot: its distance inside the domain,
@@ -3463,13 +3362,12 @@ fn near_replay_foot(surface: &crate::NurbsSurface, point: Vec3, uv: [f64; 2], hi
 /// uv)` it reaches (the iteration [`unclamped_foot`] runs from each seed).
 fn hint_newton_foot(surface: &crate::NurbsSurface, point: Vec3, seed: [f64; 2]) -> Option<(f64, [f64; 2])> {
     const ITERATIONS: usize = 50;
-    // Under `BREP_HEAL_NEWTON_IMAGE_REUSE` the seed's own distance is read
-    // from the first step's partials too (the same point bits, see
-    // [`newton_image_reuse`]), and those partials start the descent: one
-    // surface read for the seed instead of two. Partials that do not read
-    // leave the seed to the evaluation below, as before. The check mode
-    // takes the evaluation and compares every descent as it always did.
-    if newton_image_reuse() && !newton_image_reuse_check() {
+    // The seed's own distance is read from the first step's partials too
+    // (the same point bits, see [`newton_descent`]), and those partials start
+    // the descent: one surface read for the seed instead of two. Partials that
+    // do not read leave the seed to the evaluation below. The check mode
+    // takes the evaluation and compares every descent.
+    if !newton_image_reuse_check() {
         if let Ok(first) = surface.deriv1_extended(seed[0], seed[1]) {
             let d = first.0.sub(point).length();
             let mut best = (d.is_finite().then_some(d)?, seed);
@@ -3481,20 +3379,6 @@ fn hint_newton_foot(surface: &crate::NurbsSurface, point: Vec3, seed: [f64; 2]) 
     let mut best = (d.is_finite().then_some(d)?, seed);
     newton_descent(surface, point, seed, &mut best, ITERATIONS);
     Some(best)
-}
-
-/// `BREP_HEAL_NEWTON_IMAGE_REUSE` (default on; `0` evaluates every station
-/// again): the claim's foot
-/// Newton ([`newton_descent`]) reads the distance at each new station from
-/// the next step's own first partials, whose point `deriv1_extended` computes
-/// anyway, instead of evaluating the station a second time. The two points
-/// are the same bits: `deriv1_extended` is `derivatives_extended(u, v, 1)` at
-/// `[0][0]`, the point row of the same basis and the same extension
-/// arithmetic as `evaluate_extended`; a failed partials read falls back to
-/// the evaluation. Over the swept bull-nose cut's 840k hinted feet each took
-/// three steps, so this is one surface read in two.
-fn newton_image_reuse() -> bool {
-    crate::switch!("BREP_HEAL_NEWTON_IMAGE_REUSE", true)
 }
 
 /// `BREP_HEAL_NEWTON_IMAGE_REUSE_CHECK` (default off): run both readings,
@@ -3516,6 +3400,13 @@ thread_local! {
 /// station that reads closer; returns the steps taken. Stops when a step is
 /// below round-off, after `iterations` steps, or at a singular or unreadable
 /// station.
+///
+/// The distance at each new station is read from the next step's own first
+/// partials, whose point `deriv1_extended` computes anyway, instead of
+/// evaluating the station a second time. The two points are the same bits:
+/// `deriv1_extended` is `derivatives_extended(u, v, 1)` at `[0][0]`, the point
+/// row of the same basis and the same extension arithmetic as
+/// `evaluate_extended`; a failed partials read falls back to the evaluation.
 fn newton_descent(surface: &crate::NurbsSurface, point: Vec3, start: [f64; 2], best: &mut (f64, [f64; 2]), iterations: usize) -> usize {
     if newton_image_reuse_check() {
         let mut evaluated = *best;
@@ -3531,7 +3422,7 @@ fn newton_descent(surface: &crate::NurbsSurface, point: Vec3, start: [f64; 2], b
         *best = evaluated;
         return steps;
     }
-    newton_descent_with(surface, point, start, best, iterations, newton_image_reuse())
+    newton_descent_with(surface, point, start, best, iterations, true)
 }
 
 fn newton_descent_with(
@@ -3598,26 +3489,57 @@ fn newton_descent_from(
     steps
 }
 
+/// Distance from `point` to the EXTENDED patch: `surface` inside its domain
+/// and [`crate::NurbsSurface::derivatives_extended`]'s C1 continuation past
+/// it (ruled/bilinear from the boundary), with no clamp on `(u, v)`.
+/// Gauss–Newton from the global projector's foot and from `hint` (the
+/// previous station's foot); a 9×9 grid's best few seeds are added only when
+/// neither gives a finite start. Every evaluated point lies on the extended
+/// patch, so the smallest distance seen is an upper bound on the standoff
+/// from the extended patch whether or not an iteration converged. Past the
+/// domain in a CURVED direction the continuation is the tangent extension,
+/// not the carrier's analytic continuation; the returned `beyond_u` /
+/// `beyond_v` say how far past (in 3D) the winning foot lies, so the caller
+/// can read it through a carrier point instead ([`extension_kind`], [`carrier_witness`]). `None` when no finite
+/// reading exists.
+///
+/// The public projectors clamp to the patch (and an analytic cylinder's
+/// closed form clamps its axial coordinate), so a point beside the patch
+/// reads its overshoot there; this one reads the extended patch.
 pub fn unclamped_foot(surface: &crate::NurbsSurface, point: Vec3, hint: Option<[f64; 2]>) -> Option<ScopeFoot> {
     unclamped_foot_full(surface, point, hint)
 }
 
 /// The claim's foot read ([`edge_standoff_read`]) under its model tolerance:
-/// with `BREP_HEAL_CLAIM_HINT_FIRST`, the hint-first foot when it is within
-/// `model / 1000` of the point (absolute, so a stalled Newton far off is never
-/// taken wherever the part sits) and inside the domain, else
-/// [`unclamped_foot`]'s full read.
+/// the hint-first foot when it is within `model / 1000` of the point
+/// (absolute, so a stalled Newton far off is never taken wherever the part
+/// sits) and inside the domain, else [`unclamped_foot`]'s full read.
+///
+/// A foot with a hint (the previous station's foot) is first read by Newton
+/// from the hint alone. The global minimum is then no farther than it, and
+/// neither foot reads past the domain, so every standoff verdict and
+/// extension class reads as the full read does; anything else takes the full
+/// read (a global projection plus the hint).
 pub fn scope_foot(surface: &crate::NurbsSurface, point: Vec3, hint: Option<[f64; 2]>, model: f64) -> Option<ScopeFoot> {
-    if let Some(seed) = hint.filter(|_| claim_hint_first() && model.is_finite() && model > 0.0) {
+    if let Some(seed) = hint.filter(|_| model.is_finite() && model > 0.0) {
         // A thousandth of the smaller of the model tolerance and the refit
         // floor: every reading the refit compares (a standoff against the
         // model, a trim's miss against the floor plus its own standoff) then
         // moves by at most this much from the full read's.
         let bar = 1e-3 * model.min(crate::PCURVE_REFINEMENT_TOLERANCE);
-        // `BREP_HEAL_CLAIM_HINT_FLOOR`: a hint foot within the on-surface
-        // floor itself is admitted (see [`claim_hint_floor`]); the check mode
-        // still holds it to the strict bar.
-        let admit = if claim_hint_floor() { model.min(crate::PCURVE_REFINEMENT_TOLERANCE) } else { bar };
+        // A hint foot within the on-surface floor itself is admitted, not a
+        // thousandth of it: the smaller of the model tolerance and the refit
+        // floor is the general projector's own on-surface floor
+        // (`LINEAR_TOLERANCE`, the model default). A query whose local answer
+        // lies within it is settled and searched no further, so for such a
+        // station the full read is itself a local Newton answer, seeded from
+        // the projector's nearest lattice sample and from the hint. An
+        // imported body whose edges stand 1e-8 off their carriers never met
+        // the 1e-10 bar, and every one of its stations took the full read. The
+        // two reads differ only where a second basin lies nearer than the
+        // hint's foot, which `BREP_HEAL_CLAIM_HINT_CHECK` counts, still at
+        // twice the strict bar.
+        let admit = model.min(crate::PCURVE_REFINEMENT_TOLERANCE);
         let fast = hint_newton_foot(surface, point, seed)
             .filter(|(d, _)| *d <= admit)
             // Past the strict bar, only a foot whose raw parameters lie in the
@@ -3629,11 +3551,11 @@ pub fn scope_foot(surface: &crate::NurbsSurface, point: Vec3, hint: Option<[f64;
             .filter(|foot| {
                 // A foot a rounding past a boundary edge (a station on the
                 // face's own boundary) is taken too when its 3D overshoot is
-                // within the bar (`BREP_HEAL_CLAIM_HINT_BOUNDARY`): the claim
+                // within the bar: the claim
                 // reads it through a point on the carrier as it reads the
                 // full foot there, and both readings stay within twice the bar.
                 (foot.beyond_u == 0.0 && foot.beyond_v == 0.0)
-                    || (claim_hint_boundary() && foot.beyond_u <= bar && foot.beyond_v <= bar)
+                    || (foot.beyond_u <= bar && foot.beyond_v <= bar)
             });
         if let Some(foot) = fast {
             if claim_hint_check() {

@@ -119,7 +119,7 @@ pub(super) fn cut_bend_reliefs(
             profile.push(first);
             profile.push(second);
         }
-        let mut prism = extrude_profile_brep(&profile, Vec3::new(0.0, 0.0, 1.0), thickness + 2.0 * margin)?;
+        let mut prism = crate::extrude_profile_brep_per_curve(&profile, Vec3::new(0.0, 0.0, 1.0), thickness + 2.0 * margin)?;
         let sides = profile.len();
         for (face_index, face) in prism.shells.iter_mut().flat_map(|shell| shell.faces.iter_mut()).enumerate() {
             face.name = Some(if face_index < sides {

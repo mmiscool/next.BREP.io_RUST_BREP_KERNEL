@@ -17,6 +17,7 @@
 //! tolerance stay open and are counted in the report; nothing is force-welded.
 
 use crate::{KernelRefusal, KernelStage, OrRefuse};
+#[allow(deprecated)] // calls a reader deprecated in 0.40.0 until it is removed
 use crate::mass_properties::{sign_coarse_thin_enabled, solid_sign_coarse_certificate, solid_signed_volume, solid_signed_volume_for_sign, COARSE_SIGN_DEPTH};
 use crate::orientation::{flip_all_faces, orient_open_solid_faces};
 use crate::topology::{BrepSolid, CoedgeRecord, EdgeRecord, FaceRecord, ShellRecord, VertexRecord};
@@ -739,7 +740,7 @@ fn sew_solid_with_pattern(
             }
             _ => None,
         };
-        let reading = by_pattern.or_else(|| sew_sign_by_reading(&result, bar, check));
+        let reading = by_pattern.or_else(|| sew_sign_by_reading(&result, bar));
         match reading {
             Some(flip) if !check => {
                 if flip {
@@ -813,8 +814,7 @@ fn sew_solid_with_pattern(
     ))
 }
 
-/// `BREP_SEW_SIGN_READING` (default on; `0`/`off` integrates the full mass
-/// properties as before): the sewn result's orientation read
+/// The sewn result's orientation is read
 /// for its sign alone, instead of by its full mass properties (area and volume
 /// integrated to the mass cache's precision, most of a large sew's time).
 ///
@@ -836,8 +836,8 @@ fn sew_solid_with_pattern(
 /// the integral would have failed and left the body unflipped and not
 /// oriented. The second read's certificates can only prove a value above
 /// their bar, so against `-bar` it is the reading itself that decides; an
-/// inside-out sew pays for both. `check` reads it even with the switch off
-/// (the caller then still integrates and compares).
+/// inside-out sew pays for both. Under `check` the caller still integrates
+/// and compares.
 /// What [`sew_rotated_copies`] tells the sew about its soup: face `f` of the
 /// cell is face `f + (k + 1) * span` of copy `k`, every copy turned about the
 /// axis through `axis_origin`, and the copies make one full turn.
@@ -1098,24 +1098,19 @@ pub fn sew_rotated_copies(
     Ok((sewn, report, copy_faces))
 }
 
-fn sew_sign_by_reading(solid: &BrepSolid, bar: f64, check: bool) -> Option<bool> {
-    if !(check || sew_sign_reading_enabled()) || !(bar > 0.0) || !bar.is_finite() {
+#[allow(deprecated)] // calls a reader deprecated in 0.40.0 until it is removed
+fn sew_sign_by_reading(solid: &BrepSolid, bar: f64) -> Option<bool> {
+    if !(bar > 0.0) || !bar.is_finite() {
         return None;
     }
-    let (coarse_on, coarse_check) = (sew_sign_coarse_enabled(), sew_sign_coarse_check());
-    let coarse = if coarse_on && !coarse_check { sew_sign_by_coarse_certificate(solid, bar) } else { None };
-    if let (Some(flip), true, false) = (coarse, coarse_on, coarse_check) {
+    // The coarse certificate reads first; where it settles the sign, the sign
+    // reading and the full integral are not run.
+    let coarse_check = sew_sign_coarse_check();
+    let coarse = if !coarse_check { sew_sign_by_coarse_certificate(solid, bar) } else { None };
+    if let Some(flip) = coarse {
         return Some(flip);
     }
-    let decided = (|| {
-        if solid_signed_volume_for_sign(solid, bar).ok()? > bar {
-            return Some(false);
-        }
-        if solid_signed_volume_for_sign(solid, -bar).ok()? < -bar {
-            return Some(true);
-        }
-        None
-    })();
+    let decided = sew_sign_reading_decides(solid, bar);
     if coarse_check {
         // The certificate is held to the full integral: its interval must
         // hold it, and a verdict it settles must be the integral's. One line
@@ -1147,6 +1142,18 @@ fn sew_sign_by_reading(solid: &BrepSolid, bar: f64, check: bool) -> Option<bool>
     decided
 }
 
+/// The sign reading's verdict: `Some(false)` when the volume reads above `bar`,
+/// `Some(true)` when it reads below `-bar` (flip), `None` otherwise.
+fn sew_sign_reading_decides(solid: &BrepSolid, bar: f64) -> Option<bool> {
+    if solid_signed_volume_for_sign(solid, bar).ok()? > bar {
+        return Some(false);
+    }
+    if solid_signed_volume_for_sign(solid, -bar).ok()? < -bar {
+        return Some(true);
+    }
+    None
+}
+
 /// The orientation the coarse certificate settles, if any. Contract: the
 /// certificate (`solid_sign_coarse_certificate`) gives an interval
 /// `reading ± bound` that holds the volume. A verdict comes only when the
@@ -1173,24 +1180,12 @@ fn coarse_verdict(reading: f64, bound: f64, bar: f64) -> Option<bool> {
     }
 }
 
-/// `BREP_SEW_SIGN_COARSE` (default on since 2026-11-20; `=0` skips the
-/// coarse certificate): the sew's orientation is first read
-/// by the coarse certificate ([`sew_sign_by_coarse_certificate`]); where that
-/// settles it, the sign reading and the full integral are not run.
-fn sew_sign_coarse_enabled() -> bool {
-    crate::switch!("BREP_SEW_SIGN_COARSE", true)
-}
-
 /// `BREP_SEW_SIGN_COARSE_CHECK=1`: let the old path decide, and print, per
 /// sew and per depth, one `sew.sign_coarse` line with the certificate's
 /// reading, bound and verdict against the full integral (` DISAGREE` where
 /// the interval misses the integral or the verdict differs).
 fn sew_sign_coarse_check() -> bool {
     crate::debug_flag!("BREP_SEW_SIGN_COARSE_CHECK")
-}
-
-fn sew_sign_reading_enabled() -> bool {
-    crate::switch!("BREP_SEW_SIGN_READING", true)
 }
 
 /// `BREP_SEW_SIGN_READING_CHECK=1`: run the reading AND the full integral,

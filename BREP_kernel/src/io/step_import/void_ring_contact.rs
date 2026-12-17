@@ -6,7 +6,7 @@ use brep_geometry::analytic_surface::RevolutionFrame;
 use brep_geometry::curve::bezier_decompose_raw;
 
 pub(super) fn enabled() -> bool {
-    crate::switch!("BREP_STEP_VOID_RING_CONTACT", false)
+    crate::switch!("BREP_STEP_VOID_RING_CONTACT", true)
 }
 
 fn radial_from_axis(point: Vec3, frame: &RevolutionFrame) -> Vec3 {

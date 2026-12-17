@@ -24,32 +24,13 @@ use crate::{interpolate_curve, loft_profile_brep, BrepSolid, FrameCurve, KernelR
 
 /// `BREP_SWEEP_PLANAR_RING`: on by default (`=0` off); on, [`crate::sweep_solid_along`]
 /// builds a ring on a planar curve from its slices.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn planar_ring_on() -> bool {
+    planar_ring_on_switch()
+}
+
+pub(crate) fn planar_ring_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_PLANAR_RING", true)
-}
-
-/// `BREP_PLANAR_RING_BOUND`: on by default (`=0` off); on, a tube read passes
-/// the samples and stops the refinement where the distance's speed bound
-/// shows the answer cannot change (`Bound`).
-fn ring_bound_on() -> bool {
-    crate::switch!("BREP_PLANAR_RING_BOUND", true)
-}
-
-/// `BREP_PLANAR_RING_READ_ORDER`: on by default (`=0` off); on, a ray's tube
-/// reads first try the sample the ray's last read found within the tube, and
-/// the bound passes the samples by halves of the window rather than in runs of
-/// eight. A tube read answers within as soon as any sample is within, and the
-/// bound passes only samples it shows above the least read (itself above the
-/// tube), so the least sample, the refinement and the answer are the same.
-fn ring_read_order_on() -> bool {
-    crate::switch!("BREP_PLANAR_RING_READ_ORDER", true)
-}
-
-/// `BREP_PLANAR_RING_WINDOWS_KEPT`: on by default (`=0` off); on, each
-/// station's window of times and frames is read once for every slice (a
-/// window depends on the station alone, not on the slice's height).
-fn ring_windows_kept_on() -> bool {
-    crate::switch!("BREP_PLANAR_RING_WINDOWS_KEPT", true)
 }
 
 /// Rays along each side, rays round each end, slices each side of the
@@ -236,37 +217,36 @@ fn motion_of(path: &FrameCurve) -> Option<Motion> {
 }
 
 /// [`build`]'s tube read: whether `q` is within the ring's tube at some time
-/// of the window `ts` (with their `frames`); `bound`, the speed bound read
-/// by the on route; `hint`, where the ray's reads keep the sample last found
-/// within the tube (`BREP_PLANAR_RING_READ_ORDER`).
-fn in_tube(motion: &Motion, ring: &Ring, bound: Option<&Bound>, q: Vec3, ts: &[f64], frames: &[(f64, f64, Vec3)], hint: Option<&Cell<usize>>) -> bool {
+/// of the window `ts` (with their `frames`); `bound`, the distance's speed
+/// bound where the motion has one; `hint`, where the ray's reads keep the
+/// sample last found within the tube. A ray's reads first try that sample,
+/// and the bound passes the samples by halves of the window: a tube read
+/// answers within as soon as any sample is within, and the bound passes only
+/// samples it shows above the least read (itself above the tube), so the
+/// least sample, the refinement and the answer are those of reading every
+/// sample.
+fn in_tube(motion: &Motion, ring: &Ring, bound: Option<&Bound>, q: Vec3, ts: &[f64], frames: &[(f64, f64, Vec3)], hint: &Cell<usize>) -> bool {
     tube_read(motion, ring, bound, q, ts, frames, hint, &mut 0)
 }
 
 /// [`in_tube`], counting in `passed` the reads the bound passed (samples, and
 /// one for a refinement stopped).
 #[allow(clippy::too_many_arguments)]
-fn tube_read(motion: &Motion, ring: &Ring, bound: Option<&Bound>, q: Vec3, ts: &[f64], frames: &[(f64, f64, Vec3)], hint: Option<&Cell<usize>>, passed: &mut usize) -> bool {
+fn tube_read(motion: &Motion, ring: &Ring, bound: Option<&Bound>, q: Vec3, ts: &[f64], frames: &[(f64, f64, Vec3)], hint: &Cell<usize>, passed: &mut usize) -> bool {
     let steps = ts.len() - 1;
     let read = |i: usize| ring.to_core(motion.to_start_from(q, frames[i]));
     // The sample last found within: within again, the answer (every route
     // below reads it, or passes it only above the tube).
-    let found = |i: usize| {
-        if let Some(hint) = hint {
-            hint.set(i);
-        }
-    };
-    if let Some(hint) = hint {
-        if read(hint.get().min(steps)) <= ring.tube {
-            return true;
-        }
+    let found = |i: usize| hint.set(i);
+    if read(hint.get().min(steps)) <= ring.tube {
+        return true;
     }
     // (A finite point reads finite distances: |p'| stays above the
     // bound's `least` > 0, so every frame is a turn.)
     let limit = bound.filter(|_| [q.x, q.y, q.z].iter().all(|x| x.is_finite())).map(|b| b.over(q, frames[0].2, (ts[steps] - ts[0]).abs()));
     let mut values: Vec<f64> = Vec::with_capacity(ts.len());
     match limit {
-        Some((rate, rounding)) if hint.is_some() => {
+        Some((rate, rounding)) => {
             // By halves: a span whose ends show every distance between above
             // the least read so far is passed; else its middle is read and
             // each half taken in turn, the one with the lesser end first.
@@ -306,40 +286,6 @@ fn tube_read(motion: &Motion, ring: &Ring, bound: Option<&Bound>, q: Vec3, ts: &
                     spans.push((a, m));
                     spans.push((m, b));
                 }
-            }
-        }
-        Some((rate, rounding)) => {
-            const RUN: usize = 8;
-            values.resize(ts.len(), f64::INFINITY);
-            let fa = read(0);
-            if fa <= ring.tube {
-                return true;
-            }
-            values[0] = fa;
-            let mut least = fa;
-            let mut a = 0;
-            while a < steps {
-                let b = (a + RUN).min(steps);
-                let fb = read(b);
-                if fb <= ring.tube {
-                    return true;
-                }
-                values[b] = fb;
-                least = least.min(fb);
-                let floor = 0.5 * (values[a] + fb) - 0.5 * rate * (ts[b] - ts[a]).abs() - 2.0 * rounding;
-                if floor > least {
-                    *passed += b - a - 1;
-                } else {
-                    for i in a + 1..b {
-                        let value = read(i);
-                        if value <= ring.tube {
-                            return true;
-                        }
-                        values[i] = value;
-                        least = least.min(value);
-                    }
-                }
-                a = b;
             }
         }
         None => {
@@ -412,44 +358,37 @@ fn build(motion: &Motion, ring: &Ring) -> Result<BrepSolid, KernelRefusal> {
         let frames = ts.iter().map(|&t| motion.frame(t)).collect();
         (ts, frames)
     };
-    // Each station's window, read once (`BREP_PLANAR_RING_WINDOWS_KEPT`): a
-    // side's station and an end's are the same at every height.
+    // Each station's window, read once: a side's station and an end's are
+    // the same at every height.
     type Window = (Vec<f64>, Vec<(f64, f64, Vec3)>);
     let kept: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<Window>>> = Default::default();
-    let windows_kept = ring_windows_kept_on();
     let window_at = |near: f64| -> std::rc::Rc<Window> {
-        if !windows_kept {
-            return std::rc::Rc::new(times(near));
-        }
         kept.borrow_mut().entry(near.to_bits()).or_insert_with(|| std::rc::Rc::new(times(near))).clone()
     };
-    let read_order = ring_read_order_on();
     // Whether q is within the tube of the ring's core circle at some time of
     // the window: the least distance over the samples, refined about the
     // nearest by golden section. Only its comparison with the tube is read,
     // and the refined least is no larger than any sample: a sample within
     // the tube answers at once.
     //
-    // With the speed bound (`Bound`, rate L in t, rounding e of a read): the
-    // samples are read every `RUN`th first, and a run whose ends a, b show
-    // every distance between at least (fa + fb)/2 − L·Δt/2 − 2e, above the
-    // least read so far (itself above the tube), is passed: none of it is
-    // within the tube or the least. The refinement stops once its two reads
-    // are within the tube (each step keeps the lesser read, so the least of
-    // the two never grows), or once every distance in its bracket is shown
-    // above the tube: max(f1, f2) − L·(hi − lo) − 2e > tube. The answer is
-    // the same either way. With `BREP_PLANAR_RING_READ_ORDER` the samples are
-    // passed by halves of the window instead of runs, after the sample the
-    // ray last found within the tube.
-    let bound = Bound::of(motion, ring).filter(|_| ring_bound_on());
-    let in_tube = |q: Vec3, (ts, frames): &Window, hint: Option<&Cell<usize>>| in_tube(motion, ring, bound.as_ref(), q, ts, frames, hint);
+    // With the speed bound (`Bound`, rate L in t, rounding e of a read): after
+    // the sample the ray last found within the tube, the samples are passed
+    // by halves of the window, a span whose ends a, b show every distance
+    // between at least (fa + fb)/2 − L·Δt/2 − 2e, above the least read so far
+    // (itself above the tube), passed: none of it is within the tube or the
+    // least. The refinement stops once its two reads are within the tube
+    // (each step keeps the lesser read, so the least of the two never grows),
+    // or once every distance in its bracket is shown above the tube:
+    // max(f1, f2) − L·(hi − lo) − 2e > tube. The answer is the same either way.
+    let bound = Bound::of(motion, ring);
+    let in_tube = |q: Vec3, (ts, frames): &Window, hint: &Cell<usize>| in_tube(motion, ring, bound.as_ref(), q, ts, frames, hint);
     let far = reach + ring.tube;
     // Where a ray leaves the slice, to `steps` halvings; `checked`, that it
     // leaves exactly once.
     let leave = |from: Vec3, direction: Vec3, near: f64, steps: usize, checked: bool| -> Result<Vec3, KernelRefusal> {
         let ts = window_at(near);
-        let hint = read_order.then(|| Cell::new(ts.0.len() / 2));
-        let inside = |r: f64| in_tube(from.add(direction.scale(r)), &ts, hint.as_ref());
+        let hint = Cell::new(ts.0.len() / 2);
+        let inside = |r: f64| in_tube(from.add(direction.scale(r)), &ts, &hint);
         if !inside(0.0) || inside(far) {
             return Err(refuse("planar_ring_ray", "a slice does not hold the curve's point, or reaches past the ring"));
         }

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:brep="https://brep.io/icons"
+     viewBox="0 0 24 24" width="24" height="24" brep:glyph-name="frame_layout" brep:unicode="E127">
+  <!-- Centre lines and shared joints of a braced frame. -->
+  <path d="M3 20V4H21V20M3 20 21 4" style="fill:none" stroke="#3d86c4" stroke-width="2.2"/>
+  <g fill="#a8d4f7" stroke="#1c5384" stroke-width="1.2" stroke-linejoin="round">
+    <path d="M1 2H5V6H1ZM19 2H23V6H19ZM1 18H5V22H1ZM19 18H23V22H19Z"/>
+  </g>
+</svg>

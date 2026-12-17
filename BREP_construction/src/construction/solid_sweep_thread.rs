@@ -241,13 +241,13 @@ pub fn window(tool: &ThreadTool, motion: &TwoTurns, x: Vec3) -> Vec<(f64, f64)> 
     let step = (angle / rate.abs()).min((to - from) / 8.0);
     let n = ((to - from) / step).ceil() as usize;
     let at = |i: usize| (from + step * i as f64).min(to);
-    // (`BREP_THREAD_WINDOW_SKIP`) The gear's turn carries the point round a
+    // The gear's turn carries the point round a
     // circle of radius ρ about the gear's axis, so between two samples Δt
     // apart it moves at most ρ·|ω|·Δt; its distance from the thread's axis
     // and its height along it change no more (both are 1-Lipschitz). From a
     // sample whose nearest bound lies farther than that over k steps (less a
     // rounding margin), the next k samples read the same, and are not read.
-    let skip = window_skip_on() && window_gear_turn(tool, motion) && (tool.axis_direction.length() - 1.0).abs() <= 1e-12;
+    let skip = window_gear_turn(tool, motion) && (tool.axis_direction.length() - 1.0).abs() <= 1e-12;
     let speed = rho * rate.abs() * (1.0 + 1e-9);
     let margin = 1e-9 * (1.0 + x.length() + point.length() + tool.axis_point.length() + tool.reach() + WINDOW_BAND);
     // The last sample read as known, and what it reads.
@@ -309,12 +309,6 @@ fn window_gear_turn(tool: &ThreadTool, motion: &TwoTurns) -> bool {
 /// shows cannot be positive or refined; the same answer.
 fn holds_bound_on() -> bool {
     crate::switch!("BREP_THREAD_HOLDS_BOUND", true)
-}
-
-/// Whether the window passes samples its speed bound shows read the same
-/// (default on, `BREP_THREAD_WINDOW_SKIP=0` reads every sample; the same windows).
-fn window_skip_on() -> bool {
-    crate::switch!("BREP_THREAD_WINDOW_SKIP", true)
 }
 
 /// [`within`] where the gear's turn alone carries the point back
@@ -854,7 +848,12 @@ struct SliceLoop {
 /// slice reads so (a wheel cut across its rim does; the face gears' spaces, one side of which the
 /// thread's corner traces whole, do not); off, or where one does not, as chords between points
 /// resampled from the trace. On, a wheel's slices are also tried 21 and 19 to the blank first.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn smooth_slices_on() -> bool {
+    smooth_slices_on_switch()
+}
+
+pub(crate) fn smooth_slices_on_switch() -> bool {
     crate::switch!("BREP_THREAD_SMOOTH_SLICES", true)
 }
 
@@ -1287,7 +1286,7 @@ fn traced_space(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, family:
     let mut centres = vec![0.0; radii.len()];
     // A slice is laid smooth only while every slice before it was: one that keeps its chords
     // decides for the space.
-    let mut smooth = smooth_slices_on() && smooth_sides(count).is_some();
+    let mut smooth = smooth_slices_on_switch() && smooth_sides(count).is_some();
     let first = slice(tool, motion, blank, family, pitch, radii[mid], seed, None, count, smooth).map_err(fail)?;
     let (centre, middle_delta) = (first.centre, first.delta);
     smooth &= first.smooth.is_some();
@@ -1299,7 +1298,7 @@ fn traced_space(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, family:
             (near, strip) = (centre, middle_delta);
         }
         // (The debug print reads every slice, whatever the ones before it did.)
-        let attempt = smooth || (smooth_slices_on() && crate::debug_flag!("BREP_DEBUG_THREAD_SMOOTH"));
+        let attempt = smooth || (smooth_slices_on_switch() && crate::debug_flag!("BREP_DEBUG_THREAD_SMOOTH"));
         let traced = slice(tool, motion, blank, family, pitch, radii[k], near, Some((near, strip)), count, attempt).map_err(fail)?;
         smooth &= traced.smooth.is_some();
         (sections[k], smoothed[k]) = (traced.points, traced.smooth);
@@ -1389,7 +1388,7 @@ pub fn thread_wheel(tool: &ThreadTool, motion: &TwoTurns, blank: &RingBlank, tee
     // from 17 slices on (area -2.7e-6 at 13, -8e-7 at 17, within 2e-7 at 19, 21, 25 and 37; its
     // volume within 2e-7 at all of them).
     // With the switch off the layouts are the three the chords were given.
-    let layouts: &[(usize, f64)] = if smooth_slices_on() { &[(21, 0.7), (19, 0.5), (13, 0.7), (17, 0.3), (11, 0.5)] } else { &[(13, 0.7), (17, 0.3), (11, 0.5)] };
+    let layouts: &[(usize, f64)] = if smooth_slices_on_switch() { &[(21, 0.7), (19, 0.5), (13, 0.7), (17, 0.3), (11, 0.5)] } else { &[(13, 0.7), (17, 0.3), (11, 0.5)] };
     let mut last = None;
     for perturbation in [false, true] {
         for end in [thick / 12.0, thick / 24.0, thick / 48.0] {

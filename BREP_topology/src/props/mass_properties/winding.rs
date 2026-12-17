@@ -119,14 +119,13 @@ pub fn winding_band_integral_with_pole_gauge(
             return Ok(Some(values));
         }
     }
-    // ONE-POLE CARRIERS (`BREP_MASS_SINGLE_POLE_GAUGE`, default on, =0
-    // restores): a rim on a surface that collapses to a point at exactly one
+    // ONE-POLE CARRIERS: a rim on a surface that collapses to a point at exactly one
     // end of its cross parameter (a dome written as a rational B-spline with a
-    // row of control points at the pole, step-conformance's dome_nurbs) bounds
+    // row of control points at the pole) bounds
     // the cap between it and that pole, the only side the loop closes. The
     // primitive is based at the pole. Based at v0 while the pole is at v1, it
     // read the strip from v0 to a rim lying at v0: area and volume 0.
-    if p_is_u && net_u != 0 && crate::switch!("BREP_MASS_SINGLE_POLE_GAUGE", true) {
+    if p_is_u && net_u != 0 {
         if let Some(pole_at_v1) = single_pole_end(face, [u0, u1], [v0, v1])? {
             return Ok(Some(winding_loops_integral_oriented(face, kinds, true, refine, true, pole_at_v1, false)?));
         }
@@ -328,24 +327,21 @@ pub fn split_at_surface_breaks(
     cut_on_level: bool,
 ) -> Result<Vec<f64>, String> {
     let interior: Vec<f64> = levels[1..levels.len().saturating_sub(1)].to_vec();
-    // The same levels, sorted, for the windowed walk below (`BREP_SURFACE_BREAKS_WINDOW`)
-    // and the hull test (`BREP_SURFACE_BREAKS_HULL`).
-    let window = surface_breaks_window();
-    // The hull test needs a valid curve (so no sample below could have
+    // The hull test skips the 32 samples of a span whose control-point hull,
+    // in the taken coordinate, holds no level image. Every sample (and every
+    // bisection point) of such a span is a convex combination of those
+    // control points, so none can equal a level or lie on either side of
+    // one; the walk would cut nothing, and the span's breaks are the same
+    // numbers unread. It needs a valid curve (so no sample below could have
     // failed) and a finite positive period (so the level images are a
     // finite, ordered family).
-    let hull = surface_breaks_hull()
-        && !levels.is_empty()
+    let hull = !levels.is_empty()
         && period.is_finite()
         && period > 0.0
         && pcurve.domain().is_ok();
-    let sorted: Vec<f64> = if window || hull {
-        let mut sorted: Vec<f64> = interior.iter().copied().chain(levels.first().copied()).collect();
-        sorted.sort_by(f64::total_cmp);
-        sorted
-    } else {
-        Vec::new()
-    };
+    // The same levels, sorted, for the windowed walk below and the hull test.
+    let mut sorted: Vec<f64> = interior.iter().copied().chain(levels.first().copied()).collect();
+    sorted.sort_by(f64::total_cmp);
     let coordinate = |t: f64| -> Result<f64, String> {
         let uv = pcurve.evaluate(t)?;
         Ok(if take_u { uv.x } else { uv.y })
@@ -381,24 +377,15 @@ pub fn split_at_surface_breaks(
                 // Only a level whose image lies in [lo, hi] can pass either test
                 // below (equal to a sample, or strictly between two). The window
                 // walks just those, through the same tests in the same
-                // arithmetic; the full walk reads every level of the surface for
-                // every one of the 32 sub-spans of every span (most of the
-                // closure gate's time on a dense carrier). The margin covers the
+                // arithmetic, instead of every level of the surface for every
+                // one of the 32 sub-spans of every span. The margin covers the
                 // rounding of `l + n·period` against `l`.
-                let candidates: &[f64] = if window {
-                    let shift = n as f64 * period;
-                    let margin = 1e-9 * (hi - lo) + 16.0 * f64::EPSILON * (lo.abs() + hi.abs() + shift.abs() + period.abs() + 1.0);
-                    let (low, high) = (lo - shift - margin, hi - shift + margin);
-                    let start = sorted.partition_point(|value| *value < low);
-                    let end = sorted.partition_point(|value| *value <= high);
-                    &sorted[start..end.max(start)]
-                } else {
-                    &[]
-                };
-                // The full walk: every interior level, then the first.
-                let (head, tail): (&[f64], Option<&f64>) =
-                    if window { (candidates, None) } else { (&interior[..], Some(&levels[0])) };
-                for &l in head.iter().chain(tail) {
+                let shift = n as f64 * period;
+                let margin = 1e-9 * (hi - lo) + 16.0 * f64::EPSILON * (lo.abs() + hi.abs() + shift.abs() + period.abs() + 1.0);
+                let (low, high) = (lo - shift - margin, hi - shift + margin);
+                let start = sorted.partition_point(|value| *value < low);
+                let end = sorted.partition_point(|value| *value <= high);
+                for &l in &sorted[start..end.max(start)] {
                     let level = l + n as f64 * period;
                     if c == level {
                         // A sample sitting on the level (a pole line's quarter
@@ -450,25 +437,6 @@ pub fn split_at_surface_breaks(
         out.push(last);
     }
     Ok(out)
-}
-
-/// `BREP_SURFACE_BREAKS_WINDOW` (default on; `0` walks every level): [`split_at_surface_breaks`]
-/// walks, per sub-span, only the knot levels whose image can fall inside it
-/// (binary search on the sorted levels) instead of every level of the surface.
-/// The tests a level passes, the bisections and the cuts are the full walk's,
-/// so the breaks are the same numbers.
-fn surface_breaks_window() -> bool {
-    crate::switch!("BREP_SURFACE_BREAKS_WINDOW", true)
-}
-
-/// `BREP_SURFACE_BREAKS_HULL` (default on; `0` samples every span): [`split_at_surface_breaks`]
-/// skips the 32 samples of a span whose control-point hull, in the taken
-/// coordinate, holds no level image. Every sample (and every bisection
-/// point) of such a span is a convex combination of those control points, so
-/// none can equal a level or lie on either side of one; the walk would cut
-/// nothing, and the span's breaks are the same numbers unread.
-fn surface_breaks_hull() -> bool {
-    crate::switch!("BREP_SURFACE_BREAKS_HULL", true)
 }
 
 /// Whether no level image `l + n·period` (`l` in `sorted`, computed as the
@@ -643,4 +611,3 @@ fn periodic_antiderivative(
     }
     Ok(())
 }
-

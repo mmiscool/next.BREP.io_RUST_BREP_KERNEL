@@ -21,8 +21,6 @@ impl<'a> SolidBuilder<'a> {
     /// surface, meet at the edge's ends, and separate in between by more than
     /// tracking noise and less than half a period; any other loop is left as
     /// fitted.
-    ///
-    /// Hatch: `BREP_STEP_FOLD_LENS=0` keeps the fitted pcurves.
     pub(super) fn seat_fold_lens_loops(
         &mut self,
         face_ref: usize,
@@ -31,7 +29,7 @@ impl<'a> SolidBuilder<'a> {
         outer: &[bool],
         loops: &mut [LoopRecord],
     ) -> Result<(), String> {
-        if !switch!("BREP_STEP_FOLD_LENS", true) || loops.len() < 2 {
+        if loops.len() < 2 {
             return Ok(());
         }
         let lens = |record: &LoopRecord| {

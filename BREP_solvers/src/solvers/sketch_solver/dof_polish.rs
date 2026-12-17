@@ -864,9 +864,7 @@ pub(super) const POLISH_MAX_FREE_COORDS: usize = 1200;
 const RELAXED_MOTION_SLACK: f64 = 25.0;
 
 impl Engine {
-    /// TANGENT JOINT (`BREP_SKETCH_TANGENT_JOINT`, default on, `=0` restores
-    /// the distance row; `BREP_SKETCH_TANGENT_JOINT_CHECK=1` reports each
-    /// joint): the row of a
+    /// `BREP_SKETCH_TANGENT_JOINT_CHECK=1` reports each joint. The row of a
     /// line–circle `⌒` whose line ENDS on the circle, as `(joint, far)` — the
     /// line's endpoint on the circle and its other end — or `None` for the
     /// plain distance-to-line row.
@@ -881,21 +879,19 @@ impl Engine {
     /// redundant rows. With the joint on the circle, tangency is the radius
     /// square to the line there, one independent row.
     fn tangent_joint_row(&self, a: usize, b: usize, center: usize, boundary: usize, raw: &Map<String, Value>) -> Option<(usize, usize)> {
-        let on = brep_geometry::switch!("BREP_SKETCH_TANGENT_JOINT", true);
         let check = brep_geometry::switch!("BREP_SKETCH_TANGENT_JOINT_CHECK", false);
-        if !(on || check) || !self.is_line_pair(a, b) {
+        if !self.is_line_pair(a, b) {
             return None;
         }
         let joint = self.tangent_joint(a, b, center, boundary)?;
         if check {
             eprintln!(
-                "BREP_SKETCH_TANGENT_JOINT_CHECK: tangent {} meets its circle at point {}: {}",
+                "BREP_SKETCH_TANGENT_JOINT_CHECK: tangent {} meets its circle at point {}: perpendicular row",
                 raw.get("id").map(|id| id.to_string()).unwrap_or_default(),
                 self.points[joint.0].id,
-                if on { "perpendicular row" } else { "distance row kept" }
             );
         }
-        on.then_some(joint)
+        Some(joint)
     }
 
     /// `(joint, far)` when one end of the line `a`–`b` lies on the circle
@@ -942,9 +938,6 @@ impl Engine {
     /// off its arc shows as that row's residual, and an implied row is never
     /// named. Name, in its place, each tangent whose joint it holds.
     fn flag_tangents_behind_implied_rows(&self, flagged: &mut [bool]) {
-        if !brep_geometry::switch!("BREP_SKETCH_TANGENT_JOINT", true) {
-            return;
-        }
         let held: Vec<usize> = self
             .constraints
             .iter()

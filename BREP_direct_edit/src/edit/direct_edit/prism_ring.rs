@@ -264,7 +264,7 @@ pub(super) fn heal_prism_ring(solid: &BrepSolid, ring: &PrismRing, op: &str) -> 
         }
         let height = rise[&edge.start_vertex_id];
         let lift = ring.normal.scale(height);
-        for control in &mut edge.curve.control_points {
+        for control in edge.curve.control_points_mut() {
             control.x += lift.x * control.w;
             control.y += lift.y * control.w;
             control.z += lift.z * control.w;

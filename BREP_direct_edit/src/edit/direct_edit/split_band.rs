@@ -637,7 +637,7 @@ pub(super) fn heal_split_band(
                         let v_new = (moved.sub(origin).dot(axis) / height).clamp(0.0, 1.0);
                         let at_start = start_moved == coedge.forward;
                         let index = if at_start { 0 } else { 1 };
-                        let control = &mut coedge.pcurve.control_points[index];
+                        let control = &mut coedge.pcurve.control_points_mut()[index];
                         control.y = v_new * control.w;
                     }
                     _ => {

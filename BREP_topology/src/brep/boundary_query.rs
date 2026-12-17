@@ -11,8 +11,15 @@
 
 use crate::{
     classify_point, project_point_to_curve, project_point_to_surface, BrepSolid, FaceRecord,
-    KernelRefusal, KernelStage, PointClass, PolygonClass, Vec2, Vec3,
+    KernelRefusal, KernelStage, PointClass, PolygonClass, SolidClassifier, Vec2, Vec3,
 };
+use crate::classification::{
+    classify_profile_begin, classify_profile_report, parameter_point_in_face_prepared,
+    prepared_face, PointClassification,
+};
+
+#[path = "boundary_query_extrema.rs"]
+mod extrema;
 
 /// Where a boundary foot lies: inside one face, on one edge, or at a vertex.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,11 +117,22 @@ pub fn face_feet(face: &FaceRecord, point: Vec3, tolerance: f64) -> Result<Vec<(
         (Ok(u), Ok(v)) => (u, v),
         _ => return Ok(feet),
     };
+    // The grid reuses the same face and lane settings at every station.
+    let prepared = crate::switch!("BREP_BOUNDARY_FOOT_PREPARED_GRID", true).then(|| prepared_face(face));
+    let grid_class = |uv: [f64; 2]| {
+        if let Some(prepared) = &prepared {
+            let band = parameter_tolerance(face, uv, tolerance);
+            parameter_point_in_face_prepared(face, prepared, Vec2 { x: uv[0], y: uv[1] }, band)
+                .map_err(|error| refusal("boundary_trim", error))
+        } else {
+            trim_class(face, uv, tolerance)
+        }
+    };
     let mut nearest: Option<(f64, [f64; 2])> = None;
     for i in 0..=TRIM_SEED_GRID {
         for j in 0..=TRIM_SEED_GRID {
             let uv = [u0 + (u1 - u0) * i as f64 / TRIM_SEED_GRID as f64, v0 + (v1 - v0) * j as f64 / TRIM_SEED_GRID as f64];
-            if trim_class(face, uv, tolerance)? == PolygonClass::Outside {
+            if grid_class(uv)? == PolygonClass::Outside {
                 continue;
             }
             let Ok(at) = surface.evaluate(uv[0], uv[1]) else { continue };
@@ -190,10 +208,28 @@ pub fn nearest_boundary_point(solid: &BrepSolid, point: Vec3, tolerance: f64) ->
 /// solid holds it (inside or on its boundary, at `tolerance`), otherwise its
 /// nearest boundary point.
 pub fn solid_closest_points(solid: &BrepSolid, points: &[Vec3], tolerance: f64) -> Result<Vec<Vec3>, KernelRefusal> {
+    if points.len() < 2 || !crate::switch!("BREP_CLOSEST_BATCH_CLASSIFIER", true) {
+        return closest_with(solid, points, tolerance, |point| classify_point(point, solid, tolerance));
+    }
+    // The same immutable solid and tolerance back every classification in
+    // this request. Keep its face boxes, BVH and prepared trims for the batch.
+    classify_profile_begin();
+    let classifier = SolidClassifier::new(solid, tolerance).map_err(|error| refusal("closest_classify", error))?;
+    let result = closest_with(solid, points, tolerance, |point| classifier.classify(point));
+    classify_profile_report("solid_closest_points");
+    result
+}
+
+fn closest_with(
+    solid: &BrepSolid,
+    points: &[Vec3],
+    tolerance: f64,
+    classify: impl Fn(Vec3) -> Result<PointClassification, String>,
+) -> Result<Vec<Vec3>, KernelRefusal> {
     points
         .iter()
         .map(|&point| {
-            let class = classify_point(point, solid, tolerance).map_err(|e| refusal("closest_classify", e))?.class;
+            let class = classify(point).map_err(|error| refusal("closest_classify", error))?.class;
             if class != PointClass::Out {
                 return Ok(point);
             }
@@ -600,12 +636,42 @@ fn face_extremes(face: &FaceRecord, tolerance: f64, into: &mut GrowingBox) -> Re
 /// ball's or a ring's side). `tolerance` (mm) is the band a face's point may
 /// stand past its trim and still count as on the face.
 pub fn solid_least_box(solid: &BrepSolid, tolerance: f64) -> Result<[Vec3; 2], KernelRefusal> {
+    use crate::env_read::Mode;
+    match crate::mode_switch!("BREP_LEAST_BOX_ANALYTIC", true) {
+        Mode::Off => least_box(solid, tolerance, false),
+        Mode::On => least_box(solid, tolerance, true),
+        Mode::Check => {
+            let reference = least_box(solid, tolerance, false);
+            let candidate = least_box(solid, tolerance, true);
+            let bits = |corners: &[Vec3; 2]| {
+                corners.map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()])
+            };
+            let same = match (&reference, &candidate) {
+                (Ok(a), Ok(b)) => bits(a) == bits(b),
+                (Err(a), Err(b)) => a.to_string() == b.to_string(),
+                _ => false,
+            };
+            if !same {
+                eprintln!("LEAST_BOX_ANALYTIC id={} reference={reference:?} candidate={candidate:?}", solid.id);
+            }
+            reference
+        }
+    }
+}
+
+fn least_box(solid: &BrepSolid, tolerance: f64, analytic: bool) -> Result<[Vec3; 2], KernelRefusal> {
     let mut boxed = GrowingBox(None);
     solid.vertices.iter().for_each(|vertex| boxed.take(vertex.point));
     for edge in solid.edges.iter().filter(|edge| !edge.degenerate) {
+        if analytic && extrema::edge(edge, &mut boxed) {
+            continue;
+        }
         edge_extremes(edge, &mut boxed);
     }
     for face in solid.shells.iter().flat_map(|shell| &shell.faces) {
+        if analytic && extrema::face(face, tolerance, &mut boxed) {
+            continue;
+        }
         face_extremes(face, tolerance, &mut boxed)?;
     }
     boxed.0.ok_or_else(|| refusal("least_box_empty", "the solid has no boundary".into()))
@@ -801,3 +867,4 @@ fn gap_from(a: &BrepSolid, b: &BrepSolid, tolerance: f64, flat: f64) -> Result<f
     }
     if least.is_finite() { Ok(least) } else { Err(refusal("gap_empty", "a solid has no boundary".into())) }
 }
+

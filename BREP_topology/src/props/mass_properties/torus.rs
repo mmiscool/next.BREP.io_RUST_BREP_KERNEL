@@ -41,7 +41,7 @@ pub fn lifted_band_integral(
                     ((cursor[1] - original[1]) / periods[1]).round() * periods[1],
                 ];
                 let mut curve = coedge.clone();
-                for control in &mut curve.pcurve.control_points {
+                for control in curve.pcurve.control_points_mut() {
                     if control.w <= 0.0 { eligible = false; break; }
                     control.x += shift[0] * control.w;
                     control.y += shift[1] * control.w;
@@ -85,7 +85,7 @@ pub fn lifted_band_integral(
         let shift = ((bounds[0].1 - bounds[1].0) / periods[q]).ceil() * periods[q];
         if bounds[1].1 + shift >= bounds[0].0 + periods[q] { continue; }
         for coedge in &mut lifted.loops[1].coedges {
-            for control in &mut coedge.pcurve.control_points {
+            for control in coedge.pcurve.control_points_mut() {
                 if q == 0 { control.x += shift * control.w; }
                 else { control.y += shift * control.w; }
             }

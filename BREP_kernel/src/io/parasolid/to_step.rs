@@ -1848,7 +1848,7 @@ impl<'a> Translator<'a> {
         }
         let unit = crate::make_arc(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), 1.0, a0, a1)?;
         let mut arc = unit.clone();
-        for q in &mut arc.control_points {
+        for q in arc.control_points_mut() {
             let p = frame.origin.add(frame.x.scale(major * q.x / q.w)).add(y.scale(minor * q.y / q.w));
             *q = crate::Vec4 { x: p.x * q.w, y: p.y * q.w, z: p.z * q.w, w: q.w };
         }
@@ -1893,7 +1893,7 @@ impl<'a> Translator<'a> {
             return Ok(None);
         }
         let mut arc = crate::make_arc(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), 1.0, lo, hi)?;
-        for q in &mut arc.control_points {
+        for q in arc.control_points_mut() {
             let p = frame.origin.add(frame.x.scale(major * q.x / q.w)).add(y.scale(minor * q.y / q.w));
             *q = crate::Vec4 { x: p.x * q.w, y: p.y * q.w, z: p.z * q.w, w: q.w };
         }
@@ -3625,15 +3625,14 @@ pub(super) fn fit_by_pieces(
 }
 
 /// An intersection's chart and what solves its exact points between chart
-/// points ([`Crossing::solve`]). Under `BREP_IMPORT_LEAN` each station is
-/// solved once: chord `i` at fraction k/s and at 2k/2s is the same station bit
+/// points ([`Crossing::solve`]). Each station is solved once: chord `i` at fraction k/s and at 2k/2s is the same station bit
 /// for bit (both quotients of exact integers, correctly rounded), so the fit's
 /// check density, every later round and the unverified count read the answer
 /// already solved instead of solving it again.
 struct ChartStations<'a> {
     crossing: Option<&'a Crossing>,
     chart: &'a [Vec3],
-    memo: Option<std::cell::RefCell<HashMap<(usize, u64), Option<Vec3>>>>,
+    memo: std::cell::RefCell<HashMap<(usize, u64), Option<Vec3>>>,
     /// Whether each chart point is on both surfaces as read
     /// ([`CHART_ON_SURFACE_MM`]): measured once, on the first chord asked for.
     on_surfaces: std::cell::OnceCell<Vec<bool>>,
@@ -3700,7 +3699,7 @@ const CHART_ON_SURFACE_MM: f64 = 10.0 * RESOLUTION_MM;
 
 impl<'a> ChartStations<'a> {
     fn new(crossing: Option<&'a Crossing>, chart: &'a [Vec3]) -> Self {
-        let memo = crate::step_import::import_lean().then(|| std::cell::RefCell::new(HashMap::default()));
+        let memo = std::cell::RefCell::new(HashMap::default());
         Self { crossing, chart, memo, on_surfaces: std::cell::OnceCell::new() }
     }
 
@@ -3710,7 +3709,7 @@ impl<'a> ChartStations<'a> {
         let (a, b) = (self.chart[i], self.chart[i + 1]);
         let chord = b.sub(a);
         let solve = || crossing.solve(a.add(chord.scale(fraction)), direction, chord.length());
-        let Some(memo) = &self.memo else { return solve() };
+        let memo = &self.memo;
         if let Some(found) = memo.borrow().get(&(i, fraction.to_bits())) {
             return *found;
         }
@@ -3782,7 +3781,7 @@ impl<'a> ChartStations<'a> {
         let chart = self.chart;
         let fit = |stations: &ChartStations| fit_by_pieces(chart.len() - 1, |i, s| Ok(stations.chord(i, s)), chart[chart.len() - 1], 8);
         match (fit(self), self.crossing) {
-            (Err(_), Some(Crossing::Contact { .. })) => Ok((fit(&ChartStations { crossing: None, chart, memo: None, on_surfaces: std::cell::OnceCell::new() })?, true)),
+            (Err(_), Some(Crossing::Contact { .. })) => Ok((fit(&ChartStations { crossing: None, chart, memo: std::cell::RefCell::new(HashMap::default()), on_surfaces: std::cell::OnceCell::new() })?, true)),
             (result, _) => Ok((result?, false)),
         }
     }
@@ -3800,6 +3799,7 @@ fn fit_sp_curve(surface: &Surface, uv: &NurbsCurve, range: [f64; 2], extend: [f6
 /// [`Translator::folded_rows`] numbers them) set on its vertex.
 fn pin_rows(mut offset: NurbsSurface, pins: &[(usize, Vec3)]) -> Option<NurbsSurface> {
     let (nu, nv) = (offset.control_points.len(), offset.control_points[0].len());
+    let controls = offset.control_points_mut();
     for &(side, vertex) in pins {
         let cells: Vec<(usize, usize)> = match side {
             0 => (0..nv).map(|j| (0, j)).collect(),
@@ -3808,11 +3808,12 @@ fn pin_rows(mut offset: NurbsSurface, pins: &[(usize, Vec3)]) -> Option<NurbsSur
             _ => (0..nu).map(|i| (i, nv - 1)).collect(),
         };
         for (i, j) in cells {
-            let w = offset.control_points[i][j].w;
-            offset.control_points[i][j] = crate::Vec4 { x: vertex.x * w, y: vertex.y * w, z: vertex.z * w, w };
+            let w = controls[i][j].w;
+            controls[i][j] = crate::Vec4::from_point(vertex, w);
         }
     }
-    NurbsSurface::new(offset.degree_u, offset.degree_v, offset.knots_u.clone(), offset.knots_v.clone(), offset.control_points.clone()).ok()
+    offset.domain_u().ok()?;
+    Some(offset)
 }
 
 /// Whether `p` lies within `tolerance` of `surface` (mm).
@@ -4540,7 +4541,7 @@ fn snap_ends_locally(curve: NurbsCurve, ends: (Vec3, Vec3), tolerances: (f64, f6
     for ((k, p), kept) in [(0, a), (last, b)].into_iter().zip(kept_ends) {
         if !kept {
             let w = local.control_points[k].w;
-            local.control_points[k] = crate::Vec4 { x: p.x * w, y: p.y * w, z: p.z * w, w };
+            local.control_points_mut()[k] = crate::Vec4 { x: p.x * w, y: p.y * w, z: p.z * w, w };
         }
     }
     local
@@ -4563,7 +4564,7 @@ fn snap_ends(mut curve: NurbsCurve, (start, end): (Vec3, Vec3)) -> NurbsCurve {
     }
     for (k, p) in [(0, a), (n - 1, b)] {
         let w = curve.control_points[k].w;
-        curve.control_points[k] = crate::Vec4 { x: p.x * w, y: p.y * w, z: p.z * w, w };
+        curve.control_points_mut()[k] = crate::Vec4 { x: p.x * w, y: p.y * w, z: p.z * w, w };
     }
     curve
 }

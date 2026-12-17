@@ -367,7 +367,7 @@ fn emboss(split: &BrepSolid, regions: &[Region], height: f64, mode: Mode, featur
         Mode::Deboss => BooleanOperation::Subtract,
     };
     let options = BooleanOptions::default();
-    let before = crate::solid_mass_properties(split)?.volume;
+    let before = brep_topology::solid_mass_properties(split)?.volume;
     // The splice, when it can prove each slab touches the body on its base
     // alone (and has validated what it built); otherwise the booleans. Only an
     // Emboss carrying the `keepPieces` marker: on it the boolean path names
@@ -401,7 +401,7 @@ fn emboss(split: &BrepSolid, regions: &[Region], height: f64, mode: Mode, featur
             current
         }
     };
-    let after = crate::solid_mass_properties(&current)?.volume;
+    let after = brep_topology::solid_mass_properties(&current)?.volume;
     let grew = after > before;
     if grew != (mode == Mode::Emboss) || (after - before).abs() <= 1e-12 * before.abs() {
         return Err(format!("emboss: the volume went from {before} to {after}, the wrong way; refused"));

@@ -149,10 +149,9 @@ impl BrepSolid {
         tolerances: &KernelTolerances,
         geometry_faces: Option<&HashSet<u64>>,
     ) -> ValidationReport {
-        // `BREP_VALIDATE_REPEAT_MEMO` (on by default, `=0` reads every time): a body that read clean
-        // is not read again under the same tolerances and the same scope
+        // A body that read clean is not read again under the same tolerances and the same scope
         // (`repeat_memo`). The debug counts read every coedge themselves.
-        if !repeat_memo::enabled() || pcurve_census_enabled() || pcurve_strict_count_enabled() || repeat_memo::switches_forced() {
+        if pcurve_census_enabled() || pcurve_strict_count_enabled() || repeat_memo::switches_forced() {
             return self.validate_detailed_scoped_read(tolerances, geometry_faces);
         }
         let Some(key) = repeat_memo::Key::of(self, tolerances, geometry_faces) else {
@@ -209,23 +208,20 @@ impl BrepSolid {
             bbox_hi.y = bbox_hi.y.max(vertex.point.y);
             bbox_hi.z = bbox_hi.z.max(vertex.point.z);
         }
-        // `BREP_VALIDATE_EDGE_EXTENT` (default on, `=0` restores the vertices alone): the edges'
-        // control points too, whose hull holds each edge. A solid with few vertices for its size
+        // The edges' control points too, whose hull holds each edge. A solid with few vertices for its size
         // (a lens of two spheres: one or two vertices on the circle they meet in) otherwise reads
         // a diagonal near zero and is held to the absolute floor, which a pcurve fitted to a few
         // 1e-7 of a 10^4 mm radius already exceeds.
-        if crate::switch!("BREP_VALIDATE_EDGE_EXTENT", true) {
-            for edge in &self.edges {
-                for point in &edge.curve.control_points {
-                    if point.w > 0.0 && point.w.is_finite() {
-                        let (x, y, z) = (point.x / point.w, point.y / point.w, point.z / point.w);
-                        bbox_lo.x = bbox_lo.x.min(x);
-                        bbox_lo.y = bbox_lo.y.min(y);
-                        bbox_lo.z = bbox_lo.z.min(z);
-                        bbox_hi.x = bbox_hi.x.max(x);
-                        bbox_hi.y = bbox_hi.y.max(y);
-                        bbox_hi.z = bbox_hi.z.max(z);
-                    }
+        for edge in &self.edges {
+            for point in &edge.curve.control_points {
+                if point.w > 0.0 && point.w.is_finite() {
+                    let (x, y, z) = (point.x / point.w, point.y / point.w, point.z / point.w);
+                    bbox_lo.x = bbox_lo.x.min(x);
+                    bbox_lo.y = bbox_lo.y.min(y);
+                    bbox_lo.z = bbox_lo.z.min(z);
+                    bbox_hi.x = bbox_hi.x.max(x);
+                    bbox_hi.y = bbox_hi.y.max(y);
+                    bbox_hi.z = bbox_hi.z.max(z);
                 }
             }
         }
@@ -1019,23 +1015,19 @@ impl BrepSolid {
     /// chart) with faces 545 and 473 meeting across it. The credit, read at
     /// 1e-6 x (1 + |p|) = 1.2e-3 so far from the origin, took the arcs for one
     /// locus and turned the solid's characteristic -8 (genus 5) into an
-    /// impossible -7, so two of the file's 29 solids failed validation
-    /// (`BREP_EULER_LENS_PAIR=0` credits such pairs as before).
+    /// impossible -7, so two of the file's 29 solids failed validation.
     pub fn coincident_parallel_edge_pairs(&self) -> usize {
-        let lens_loops: std::collections::HashSet<(u64, u64)> = if switch!("BREP_EULER_LENS_PAIR", true) {
-            self.shells
-                .iter()
-                .flat_map(|shell| &shell.faces)
-                .flat_map(|face| &face.loops)
-                .filter(|record| record.coedges.len() == 2 && record.coedges[0].edge_id != record.coedges[1].edge_id)
-                .map(|record| {
-                    let (a, b) = (record.coedges[0].edge_id, record.coedges[1].edge_id);
-                    (a.min(b), a.max(b))
-                })
-                .collect()
-        } else {
-            Default::default()
-        };
+        let lens_loops: std::collections::HashSet<(u64, u64)> = self
+            .shells
+            .iter()
+            .flat_map(|shell| &shell.faces)
+            .flat_map(|face| &face.loops)
+            .filter(|record| record.coedges.len() == 2 && record.coedges[0].edge_id != record.coedges[1].edge_id)
+            .map(|record| {
+                let (a, b) = (record.coedges[0].edge_id, record.coedges[1].edge_id);
+                (a.min(b), a.max(b))
+            })
+            .collect();
         let candidates: Vec<&EdgeRecord> =
             self.edges.iter().filter(|edge| !edge.degenerate).collect();
         let mut consumed = vec![false; candidates.len()];
@@ -1328,7 +1320,12 @@ fn coedge_memo_key(
 /// plane exactly instead of sampling it. On by default; `0`/`off` disables it.
 /// Only `validate`'s own per-coedge read takes it: every other caller of
 /// [`coedge_error_floored`] / [`adaptive_coedge_error`] keeps the sampler.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn exact_lines_enabled() -> bool {
+    exact_lines_switch()
+}
+
+pub(crate) fn exact_lines_switch() -> bool {
     switch!("BREP_VALIDATE_EXACT_LINES", true)
 }
 
@@ -1531,7 +1528,12 @@ pub fn exact_iso_image_error(
 /// coedge on an affine plane in closed form when its pcurve is the plane's
 /// chart image of its edge curve (`exact_plane_image_error`). On by default;
 /// `0`/`off` sends it to the sampler.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn exact_images_enabled() -> bool {
+    exact_images_enabled_switch()
+}
+
+pub(crate) fn exact_images_enabled_switch() -> bool {
     switch!(live "BREP_VALIDATE_EXACT_IMAGES", true)
 }
 
@@ -1648,7 +1650,12 @@ fn homogeneous_net_bound(a: &[crate::Vec4], b: &[crate::Vec4]) -> Option<f64> {
 /// Lane R1 (granted 2026-10-18): the closed-form coedge reading of an
 /// iso-parameter line. On by default (promoted 2026-10-18 on the 98 + 144
 /// census); `BREP_VALIDATE_EXACT_ISO=0` (or `off`) sends it to the sampler.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn exact_iso_enabled() -> bool {
+    exact_iso_switch()
+}
+
+pub(crate) fn exact_iso_switch() -> bool {
     switch!("BREP_VALIDATE_EXACT_ISO", true)
 }
 
@@ -1716,7 +1723,7 @@ pub fn exact_iso_line_error(
     // trimmed piece of the iso curve — a blend row cut to its crossing window
     // by two splits (`trim_row`: split at the low end, then at the high end) —
     // is compared with the iso curve cut the same way, which reproduces it.
-    let iso = if !matches(&iso) && exact_images_enabled() {
+    let iso = if !matches(&iso) && exact_images_enabled_switch() {
         let (low, high) = (from.min(to), from.max(to));
         let [d0, d1] = iso.domain().ok()?;
         let tail = if low == d0 { iso } else { iso.split(low).ok()?.1 };
@@ -1761,18 +1768,18 @@ fn memoized_coedge_error(
     forward: bool,
     tolerance: f64,
 ) -> Result<f64, String> {
-    if exact_lines_enabled() {
+    if exact_lines_switch() {
         if let Some(error) = exact_line_on_plane_error(surface, pcurve, curve, edge, forward) {
             return Ok(error);
         }
     }
-    if exact_iso_enabled() {
+    if exact_iso_switch() {
         if let Some(error) = exact_iso_line_error(surface, pcurve, curve, edge, forward) {
             crate::blend_timing::record_count("count.validate.exact_iso", 1);
             return Ok(error);
         }
     }
-    if exact_images_enabled() {
+    if exact_images_enabled_switch() {
         if let Some(error) = exact_plane_image_error(surface, pcurve, curve, edge, forward) {
             crate::blend_timing::record_count("count.validate.exact_image", 1);
             return Ok(error);
@@ -2054,7 +2061,7 @@ fn validate_uv_wire(
     None
 }
 
-/// `BREP_VALIDATE_REPEAT_MEMO`: the clean reports of the bodies validated
+/// The clean reports of the bodies validated
 /// last, each under the whole of what the validation read: the body's content
 /// ([`BrepSolid::validate_memo_key`], bit-exact on every float), the eight
 /// tolerances bit for bit, and the scope's face ids, each compared exactly.
@@ -2070,10 +2077,6 @@ fn validate_uv_wire(
 mod repeat_memo {
     use super::*;
 
-    pub(super) fn enabled() -> bool {
-        crate::switch!("BREP_VALIDATE_REPEAT_MEMO", true)
-    }
-
     pub(super) fn check_mode() -> bool {
         crate::switch!("BREP_VALIDATE_REPEAT_CHECK", false)
     }
@@ -2081,8 +2084,8 @@ mod repeat_memo {
     /// Whether a test has forced a switch on this thread. A process reads
     /// each switch once, so the kept reports were read under the switches a
     /// second read would see; a test that forces one between two reads of a
-    /// body breaks that, and reads every time. (Only the memo's own two
-    /// switches may be forced.)
+    /// body breaks that, and reads every time. (Only the memo's own check
+    /// switch may be forced.)
     pub(super) fn switches_forced() -> bool {
         false
     }

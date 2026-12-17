@@ -477,21 +477,15 @@ const WELD_FRACTION: f64 = 1e-9;
 /// by orders of magnitude and the constant is a floor, not a threshold.
 const FOLD_TRANSVERSAL_SINE: f64 = 1e-6;
 
-/// `BREP_FOLD_ANALYTIC_EXEMPT` (default on; `=0` restores): see ANALYTIC
-/// CARRIERS DO NOT FOLD in [`confirm_fold`].
-fn fold_analytic_exempt_enabled() -> bool {
-    crate::switch!("BREP_FOLD_ANALYTIC_EXEMPT", true)
-}
-
 /// Whether [`confirm_fold`] rejects every same-face candidate on a face with
-/// this carrier before reading the mesh: `BREP_FOLD_ANALYTIC_EXEMPT` is on and
-/// the recognized carrier is one to one on its period (a plane, a sphere, a
+/// this carrier before reading the mesh: the recognized carrier is one to one
+/// on its period (a plane, a sphere, a
 /// cylinder or a cone not crossing its axis, including a cone ending exactly at
 /// its apex, a ring torus); see ANALYTIC CARRIERS DO NOT FOLD in
 /// [`confirm_fold`]. The scan mesh's apex exemption
 /// (`scan_mesh::apex_exempt_applies`) reads the same predicate.
 pub fn carrier_cannot_fold(surface: &NurbsSurface) -> bool {
-    fold_analytic_exempt_enabled() && surface.analytic().is_some_and(carrier_one_to_one)
+    surface.analytic().is_some_and(carrier_one_to_one)
 }
 
 fn carrier_one_to_one(carrier: &crate::AnalyticSurface) -> bool {
@@ -509,12 +503,6 @@ const FOLD_SHEET_CHORD_FRACTION: f64 = 0.5;
 /// The largest share of the coincidence band the surface joining two feet on
 /// ONE sheet may span: see ONE SHEET BENT INSIDE THE BAND in [`confirm_fold`].
 const FOLD_SHEET_ARC_FRACTION: f64 = 0.45;
-
-/// `BREP_FOLD_SHORT_ARC_EXEMPT` (default on; `=0` restores): see ONE SHEET
-/// BENT INSIDE THE BAND in [`confirm_fold`].
-fn fold_short_arc_exempt_enabled() -> bool {
-    crate::switch!("BREP_FOLD_SHORT_ARC_EXEMPT", true)
-}
 
 /// The surface arc joining feet `a` and `b` along the straight parameter
 /// segment between them (the short way round every closed direction), or
@@ -921,7 +909,7 @@ pub fn solid_self_intersections(
             ..empty_intersection_report(options)
         });
     }
-    if coaxial_revolution::enabled() && coaxial_revolution::certifies(solid, options) {
+    if coaxial_revolution::certifies(solid, options) {
         if coaxial_revolution::check_mode() {
             let full = solid_self_intersections_full(solid, options)?;
             // an undecided candidate is a refusal the certificate would skip
@@ -970,7 +958,22 @@ pub fn solid_self_intersections(
             ..empty_intersection_report(options)
         });
     }
-    if torus_face::enabled() && torus_face::certifies(solid, options) {
+    if let Some(certificate) = torus_face::certifies(solid) {
+        if certificate == torus_face::Certificate::ChartSeam && torus_face::chart_check_mode() {
+            let full = solid_self_intersections_uncached(solid, options, false, false);
+            match &full {
+                Ok(report) => {
+                    let agrees = !report.is_flagged() && !report.truncated && report.triangles > 0
+                        && report.undecided == 0 && report.fold_undecided == 0;
+                    eprintln!("soundness.torus_chart_check status={} triangles={} crossings={} folds={} undecided={} fold_undecided={} truncated={}",
+                        if agrees { "agrees" } else { "disagrees" }, report.triangles,
+                        report.confirmed.len(), report.folds.len(), report.undecided,
+                        report.fold_undecided, report.truncated);
+                }
+                Err(_) => eprintln!("soundness.torus_chart_check status=scan_error"),
+            }
+            return full;
+        }
         if let Some(started) = started {
             profile_line!("soundness.profile ms={:.2} faces=1 certificate=exact_torus_face triangles=0 confirmed=0 folds=0", started.elapsed().as_secs_f64()*1000.0);
         }
@@ -995,7 +998,7 @@ pub fn solid_self_intersections(
             ..empty_intersection_report(options)
         });
     }
-    if disjoint_balls::enabled() && disjoint_balls::certifies(solid, options) {
+    if disjoint_balls::certifies(solid, options) {
         if disjoint_balls::check_mode() {
             let full = solid_self_intersections_full(solid, options)?;
             if full.is_flagged() {
@@ -1066,7 +1069,7 @@ fn resolve_pending(
     best: &mut HashMap<(u64, u64), FaceCrossing>,
     report: &mut SelfIntersectionReport,
 ) {
-    let mut attempt = resolve::enabled() && best.is_empty();
+    let mut attempt = resolve::resolve_switch() && best.is_empty();
     let curves: HashMap<u64, &NurbsCurve> = solid.edges.iter().map(|edge| (edge.id, &edge.curve)).collect();
     let ends: HashMap<u64, [u64; 2]> = solid.edges.iter().map(|edge| (edge.id, [edge.start_vertex_id, edge.end_vertex_id])).collect();
     let points: HashMap<u64, Vec3> = solid.vertices.iter().map(|vertex| (vertex.id, vertex.point)).collect();
@@ -1317,7 +1320,7 @@ fn solid_self_intersections_uncached(
         )?
     };
     let tessellate_ms = stage_ms(profile);
-    if profile.is_some() && crate::watertight_tessellation::scan_mesh_enabled() {
+    if profile.is_some() && crate::watertight_tessellation::scan_mesh_switch() {
         let (bounded, fallbacks) = crate::watertight_tessellation::take_scan_mesh_counts();
         profile_line!("soundness.scan_mesh bounded_faces={bounded} fallback_faces={fallbacks} tessellate_ms={tessellate_ms:.2}");
     }
@@ -1950,8 +1953,7 @@ pub fn confirm_fold(
         fold_trace!("fold face {}: domain/closedness unreadable", face.id);
         return FoldVerdict::Undecided;
     };
-    // ANALYTIC CARRIERS DO NOT FOLD (`BREP_FOLD_ANALYTIC_EXEMPT`, default on,
-    // =0 restores): a recognized plane, cylinder, cone not crossing its axis,
+    // ANALYTIC CARRIERS DO NOT FOLD: a recognized plane, cylinder, cone not crossing its axis,
     // sphere or ring torus carries its parameter period one to one onto its
     // surface, its poles and seam aside, so two distinct trimmed feet on it
     // are two points. A spindle torus (tube radius at least the axis radius),
@@ -2134,8 +2136,7 @@ pub fn confirm_fold(
             if sine <= FOLD_TRANSVERSAL_SINE {
                 continue;
             }
-            // ONE SHEET BENT INSIDE THE BAND (`BREP_FOLD_SHORT_ARC_EXEMPT`,
-            // default on, `=0` restores): the general form of the analytic
+            // ONE SHEET BENT INSIDE THE BAND: the general form of the analytic
             // exemption above. A crease tighter than the coincidence band
             // passes two feet on ONE sheet off as both reaching the crossing
             // point. Such feet are exempt when the surface between them meets
@@ -2156,28 +2157,26 @@ pub fn confirm_fold(
             // apart in 3D joined by 0.128 of surface (0.12 of the band), and
             // feet 0.380 apart joined by 0.382 (0.36), were read as folds 69
             // and 64 degrees across.
-            if fold_short_arc_exempt_enabled() {
-                let (a, b) = (inside[first].0, inside[second].0);
-                let residual = a.point.sub(b.point).length();
-                let joined = joining_arc(
-                    surface,
-                    Vec2 { x: a.u, y: a.v },
-                    Vec2 { x: b.u, y: b.v },
-                    period,
-                    domain_u,
-                    domain_v,
-                    coincidence,
-                );
-                fold_trace!(
-                    "fold face {}: feet ({:.6}, {:.6}) and ({:.6}, {:.6}) joined by arc {joined:?} (band {coincidence:.3e}), 3D residual {residual:.3e}",
-                    face.id, a.u, a.v, b.u, b.v
-                );
-                if joined.is_some_and(|arc| {
-                    arc <= FOLD_SHEET_ARC_FRACTION * coincidence && residual >= FOLD_SHEET_CHORD_FRACTION * arc
-                }) {
-                    short_arc_pairs += 1;
-                    continue;
-                }
+            let (a, b) = (inside[first].0, inside[second].0);
+            let residual = a.point.sub(b.point).length();
+            let joined = joining_arc(
+                surface,
+                Vec2 { x: a.u, y: a.v },
+                Vec2 { x: b.u, y: b.v },
+                period,
+                domain_u,
+                domain_v,
+                coincidence,
+            );
+            fold_trace!(
+                "fold face {}: feet ({:.6}, {:.6}) and ({:.6}, {:.6}) joined by arc {joined:?} (band {coincidence:.3e}), 3D residual {residual:.3e}",
+                face.id, a.u, a.v, b.u, b.v
+            );
+            if joined.is_some_and(|arc| {
+                arc <= FOLD_SHEET_ARC_FRACTION * coincidence && residual >= FOLD_SHEET_CHORD_FRACTION * arc
+            }) {
+                short_arc_pairs += 1;
+                continue;
             }
             // A SEAM the surface does not declare. `closed_directions()` is an
             // exact test, and an imported carrier whose two boundary isocurves
@@ -4721,15 +4720,6 @@ where
     Ok(first.add(second))
 }
 
-/// `BREP_VECTOR_AREA_MEMO` (default on; `=0` reads every curve): the closure
-/// scan's per-curve readings served by content. A gate scans a body before
-/// and after a few trims move, and an operation scans the body the last one
-/// left: each untouched trim and edge is the same reading about the same
-/// reference, which [`AreaTrace`] replays exactly. 17 s of
-/// the benchy's booleans were these scans.
-fn vector_area_memo_on() -> bool {
-    crate::switch!("BREP_VECTOR_AREA_MEMO", true)
-}
 
 /// Entries kept before the memo is cleared whole (memory only, never a
 /// decision: a cleared memo reads again, bit for bit).
@@ -4762,7 +4752,11 @@ fn vector_area_of_keyed<F>(
 where
     F: Fn(f64) -> Result<(Vec3, Vec3), String>,
 {
-    let Some(key) = key.filter(|_| vector_area_memo_on()) else {
+    // The closure scan's per-curve readings are served by content. A gate
+    // scans a body before and after a few trims move, and an operation scans
+    // the body the last one left: each untouched trim and edge is the same
+    // reading about the same reference, which [`AreaTrace`] replays exactly.
+    let Some(key) = key else {
         return vector_area_of(at, breaks, reference, share, error, spans, exhausted);
     };
     if let Some(trace) = VECTOR_AREA_MEMO.with(|memo| memo.borrow().get(&key).cloned()).filter(|trace| trace.serves(share)) {

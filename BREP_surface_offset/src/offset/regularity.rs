@@ -690,12 +690,9 @@ impl RegularityScan {
 /// — the one convention this module has, so each caller converts its own signed
 /// distance once at the call site instead of re-deriving a sign here.
 ///
-/// `BREP_REGULARITY_SCAN_MEMO` (default on, `0` off, `check`): the shell lane
-/// asks this of one face two or three times over (its collapse probe, the band
-/// carve, the one-piece carve), each a full sweep. The scan reads nothing but
-/// its arguments, so a repeat of the same arguments, bit
-/// for bit, is answered with a copy of the first answer. `check` takes the
-/// fresh scan as well, returns it, and prints whether the kept copy equals it.
+/// The scan is a pure function of the carrier, region, displacements, and
+/// budget. Shell construction can ask about the same face several times,
+/// so an identical request reuses that thread's first answer.
 pub fn scan_offset_regularity(
     surface: &NurbsSurface,
     region: &TrimRegion,
@@ -703,24 +700,10 @@ pub fn scan_offset_regularity(
     collapse_factor: f64,
     budget: ScanBudget,
 ) -> Result<RegularityScan, KernelRefusal> {
-    let mode = scan_memo_mode();
-    if mode == crate::env_read::Mode::Off {
-        return scan_offset_regularity_fresh(surface, region, displacements, collapse_factor, budget);
-    }
     let key = scan_memo_key(surface, region, displacements, collapse_factor, budget);
     let kept = SCAN_MEMO.with(|memo| memo.borrow().get(&key).cloned());
     if let Some(kept) = kept {
-        SCAN_MEMO_HITS.with(|hits| hits.set(hits.get() + 1));
-        if mode == crate::env_read::Mode::On {
-            return Ok(kept);
-        }
-        let fresh = scan_offset_regularity_fresh(surface, region, displacements, collapse_factor, budget)?;
-        eprintln!(
-            "offset.regularity_scan_memo_check samples={} {}",
-            fresh.sampled,
-            if format!("{kept:?}") == format!("{fresh:?}") { "AGREES" } else { "DISAGREES" }
-        );
-        return Ok(fresh);
+        return Ok(kept);
     }
     let scan = scan_offset_regularity_fresh(surface, region, displacements, collapse_factor, budget)?;
     // What keeping this answer holds on to, in 8-byte words: its key, and the
@@ -752,11 +735,6 @@ thread_local! {
     static SCAN_MEMO: std::cell::RefCell<std::collections::HashMap<Vec<u64>, RegularityScan>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     static SCAN_MEMO_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static SCAN_MEMO_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-fn scan_memo_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_REGULARITY_SCAN_MEMO", true)
 }
 
 

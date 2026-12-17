@@ -311,6 +311,11 @@ pub const SHELL_COMMANDS: &[CommandPresentation<'static>] = &[
 
 pub(crate) fn adapt_button(button: &WorkbenchButton, state: &ButtonState) -> OfferedCommand {
     let mut c = static_command(button.presentation(), CommandTarget::Workbench(button.id));
+    // A standalone part has a Reference group on Home. Keep the same
+    // command, label and panel as the Linking group in Assembly.
+    if state.engine.settings.workbench == "modeling" && button.id == super::assembly::REFERENCE_SETS.id {
+        c.ribbon_path = format!("Home/Reference/{}", c.label());
+    }
     c.pressed = button.is_pressed(state);
     c.toggle = button.pressed.is_some();
     c.disabled_reason = button.disabled_reason(state).map(str::to_owned);
@@ -661,7 +666,7 @@ pub fn validate_builtin_presentations() -> Result<(), String> {
             .ok_or_else(|| format!("feature has no ribbonPath: {}", feature["type"]))?;
         // Features sit on Home; welds and structural members on Welding; the gear types on Gears.
         let ty = feature["type"].as_str().unwrap_or("");
-        let tab = if matches!(ty, "FRAME" | "FRAME.PLATE") || super::welding::is_weld_type(ty) {
+        let tab = if matches!(ty, "FRAME" | "FRAME.BEND" | "FRAME.PLATE" | "WELDMENT.CUT") || super::welding::is_weld_type(ty) {
             super::welding::TAB
         } else if super::gears::is_gear_type(ty) {
             super::gears::TAB

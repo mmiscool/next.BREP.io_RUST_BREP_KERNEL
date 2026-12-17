@@ -113,8 +113,6 @@ struct Node {
 struct NodeLookup {
     tolerance: f64,
     width: f64,
-    /// [`node_cell_reach_on`], read once per lookup table.
-    reachable_only: bool,
     cells: Option<FxHashMap<[i64; 2], Vec<usize>>>,
 }
 
@@ -124,7 +122,6 @@ impl NodeLookup {
         Self {
             tolerance,
             width,
-            reachable_only: node_cell_reach_on(),
             // Squared distances can underflow and accept farther points at
             // tiny tolerances. Preserve that legacy behavior with a scan.
             cells: (indexed && tolerance >= 1e-150 && width.is_finite()).then(FxHashMap::default),
@@ -151,9 +148,6 @@ impl NodeLookup {
     /// a half plus the margin, and one in the cell above needs it over a
     /// half less the margin.
     fn reach(&self, coordinate: f64, cell: i64) -> std::ops::RangeInclusive<i64> {
-        if !self.reachable_only {
-            return -1..=1;
-        }
         let quotient = coordinate / self.width;
         // exact: both lie within 2^48 and the floor is the cell
         let fraction = quotient - cell as f64;
@@ -225,12 +219,6 @@ impl NodeLookup {
     }
 }
 
-/// `BREP_ARRANGE_NODE_CELL_REACH` (default on; `=0` reads all nine cells):
-/// [`NodeLookup::reach`]. The node found is the same either way.
-fn node_cell_reach_on() -> bool {
-    switch!("BREP_ARRANGE_NODE_CELL_REACH", true)
-}
-
 fn tolerance_parameter(segment: &Segment2, tolerance: f64) -> f64 {
     let length = segment.a.distance(segment.b);
     if length <= tolerance {
@@ -284,7 +272,6 @@ pub fn segment_intersection(
 /// caller keeps only an end no other segment shares: a chain's interior point
 /// riding within tolerance of a nearly collinear curve is not a T, and noding
 /// it would pinch the two together.
-/// `BREP_ARRANGE_END_ON_SEGMENT=0` turns this off.
 fn end_on_segment_parameters(end: &Segment2, bar: &Segment2, tolerance: f64) -> Vec<(Vec2, f64)> {
     let (stem, span) = (end.b.sub(end.a), bar.b.sub(bar.a));
     let squared = span.dot(span);
@@ -441,17 +428,6 @@ fn outside_reject_box(point: Vec2, reject: &[f64; 5]) -> bool {
     point.x < reject[0] - reach || point.y < reject[1] - reach || point.x > reject[2] + reach || point.y > reject[3] + reach
 }
 
-/// `BREP_ARRANGE_DIGON_ORDER` (default on; `=0` restores insertion order for
-/// equal angles): see DIGON ORDER in [`arrange_segments`].
-fn digon_order_enabled() -> bool {
-    switch!("BREP_ARRANGE_DIGON_ORDER", true)
-}
-
-fn hole_box_reject_enabled() -> bool {
-    switch!("BREP_ARRANGE_HOLE_BOX", true)
-}
-
-
 fn point_in_polygon_class(point: Vec2, polygon: &[Vec2], tolerance: f64) -> PolygonClass {
     crate::polygon::classify(point, polygon, tolerance, 1e-300)
 }
@@ -466,47 +442,21 @@ pub fn point_in_polygon(point: Vec2, polygon: &[Vec2], tolerance: f64) -> &'stat
 
 // Arrangement decisions read endpoints and topology, never parent tags. Keep
 // the immutable source segment borrowed until a retained cycle needs an owned
-// output. The eager arm preserves the original allocation path for A/B.
+// output.
 struct PieceInput<'a> {
     a: Vec2,
     b: Vec2,
-    parent: std::borrow::Cow<'a, Segment2>,
+    parent: &'a Segment2,
 }
 impl PieceInput<'_> {
     fn materialize(&self, forward: bool) -> CycleUse {
-        CycleUse { piece: ArrangementPiece { a: self.a, b: self.b, parent: self.parent.as_ref().clone() }, forward }
-    }
-}
-
-#[derive(Clone)]
-enum CycleUses {
-    Eager(Vec<CycleUse>),
-    Deferred(Vec<usize>),
-}
-impl CycleUses {
-    fn push(&mut self, half: usize, pieces: &[PieceInput<'_>]) {
-        match self {
-            Self::Eager(uses) => uses.push(pieces[half >> 1].materialize(half % 2 == 0)),
-            Self::Deferred(halves) => halves.push(half),
-        }
-    }
-    fn into_uses(self, pieces: &[PieceInput<'_>]) -> Vec<CycleUse> {
-        match self {
-            Self::Eager(uses) => uses,
-            Self::Deferred(halves) => halves.into_iter().map(|h| pieces[h >> 1].materialize(h % 2 == 0)).collect(),
-        }
-    }
-    fn copy_uses(&self, pieces: &[PieceInput<'_>]) -> Vec<CycleUse> {
-        match self {
-            Self::Eager(uses) => uses.clone(),
-            Self::Deferred(halves) => halves.iter().map(|&h| pieces[h >> 1].materialize(h % 2 == 0)).collect(),
-        }
+        CycleUse { piece: ArrangementPiece { a: self.a, b: self.b, parent: self.parent.clone() }, forward }
     }
 }
 
 #[derive(Clone)]
 struct Cycle {
-    uses: CycleUses,
+    uses: Vec<usize>,
     area: f64,
     node_indices: Vec<usize>,
 }
@@ -578,79 +528,65 @@ fn visit_segment_pairs(segments: &[Segment2], tolerance: f64, mut visit: impl Fn
         all_pairs(&mut visit);
         return;
     }
-    let direction_tiers = direction_index_on();
     // Row 29: the direction tiers' small-padding query is answered by a
     // one-axis sweep instead of the tree, which is then not built (`None`
     // from the sweep keeps the tree).
     let small_padding = 2.0 * tolerance + 128.0 * f64::EPSILON / DIRECTION_SINE * scale;
-    let swept = if direction_tiers && arrange_sweep_on() { swept_pairs(&boxes, small_padding) } else { None };
+    let swept = swept_pairs(&boxes, small_padding);
     let tree = swept.is_none().then(|| Bvh::build(&boxes));
     let mut candidates = Vec::new();
-    if direction_tiers {
-        // DIRECTION TIERS (lane O, 2026-10-28). The padding above is what a
-        // pair as near-parallel as the narrow phase admits (`sin θ` down to
-        // PARALLEL_THRESHOLD) can need, and on a face whose uv sit far from
-        // the origin it reaches across most of the arrangement: the filleted
-        // box's outward offset sends a 252-segment quarter-arc chain through
-        // here twice per attempt and the index visited nearly all 37 000
-        // pairs (0.7 ms a face). The same rounding model bounds a pair whose
-        // directions differ by `sin θ ≥ s` with the padding at `s` in place of
-        // the threshold. So every pair is visited under that small padding,
-        // and a pair whose directions lie within one bucket of each other
-        // (width `2s`, wrapping at π) — the only pairs that can be nearer
-        // parallel than `s` — under the full padding as before. Visit order
-        // and the narrow phase are unchanged; the visited set still contains
-        // every pair the full padding could accept.
-        let width = 2.0 * DIRECTION_SINE;
-        let bucket_count = ((std::f64::consts::PI / width).ceil() as usize).max(1);
-        let mut buckets: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
-        let bucket_of: Vec<usize> = segments
-            .iter()
-            .map(|segment| {
-                let angle = (segment.b.y - segment.a.y).atan2(segment.b.x - segment.a.x).rem_euclid(std::f64::consts::PI);
-                ((angle / width) as usize).min(bucket_count - 1)
-            })
-            .collect();
-        for (index, bucket) in bucket_of.iter().enumerate() {
-            buckets.entry(*bucket).or_default().push(index);
-        }
-        let near = |a: &Aabb, b: &Aabb| {
-            a.minimum.x - padding <= b.maximum.x
-                && b.minimum.x - padding <= a.maximum.x
-                && a.minimum.y - padding <= b.maximum.y
-                && b.minimum.y - padding <= a.maximum.y
-        };
-        for (first, &bounds) in boxes.iter().enumerate() {
-            candidates.clear();
-            match (&swept, &tree) {
-                (Some(lists), _) => candidates.extend_from_slice(&lists[first]),
-                (None, Some(tree)) => tree.overlapping(bounds, small_padding, &mut candidates),
-                (None, None) => unreachable!("the tree is built whenever the sweep is not"),
-            }
-            let bucket = bucket_of[first];
-            for neighbour in [(bucket + bucket_count - 1) % bucket_count, bucket, (bucket + 1) % bucket_count] {
-                if let Some(members) = buckets.get(&neighbour) {
-                    candidates.extend(members.iter().copied().filter(|&second| second > first && near(&bounds, &boxes[second])));
-                }
-                if bucket_count < 3 {
-                    break;
-                }
-            }
-            candidates.retain(|&second| second > first);
-            candidates.sort_unstable();
-            candidates.dedup();
-            for &second in &candidates {
-                visit(first, second);
-            }
-        }
-        return;
+    // DIRECTION TIERS (lane O, 2026-10-28). The padding above is what a
+    // pair as near-parallel as the narrow phase admits (`sin θ` down to
+    // PARALLEL_THRESHOLD) can need, and on a face whose uv sit far from
+    // the origin it reaches across most of the arrangement: the filleted
+    // box's outward offset sends a 252-segment quarter-arc chain through
+    // here twice per attempt and the index visited nearly all 37 000
+    // pairs (0.7 ms a face). The same rounding model bounds a pair whose
+    // directions differ by `sin θ ≥ s` with the padding at `s` in place of
+    // the threshold. So every pair is visited under that small padding,
+    // and a pair whose directions lie within one bucket of each other
+    // (width `2s`, wrapping at π) — the only pairs that can be nearer
+    // parallel than `s` — under the full padding as before. Visit order
+    // and the narrow phase are unchanged; the visited set still contains
+    // every pair the full padding could accept.
+    let width = 2.0 * DIRECTION_SINE;
+    let bucket_count = ((std::f64::consts::PI / width).ceil() as usize).max(1);
+    let mut buckets: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    let bucket_of: Vec<usize> = segments
+        .iter()
+        .map(|segment| {
+            let angle = (segment.b.y - segment.a.y).atan2(segment.b.x - segment.a.x).rem_euclid(std::f64::consts::PI);
+            ((angle / width) as usize).min(bucket_count - 1)
+        })
+        .collect();
+    for (index, bucket) in bucket_of.iter().enumerate() {
+        buckets.entry(*bucket).or_default().push(index);
     }
-    let Some(tree) = tree else { unreachable!("the sweep runs only under the direction tiers") };
+    let near = |a: &Aabb, b: &Aabb| {
+        a.minimum.x - padding <= b.maximum.x
+            && b.minimum.x - padding <= a.maximum.x
+            && a.minimum.y - padding <= b.maximum.y
+            && b.minimum.y - padding <= a.maximum.y
+    };
     for (first, &bounds) in boxes.iter().enumerate() {
         candidates.clear();
-        tree.overlapping(bounds, padding, &mut candidates);
+        match (&swept, &tree) {
+            (Some(lists), _) => candidates.extend_from_slice(&lists[first]),
+            (None, Some(tree)) => tree.overlapping(bounds, small_padding, &mut candidates),
+            (None, None) => unreachable!("the tree is built whenever the sweep is not"),
+        }
+        let bucket = bucket_of[first];
+        for neighbour in [(bucket + bucket_count - 1) % bucket_count, bucket, (bucket + 1) % bucket_count] {
+            if let Some(members) = buckets.get(&neighbour) {
+                candidates.extend(members.iter().copied().filter(|&second| second > first && near(&bounds, &boxes[second])));
+            }
+            if bucket_count < 3 {
+                break;
+            }
+        }
         candidates.retain(|&second| second > first);
         candidates.sort_unstable();
+        candidates.dedup();
         for &second in &candidates {
             visit(first, second);
         }
@@ -661,8 +597,7 @@ fn visit_segment_pairs(segments: &[Segment2], tolerance: f64, mut visit: impl Fn
 /// the small padding (see DIRECTION TIERS there).
 const DIRECTION_SINE: f64 = 1e-3;
 
-/// Lane O row 29 (2026-10-30, `BREP_ARRANGE_SWEEP`, default on since batch 12;
-/// `0`/`off` restores the tree): for each box `first`, every `second > first` whose box passes
+/// For each box `first`, every `second > first` whose box passes
 /// the tree's own leaf test `boxes[second].intersects(boxes[first], padding)`
 /// — the set [`Bvh::overlapping`] returns past `second > first`, since a node
 /// box contains its items' boxes — in ascending order. The candidates come
@@ -724,17 +659,6 @@ fn swept_pairs(boxes: &[Aabb], padding: f64) -> Option<Vec<Vec<usize>>> {
     Some(lists)
 }
 
-/// Row 29's switch ([`swept_pairs`]), read once.
-fn arrange_sweep_on() -> bool {
-    switch!("BREP_ARRANGE_SWEEP", true)
-}
-
-
-/// The direction tiers of [`visit_segment_pairs`], on unless
-/// `BREP_ARRANGE_DIRECTION_INDEX` is `0`/`off` (the A/B lever). Read once.
-fn direction_index_on() -> bool {
-    switch!("BREP_ARRANGE_DIRECTION_INDEX", true)
-}
 
 pub fn arrange_segments(
     segments: &[Segment2],
@@ -851,8 +775,6 @@ fn arrange_segments_impl(
     apart: Option<&LensApart>,
 ) -> Result<Vec<ArrangementRegion>, String> {
 
-    let defer_tags = switch!("BREP_ARRANGE_DEFER_TAGS", true);
-    let end_on_segment = switch!("BREP_ARRANGE_END_ON_SEGMENT", true);
     let mut cuts = vec![Vec::<f64>::new(); segments.len()];
     let mut intersect_pair = |first: usize, second: usize| {
         if let Some(apart) = apart {
@@ -881,15 +803,13 @@ fn arrange_segments_impl(
             segments[second].b,
             tolerance,
         ) else {
-            if end_on_segment {
-                for (end, bar) in [(first, second), (second, first)] {
-                    for (point, parameter) in end_on_segment_parameters(&segments[end], &segments[bar], tolerance) {
-                        let shared = segments.iter().enumerate().any(|(index, other)| {
-                            index != end && (other.a.distance(point) <= tolerance || other.b.distance(point) <= tolerance)
-                        });
-                        if !shared {
-                            cuts[bar].push(parameter);
-                        }
+            for (end, bar) in [(first, second), (second, first)] {
+                for (point, parameter) in end_on_segment_parameters(&segments[end], &segments[bar], tolerance) {
+                    let shared = segments.iter().enumerate().any(|(index, other)| {
+                        index != end && (other.a.distance(point) <= tolerance || other.b.distance(point) <= tolerance)
+                    });
+                    if !shared {
+                        cuts[bar].push(parameter);
                     }
                 }
             }
@@ -946,7 +866,7 @@ fn arrange_segments_impl(
             pieces.push(PieceInput {
                 a,
                 b,
-                parent: if defer_tags { std::borrow::Cow::Borrowed(segment) } else { std::borrow::Cow::Owned(segment.clone()) },
+                parent: segment,
             });
             if let Some(apart) = apart {
                 piece_chain.push(apart.chain_of[index]);
@@ -1117,13 +1037,9 @@ fn arrange_segments_impl(
     // fillet's skin vanished at a miter corner, 2026-11-07). Equal
     // angles are ordered by piece index, reversed at the higher node, so the
     // pair bounds an empty digon and both neighbours close.
-    let digon_order = digon_order_enabled();
     for node in &mut nodes {
         node.outgoing.sort_by(|a, b| {
             angles[*a].total_cmp(&angles[*b]).then_with(|| {
-                if !digon_order {
-                    return std::cmp::Ordering::Equal;
-                }
                 let rank = |half_edge: usize| {
                     let piece = (half_edge >> 1) as i64;
                     if half_tail(half_edge) < half_head(half_edge) {
@@ -1148,14 +1064,14 @@ fn arrange_segments_impl(
             if visited.contains(&start) {
                 continue;
             }
-            let mut uses = if defer_tags { CycleUses::Deferred(Vec::new()) } else { CycleUses::Eager(Vec::new()) };
+            let mut uses = Vec::new();
             let mut node_indices = Vec::new();
             let mut area = 0.0;
             let mut half_edge = start;
             let mut guard = 0;
             loop {
                 visited.insert(half_edge);
-                uses.push(half_edge, &pieces);
+                uses.push(half_edge);
                 let tail_index = half_tail(half_edge);
                 let head_index = half_head(half_edge);
                 let tail = nodes[tail_index].point;
@@ -1190,6 +1106,9 @@ fn arrange_segments_impl(
         }
     }
 
+    let materialize = |halves: &[usize]| {
+        halves.iter().map(|&half| pieces[half >> 1].materialize(half % 2 == 0)).collect()
+    };
     positive.sort_by(|a, b| a.area.total_cmp(&b.area));
     let mut regions: Vec<(ArrangementRegion, Vec<Vec2>)> = positive
         .into_iter()
@@ -1201,7 +1120,7 @@ fn arrange_segments_impl(
                 .collect();
             (
                 ArrangementRegion {
-                    outer: cycle.uses.into_uses(&pieces),
+                    outer: materialize(&cycle.uses),
                     holes: Vec::new(),
                     area: cycle.area,
                     outer_area: cycle.area,
@@ -1210,12 +1129,7 @@ fn arrange_segments_impl(
             )
         })
         .collect();
-    let hole_boxes = hole_box_reject_enabled();
-    let boxes: Vec<[f64; 5]> = if hole_boxes {
-        regions.iter().map(|(_, polygon)| polygon_reject_box(polygon, tolerance)).collect()
-    } else {
-        Vec::new()
-    };
+    let boxes: Vec<_> = regions.iter().map(|(_, polygon)| polygon_reject_box(polygon, tolerance)).collect();
     let mut bands: Vec<Option<BoundaryBand>> = (0..regions.len()).map(|_| None).collect();
     for cycle in negative {
         for (region_index, (region, polygon)) in regions.iter_mut().enumerate() {
@@ -1223,13 +1137,11 @@ fn arrange_segments_impl(
             let mut on_boundary = false;
             for node_index in &cycle.node_indices {
                 let point = nodes[*node_index].point;
-                let class = if hole_boxes && outside_reject_box(point, &boxes[region_index]) {
+                let class = if outside_reject_box(point, &boxes[region_index]) {
                     PolygonClass::Outside
-                } else if hole_boxes {
+                } else {
                     let band = bands[region_index].get_or_insert_with(|| BoundaryBand::new(polygon, tolerance));
                     band.classify(point, polygon, tolerance)
-                } else {
-                    point_in_polygon_class(point, polygon, tolerance)
                 };
                 match class {
                     PolygonClass::Boundary => {
@@ -1252,7 +1164,7 @@ fn arrange_segments_impl(
                 continue;
             }
             if inside {
-                region.holes.push(cycle.uses.copy_uses(&pieces));
+                region.holes.push(materialize(&cycle.uses));
                 region.area += cycle.area;
                 break;
             }
@@ -1261,8 +1173,7 @@ fn arrange_segments_impl(
     if crate::profile::profile_enabled() {
         let holes: usize = regions.iter().flat_map(|(r, _)| r.holes.iter()).map(Vec::len).sum();
         let returned: usize = holes + regions.iter().map(|(r, _)| r.outer.len()).sum::<usize>();
-        let clones = if defer_tags { returned } else { pieces.len() + visited.len() + holes };
-        crate::profile::profile_emit(format_args!("arrange.tags segments={} pieces={} walked={} returned={returned} parent_clones={clones} deferred={defer_tags}", segments.len(), pieces.len(), visited.len()));
+        crate::profile::profile_emit(format_args!("arrange.tags segments={} pieces={} walked={} returned={returned} parent_clones={returned} deferred=true", segments.len(), pieces.len(), visited.len()));
     }
     Ok(regions.into_iter().map(|(region, _)| region).collect())
 }

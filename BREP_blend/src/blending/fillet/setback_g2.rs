@@ -698,9 +698,11 @@ impl CornerPatch {
         for m in 0..3 {
             let next = (m + 1) % 3;
             let column: Vec<Vec4> = surfaces[m].control_points[GRID - 1].clone();
+            let rows = surfaces[next].control_points_mut();
             for (i, c) in column.into_iter().enumerate() {
-                let len = surfaces[next].control_points[i].len();
-                surfaces[next].control_points[i][len - 1] = c;
+                let row = &mut rows[i];
+                let len = row.len();
+                row[len - 1] = c;
             }
         }
         // Vertices and seams.

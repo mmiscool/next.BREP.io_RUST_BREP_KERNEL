@@ -120,12 +120,11 @@ pub(super) fn branch_follows_shared_boundary(
     Ok(true)
 }
 
-/// `BREP_SECTION_RIDES_EDGE_ON_OTHER_FACE` (default on, `=0` off): a marched
-/// section that runs, at every sampled station, within the weld of edges of ONE
-/// of its two faces, each of which itself lies on the OTHER face's carrier
-/// within the weld, is those edges: the arrangement already has them, so the
-/// section is not minted a second time. nist-ctc-02's cavity tub (bench
-/// 2026-12-02): the reflex fillet's stopped-end cap lies 1.8e-7 ..
+/// A marched section that runs, at every sampled station, within the weld of
+/// edges of ONE of its two faces, each of which itself lies on the OTHER face's
+/// carrier within the weld, is those edges: the arrangement already has them,
+/// so the section is not minted a second time. nist-ctc-02's cavity tub: the
+/// reflex fillet's stopped-end cap lies 1.8e-7 ..
 /// 7e-6 off the 3 mm prism's end plane, so the fillet meets that plane along a
 /// curve within 7e-6 of the fillet's own cap edge (129 control points). In the
 /// arrangement's model frame the marched copy was kept beside the edge (the
@@ -141,10 +140,6 @@ pub(super) fn branch_follows_shared_boundary(
 /// carrier with no coincident neighbour (the revolve pole's cap rims along the
 /// wedge's side planes, `coincident_side_planes_fixture`) is imprinted by
 /// nothing else, and dropping its section left the union's loops open.
-fn section_rides_edge_on_other_face_enabled() -> bool {
-    crate::switch!("BREP_SECTION_RIDES_EDGE_ON_OTHER_FACE", true)
-}
-
 fn branch_rides_edge_on_other_face(
     samples: &[Vec3],
     first: TaggedFace<'_>,
@@ -154,9 +149,6 @@ fn branch_rides_edge_on_other_face(
     tolerance: f64,
     weld_limit: f64,
 ) -> Result<bool, KernelRefusal> {
-    if !section_rides_edge_on_other_face_enabled() {
-        return Ok(false);
-    }
     for (own, other) in [(first, second), (second, first)] {
         let mut riding = Vec::new();
         for edge in face_edges(own, edges)? {
@@ -471,18 +463,6 @@ pub(super) fn clip_branch_to_trims(
     Ok(runs)
 }
 
-/// True when at least three of five interior samples of `curve` lie on the
-/// trimmed span of `edge` — a (near-)coincident overlap rather than a
-/// transversal crossing.
-/// `BREP_IMPRINT_OVERLAP_HULL` (lane P3b row 4, 2026-10-26): in
-/// [`curve_overlaps_edge`], a station farther than `limit` from the edge's
-/// control hull is counted off the edge without a projection. On by default
-/// (promoted 2026-10-26); `0`/`off` disables it.
-fn overlap_hull_enabled() -> bool {
-    switch!("BREP_IMPRINT_OVERLAP_HULL", true)
-}
-
-
 
 thread_local! {
     static OVERLAP_HULL_SKIPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -492,38 +472,36 @@ pub fn take_overlap_hull_skips() -> u64 {
     OVERLAP_HULL_SKIPS.with(|count| count.replace(0))
 }
 
+/// True when at least three of five interior samples of `curve` lie on the
+/// trimmed span of `edge` — a (near-)coincident overlap rather than a
+/// transversal crossing.
 pub(super) fn curve_overlaps_edge(curve: &NurbsCurve, edge: &EdgeRecord, limit: f64) -> Result<bool, KernelRefusal> {
     let [c0, c1] = curve.domain().or_refuse(KernelStage::Intersect, "domain")?;
     let low = edge.t0.min(edge.t1);
     let high = edge.t0.max(edge.t1);
-    // HULL PRE-CHECK (`BREP_IMPRINT_OVERLAP_HULL`): the nearest point of the
-    // edge to a station lies on the edge's curve, which lies in its control
-    // hull, so a station farther than `limit` from the hull is off the edge
-    // without being projected. The count below is unchanged.
-    let hull = if overlap_hull_enabled() {
-        edge.curve.control_points.iter().map(|control| control.point()).collect::<Result<Vec<_>, _>>().ok()
-            .map(|points| Aabb::from_points(points).expanded(limit))
-    } else {
-        None
-    };
-    // SEGMENT OVERLAP (lane O row 11, 2026-10-28; on by default since the batch 4
-    // promotion, `BREP_IMPRINT_SEGMENT_OVERLAP=0` takes the Newton): on a straight edge (a non-rational degree-1 curve of two
+    // HULL PRE-CHECK: the nearest point of the edge to a station lies on the
+    // edge's curve, which lies in its control hull, so a station farther than
+    // `limit` from the hull is off the edge without being projected. The count
+    // below is unchanged.
+    let hull = edge.curve.control_points.iter().map(|control| control.point()).collect::<Result<Vec<_>, _>>().ok()
+        .map(|points| Aabb::from_points(points).expanded(limit));
+    // SEGMENT OVERLAP: on a straight edge (a non-rational degree-1 curve of two
     // equal-weight controls, linear in its parameter) the projection is a dot
     // product, clamped to the curve's domain as `project_point_to_curve`
     // clamps it, then to the edge's window as below; the nearest point is the
     // control segment at that parameter. Same decision as the Newton
     // projection to round-off; the planar sections of an outward box shell
     // test ~130 straight edges per one-call imprint.
-    let segment = if segment_overlap_enabled() { straight_segment(&edge.curve) } else { None };
+    let segment = straight_segment(&edge.curve);
     let [k0, k1] = edge.curve.domain().or_refuse(KernelStage::Intersect, "domain")?;
     let mut on = 0;
-    let (settle, check) = (overlap_settle_enabled(), overlap_settle_check());
+    let check = overlap_settle_check();
     // The answer once three samples are on, or once too few remain to reach
     // three; `None` while it is open.
     let mut settled: Option<bool> = None;
     const FRACTIONS: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 0.9];
     for (index, fraction) in FRACTIONS.into_iter().enumerate() {
-        if settled.is_none() && (settle || check) && index > 0 {
+        if settled.is_none() && index > 0 {
             let remaining = FRACTIONS.len() - index;
             if on >= 3 {
                 settled = Some(true);
@@ -563,24 +541,19 @@ pub(super) fn curve_overlaps_edge(curve: &NurbsCurve, edge: &EdgeRecord, limit: 
     if check {
         if let Some(answer) = settled {
             // One write per line: worker processes share the stream.
-            let line = format!("OVERLAP_SETTLE settled={answer} full={} disagree={} applied={settle}\n", on >= 3, answer != (on >= 3));
+            let line = format!("OVERLAP_SETTLE settled={answer} full={} disagree={} applied=true\n", on >= 3, answer != (on >= 3));
             let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
         }
     }
     Ok(on >= 3)
 }
 
-/// OVERLAP SETTLE (`BREP_IMPRINT_OVERLAP_SETTLE`, default on since 0.37.0, `=0` restores the old path):
-/// [`curve_overlaps_edge`] answers as soon as its count is settled: three of
-/// its five samples on the edge, or too few samples left to reach three. The
-/// samples it no longer reads could not change the count's verdict; only a
-/// sample that would have refused (an unreadable projection) differs, the
-/// settled answer being given instead. On knurled-cap-threaded-inside the
-/// test's projections cost 0.2 s over 36,221 calls.
-fn overlap_settle_enabled() -> bool {
-    crate::switch!("BREP_IMPRINT_OVERLAP_SETTLE", true)
-}
-
+/// OVERLAP SETTLE: [`curve_overlaps_edge`] answers as soon as its count is
+/// settled: three of its five samples on the edge, or too few samples left to
+/// reach three. The samples it no longer reads could not change the count's
+/// verdict; only a sample that would have refused (an unreadable projection)
+/// differs, the settled answer being given instead.
+///
 /// `BREP_IMPRINT_OVERLAP_SETTLE_CHECK=1`: read all five samples as before and
 /// print `OVERLAP_SETTLE settled= full= disagree= applied=` for every call
 /// whose count settled early.
@@ -600,14 +573,14 @@ pub(super) fn max_curve_deviation(a: &NurbsCurve, b: &NurbsCurve) -> Result<f64,
 /// only the rejection matters; later samples cannot lower the maximum.
 fn max_curve_deviation_until(a: &NurbsCurve, b: &NurbsCurve, limit: f64) -> Result<f64, KernelRefusal> {
     let [d0, d1] = a.domain().or_refuse(KernelStage::Intersect, "domain")?;
-    // STRAIGHT TARGET (lane O, 2026-10-28): the distance from a point to a
+    // STRAIGHT TARGET: the distance from a point to a
     // segment is closed form, and along a straight `a` it is convex (the
     // distance to a convex set), so two segments deviate most at `a`'s ends.
     // The boundary-reuse pass of the outward box shells spent ~0.9 ms on
     // 33 + 33 Newton projections per candidate, every one of them a line
     // against a line; this reads the same deviation without a projection.
     // The result is only ever compared with a band, never stored.
-    if let Some(segment) = segment_deviation_on().then(|| straight_segment(b)).flatten() {
+    if let Some(segment) = straight_segment(b) {
         let stations: &[f64] = if straight_segment(a).is_some() { &[0.0, 1.0] } else { &SAMPLE_FRACTIONS };
         let mut worst = 0.0f64;
         for fraction in stations {
@@ -627,20 +600,6 @@ fn max_curve_deviation_until(a: &NurbsCurve, b: &NurbsCurve, limit: f64) -> Resu
     }
     Ok(worst)
 }
-
-/// The straight-target read of [`max_curve_deviation`], on unless
-/// `BREP_IMPRINT_SEGMENT_DEVIATION` is `0`/`off` (the A/B lever). Read once.
-fn segment_deviation_on() -> bool {
-    switch!("BREP_IMPRINT_SEGMENT_DEVIATION", true)
-}
-
-/// The segment overlap read of [`curve_overlaps_edge`] (row 11): on by
-/// default since the batch 4 promotion; `BREP_IMPRINT_SEGMENT_OVERLAP=0` turns
-/// it off. Read once.
-pub(super) fn segment_overlap_enabled() -> bool {
-    switch!("BREP_IMPRINT_SEGMENT_OVERLAP", true)
-}
-
 
 /// The 33 equal fractions of `max_curve_deviation`'s sampled read.
 const SAMPLE_FRACTIONS: [f64; 33] = {
@@ -702,6 +661,75 @@ fn curve_param_subrange(curve: &NurbsCurve, lo: f64, hi: f64) -> Result<NurbsCur
     Ok(result)
 }
 
+/// What [`ring_carrier_floor`] is asked about: whether the reuse is a closed
+/// ring, and the face the reused boundary would newly cut.
+#[derive(Clone, Copy)]
+struct RingReuse {
+    ring: bool,
+    kept: FaceKey,
+}
+
+/// How far a reused boundary may stand off a face it newly cuts: the import
+/// floor, or the weld gate for a ring reused onto a face read as one surface
+/// (`pairs`) with a face that carries the ring (`carries_rim`) and on which the
+/// ring lies within the import floor (`own_residual`).
+fn ring_carrier_floor(
+    reuse: RingReuse,
+    pairs: &[(FaceKey, FaceKey)],
+    carries_rim: impl Fn(FaceKey) -> bool,
+    own_residual: impl Fn(FaceKey) -> Option<f64>,
+    tolerance: f64,
+    weld_gate: f64,
+) -> f64 {
+    let import_floor = tolerance.max(1e-7);
+    if !reuse.ring {
+        return import_floor;
+    }
+    let partner = |&(first, second): &(FaceKey, FaceKey)| {
+        if first == reuse.kept { Some(second) } else if second == reuse.kept { Some(first) } else { None }
+    };
+    let gap_explained = pairs.iter().filter_map(partner).any(|face| {
+        carries_rim(face) && own_residual(face).is_some_and(|residual| residual <= import_floor)
+    });
+    if gap_explained { weld_gate } else { import_floor }
+}
+
+
+/// `BREP_SHARED_SECTION_STRADDLE` (2026-11-07): the
+/// two-sided common block only counts a second support face as already
+/// carrying the section when ITS boundary copy lies on the owning face's copy
+/// — no farther from it than the section itself is (floored at the weld
+/// radius). Two copies that STRADDLE the section are two distinct 1-cells:
+/// the reported shelled box's inward offsets of a bore torus fillet and a
+/// side-edge cylinder fillet meet at an angle, so each carrier's inherited
+/// trim sits 2.0e-2 off the true section, on opposite sides, 4.1e-2 apart —
+/// inside the 1e-3·extent reuse band, but no weld can fuse them, and dropping
+/// the cut from both left six one-use edges (non-integral genus). The
+/// straddling face now keeps its cut (whose pcurve rebuild then fails the
+/// carrier floor, so the true section cuts both carriers). On by default;
+/// `0`/`off` restores the unconditional two-sided drop.
+fn shared_section_straddle_enabled() -> bool {
+    switch!("BREP_SHARED_SECTION_STRADDLE", true)
+}
+
+/// SHARED-SECTION IDENTITY FIRST (`BREP_SHARED_SECTION_IDENTITY_FIRST`,
+/// default on, `=0` off): a section that retraces one of its support faces'
+/// boundary edges within the weld gate IS that edge, so it is never swapped
+/// for another boundary edge it merely grazes. A cylinder of radius 0.5 less
+/// a coaxial one of radius 0.49999 between the same end planes: the inner
+/// rim's arcs on the outer cylinder's ends lie 9e-8 from the inner
+/// cylinder's own rim and 1.0e-5 from the outer rim, just past the gate, and
+/// one arc was swapped for the outer rim's: the tube came back valid, its
+/// end rings a quarter short (22% of its volume).
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
+pub fn shared_section_identity_first_enabled() -> bool {
+    shared_section_identity_first_switch()
+}
+
+fn shared_section_identity_first_switch() -> bool {
+    crate::switch!("BREP_SHARED_SECTION_IDENTITY_FIRST", true)
+}
+
 /// B2 (OCCT `BOPDS_CommonBlock` / `IsExistingPaveBlock`): a SSI section piece
 /// whose supporting curve coincides ALONG ITS WHOLE SPAN with a SUB-ARC of an
 /// EXISTING boundary edge of one of its support faces is not a new 1-cell — it
@@ -725,85 +753,8 @@ fn curve_param_subrange(curve: &NurbsCurve, lo: f64, hi: f64) -> Result<NurbsCur
 /// Any geometry step that fails (sub-arc extraction, pcurve rebuild on the kept
 /// face) aborts that one reuse and keeps the historical behaviour. Escape hatch
 /// `BREP_SHARED_SECTION_EDGE=0` restores the mint-a-duplicate path wholesale
-/// (the clean A/B lever).
-/// `BREP_SHARED_SECTION_HULL_GATE` (lane P3b row 1): the control-hull pre-gate
-/// in [`reuse_boundary_section_edges`]. On by default (promoted 2026-10-26);
-/// `0`/`off` disables it.
-fn reuse_hull_gate_enabled() -> bool {
-    switch!("BREP_SHARED_SECTION_HULL_GATE", true)
-}
-
-/// `BREP_SHARED_SECTION_STRADDLE` (2026-11-07): the
-/// two-sided common block only counts a second support face as already
-/// carrying the section when ITS boundary copy lies on the owning face's copy
-/// — no farther from it than the section itself is (floored at the weld
-/// radius). Two copies that STRADDLE the section are two distinct 1-cells:
-/// the reported shelled box's inward offsets of a bore torus fillet and a
-/// side-edge cylinder fillet meet at an angle, so each carrier's inherited
-/// trim sits 2.0e-2 off the true section, on opposite sides, 4.1e-2 apart —
-/// inside the 1e-3·extent reuse band, but no weld can fuse them, and dropping
-/// the cut from both left six one-use edges (non-integral genus). The
-/// straddling face now keeps its cut (whose pcurve rebuild then fails the
-/// carrier floor, so the true section cuts both carriers). On by default;
-/// `0`/`off` restores the unconditional two-sided drop.
-fn ring_cosurface_carrier_enabled() -> bool {
-    switch!("BREP_SHARED_RING_COSURFACE_CARRIER", true)
-}
-
-/// What [`ring_carrier_floor`] is asked about: whether the reuse is a closed
-/// ring, whether `BREP_SHARED_RING_COSURFACE_CARRIER` is on, and the face the
-/// reused boundary would newly cut.
-#[derive(Clone, Copy)]
-struct RingReuse {
-    ring: bool,
-    enabled: bool,
-    kept: FaceKey,
-}
-
-/// How far a reused boundary may stand off a face it newly cuts: the import
-/// floor, or the weld gate for a ring reused onto a face read as one surface
-/// (`pairs`) with a face that carries the ring (`carries_rim`) and on which the
-/// ring lies within the import floor (`own_residual`).
-fn ring_carrier_floor(
-    reuse: RingReuse,
-    pairs: &[(FaceKey, FaceKey)],
-    carries_rim: impl Fn(FaceKey) -> bool,
-    own_residual: impl Fn(FaceKey) -> Option<f64>,
-    tolerance: f64,
-    weld_gate: f64,
-) -> f64 {
-    let import_floor = tolerance.max(1e-7);
-    if !reuse.ring || !reuse.enabled {
-        return import_floor;
-    }
-    let partner = |&(first, second): &(FaceKey, FaceKey)| {
-        if first == reuse.kept { Some(second) } else if second == reuse.kept { Some(first) } else { None }
-    };
-    let gap_explained = pairs.iter().filter_map(partner).any(|face| {
-        carries_rim(face) && own_residual(face).is_some_and(|residual| residual <= import_floor)
-    });
-    if gap_explained { weld_gate } else { import_floor }
-}
-
-
-fn shared_section_straddle_enabled() -> bool {
-    switch!("BREP_SHARED_SECTION_STRADDLE", true)
-}
-
-
-/// SHARED-SECTION IDENTITY FIRST (`BREP_SHARED_SECTION_IDENTITY_FIRST`,
-/// default on, `=0` off): a section that retraces one of its support faces'
-/// boundary edges within the weld gate IS that edge, so it is never swapped
-/// for another boundary edge it merely grazes. A cylinder of radius 0.5 less
-/// a coaxial one of radius 0.49999 between the same end planes: the inner
-/// rim's arcs on the outer cylinder's ends lie 9e-8 from the inner
-/// cylinder's own rim and 1.0e-5 from the outer rim, just past the gate, and
-/// one arc was swapped for the outer rim's: the tube came back valid, its
-/// end rings a quarter short (22% of its volume).
-pub fn shared_section_identity_first_enabled() -> bool {
-    crate::switch!("BREP_SHARED_SECTION_IDENTITY_FIRST", true)
-}
-
+/// (the clean A/B lever). An edge whose control hull stands farther than the
+/// endpoint gate from either section endpoint is passed over unread.
 pub(super) fn reuse_boundary_section_edges(
     result: &mut ImprintResultRecord,
     face_edge_lists: &HashMap<FaceKey, Vec<&EdgeRecord>>,
@@ -821,7 +772,6 @@ pub(super) fn reuse_boundary_section_edges(
     // Measured on fixture 09: matching endpoints project at ~1e-9; the nearest
     // non-matching edge is ≥3.5e-3 — 2.5 orders of separation.
     let endpoint_gate = assembler_weld(tolerance);
-    let reuse_hull_gate = reuse_hull_gate_enabled();
     let hull_admits = |edge: &EdgeRecord, ps: Vec3, pe: Vec3| -> bool {
         let Ok(points) = edge.curve.control_points.iter().map(|control| control.point()).collect::<Result<Vec<_>, _>>() else {
             return true;
@@ -905,11 +855,11 @@ pub(super) fn reuse_boundary_section_edges(
                         // old bore against each new bore on a plate face).
                         // Preserve every passing score and its tie ordering;
                         // only stop readings that must fail the existing bar.
-                        let limit = if reuse_hull_gate { endpoint_gate } else { f64::INFINITY };
+                        let limit = endpoint_gate;
                         let Ok(dev_a) = max_curve_deviation_until(&piece.curve, &ring, limit) else {
                             continue;
                         };
-                        if reuse_hull_gate && dev_a > endpoint_gate {
+                        if dev_a > endpoint_gate {
                             continue;
                         }
                         let Ok(dev_b) = max_curve_deviation_until(&ring, &piece.curve, limit) else {
@@ -990,13 +940,12 @@ pub(super) fn reuse_boundary_section_edges(
                 // Both section endpoints must lie ON the edge's curve, at
                 // parameters inside the edge's live window (closed rings
                 // included — the parent is often a ring the section grazes).
-                // HULL PRE-GATE (`BREP_SHARED_SECTION_HULL_GATE`, lane P3b row 1):
-                // the projection distance of an endpoint onto the edge is at
-                // least its distance to the edge's control hull (a NURBS
-                // curve lies in its control hull), so an edge whose hull is
-                // farther than `endpoint_gate` from either endpoint fails the
-                // gate below without being asked.
-                if reuse_hull_gate && !hull_admits(edge, ps, pe) {
+                // HULL PRE-GATE: the projection distance of an endpoint onto
+                // the edge is at least its distance to the edge's control hull
+                // (a NURBS curve lies in its control hull), so an edge whose
+                // hull is farther than `endpoint_gate` from either endpoint
+                // fails the gate below without being asked.
+                if !hull_admits(edge, ps, pe) {
                     continue;
                 }
                 if profile_enabled() {
@@ -1105,7 +1054,7 @@ pub(super) fn reuse_boundary_section_edges(
             }
         }
         if let (Some(reuse), Some((key, edge_id))) = (&chosen, identical_to) {
-            if shared_section_identity_first_enabled() {
+            if shared_section_identity_first_switch() {
                 if debug {
                     eprintln!(
                         "shared-section KEEP piece {}: it is edge {}:{edge_id} (within the weld gate), not a graze of edge {}:{}",
@@ -1206,8 +1155,7 @@ pub(super) fn reuse_boundary_section_edges(
                 if debug {
                     eprintln!("shared-section CARRIER piece {} face {}:{} off={off:.3e}", piece.id, key.operand, key.face_id);
                 }
-                // `BREP_SHARED_RING_COSURFACE_CARRIER` (default on; `=0` restores the import floor): a ring
-                // reused onto a face the boolean already reads as one surface
+                // A ring reused onto a face the boolean already reads as one surface
                 // with a face carrying the rim lies off it by that pair's own gap, not
                 // by an import residual; the assembler cannot weld two rings
                 // whose seam vertices differ, so the floor is the weld gate
@@ -1225,7 +1173,7 @@ pub(super) fn reuse_boundary_section_edges(
                 };
                 let own_residual = |face: FaceKey| face_surface(&face).and_then(|surface| residual(surface).ok());
                 let floor = ring_carrier_floor(
-                    RingReuse { ring: reuse.ring, enabled: ring_cosurface_carrier_enabled(), kept: key },
+                    RingReuse { ring: reuse.ring, kept: key },
                     &result.cosurface_pairs, carries_rim, own_residual, tolerance, endpoint_gate,
                 );
                 if off > floor {
@@ -2354,7 +2302,7 @@ fn join_trims(
     let du = shift(end.x - start.x, closed_u, u1 - u0);
     let dv = shift(end.y - start.y, closed_v, v1 - v0);
     let mut moved = second.clone();
-    for control in &mut moved.control_points {
+    for control in moved.control_points_mut() {
         control.x += du * control.w;
         control.y += dv * control.w;
     }

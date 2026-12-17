@@ -134,16 +134,6 @@ pub struct DomeField {
 
 const BIN_LATITUDES: usize = 101;
 
-/// `BREP_MILL_DOME_LAZY` (default on; `0` reads every candidate's height as
-/// before): [`DomeField`]'s lowest part works out a candidate's height only
-/// when the candidate is read along the direction, and reads its bin of
-/// candidates in place. A part not read never entered the minimum, so the
-/// answer is the same bit for bit; of a circle's stretches in reach only the
-/// one holding the direction is read (one in three on the five-axis dome).
-fn dome_lazy_on() -> bool {
-    crate::switch!("BREP_MILL_DOME_LAZY", true)
-}
-
 use crate::mill_plan::{Field, Part};
 
 impl DomeField {
@@ -289,15 +279,6 @@ impl DomeField {
         (t, !covered)
     }
 
-    /// The parts that may be lowest along `d`: the arcs and starts within a
-    /// few of the nearest's longitude, every circle and point near the pole.
-    fn candidates(&self, d: Vec3) -> (Vec<usize>, Vec<usize>) {
-        match self.bin_of(d) {
-            Some(bin) => self.bins[bin].clone(),
-            None => self.scan(d, 0.0),
-        }
-    }
-
     /// The bin holding `d`, from ten degrees under the level plane up; None
     /// below that (read by a scan).
     fn bin_of(&self, d: Vec3) -> Option<usize> {
@@ -360,28 +341,6 @@ impl Field for DomeField {
     }
     fn lowest(&self, x: f64, y: f64) -> (f64, Part) {
         let d = chart_direction(x, y);
-        if !dome_lazy_on() {
-            let (tubes, balls) = self.candidates(d);
-            let mut best = (self.top, Part::Top);
-            let mut take = |z: f64, part: Part| {
-                if z < best.0 || (z == best.0 && part < best.1) {
-                    best = (z, part);
-                }
-            };
-            for i in tubes {
-                let (t, read) = self.tube(i, d);
-                if read && t.is_finite() {
-                    take(t, Part::Tube(i));
-                }
-            }
-            for j in balls {
-                let (t, read) = self.ball(j, d);
-                if read && t.is_finite() {
-                    take(t, Part::Ball(j));
-                }
-            }
-            return best;
-        }
         match self.bin_of(d) {
             Some(bin) => {
                 let (tubes, balls) = &self.bins[bin];

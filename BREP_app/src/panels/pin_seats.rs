@@ -38,6 +38,8 @@ use brep_ecad_core::Point;
 use brep_render::engine_state::EngineState;
 use brep_render::brep_kernel::{PortDeclaration, PortPoint};
 
+const DEFAULT_LAMINATE_NM: u64 = SUBSTRATE_THICKNESS as u64 * 1000;
+
 /// One checked pin.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(crate) struct PinSeat {
@@ -54,13 +56,14 @@ pub(crate) struct PinSeat {
 
 /// What the check reads of a part, from wherever the part is: its pads block,
 /// its ports block, the ports tail's report and its solids' display meshes by
-/// name. The open part (Qualify) and a part a board places ([`part_pin_seats`])
-/// feed the same measurement, so the two read the same verdict.
+/// name. Qualify measures against the default laminate. A placed part is
+/// measured against its board's laminate.
 struct PartView<'a> {
     pads: Option<&'a serde_json::Value>,
     ports: Option<&'a serde_json::Value>,
     report: Option<&'a brep_render::brep_kernel::PortsReport>,
     solids: &'a [brep_render::scene::SolidDisplay],
+    laminate_nm: u64,
     /// The part's mount frame, `None` for identity (no block).
     mount: Option<brep_render::brep_kernel::AffineTransform>,
 }
@@ -79,6 +82,7 @@ pub(crate) fn pin_seats(engine: &EngineState) -> Vec<PinSeat> {
         ports: ports.as_ref(),
         report: engine.ports_report(),
         solids: engine.scene.solids(),
+        laminate_nm: DEFAULT_LAMINATE_NM,
         mount,
     })
 }
@@ -87,10 +91,10 @@ pub(crate) fn pin_seats(engine: &EngineState) -> Vec<PinSeat> {
 /// Qualify checks it on the part itself. The part is built on its own
 /// (`brep_kernel::part_pin_geometry`, the library's isolated run), so nothing
 /// of the open document's run is touched, and the verdict is kept per
-/// document content: a part is measured again only when its document changes.
-pub(crate) fn part_pin_seats(document: &serde_json::Value) -> std::rc::Rc<Result<Vec<PinSeat>, String>> {
+/// document content and laminate thickness.
+pub(crate) fn part_pin_seats(document: &serde_json::Value, laminate_nm: u64) -> std::rc::Rc<Result<Vec<PinSeat>, String>> {
     thread_local! {
-        static VERDICTS: std::cell::RefCell<std::collections::HashMap<u64, std::rc::Rc<Result<Vec<PinSeat>, String>>>> =
+        static VERDICTS: std::cell::RefCell<std::collections::HashMap<(u64, u64), std::rc::Rc<Result<Vec<PinSeat>, String>>>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
     }
     // Only a part that has pads and pcb points is worth building.
@@ -100,7 +104,7 @@ pub(crate) fn part_pin_seats(document: &serde_json::Value) -> std::rc::Rc<Result
     if !document["pads"].is_object() || !has_pcb {
         return std::rc::Rc::new(Ok(Vec::new()));
     }
-    let key = brep_render::brep_kernel::stable_json_hash(document);
+    let key = (brep_render::brep_kernel::stable_json_hash(document), laminate_nm);
     if let Some(hit) = VERDICTS.with(|cache| cache.borrow().get(&key).cloned()) {
         return hit;
     }
@@ -122,6 +126,7 @@ pub(crate) fn part_pin_seats(document: &serde_json::Value) -> std::rc::Rc<Result
             ports: Some(&ports),
             report: geometry.ports.as_ref(),
             solids: &solids,
+            laminate_nm,
             mount,
         })
     });
@@ -335,9 +340,9 @@ fn contact_of(part: &PartView, point: &PortPoint, address: &str) -> Option<(&'st
         }
     };
     let exit = exit_face_indices(solid, part.report, address)
-        .map(|indices| body_contact(positions, &indices))
+        .map(|indices| body_contact(positions, &indices, part.laminate_nm))
         .filter(|contact| matches!(contact, SeatContact::Body { top, through, .. } if !(top.is_empty() && through.is_empty())));
-    Some(("body", exit.unwrap_or_else(|| body_contact(positions, &solid.mesh.indices))))
+    Some(("body", exit.unwrap_or_else(|| body_contact(positions, &solid.mesh.indices, part.laminate_nm))))
 }
 
 /// The triangles of the face a point's wire leaves its contact body through,
@@ -374,11 +379,11 @@ fn footprint_point(x: f64, y: f64) -> Point {
     Point::new((x * 1_000.).round() as i32, (-y * 1_000.).round() as i32)
 }
 
-/// A body's sections in the top-copper slab and through the board (`SUBSTRATE_THICKNESS`),
+/// A body's sections in the top-copper slab and through the laminate,
 /// from its triangle mesh, with its lowest point's height in micrometres.
-pub(crate) fn body_contact(positions: &[[f32; 3]], indices: &[u32]) -> SeatContact {
+pub(crate) fn body_contact(positions: &[[f32; 3]], indices: &[u32], laminate_nm: u64) -> SeatContact {
     let slab = f64::from(TOP_SLAB) / 1_000.;
-    let thickness = f64::from(SUBSTRATE_THICKNESS) / 1_000.;
+    let thickness = laminate_nm as f64 / 1e6;
     let mut top = Vec::new();
     let mut through = Vec::new();
     for tri in indices.chunks_exact(3) {
@@ -393,7 +398,7 @@ pub(crate) fn body_contact(positions: &[[f32; 3]], indices: &[u32]) -> SeatConta
     }
     let lowest = positions.iter().map(|p| f64::from(p[2])).fold(f64::INFINITY, f64::min);
     let lowest = if lowest.is_finite() { (lowest * 1_000.).round() as i32 } else { i32::MAX };
-    SeatContact::Body { top, through, lowest, thickness: SUBSTRATE_THICKNESS }
+    SeatContact::Body { top, through, lowest, thickness: (laminate_nm as f64 / 1000.).round() as i32 }
 }
 
 /// The part of a triangle between the planes z = `low` and z = `high`, as the

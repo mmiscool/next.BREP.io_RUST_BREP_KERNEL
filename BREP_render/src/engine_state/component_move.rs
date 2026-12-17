@@ -1160,6 +1160,10 @@ fn pose_display_rigid(display: &mut crate::scene::SolidDisplay, start: &Componen
     let q_start = quat_from_euler_xyz_deg(start.rotate_deg);
     let q_delta = quat_mul(quat_from_euler_xyz_deg(to.1), [-q_start[0], -q_start[1], -q_start[2], q_start[3]]);
     let pose = |p: [f64; 3]| add3(to.0, quat_rotate(q_delta, sub3(p, start.translate)));
+    display.transform_viewport(
+        |p| pose(p.map(f64::from)).map(|v| v as f32),
+        |n| quat_rotate(q_delta, n.map(f64::from)).map(|v| v as f32),
+    );
     let mut bbox = crate::camera::Aabb::empty();
     for position in &mut display.mesh.positions {
         let posed = pose(position.map(f64::from));

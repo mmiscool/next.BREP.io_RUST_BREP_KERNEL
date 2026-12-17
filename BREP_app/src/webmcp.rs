@@ -334,6 +334,13 @@ mod web {
             })
         }
 
+        fn write_bend_schedule_csv(&self, path: String, bytes: Vec<u8>) -> PlatformFuture<'_, Result<String, String>> {
+            Box::pin(async move {
+                crate::store::download_bytes(&path, "text/csv", &bytes)?;
+                Ok(path)
+            })
+        }
+
         fn keep_shot(&self, _dir: &std::path::Path, _n: u64, png: &[u8], _manifest: Option<&Value>) -> Result<KeptShot, String> {
             let url = blob_url(png)?;
             SHOTS.with(|s| {

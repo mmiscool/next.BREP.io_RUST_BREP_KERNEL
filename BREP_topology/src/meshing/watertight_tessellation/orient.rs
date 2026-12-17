@@ -3,7 +3,42 @@ use super::*;
 /// Watertight tessellation of a closed solid: coincident triangulation along
 /// every shared edge, density driven by `chord_tolerance`.
 pub fn tessellate_brep_watertight(solid: &BrepSolid, chord_tolerance: f64) -> Result<Mesh, String> {
-    tessellate_with_samples(solid, chord_tolerance, None)
+    tessellate_with_samples(solid, chord_tolerance, None, None)
+}
+
+/// Hard triangle limit for a mesh exported at explicit quality.
+pub const MAX_EXPORT_MESH_TRIANGLES: usize = 2_000_000;
+
+pub(super) const EXPORT_MESH_LIMIT_ERROR: &str =
+    "mesh export exceeds the 2,000,000-triangle limit; choose a coarser export quality";
+
+/// Tessellate the exact solid with independent chord (model units) and normal
+/// or tangent turn (radians) settings for this export only.
+pub fn tessellate_brep_for_export(
+    solid: &BrepSolid,
+    chord_tolerance: f64,
+    angle: f64,
+) -> Result<Mesh, String> {
+    tessellate_brep_for_export_with_uv(solid, chord_tolerance, angle, None)
+}
+
+pub(super) fn tessellate_brep_for_export_with_uv(
+    solid: &BrepSolid,
+    chord_tolerance: f64,
+    angle: f64,
+    captured: Option<&mut super::spline_chord_audit::CapturedUvs>,
+) -> Result<Mesh, String> {
+    if !chord_tolerance.is_finite() || chord_tolerance <= 0.0 {
+        return Err("export chord tolerance must be positive and finite".into());
+    }
+    if !angle.is_finite() || angle <= 0.0 || angle > std::f64::consts::PI {
+        return Err("export angle must be greater than zero and at most 180 degrees".into());
+    }
+    let _angle = ExportAngleScope::set(Some(angle));
+    if let Some(mesh) = super::display_cylinder::export_revolution_mesh(solid, chord_tolerance) {
+        return Ok(mesh);
+    }
+    tessellate_with_samples_and_uv(solid, chord_tolerance, None, None, captured)
 }
 
 /// Tessellate with certified shared edge samples and typed edge failures.
@@ -13,10 +48,36 @@ pub fn tessellate_brep_watertight_checked(solid: &BrepSolid, chord_tolerance: f6
         return Err(TessellationError::Geometry("chord tolerance must be positive and finite".into()));
     }
     let samples = sample_all_edges_checked(solid, chord_tolerance, true)?;
-    tessellate_with_samples(solid, chord_tolerance, Some(&samples)).map_err(Into::into)
+    tessellate_with_samples(solid, chord_tolerance, Some(&samples), None).map_err(Into::into)
 }
 
-fn tessellate_with_samples(solid: &BrepSolid, chord_tolerance: f64, samples: Option<&HashMap<u64, EdgeSamples>>) -> Result<Mesh, String> {
+pub(super) fn tessellate_with_samples(
+    solid: &BrepSolid,
+    chord_tolerance: f64,
+    samples: Option<&HashMap<u64, EdgeSamples>>,
+    display_chords: Option<&[Option<&super::display_cylinder::DisplayFaceBudget>]>,
+) -> Result<Mesh, String> {
+    tessellate_with_samples_and_uv(solid, chord_tolerance, samples, display_chords, None)
+}
+
+pub(super) fn tessellate_with_samples_and_uv(
+    solid: &BrepSolid,
+    chord_tolerance: f64,
+    samples: Option<&HashMap<u64, EdgeSamples>>,
+    display_chords: Option<&[Option<&super::display_cylinder::DisplayFaceBudget>]>,
+    captured: Option<&mut super::spline_chord_audit::CapturedUvs>,
+) -> Result<Mesh, String> {
+    tessellate_with_parts(solid, chord_tolerance, samples, display_chords, captured, None)
+}
+
+pub(super) fn tessellate_with_parts(
+    solid: &BrepSolid,
+    chord_tolerance: f64,
+    samples: Option<&HashMap<u64, EdgeSamples>>,
+    display_chords: Option<&[Option<&super::display_cylinder::DisplayFaceBudget>]>,
+    captured: Option<&mut super::spline_chord_audit::CapturedUvs>,
+    parts: Option<super::stride_encode::DisplayFaceParts<'_>>,
+) -> Result<Mesh, String> {
     // A disconnected shell is not necessarily another exterior component: in
     // a BREP_WITH_VOIDS its authored winding is negative so its normal points
     // away from material and into the cavity. Preserve that sign through the
@@ -35,12 +96,20 @@ fn tessellate_with_samples(solid: &BrepSolid, chord_tolerance: f64, samples: Opt
     // The whole solid is stride 1 (every face). Validation (closed-shell,
     // no odd-use edges) only makes sense on the complete mesh.
     let profile = crate::watertight_tessellation::profile::begin();
-    let mut mesh = if let Some(samples) = samples {
-        super::stride_encode::tessellate_faces_stride(solid, samples, chord_tolerance, 1, 0)?
+    let (mut mesh, already_finished) = if let Some(samples) = samples {
+        super::stride_encode::tessellate_faces_stride_with_parts(
+            solid, samples, chord_tolerance, 1, 0, None, display_chords, captured, parts,
+        )?
+    } else if let Some(captured) = captured {
+        (super::stride_encode::tessellate_face_stride_with_uv(solid, chord_tolerance, 1, 0, Some(captured))?.0, false)
     } else {
-        tessellate_brep_watertight_face_stride(solid, chord_tolerance, 1, 0)?
+        (tessellate_brep_watertight_face_stride(solid, chord_tolerance, 1, 0)?, false)
     };
-    if pinch_cusp_enabled() {
+    if already_finished {
+        crate::watertight_tessellation::profile::end(profile, chord_tolerance, mesh.indices.len() / 3);
+        return Ok(mesh);
+    }
+    if pinch_cusp_switch() {
         drop_coincident_face_triangles(&mut mesh);
     }
     // Final orientation pass over the COMPLETE mesh: make every shared edge
@@ -53,8 +122,13 @@ fn tessellate_with_samples(solid: &BrepSolid, chord_tolerance: f64, samples: Opt
     let one_shell_faces: Option<Vec<&FaceRecord>> =
         (solid.shells.len() == 1).then(|| solid.shells[0].faces.iter().collect());
     orient_mesh_coherently_with(&mut mesh, chord_tolerance, &face_shell_signs, one_shell_faces.as_deref())?;
-    if single_precision_twins_enabled() {
-        separate_single_precision_twins(&mut mesh);
+    if single_precision_twins_switch() {
+        let guard = (torus_band::mode() == crate::env_read::Mode::On
+            || (trimmed_torus::mode() == crate::env_read::Mode::On && !scan_mesh::active())
+            || (rational_trim::mode() == crate::env_read::Mode::On && !scan_mesh::active())
+            || sphere_certificate::mode() == crate::env_read::Mode::On)
+            .then_some((solid, chord_tolerance));
+        separate_single_precision_twins(&mut mesh, guard);
     }
     let validation_timer = stage_timer(Stage::Validation);
     mesh.validate()?;
@@ -72,7 +146,7 @@ fn tessellate_with_samples(solid: &BrepSolid, chord_tolerance: f64, samples: Opt
 /// would open the edge. The step stays under a tenth of the vertex's height above the opposite
 /// side of every triangle round it, so no triangle turns over. A group with no such vertex,
 /// or no step that clears, is left as it was.
-pub(super) fn separate_single_precision_twins(mesh: &mut Mesh) {
+fn separate_single_precision_twins(mesh: &mut Mesh, guard: Option<(&BrepSolid, f64)>) {
     let vertices = mesh.positions.len() / 3;
     let point = |positions: &[f64], i: usize| [positions[3 * i], positions[3 * i + 1], positions[3 * i + 2]];
     let bits64 = |p: [f64; 3]| [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()];
@@ -99,13 +173,48 @@ pub(super) fn separate_single_precision_twins(mesh: &mut Mesh) {
     if movers.is_empty() {
         return;
     }
+    // Carry the original sphere or torus certificate through the float-twin
+    // repair by checking the incident triangles of each proposed move.
+    let certificates = guard.map(|(solid, chord)| {
+        let sphere_on = sphere_certificate::mode() == crate::env_read::Mode::On;
+        let strict_torus = trimmed_torus::mode() == crate::env_read::Mode::On && !scan_mesh::active();
+        let torus_on = torus_band::mode() == crate::env_read::Mode::On || strict_torus;
+        let spline_on = rational_trim::mode() == crate::env_read::Mode::On && !scan_mesh::active();
+        solid.shells.iter().flat_map(|shell| &shell.faces)
+            .map(|face| {
+                if sphere_on {
+                    if let Some(atlas) = crate::SphereAtlas::of_surface(&face.surface) {
+                        return sphere_certificate::Certificate::recognize(&face.surface, atlas)
+                            .map(|certificate| RepairCertificate::Sphere(
+                                certificate, export_chord_for_radius(chord, atlas.radius),
+                            ));
+                    }
+                }
+                if torus_on {
+                    if let Some(band) = torus_band::Band::recognize(face) {
+                        return Some(RepairCertificate::Torus(band, chord, strict_torus));
+                    }
+                }
+                if spline_on && rational_trim::eligible(face) {
+                    return Some(RepairCertificate::FixedSpline);
+                }
+                None
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut guarded = FxHashMap::<usize, Vec<usize>>::default();
     let mut height = vec![f64::INFINITY; vertices];
     let wanted: rustc_hash::FxHashSet<usize> = movers.iter().copied().collect();
-    for triangle in mesh.indices.chunks_exact(3) {
+    for (triangle_index, triangle) in mesh.indices.chunks_exact(3).enumerate() {
         for corner in 0..3 {
             let i = triangle[corner] as usize;
             if !wanted.contains(&i) {
                 continue;
+            }
+            if certificates.as_ref().is_some_and(|bands| {
+                bands[mesh.face_ids[triangle_index] as usize].is_some()
+            }) {
+                guarded.entry(i).or_default().push(triangle_index);
             }
             let [p, a, b] = [i, triangle[(corner + 1) % 3] as usize, triangle[(corner + 2) % 3] as usize]
                 .map(|v| Vec3::new(mesh.positions[3 * v], mesh.positions[3 * v + 1], mesh.positions[3 * v + 2]));
@@ -137,6 +246,19 @@ pub(super) fn separate_single_precision_twins(mesh: &mut Mesh) {
                 let q = p.add(direction.scale(step));
                 let key = bits32([q.x, q.y, q.z]);
                 if !single.contains_key(&key) {
+                    if let Some((bands, incident)) = certificates.as_ref().zip(guarded.get(&i)) {
+                        if incident.iter().any(|&t| {
+                            let band = bands[mesh.face_ids[t] as usize].as_ref().expect("guarded face");
+                            let triangle = mesh.indices.as_chunks::<3>().0[t];
+                            let original = triangle.map(|v| torus_band::mesh_point(mesh, v));
+                            let moved = triangle.map(|v| {
+                                if v as usize == i { q } else { torus_band::mesh_point(mesh, v) }
+                            });
+                            band.rejects_move(original, moved)
+                        }) {
+                            continue;
+                        }
+                    }
                     moved = Some((q, key));
                     break 'search;
                 }
@@ -149,6 +271,35 @@ pub(super) fn separate_single_precision_twins(mesh: &mut Mesh) {
             }
             single.entry(key).or_default().push((bits64([q.x, q.y, q.z]), i));
             mesh.positions[3 * i..3 * i + 3].copy_from_slice(&[q.x, q.y, q.z]);
+        }
+    }
+}
+
+enum RepairCertificate {
+    Sphere(sphere_certificate::Certificate, f64),
+    Torus(torus_band::Band, f64, bool),
+    FixedSpline,
+}
+
+impl RepairCertificate {
+    fn rejects_move(&self, original: [Vec3; 3], moved: [Vec3; 3]) -> bool {
+        match self {
+            Self::Sphere(certificate, chord) => {
+                certificate.triangle(original) <= *chord && !(certificate.triangle(moved) <= *chord)
+            }
+            Self::Torus(band, chord, strict) => {
+                let bound = |triangle| {
+                    if *strict {
+                        band.chord_bound(triangle, *chord)
+                    } else {
+                        band.triangle_bound(triangle)
+                    }
+                };
+                bound(original) <= *chord && !(bound(moved) <= *chord)
+            }
+            // The spline proof uses UVs, which the solid mesh no longer
+            // carries. Preserve the certified vertex positions.
+            Self::FixedSpline => true,
         }
     }
 }

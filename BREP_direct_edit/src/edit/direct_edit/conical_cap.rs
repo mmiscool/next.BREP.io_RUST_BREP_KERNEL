@@ -299,7 +299,7 @@ pub(super) fn cap_conical_apex(
                 .or_refuse(KernelStage::Sew, "cone_surface")?;
             for coedge in face.loops.iter_mut().flat_map(|l| &mut l.coedges) {
                 let original = edges[&coedge.edge_id];
-                for control in &mut coedge.pcurve.control_points {
+                for control in coedge.pcurve.control_points_mut() {
                     control.y = (control.y * height - z * control.w) / (height - z);
                     if rim.contains(&coedge.edge_id) {
                         control.y = 0.0;

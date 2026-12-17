@@ -98,7 +98,7 @@ fn decomposed(knots: &[f64], points: &[Vec4], degree: usize) -> Option<Vec<Vec<V
 
 /// Verify the homogeneous circle equation coefficient by coefficient, and
 /// read the covered angle of the consecutive quadratic spans.
-fn circle_angle(curve: &NurbsCurve, circle: &RecognizedCircle, axis: Vec3, band: f64) -> Option<f64> {
+pub(super) fn circle_angle(curve: &NurbsCurve, circle: &RecognizedCircle, axis: Vec3, band: f64) -> Option<f64> {
     let spans = decomposed(&curve.knots, &curve.control_points, 2)?;
     let mut total: f64 = 0.0;
     for span in spans {
@@ -218,7 +218,7 @@ fn split(span: &[Vec4]) -> (Vec<Vec4>, Vec<Vec4>) {
     (left, right)
 }
 
-fn interval(span: &[Vec4], transverse: f64, tolerance: f64, depth: usize) -> Option<(f64, f64)> {
+pub(super) fn interval(span: &[Vec4], transverse: f64, tolerance: f64, depth: usize) -> Option<(f64, f64)> {
     let (low, high) = chord_range(span);
     if high <= 0.0 {
         return Some((0.0, 0.0));

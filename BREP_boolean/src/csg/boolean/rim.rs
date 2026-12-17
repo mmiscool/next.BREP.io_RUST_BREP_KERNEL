@@ -460,7 +460,7 @@ fn transposed_band_chart(face: &FaceRecord) -> Result<FaceRecord, KernelRefusal>
     )
     .or_refuse(KernelStage::Sew, "csg.boolean.rim")?;
     for coedge in chart.loops.iter_mut().flat_map(|loop_record| &mut loop_record.coedges) {
-        for control in &mut coedge.pcurve.control_points {
+        for control in coedge.pcurve.control_points_mut() {
             std::mem::swap(&mut control.x, &mut control.y);
         }
     }
@@ -914,14 +914,6 @@ fn normalize_covering_rim_strips(solid: &mut BrepSolid) -> Result<Vec<u64>, Kern
     Ok(normalized_faces)
 }
 
-/// `BREP_BAND_SEAM_LAZY_BASELINE` (default on; `0` validates the operand up
-/// front as before): [`normalize_operand_band_seams`]
-/// validates its operand only when an attempt changed it (a boolean's operand
-/// with no band to seam pays no whole-body validation here).
-fn band_seam_lazy_baseline_enabled() -> bool {
-    switch!("BREP_BAND_SEAM_LAZY_BASELINE", true)
-}
-
 /// Insert band seams (see `insert_periodic_band_seam_edges`), reverting the
 /// whole solid if the normalized topology validates WORSE than the input
 /// (soft-fail: the boolean then proceeds exactly as before).
@@ -935,12 +927,11 @@ pub fn normalize_operand_band_seams(solid: &mut BrepSolid) -> Result<(), KernelR
         return Ok(());
     }
     let backup = solid.clone();
-    // `BREP_BAND_SEAM_LAZY_BASELINE`: the backup's issues are read only when an
-    // attempt changed the solid; an attempt that normalized no strip and
-    // inserted no seam left the solid as the backup holds it, and is accepted
-    // as before without reading either.
-    let lazy = band_seam_lazy_baseline_enabled();
-    let mut baseline = if lazy { None } else { Some(backup.validate().len()) };
+    // The backup's issues are read only when an attempt changed the solid (a
+    // boolean's operand with no band to seam pays no whole-body validation
+    // here); an attempt that normalized no strip and inserted no seam left the
+    // solid as the backup holds it, and is accepted without reading either.
+    let mut baseline = None;
     let mut baseline_issues = |backup: &BrepSolid| *baseline.get_or_insert_with(|| backup.validate().len());
     let debug = brep_geometry::env_read::var("BREP_DEBUG_BOOL").is_ok();
 
@@ -975,7 +966,7 @@ pub fn normalize_operand_band_seams(solid: &mut BrepSolid) -> Result<(), KernelR
         })
     };
     if let Ok(count) = attempt {
-        if lazy && count == 0 && normalized_faces.is_empty() {
+        if count == 0 && normalized_faces.is_empty() {
             return Ok(());
         }
         let issues = solid.validate().len();

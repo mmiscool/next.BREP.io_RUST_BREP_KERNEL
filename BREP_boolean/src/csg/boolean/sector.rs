@@ -65,20 +65,19 @@ const COINCIDENT_ANGLE_SIN: f64 = 1.745_329_243_133_368e-4;
 /// sin 10°: binormal pairs closer than this to the other carrier's tangent
 /// plane are read on the step-off ladder.
 const TANGENT_BAND_SIN: f64 = 0.173_648_177_666_930_33;
-/// The least `side` an exact section's reading takes as a crossing under
-/// `BREP_SECTOR_EXACT_SIDE`: far above the round-off of two unit normals on a
+/// The least `side` an exact section's reading takes as a crossing (EXACT
+/// SIDE in [`sample`]): far above the round-off of two unit normals on a
 /// section that lies on both carriers, far below any crossing a model draws.
 const EXACT_SIDE_FLOOR: f64 = 1e-9;
 
-/// `BREP_SECTOR_EXACT_SIDE` (default on, `=0` restores the step-off ladder there): see
-/// EXACT SIDE in [`sample`]. It acts only with
-/// [`crate::feature_scale::imprint_enabled`], as `BREP_FEATURE_SCALE_SELECT` does:
-/// a crossing below the band read right on a sliver the imprint never split out
-/// is still a sliver the assembly sews shut, and with `BREP_FEATURE_SCALE_IMPRINT=0`
-/// the wedge a millionth steep built a valid two-face solid a third short of its
-/// volume where it had refused.
+/// Whether EXACT SIDE in [`sample`] reads: only with
+/// [`crate::feature_scale::imprint_enabled`], as the selection's feature-scale
+/// cap does: a crossing below the band read right on a sliver the imprint never
+/// split out is still a sliver the assembly sews shut, and without the
+/// feature-scale imprint the wedge a millionth steep built a valid two-face
+/// solid a third short of its volume where it had refused.
 fn exact_side_enabled() -> bool {
-    crate::switch!("BREP_SECTOR_EXACT_SIDE", true) && crate::feature_scale::imprint_enabled()
+    crate::feature_scale::imprint_switch()
 }
 /// Most step-off readings before the ladder gives up.
 const LADDER_STEPS: usize = 20;
@@ -319,7 +318,7 @@ fn sample(
             }
         }
     }
-    // EXACT SIDE (`BREP_SECTOR_EXACT_SIDE`, default on): on a section that
+    // EXACT SIDE: on a section that
     // lies on the other carrier to round-off (an analytic lane's exact curve),
     // a small crossing angle is still a crossing, and `side` reads its sign.
     // The fragment's normal is orthogonal to its binormal, so `side` is the
@@ -386,19 +385,18 @@ fn sample(
 /// The sector's verdict for one fragment: In or Out against the other
 /// operand, or declined with the reason.
 pub fn sector_class(context: &SectorContext<'_>, fragment: &FaceFragmentRecord) -> Result<SectorVerdict, KernelRefusal> {
-    let enabled=crate::switch!("BREP_SECTOR_PRECISE_FOOT",true);
     let check=crate::switch!("BREP_SECTOR_PRECISE_FOOT_CHECK",false);
-    let result=sector_class_with_precision(context,fragment,enabled);
+    let result=sector_class_with_precision(context,fragment,true);
     if check {
-        let alternate=sector_class_with_precision(context,fragment,!enabled);
+        let alternate=sector_class_with_precision(context,fragment,false);
         let changed=match (&result,&alternate) {
             (Ok(a),Ok(b))=>a.class!=b.class || a.route!=b.route,
             (Err(_),Err(_))=>false,
             _=>true,
         };
         if changed {
-            let (old,new)=if enabled {(&alternate,&result)} else {(&result,&alternate)};
-            eprintln!("SECTOR_PRECISE_FOOT operand={} face={} old={old:?} new={new:?} applied={enabled}",
+            let (old,new)=(&alternate,&result);
+            eprintln!("SECTOR_PRECISE_FOOT operand={} face={} old={old:?} new={new:?} applied=true",
                 fragment.operand,fragment.source_face_id);
         }
     }
@@ -406,10 +404,9 @@ pub fn sector_class(context: &SectorContext<'_>, fragment: &FaceFragmentRecord) 
 }
 
 fn sector_class_with_precision(context:&SectorContext<'_>,fragment:&FaceFragmentRecord,refine_projection:bool)->Result<SectorVerdict,KernelRefusal> {
-    let enabled = crate::switch!("BREP_SECTOR_PARTIAL_BOUNDARY", true);
     let check = crate::switch!("BREP_SECTOR_PARTIAL_BOUNDARY_CHECK", false);
     if !check {
-        return sector_class_impl(context, fragment, enabled, refine_projection);
+        return sector_class_impl(context, fragment, true, refine_projection);
     }
     let old = sector_class_impl(context, fragment, false, refine_projection);
     let new = sector_class_impl(context, fragment, true, refine_projection);
@@ -419,10 +416,10 @@ fn sector_class_with_precision(context:&SectorContext<'_>,fragment:&FaceFragment
         _ => true,
     };
     if changed {
-        eprintln!("SECTOR_PARTIAL_BOUNDARY operand={} face={} old={old:?} new={new:?} applied={enabled}",
+        eprintln!("SECTOR_PARTIAL_BOUNDARY operand={} face={} old={old:?} new={new:?} applied=true",
             fragment.operand, fragment.source_face_id);
     }
-    if enabled { new } else { old }
+    new
 }
 
 fn sector_class_impl(context: &SectorContext<'_>, fragment: &FaceFragmentRecord, partial_boundary: bool, refine_projection: bool) -> Result<SectorVerdict, KernelRefusal> {
@@ -488,13 +485,13 @@ fn sector_class_impl(context: &SectorContext<'_>, fragment: &FaceFragmentRecord,
         }
         if coedge_verdict.is_none() {
         let traced_tangent = context.tangent_pieces.contains(&piece_id);
-        // TRANSVERSE FIRST (`BREP_IMPRINT_SADDLE_NEAR_MISS`): a section that
-        // passes a saddle a hair off contact is near-tangent there and
-        // crosses well elsewhere; the ladder stepped off at the neck reaches
-        // the other branch of the hyperbola and reads the wrong side. Every
-        // fraction is tried for a reading at the section itself before the
-        // first stepped-off one (the reading taken without the switch) stands.
-        let transverse_first = !traced_tangent && crate::imprint::saddle_near_miss_on();
+        // TRANSVERSE FIRST: a section that passes a saddle a hair off
+        // contact is near-tangent there and crosses well elsewhere; the
+        // ladder stepped off at the neck reaches the other branch of the
+        // hyperbola and reads the wrong side. Every fraction is tried for a
+        // reading at the section itself before the first stepped-off one
+        // stands.
+        let transverse_first = !traced_tangent;
         let mut first_off: Option<Sample> = None;
         for fraction in SAMPLE_FRACTIONS {
             samples += 1;

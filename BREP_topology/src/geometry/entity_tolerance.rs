@@ -64,13 +64,6 @@ pub use crate::{
 };
 use rustc_hash::FxHashMap as HashMap;
 
-/// Whether [`EntityTolerances::edge`] may answer a straight edge on bilinear
-/// carriers from its affine bound (lane O row 25, on by default since the batch 6
-/// promotion, `BREP_EDGE_BAND_AFFINE_BOUND=0` samples every edge). Read once per process.
-fn affine_band_bound_enabled() -> bool {
-    switch!("BREP_EDGE_BAND_AFFINE_BOUND", true)
-}
-
 
 /// Fraction of an edge's own length that bounds its measured band.
 ///
@@ -318,8 +311,7 @@ impl<'s> EntityTolerances<'s> {
     }
 
     /// `cap_E = min(EDGE_CAP_FRACTION * len(E), PCURVE_ACCEPTANCE_REL * D)`.
-    /// AFFINE BAND BOUND (lane O row 25, 2026-10-29; on by default since the
-    /// batch 6 promotion, `BREP_EDGE_BAND_AFFINE_BOUND=0` samples). An upper bound on what
+    /// AFFINE BAND BOUND. An upper bound on what
     /// [`Self::raw_edge`] would measure, without its sampling, when every use
     /// of `edge` is a straight non-rational pcurve on a non-rational bilinear
     /// patch and the edge is a straight non-rational segment; `None` otherwise.
@@ -335,12 +327,9 @@ impl<'s> EntityTolerances<'s> {
     /// [`clamp_band`] returns the floor, the same band the sampling yields.
     /// Whether edge `id`'s [`Self::affine_edge_bound`] is at most `ceiling`:
     /// then every value the sampled measurement could return is at most
-    /// `ceiling` too. False with the switch off, for an unknown or degenerate
-    /// edge, and wherever the bound does not apply.
+    /// `ceiling` too. False for an unknown or degenerate edge, and wherever
+    /// the bound does not apply.
     pub fn edge_bound_under(&mut self, id: u64, ceiling: f64) -> bool {
-        if !affine_band_bound_enabled() {
-            return false;
-        }
         self.ensure_index();
         let Some(edge) = self.edge_index.as_ref().and_then(|index| index.get(&id)).copied() else {
             return false;

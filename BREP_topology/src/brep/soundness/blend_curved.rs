@@ -77,14 +77,6 @@ const ROUNDING: f64 = 1e-13;
 /// many bands `tau` (a torus thinner than that is the cell proof's).
 const TORUS_REACH_BARS: f64 = 1e3;
 
-/// Lane R1 row 4: a face on a recognised ring torus is fold-free in closed
-/// form (no cones, no separations). On by default (promoted 2026-10-18 on the
-/// 98 + 144 census); `BREP_SOUNDNESS_TORUS_EMBEDDED=0` (or `off`) restores the
-/// cell proof.
-pub(super) fn torus_embedded_on() -> bool {
-    switch!("BREP_SOUNDNESS_TORUS_EMBEDDED", true)
-}
-
 /// A recognised ring torus.
 #[derive(Clone, Copy, Debug)]
 pub struct Torus {
@@ -258,7 +250,7 @@ pub fn revolved_arc(s: &NurbsSurface) -> Option<RevolvedArc> {
 /// shifted cylinder, a torus — reads the cells ([`one_sided`]) as before
 /// (lane R1, `BREP_SOUNDNESS_ONE_SIDED_REVOLUTION`).
 pub fn one_sided_patch(record: &FaceRecord, nets: &[Net], implicit: &Implicit, tau: f64) -> bool {
-    if one_sided_revolution_on() {
+    if one_sided_revolution_switch() {
         if let (Some(arc), Implicit::Cylinder { base, axis, radius }) = (revolved_arc(&record.surface), implicit) {
             if axis.cross(arc.axis).length() <= DELTA {
                 let d = base.sub(arc.origin);
@@ -277,7 +269,12 @@ pub fn one_sided_patch(record: &FaceRecord, nets: &[Net], implicit: &Implicit, t
 /// Lane R1 (grant b): [`one_sided_patch`]'s closed form. On by default
 /// (promoted 2026-10-18 on the 98 + 144 census);
 /// `BREP_SOUNDNESS_ONE_SIDED_REVOLUTION=0` (or `off`) reads the cells.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn one_sided_revolution_on() -> bool {
+    one_sided_revolution_switch()
+}
+
+fn one_sided_revolution_switch() -> bool {
     switch!("BREP_SOUNDNESS_ONE_SIDED_REVOLUTION", true)
 }
 
@@ -500,16 +497,13 @@ pub fn patch(record: &FaceRecord, tau: f64) -> Result<Vec<Net>, Decline> {
     // whose reach is min(r, R - r): it cannot fold, and two of its points
     // closer than twice the reach are joined by a short path on the surface,
     // so no part of it comes back near another — what the cones and the
-    // separations below prove cell by cell is known in closed form (lane R1
-    // row 4, `BREP_SOUNDNESS_TORUS_EMBEDDED`). Its cells are the ones the
+    // separations below prove cell by cell is known in closed form. Its cells are the ones the
     // proof would have accepted (`SPLIT` pieces per span), so every check a
     // neighbour takes against them reads the same nets.
-    if torus_embedded_on() {
-        let reach = torus_of(s).map(|torus| torus.minor.min(torus.major - torus.minor)).or_else(|| revolved_arc_reach(s));
-        if reach.is_some_and(|reach| reach > TORUS_REACH_BARS * tau) {
-            crate::blend_timing::record_count("count.soundness.torus_embedded", 1);
-            return grid_at(&rows, s, &bu, &bv, [u0, u1, v0, v1], SPLIT, closed_u, closed_v, tau, false);
-        }
+    let reach = torus_of(s).map(|torus| torus.minor.min(torus.major - torus.minor)).or_else(|| revolved_arc_reach(s));
+    if reach.is_some_and(|reach| reach > TORUS_REACH_BARS * tau) {
+        crate::blend_timing::record_count("count.soundness.torus_embedded", 1);
+        return grid_at(&rows, s, &bu, &bv, [u0, u1, v0, v1], SPLIT, closed_u, closed_v, tau, false);
     }
     // The coarsest split whose blocks prove it, up to `SPLIT`.
     let mut last = Err("a patch cell grid outside the proof's size");

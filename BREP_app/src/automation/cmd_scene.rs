@@ -1,8 +1,10 @@
 //! Scene queries and selection: what exists, what is under a point, what is
 //! selected, mass properties. Points are egui surface points; the viewport
 //! offset is applied here.
-use crate::automation::command::{app_command, read_engine, parse_args, CommandSpec, Ctx, NoArgs, Outcome};
+use crate::automation::command::{app_command, read_engine, parse_args, schema_of, CommandSpec, Ctx, NoArgs, Outcome};
 use crate::automation::cmd_document::parse;
+use crate::panels::weld_exchange::{self, ImportedWelds, PacketExport, WeldPacket};
+use brep_render::engine_state::SpotPointSet;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -612,9 +614,97 @@ fn model_inspect(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     })))
 }
 
+#[derive(Deserialize,schemars::JsonSchema)]
+#[serde(deny_unknown_fields,rename_all="camelCase")]
+pub struct IssueMembers {
+    /// Create or reconcile overview and piece sheets with this issue.
+    pub sheets:Option<bool>,
+    /// Give each of these member IDs its own piece number.
+    pub separate:Option<Vec<String>>,
+    /// Remove a separation only when stock and finish match again.
+    pub reuse:Option<Vec<String>>,
+}
+
+fn issue_members(ctx:&mut Ctx<'_>,args:Value) -> Result<Outcome,String> {
+    let a:IssueMembers=parse_args(args)?;
+    ctx.app.docs.engine_mut().issue_members(a.sheets.unwrap_or(false),
+        &a.separate.unwrap_or_default(),&a.reuse.unwrap_or_default()).map(Outcome::Done)
+}
+
+fn issue_schema() -> Value {
+    let mut piece=cut_list_result_schema()["properties"]["cuts"]["items"].take();
+    let fields=piece["properties"].as_object_mut().unwrap();
+    fields.remove("item");
+    fields.remove("massKg");
+    for key in ["piece","blank","cope"] { fields.insert(key.into(),json!({"type":"string"})); }
+    fields.insert("separate".into(),json!({"type":"boolean"}));
+    let required=fields.keys().cloned().collect::<Vec<_>>();
+    piece["required"]=json!(required);
+    json!({"type":"object","additionalProperties":false,"required":["pieces","sheets","csv"],"properties":{
+        "pieces":{"type":"array","items":piece},"sheets":{"type":"array","items":{"type":"string"}},"csv":{"type":"string"}
+    }})
+}
+
 fn cut_list(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let _: NoArgs = parse_args(args)?;
     Ok(Outcome::Done(ctx.app.docs.engine().cut_list()))
+}
+
+fn bend_schedule(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let _: NoArgs = parse_args(args)?;
+    Ok(Outcome::Done(json!({"bends": ctx.app.docs.engine().member_bends()})))
+}
+
+fn bend_schedule_schema() -> Value {
+    use super::schema_dsl::{array, closed_object_all, closed_object_optional, vector};
+    let number = json!({"type":"number"});
+    let text = json!({"type":"string"});
+    let stations = closed_object_all(json!({
+        "bendNumber":{"type":"integer","minimum":1},
+        "startMm":number,"endMm":number,"totalLengthMm":number
+    }));
+    let end_trim = closed_object_all(json!({
+        "finishedLengthMm":{"type":"number","exclusiveMinimum":0},
+        "startOffsetMm":{"type":"number","minimum":0},
+        "endOffsetMm":{"type":"number","minimum":0}
+    }));
+    let stock_plan = closed_object_all(json!({
+        "allowanceMm":{"type":"number","minimum":0},
+        "plannedBlankLengthMm":{"type":"number","exclusiveMinimum":0},
+        "finishedLengthMm":{"type":"number","exclusiveMinimum":0}
+    }));
+    let properties = json!({
+        "id":text, "path":text, "wallMm":number, "radiusMm":number,
+        "angleDeg":number, "centerlineLengthMm":number, "volumeMm3":number,
+        "startMm":vector(3), "endMm":vector(3), "centerMm":vector(3), "axis":vector(3),
+        "stations":stations, "endTrim":end_trim, "stockPlan":stock_plan
+    });
+    let mut round = properties.clone();
+    round["diameterMm"] = number.clone();
+    let mut rectangular = properties.clone();
+    rectangular["widthMm"] = number.clone();
+    rectangular["heightMm"] = number.clone();
+    rectangular["rollDeg"] = number.clone();
+    let mut company = properties;
+    let company_fields = company.as_object_mut().unwrap();
+    company_fields.remove("wallMm");
+    company["companySection"] = closed_object_all(json!({
+        "code":text, "revision":text, "insertion":text, "rollDeg":number
+    }));
+    company["companyFrame"] = closed_object_all(json!({
+        "rule":{"const":"ROTATION_MINIMIZING","type":"string",
+            "description":"Apply the authored roll at path entry. Carry the frame unchanged along straight spans and rotate it with each arc about its bend axis."},
+        "planeChangeDeg":{"type":"number","minimum":0,"maximum":90,
+            "description":"Smaller angle between this and the previous bend plane, ignoring the directions of their normals. The first bend reports zero."},
+        "entryU":vector(3),
+        "entryV":vector(3)
+    }));
+    let rows = json!({"oneOf":[
+        closed_object_optional(round, &["stations", "endTrim", "stockPlan"]),
+        closed_object_optional(rectangular, &["stations", "endTrim", "stockPlan"]),
+        closed_object_optional(company, &["stations", "endTrim", "stockPlan", "companyFrame"])
+    ]});
+    closed_object_all(json!({"bends": array(rows)}))
 }
 
 fn cut_list_result_schema() -> Value {
@@ -630,15 +720,420 @@ fn cut_list_result_schema() -> Value {
         "required":["cuts","csv"],"additionalProperties":false})
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct WeldmentArgs {
+    pub view: ProcessView,
+    /// Omit to keep the boundary, or pass an empty string to clear it.
+    pub machining_start: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ProcessView { Prepared, AsWelded, AsMachined }
+
+fn weldment_state(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    use brep_render::brep_kernel::feature_pipeline::weldment::View;
+    let a: WeldmentArgs = parse_args(args)?;
+    let engine = ctx.app.docs.engine_mut();
+    let mut state = engine.weldment_state();
+    state.view = match a.view {
+        ProcessView::Prepared => View::Prepared,
+        ProcessView::AsWelded => View::AsWelded,
+        ProcessView::AsMachined => View::AsMachined,
+    };
+    if let Some(id) = a.machining_start {
+        state.machining_start = (!id.is_empty()).then_some(id);
+    }
+    engine.set_weldment_state(state.clone())?;
+    Ok(Outcome::Done(json!(state)))
+}
+
+fn weldment_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["view"],
+        "properties":{"view":{"type":"string","enum":["PREPARED","AS_WELDED","AS_MACHINED"]},
+                      "machiningStart":{"type":"string"}}})
+}
+
+#[derive(Deserialize,schemars::JsonSchema)]
+#[serde(deny_unknown_fields,rename_all="camelCase")]
+pub struct JointReview {
+    pub edges:Option<Vec<String>>,
+    pub members:Option<Vec<String>>,
+}
+
+fn joint_review(ctx:&mut Ctx<'_>,args:Value) -> Result<Outcome,String> {
+    let a:JointReview=parse_args(args)?;
+    ctx.app.docs.engine().joint_candidates(&a.edges.unwrap_or_default(),&a.members.unwrap_or_default()).map(Outcome::Done)
+}
+fn review_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["candidates"],"properties":{
+        "candidates":{"type":"array","items":{"type":"object","additionalProperties":false,
+            "required":["edge","member","supports","coveredBy","ambiguous"],"properties":{
+                "edge":{"type":"string"},"member":{"type":"string"},"ambiguous":{"type":"boolean"},
+                "supports":{"type":"array","items":{"type":"string"}},"coveredBy":{"type":["string","null"]}
+            }}}}})
+}
+
+#[derive(Deserialize,schemars::JsonSchema)]
+#[serde(deny_unknown_fields,rename_all="camelCase")]
+pub struct JointBatch {
+    pub edges:Vec<String>,
+    pub leg_size:f64,
+    pub leg_size2:Option<f64>,
+}
+fn joint_batch(ctx:&mut Ctx<'_>,args:Value) -> Result<Outcome,String> {
+    let a:JointBatch=parse_args(args)?;
+    ctx.app.docs.engine_mut().fit_selected_seams(&a.edges,a.leg_size,a.leg_size2).map(Outcome::Done)
+}
+fn batch_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["ids"],"properties":{
+        "ids":{"type":"array","items":{"type":"string"}}}})
+}
+
+#[derive(Deserialize,schemars::JsonSchema)]
+#[serde(deny_unknown_fields,rename_all="camelCase")]
+pub struct CalloutCoverage {
+    pub view:String,
+    /// Omit to review. Provide a subset of missing weld IDs to place linked callouts.
+    pub add:Option<Vec<String>>,
+}
+fn coverage(ctx:&mut Ctx<'_>,args:Value) -> Result<Outcome,String> {
+    let a:CalloutCoverage=parse_args(args)?;
+    ctx.app.docs.engine_mut().callout_review(&a.view,&a.add.unwrap_or_default()).map(Outcome::Done)
+}
+fn coverage_schema() -> Value {
+    let keys=["missing","duplicate","stale","textOnly","disabled","added"];
+    let mut fields=json!({});
+    for k in keys { fields[k]=json!({"type":"array","items":{"type":"string"}}); }
+    json!({"type":"object","additionalProperties":false,"required":keys,"properties":fields})
+}
+
+use crate::panels::procedures::{self,PlanEdit};
+fn weld_plan(ctx:&mut Ctx<'_>,args:Value) -> Result<Outcome,String> {
+    procedures::update(ctx.app.docs.engine_mut(),parse_args(args)?).map(Outcome::Done)
+}
+fn plan_schema()->Value {
+    let record=serde_json::to_value(schemars::schema_for!(procedures::Procedure)).unwrap();
+    json!({"type":"object","additionalProperties":false,"required":["records","assignments","sequence","stale"],
+        "properties":{"records":{"type":"object","additionalProperties":record},
+            "assignments":{"type":"object","additionalProperties":{"type":"string"}},
+            "sequence":{"type":"array","items":{"type":"string"}},
+            "stale":{"type":"array","items":{"type":"string"}}}})
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpotReview {
+    /// ID of a WELD.SPOT feature within the active history.
+    pub id: String,
+}
+
+fn spot_stack(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome,String> {
+    let args: SpotReview = parse_args(args)?;
+    ctx.app.docs.engine().spot_stack(&args.id).map(Outcome::Done)
+}
+
+fn stack_layer_schema() -> Value {
+    use super::schema_dsl::closed_object_all;
+    let text = json!({"type":"string"});
+    let number = json!({"type":"number"});
+    closed_object_all(json!({
+        "body":text,"occurrence":text,"material":{"type":["string","null"]},
+        "entryFace":text,"exitFace":text,"entryMm":number,"exitMm":number,"thicknessMm":number,
+        "edgeMm":number,"gapMm":{"type":["number","null"]},"inStack":{"type":"boolean"},
+        "interface":{"type":"string","enum":["CONTACT","GAP","OVERLAP","END"]}
+    }))
+}
+
+fn stack_schema() -> Value {
+    use super::schema_dsl::{array,closed_object_all,vector};
+    let text = json!({"type":"string"});
+    let spot = closed_object_all(json!({"station":text,"point":vector(3),"inward":vector(3),
+        "layers":array(stack_layer_schema()),"warnings":array(text.clone())}));
+    closed_object_all(json!({"weld":text,"spots":array(spot)}))
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SpotPointSetSave {
+    /// A whole point set to import or replace by ID in one undo step.
+    #[schemars(schema_with = "spot_point_set_input_schema")]
+    set: SpotPointSet,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SpotPointSetReview {
+    /// ID of a saved point set.
+    id: String,
+}
+
+fn spot_point_sets(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let _: NoArgs = parse_args(args)?;
+    ctx.app.docs.engine().spot_point_sets().map(|sets| Outcome::Done(json!({"sets":sets})))
+}
+
+fn spot_point_set_save(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: SpotPointSetSave = parse_args(args)?;
+    ctx.app.docs.engine_mut().save_spot_point_set(args.set).map(|set| Outcome::Done(json!({"set":set})))
+}
+
+fn spot_point_set_review(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: SpotPointSetReview = parse_args(args)?;
+    ctx.app.docs.engine().review_spot_point_set(&args.id).map(Outcome::Done)
+}
+
+fn spot_attachment_schema() -> Value {
+    use super::schema_dsl::{closed_object_all, nullable};
+    let name = json!({"type":"string","minLength":1});
+    nullable(closed_object_all(json!({"body":name,"face":name})))
+}
+
+fn spot_point_set_schema(saved: bool) -> Value {
+    use super::schema_dsl::{array, closed_object_all, closed_object_optional, vector};
+    let name = json!({"type":"string","minLength":1});
+    let properties = json!({"id":name,"point":vector(3),"inward":vector(3),"attachment":spot_attachment_schema()});
+    let point = if saved {
+        closed_object_all(properties)
+    } else {
+        closed_object_optional(properties, &["attachment"])
+    };
+    closed_object_all(json!({
+        "format":{"type":"string","const":"brep-spot-points"},
+        "version":{"type":"integer","const":1},
+        "units":{"type":"string","const":"mm"},
+        "coordinateSpace":{"type":"string","const":"DOCUMENT_WORLD"},
+        "id":name,"points":array(point)
+    }))
+}
+
+fn spot_point_set_input_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    spot_point_set_schema(false).try_into().expect("point set schema is an object")
+}
+
+fn spot_point_sets_schema() -> Value {
+    super::schema_dsl::closed_object_all(json!({
+        "sets":{"type":"object","additionalProperties":spot_point_set_schema(true)}
+    }))
+}
+
+fn saved_spot_point_set_schema() -> Value {
+    super::schema_dsl::closed_object_all(json!({"set":spot_point_set_schema(true)}))
+}
+
+fn spot_point_set_review_schema() -> Value {
+    use super::schema_dsl::{array, closed_object_all, vector};
+    let text = json!({"type":"string"});
+    let spot = closed_object_all(json!({
+        "station":text,"point":vector(3),"inward":vector(3),"attachment":spot_attachment_schema(),
+        "status":{"type":"string","enum":["UNASSIGNED","MISSING_BODY","MISSING_FACE","AMBIGUOUS_FACE",
+            "NON_PLANAR","OFF_FACE","BOUNDARY","OUTSIDE_TRIM","NORMAL_MISMATCH","ATTACHMENT_ERROR","ATTACHED"]},
+        "coincidentWith":{"type":["string","null"]},"layers":array(stack_layer_schema()),"warnings":array(text.clone())
+    }));
+    closed_object_all(json!({"set":text,"stage":{"type":"string","enum":["PREPARED","AS_WELDED","AS_MACHINED"]},
+        "spots":array(spot)}))
+}
+
+use crate::panels::gusset_pairs::{self, Template as GussetPairTemplate};
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct GussetPairPlace {
+    /// Saved gusset pair name@revision.
+    template: String,
+    /// Exact planar face names in leg order.
+    faces: [String; 2],
+    /// Pair midpoint offset in mm along the first outward normal crossed with the second.
+    #[serde(default)]
+    offset: f64,
+}
+
+fn gusset_pair_list(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let _: NoArgs = parse_args(args)?;
+    gusset_pairs::list(ctx.app.docs.engine()).map(Outcome::Done)
+}
+
+fn gusset_pair_save(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let template: GussetPairTemplate = parse_args(args)?;
+    gusset_pairs::save(ctx.app.docs.engine_mut(), template).map(Outcome::Done)
+}
+
+fn gusset_pair_place(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: GussetPairPlace = parse_args(args)?;
+    gusset_pairs::place(ctx.app.docs.engine_mut(), &args.template, &args.faces, args.offset).map(Outcome::Done)
+}
+
+fn gusset_pair_library_schema() -> Value {
+    let template = schema_of::<GussetPairTemplate>();
+    super::schema_dsl::closed_object_all(json!({"templates":{"type":"object","additionalProperties":template}}))
+}
+
+fn gusset_pair_placement_schema() -> Value {
+    use super::schema_dsl::{closed_object_all, vector};
+    closed_object_all(json!({"template":{"type":"string"},
+        "plates":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":2},
+        "offsetsMm":vector(2)}))
+}
+
+use crate::panels::feet::{self,Foot};
+
+#[derive(Deserialize,schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FootSeat {
+    /// A saved name@revision.
+    pub template:String,
+    /// Rectangular planar end face in this part.
+    pub seat:String,
+    /// A straight outer edge of the seat along the foot width.
+    pub edge:String,
+}
+
+fn foot_list(ctx:&mut Ctx<'_>,args:Value)->Result<Outcome,String> {
+    let _:NoArgs=parse_args(args)?;
+    feet::list(ctx.app.docs.engine()).map(Outcome::Done)
+}
+
+fn foot_save(ctx:&mut Ctx<'_>,args:Value)->Result<Outcome,String> {
+    feet::save(ctx.app.docs.engine_mut(),parse_args(args)?).map(Outcome::Done)
+}
+
+fn foot_place(ctx:&mut Ctx<'_>,args:Value)->Result<Outcome,String> {
+    let a:FootSeat=parse_args(args)?;
+    feet::place(ctx.app.docs.engine_mut(),&a.template,&a.seat,&a.edge).map(Outcome::Done)
+}
+
+fn foot_library_schema()->Value {
+    let record=serde_json::to_value(schemars::schema_for!(Foot)).unwrap();
+    super::schema_dsl::closed_object_all(json!({"templates":{"type":"object","additionalProperties":record}}))
+}
+
+fn foot_placement_schema()->Value {
+    let text=json!({"type":"string"});
+    super::schema_dsl::closed_object_all(json!({"plate":text,"hole":text,"template":text,"size":text,
+        "diameter":{"type":"number"},"netVolumeMm3":{"type":"number"}}))
+}
+
+use crate::panels::weld_inspections::{self,Entry as InspectionEntry};
+
+fn inspection_read(ctx:&mut Ctx<'_>,args:Value)->Result<Outcome,String> {
+    let _:NoArgs=parse_args(args)?;
+    weld_inspections::read(ctx.app.docs.engine()).map(Outcome::Done)
+}
+
+fn inspection_append(ctx:&mut Ctx<'_>,args:Value)->Result<Outcome,String> {
+    weld_inspections::append(ctx.app.docs.engine_mut(),parse_args(args)?).map(Outcome::Done)
+}
+
+fn inspection_schema()->Value {
+    use super::schema_dsl::{array,closed_object_all};
+    let text=json!({"type":"string"});
+    let optional=json!({"type":["string","null"]});
+    let entry=closed_object_all(json!({"state":text,"procedure":optional,"model":text,
+        "disposition":text,"method":text,"reviewer":text,"date":text,"evidence":optional}));
+    let row=closed_object_all(json!({"weld":text,"status":text,"revision":text,
+        "model":text,"procedure":optional,"entries":array(entry)}));
+    closed_object_all(json!({"welds":array(row)}))
+}
+
 fn weld_list(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
     let _: NoArgs = parse_args(args)?;
-    Ok(Outcome::Done(parse(&ctx.app.docs.engine().weld_list_json())))
+    procedures::schedule(ctx.app.docs.engine()).map(Outcome::Done)
+}
+
+fn weld_joints(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let _: NoArgs = parse_args(args)?;
+    crate::panels::weld_joint_tree::read(ctx.app.docs.engine()).map(Outcome::Done)
+}
+
+#[derive(Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WeldDrawingArgs {
+    weld: String,
+    sheet: String,
+    placement: String,
+    annotation: String,
+}
+
+fn weld_show_drawing(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: WeldDrawingArgs = parse_args(args)?;
+    ctx.app.docs.engine_mut().show_weld_on_sheet(
+        &args.weld, &args.sheet, &args.placement, &args.annotation,
+    )?;
+    serde_json::to_value(args).map(Outcome::Done).map_err(|error| error.to_string())
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WeldImportArgs {
+    packet: WeldPacket,
+}
+
+fn weld_packet(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let _: NoArgs = parse_args(args)?;
+    let packet = weld_exchange::export(ctx.app.docs.engine())?;
+    serde_json::to_value(PacketExport { packet })
+        .map(Outcome::Done)
+        .map_err(|error| error.to_string())
+}
+
+fn weld_import_done(result: Value) -> Result<Outcome, String> {
+    serde_json::to_value(weld_exchange::import_result(result)?)
+        .map(Outcome::Done)
+        .map_err(|error| error.to_string())
+}
+
+fn weld_import(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let args: WeldImportArgs = parse_args(args)?;
+    let batch = weld_exchange::import_batch(ctx.app.docs.engine(), args.packet)?;
+    match ctx.app.docs.engine_mut().author_batch_begin(&batch)? {
+        Some(result) => weld_import_done(result),
+        None => {
+            let handle = ctx.app.docs.active().handle().to_string();
+            Ok(Outcome::Poll(Box::new(move |ctx: &mut Ctx<'_>| {
+                let Some(engine) = ctx.app.docs.engine_of_handle_mut(&handle) else {
+                    return Some(Err("document_unknown: the weld import document closed while evaluating".into()));
+                };
+                engine.author_batch_poll().map(|result| result.and_then(weld_import_done))
+            })))
+        }
+    }
+}
+
+fn weld_joint_result_schema() -> Value {
+    use super::schema_dsl::{array, closed_object_all};
+    let text = json!({"type":"string"});
+    let optional = json!({"type":["string","null"]});
+    let reference = closed_object_all(json!({"name":text,"kind":optional}));
+    let participant = closed_object_all(json!({"solid":text,"occurrencePath":optional,"present":{"type":"boolean"}}));
+    let callout = closed_object_all(json!({"view":text,"annotation":text,"enabled":{"type":"boolean"}}));
+    let drawing = closed_object_all(json!({"sheet":text,"sheetName":text,"placement":text,"view":text,"annotation":text}));
+    let row = closed_object_all(json!({
+        "id":text,"kind":text,"status":text,"procedure":optional,
+        "references":array(reference),"participants":array(participant),"solvedFaces":array(text.clone()),
+        "bodies":array(text),"callouts":array(callout),"drawings":array(drawing)
+    }));
+    closed_object_all(json!({
+        "version":{"const":1},"stage":{"enum":["PREPARED","AS_WELDED","AS_MACHINED"]},
+        "joints":array(row)
+    }))
 }
 
 fn weld_list_result_schema() -> Value {
+    let mut estimate=json!({"type":["object","null"],"additionalProperties":false,
+        "required":["arcMin","setupMin","depositedKg","allowanceKg","laborCost","currency","process","filler","fillerRevision","status"],
+        "properties":{}});
+    for key in ["arcMin","setupMin","depositedKg","allowanceKg","laborCost"] {
+        estimate["properties"][key]=json!({"type":["number","null"]});
+    }
+    for key in ["currency","process","filler","fillerRevision","status"] {
+        estimate["properties"][key]=json!({"type":["string","null"]});
+    }
     let row = json!({"type":"object","properties":{
+        "procedure":{"type":["string","null"]},"estimate":estimate,"order":{"type":"integer"},
         "id":{"type":"string"},"type":{"type":"string"},"name":{"type":"string"},"size":{"type":"string"},
-        "status":{"type":"string","enum":["MODELED","ANNOTATION","PARTIAL","CONSUMED","UNRESOLVED","SUPPRESSED","PENDING"]},
+        "status":{"type":"string","enum":["MODELED","ANNOTATION","PREPARED","PARTIAL","CONSUMED","UNRESOLVED","SUPPRESSED","PENDING",
+            "CUSTOM","DUPLICATE_FILLER","INVALID_FILLER","UNMEASURED_FILLER"]},
         "jointSolids":{"type":"array","items":{"type":"string"}},"preparedSolids":{"type":"array","items":{"type":"string"}},
         "depositedLength":{"type":["number","null"]},
         "run":{"type":"string"},"seamLength":{"type":"number"},"bodies":{"type":"integer","minimum":0},
@@ -688,7 +1183,30 @@ pub static COMMANDS: &[CommandSpec] = &[
     app_command!("scene", "model_inspect", "The model summary: `solidCount`, `valid` (every solid passed the kernel's topology validation and measured), total `volumeMm3`, overall `boundsMm` {min, max} as {x, y, z}, `warnings`, and per solid {name, valid, issues, volumeMm3, boundsMm}. Null where the kernel could not give a number, with a warning; never an estimate.", NoArgs, model_inspect, Read, READ, model_inspect_result_schema),
     app_command!("scene", "volume", "Volume and surface area of one solid or of the model (gross includes internal resistance nuggets). Results are bit-identical to `mass_properties`' `volume` and `surfaceArea`, at about half its cost (no centroid, inertia or principal moments). For a check that reads only the volume.", VolumeArgs, volume, Read, READ, volume_result_schema),
     app_command!("scene", "mass_properties", "Volume, surface area, mass, centroid, inertia and principal moments of one solid or the whole model. Set gross to include internal resistance nuggets.", MassArgs, mass_properties, Read, READ, mass_properties_result_schema),
+    app_command!("scene", "issue_members", "Assign persistent blank and finished piece marks from the current rebuild, optionally creating a drawing set. Returns the new issue and CSV.", IssueMembers, issue_members, Mutate, MUTATE, issue_schema),
     app_command!("scene", "cut_list", "Structural member blanks grouped by section, material, density and length, with angles from square, total row mass in kg when density resolves, and CSV.", NoArgs, cut_list, Read, READ, cut_list_result_schema),
-    app_command!("scene", "weld_list", "Weld schedule and CSV. Includes status, joint and prepared solids, complete seam length, deposited root stretches in mm where applicable, symbol size and run, bead bodies, volume and mass.", NoArgs, weld_list, Read, READ, weld_list_result_schema),
+    app_command!("scene", "bend_schedule", "Solved member bends in this part. Returns each directed arc, section data, modelled volume and centreline length, with authored stations for multi-span members. Company sections report code, revision, insertion datum and roll. Spatial company bends also report rotation-minimizing frame transport, rolled entry axes and the angle from the previous bend plane. Trimmed members report finished centreline length and both inward trim offsets. Members with a shop allowance report a planned blank length and finished centreline length.", NoArgs, bend_schedule, Read, READ, bend_schedule_schema),
+    app_command!("scene", "weldment_state", "Set the document weldment view. Prepared omits deposits. Only as machined includes the suffix beginning at machiningStart after the last weld. Omit machiningStart to retain it or pass an empty string to clear.", WeldmentArgs, weldment_state, Mutate, MUTATE, weldment_schema),
+    app_command!("scene", "weld_candidates", "Review selected seam edges or shortlist possible contacts by selected body bounds. Only applying checks exact fit.", JointReview, joint_review, Read, READ, review_schema),
+    app_command!("scene", "weld_batch", "Validate a batch of selected edges together. Apply one fitted fillet per edge in one undo group.", JointBatch, joint_batch, Mutate, MUTATE, batch_schema),
+    app_command!("scene", "weld_coverage", "Review linked weld callouts in one view and optionally add selected missing leaders.", CalloutCoverage, coverage, Mutate, MUTATE, coverage_schema),
+    app_command!("scene", "weld_plan", "Read the fabrication plan or append a procedure revision, assign it to weld IDs and set an independent sequence. No supplied defaults or machine output.", PlanEdit, weld_plan, Mutate, MUTATE, plan_schema),
+    app_command!("scene", "spot_stack", "Review a solved WELD.SPOT pattern at its history step. Lists stock in inward order, planar thickness, edge distance and gap in mm, with warnings. inStack identifies contiguous stock, not nugget penetration or acceptance.", SpotReview, spot_stack, Read, READ, stack_schema),
+    app_command!("scene", "spot_point_sets", "List imported spot review point sets saved in the current document, keyed by set ID.", NoArgs, spot_point_sets, Read, READ, spot_point_sets_schema),
+    app_command!("scene", "spot_point_set_save", "Import or replace a version 1 spot review point set by ID in one undo step. Supply document-world millimetres, unique point IDs and nonzero inward normals, with optional exact stock body and face names. Omit removed points when replacing the set.", SpotPointSetSave, spot_point_set_save, Mutate, MUTATE_NOWAIT, saved_spot_point_set_schema),
+    app_command!("scene", "spot_point_set_review", "Review imported positions against planar stock in the active history and fabrication view. Reports attachment status, coincident IDs and read-only stack measurements.", SpotPointSetReview, spot_point_set_review, Read, READ, spot_point_set_review_schema),
+    app_command!("scene", "gusset_pair_templates", "List saved gusset pair revisions in the current document, keyed by name@revision.", NoArgs, gusset_pair_list, Read, READ, gusset_pair_library_schema),
+    app_command!("scene", "gusset_pair_template_save", "Save an immutable gusset pair revision with both leg lengths, plate thickness and centre spacing in mm.", GussetPairTemplate, gusset_pair_save, Mutate, MUTATE_NOWAIT, gusset_pair_library_schema),
+    app_command!("scene", "gusset_pair_place", "Place two editable gussets on the same ordered planar seats in a member part. Both plates must fit before placement commits in one undo step.", GussetPairPlace, gusset_pair_place, Mutate, MUTATE, gusset_pair_placement_schema),
+    app_command!("scene", "foot_templates", "List mounting foot templates by name@revision in this document.", NoArgs, foot_list, Read, READ, foot_library_schema),
+    app_command!("scene", "foot_template_save", "Save a new mounting foot revision with four holes. Supply the shop size name and every dimension in mm including the diameter.", Foot, foot_save, Mutate, MUTATE, foot_library_schema),
+    app_command!("scene", "foot_place", "Copy a mounting foot onto a rectangular seat and drill it with a separate through Hole in one undo step.", FootSeat, foot_place, Mutate, MUTATE, foot_placement_schema),
+    app_command!("scene", "weld_inspections", "Read inspection history, model and procedure linkage, and the revision token for each weld. Only CURRENT dispositions apply. Never infer acceptance from geometry.", NoArgs, inspection_read, Read, READ, inspection_schema),
+    app_command!("scene", "weld_inspection_append", "Record a supplied inspection decision on a modeled weld. Use its current weld_inspections revision token, method, reviewer, YYYY-MM-DD date and optional evidence reference.", InspectionEntry, inspection_append, Mutate, MUTATE, inspection_schema),
+    app_command!("scene", "weld_list", "Weld schedule and CSV. Includes status, joint and prepared solids, complete seam length, deposited root stretches in mm where applicable, symbol size and run, generated beads and custom filler, volume and mass.", NoArgs, weld_list, Read, READ, weld_list_result_schema),
+    app_command!("scene", "weld_joints", "Read the current document's weld joint tree. Uses weld feature IDs, the active fabrication stage, authored references, solved participants and fitted faces where available, bead and custom filler bodies, procedure revision, linked PMI callouts and their drawing placements.", NoArgs, weld_joints, Read, READ, weld_joint_result_schema),
+    app_command!("scene", "weld_show_drawing", "Open the drawing and accent a weld callout in its exact placement. Use the weld, sheet, placement and annotation IDs returned by weld_joints. The callout must be drawn in that placement.", WeldDrawingArgs, weld_show_drawing, Mutate, MUTATE_NOWAIT, schema_of::<WeldDrawingArgs>),
+    app_command!("scene", "weld_packet", "Make a version 1 internal weld JSON packet from a trailing group of fillet, groove or custom welds. Carries authored parameters, references and the matching preparation and occurrence poses in document-world millimetres.", NoArgs, weld_packet, Read, READ, schema_of::<PacketExport>),
+    app_command!("scene", "weld_import", "Rebuild a version 1 weld JSON packet in its matching weld-free preparation. Validates exact references, IDs, units and occurrence poses, then applies the entire batch as one undo step or restores the document after a refusal.", WeldImportArgs, weld_import, Mutate, MUTATE, schema_of::<ImportedWelds>),
 ];
 

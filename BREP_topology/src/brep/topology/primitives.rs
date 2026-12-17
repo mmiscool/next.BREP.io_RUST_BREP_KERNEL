@@ -146,7 +146,7 @@ pub fn make_box_brep(
         kind: crate::BodyKind::Solid,
     };
     profile.lap("construct");
-    if crate::analytic_topology::primitive_certificate_enabled()
+    if crate::analytic_topology::primitive_certificate_enabled_switch()
         && crate::analytic_topology::primitive_domain(corner, &[size_x, size_y, size_z], None) {
         return Ok(CertifiedPrimitive { solid }.accept());
     }
@@ -489,7 +489,7 @@ pub fn make_cylinder_brep(
         kind: crate::BodyKind::Solid,
     };
     profile.lap("construct");
-    if crate::analytic_topology::primitive_certificate_enabled()
+    if crate::analytic_topology::primitive_certificate_enabled_switch()
         && crate::analytic_topology::primitive_domain(base, &[radius, height], Some(axis_direction)) {
         return Ok(CertifiedPrimitive { solid }.accept());
     }

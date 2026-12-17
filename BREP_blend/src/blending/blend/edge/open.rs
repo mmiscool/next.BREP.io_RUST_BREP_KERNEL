@@ -132,7 +132,7 @@ pub(super) fn blend_open_edge_mated(
     // Constant-radius PROVENANCE (the entry point), never sampled constancy:
     // a variable profile can agree at any finite set of samples.
     let wall_radius = constant.filter(|radius| radius.is_finite() && *radius > 0.0);
-    let wall_check = !chamfer && wall_radius.is_some() && crate::blend::station_refinement_on();
+    let wall_check = !chamfer && wall_radius.is_some() && crate::blend::station_refinement_switch();
     let compute = |overshoot_fraction: f64, station_count: usize| -> Result<(FittedRows, Vec<EndSurgery>, bool, OpenRungReading), KernelRefusal> {
         // The open-edge surgery locates its ends by support crossings, not by
         // the marched vertex stations; the snapped indices only break the fit
@@ -159,7 +159,7 @@ pub(super) fn blend_open_edge_mated(
             station_count,
             [false, false],
             [false, false],
-            crate::blend::station_refinement_on().then_some(rail_bar),
+            crate::blend::station_refinement_switch().then_some(rail_bar),
             if wall_check { OPEN_WALL_CENTRES } else { 0 },
             true,
         )? };
@@ -1494,7 +1494,7 @@ pub fn build_open_surgery_with_tail(
         let cut = Vec3::new(control.x / control.w, control.y / control.w, control.z / control.w);
         let moved = force.unwrap_or_else(|| cut.sub(point).length() > 0.1 * crate::pcurve::PCURVE_REFINEMENT_TOLERANCE);
         if moved {
-            piece.control_points[index] = Vec4::from_point(point, control.w);
+            piece.control_points_mut()[index] = Vec4::from_point(point, control.w);
         }
         moved
     };
@@ -2991,7 +2991,7 @@ pub(in crate::blend) fn transpose_face(face: &mut FaceRecord) -> Result<(), Kern
     ).or_refuse(KernelStage::Refine, "new")?;
     for loop_record in &mut face.loops {
         for coedge in &mut loop_record.coedges {
-            for control in &mut coedge.pcurve.control_points {
+            for control in coedge.pcurve.control_points_mut() {
                 std::mem::swap(&mut control.x, &mut control.y);
             }
         }

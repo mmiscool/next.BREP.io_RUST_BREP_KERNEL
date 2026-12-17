@@ -10,8 +10,8 @@ use crate::Vec3;
 pub const DEF: PmiTypeDef = PmiTypeDef {
     type_id: "weldCallout",
     short_name: "WELDNOTE",
-    icon: "\u{2197}",
-    long_name: "\u{2197} Weld callout",
+    icon: "\u{E12C}",
+    long_name: "\u{E12C} Weld callout",
     label: "Weld callout",
     applicable: |_| false,
     schema,
@@ -58,6 +58,11 @@ fn resolve(annotation: &PmiAnnotation, context: &PmiContext<'_>) -> Result<Resol
         .scene
         .resolve_point(&anchor_name)
         .ok_or_else(|| format!("weld '{id}' is not evaluated"))?;
+    let anchor = if feature.feature_type == "WELD.CUSTOM" {
+        crate::feature_pipeline::features::weld::custom::live_anchor(context.scene, feature.input_params.get("filler"))?
+    } else {
+        anchor
+    };
     let number = |key: &str, default: f64| -> Result<f64, String> {
         match feature.input_params.get(key) {
             None => Ok(default),
@@ -68,6 +73,7 @@ fn resolve(annotation: &PmiAnnotation, context: &PmiContext<'_>) -> Result<Resol
     };
     // Each weld kind's callout names its kind and its size.
     let (mut text, size) = match feature.feature_type.as_str() {
+        "WELD.CUSTOM" => ("CUSTOM FILLER".into(), None),
         "WELD.GROOVE" => {
             let shape = feature.input_params.get("shape").and_then(serde_json::Value::as_str).unwrap_or("V");
             let double = feature.input_params.get("double").and_then(serde_json::Value::as_bool).unwrap_or(false);
@@ -149,6 +155,9 @@ pub fn symbol(annotation: &PmiAnnotation, context: &PmiContext<'_>) -> Result<Op
     }) else {
         return Ok(None);
     };
+    if feature.feature_type == "WELD.CUSTOM" {
+        return Ok(None);
+    }
     let evaluate = |source: &str| context.env.eval(source).ok();
     // One side's count, as the weld lays it from its seam's length.
     let seam = context.scene.paths.get(&format!("{id}:Seam")).map_or(0.0, |curves| crate::feature_pipeline::pmi::weld_symbol::path_length(curves));

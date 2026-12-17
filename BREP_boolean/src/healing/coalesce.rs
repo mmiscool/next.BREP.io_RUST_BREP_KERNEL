@@ -60,12 +60,9 @@ fn constrain_curve_endpoints(
     if first_weight.abs() <= 1e-15 || last_weight.abs() <= 1e-15 {
         return Err(KernelRefusal::internal(KernelStage::Sew, "constrain_zero_weight", "cannot constrain a curve endpoint with zero weight"));
     }
-    curve.control_points[first].x = start.x * first_weight;
-    curve.control_points[first].y = start.y * first_weight;
-    curve.control_points[first].z = start.z * first_weight;
-    curve.control_points[last].x = end.x * last_weight;
-    curve.control_points[last].y = end.y * last_weight;
-    curve.control_points[last].z = end.z * last_weight;
+    let controls = curve.control_points_mut();
+    controls[first] = crate::Vec4::from_point(start, first_weight);
+    controls[last] = crate::Vec4::from_point(end, last_weight);
     let endpoint_epsilon = 1e-10;
     if curve.evaluate(domain_start).or_refuse(KernelStage::Sew, "evaluate")?.sub(start).length() > endpoint_epsilon
         || curve.evaluate(domain_end).or_refuse(KernelStage::Sew, "evaluate")?.sub(end).length() > endpoint_epsilon
@@ -337,7 +334,7 @@ pub fn merge_curve_continuation_edges(
     solid: &BrepSolid,
     tolerance: f64,
 ) -> Result<BrepSolid, KernelRefusal> {
-    merge_curve_continuation_edges_impl(solid, tolerance, None)
+    merge_curve_continuation_edges_owned(solid.clone(), tolerance, None)
 }
 
 /// [`merge_curve_continuation_edges`] at the listed vertices only: a pair of
@@ -348,23 +345,9 @@ pub fn merge_curve_continuation_edges_at(
     tolerance: f64,
     at: &rustc_hash::FxHashSet<u64>,
 ) -> Result<BrepSolid, KernelRefusal> {
-    merge_curve_continuation_edges_impl(solid, tolerance, Some(at))
+    merge_curve_continuation_edges_owned(solid.clone(), tolerance, Some(at))
 }
 
-
-fn continuation_in_place_on() -> bool {
-    crate::switch!("BREP_CONTINUATION_IN_PLACE", true)
-}
-
-/// `BREP_CONTINUATION_AREA_TERMS` (default on; =0 reads every face afresh): the join's area guard reads each face's
-/// parameter-space area from station terms kept per pcurve across the whole merge
-/// ([`crate::mass_properties::parameter_space_area_with`]), bit for bit the same reading. A
-/// join changes the pcurves of one or two loops, but the guard read every pcurve of both
-/// faces before and after each join: on a ball cut by 62 dimples in one subtract, the
-/// ball's face carries a loop per dimple and its area reads were 43% of the build.
-fn continuation_area_terms_on() -> bool {
-    crate::switch!("BREP_CONTINUATION_AREA_TERMS", true)
-}
 
 /// `BREP_CONTINUATION_AREA_TERMS_CHECK=1`: read both ways and stop on any difference.
 fn continuation_area_terms_check() -> bool {
@@ -372,12 +355,14 @@ fn continuation_area_terms_check() -> bool {
 }
 
 
-/// The guard's area reading of `face`, through `memo` when the terms are kept.
+/// The guard's area reading of `face`: its parameter-space area from station
+/// terms kept per pcurve across the whole merge
+/// ([`crate::mass_properties::parameter_space_area_with`]), bit for bit the same
+/// reading as a fresh one. A join changes the pcurves of one or two loops, but
+/// the guard reads both faces before and after each join; a face carrying many
+/// loops would otherwise reread every pcurve each time.
 fn guard_area(face: &crate::topology::FaceRecord, memo: &mut crate::mass_properties::AreaTerms) -> Result<f64, KernelRefusal> {
-    let (kept, check) = (continuation_area_terms_on(), continuation_area_terms_check());
-    if !kept && !check {
-        return parameter_space_area(face).or_refuse(KernelStage::Sew, "parameter_space_area");
-    }
+    let check = continuation_area_terms_check();
     let read = crate::mass_properties::parameter_space_area_with(face, memo);
     if check {
         let fresh = parameter_space_area(face);
@@ -389,24 +374,16 @@ fn guard_area(face: &crate::topology::FaceRecord, memo: &mut crate::mass_propert
     read.or_refuse(KernelStage::Sew, "parameter_space_area")
 }
 
-/// `BREP_CONTINUATION_POLE_GUARD` (default on; =0 merges as before): two
-/// continuation edges that would close into one loop at a pole of an analytic
-/// sphere face, one of them running along that face's seam, stay two edges. A great circle cut
+/// Whether `join` is a pole of `surface`, an analytic sphere, and one of
+/// `pieces` (trims on it) runs along its seam. Two continuation edges that
+/// would close into one loop at such a pole stay two edges: a great circle cut
 /// through both poles with the seam in its plane has one half on the seam, and
 /// that half absorbs the seam; merged across the pole with the other half, the
-/// rebuilt pcurve cannot tell the seam's two sides apart and started on the
-/// far one from the loop's pole row: the face read a lune and a half through
-/// its chart, a ball about an axis in the plane z = 0 at 39-66 degrees cut by
-/// the box below it 785.4 for its half ball's 261.8, validate clean. An open
-/// merge still joins at a pole (a quarter ball's half circle through its pole
-/// is one edge, and a chamfer's composition beside a seam ending at a pole
-/// joins its pieces there).
-fn continuation_pole_guard_on() -> bool {
-    crate::switch!("BREP_CONTINUATION_POLE_GUARD", true)
-}
-
-/// Whether `join` is a pole of `surface`, an analytic sphere, and one of
-/// `pieces` (trims on it) runs along its seam.
+/// rebuilt pcurve cannot tell the seam's two sides apart and starts on the far
+/// one from the loop's pole row, so the face reads a lune and a half through
+/// its chart. An open merge still joins at a pole (a quarter ball's half
+/// circle through its pole is one edge, and a chamfer's composition beside a
+/// seam ending at a pole joins its pieces there).
 fn sphere_pole_seam_join(
     surface: &crate::NurbsSurface,
     join: Option<Vec3>,
@@ -440,21 +417,17 @@ fn sphere_pole_seam_join(
     Ok(false)
 }
 
-fn merge_curve_continuation_edges_impl(
-    solid: &BrepSolid,
+pub(crate) fn merge_curve_continuation_edges_owned(
+    mut result: BrepSolid,
     tolerance: f64,
     at: Option<&rustc_hash::FxHashSet<u64>>,
 ) -> Result<BrepSolid, KernelRefusal> {
-    let mut result = solid.clone();
     let mut rejected = rustc_hash::FxHashSet::<(u64, u64)>::default();
     let mut area_terms = crate::mass_properties::AreaTerms::default();
     // Face slots are stable for this call: a join replaces coedges in the
     // two faces and removes the old edges and vertices. Keep the exact area
     // of a successfully checked, committed face for the next prior-area read.
-    let mut committed_areas = (crate::switch!("BREP_CONTINUATION_FACE_AREA_MEMO", false)
-        && crate::env_read::read_once_enabled()
-        && continuation_area_terms_on()
-        && !continuation_area_terms_check())
+    let mut committed_areas = (crate::env_read::read_once_enabled() && !continuation_area_terms_check())
         .then(HashMap::default);
     let mut area_memo_hits = 0usize;
     loop {
@@ -573,8 +546,7 @@ fn merge_curve_continuation_edges_impl(
                     // A join that closes a loop at a pole of a sphere face
                     // beside its seam: the rebuilt pcurve cannot tell the
                     // seam's sides apart.
-                    if continuation_pole_guard_on()
-                        && traversal_vertex_ids(first_edge, first).0 == traversal_vertex_ids(second_edge, second).1
+                    if traversal_vertex_ids(first_edge, first).0 == traversal_vertex_ids(second_edge, second).1
                         && {
                         let join = vertices.get(&first_end).copied();
                         let mate = &faces[first_mate.face].loops[first_mate.loop_index].coedges;
@@ -893,16 +865,12 @@ fn merge_curve_continuation_edges_impl(
         let before_mate = before_area(first_mate.face)?;
         drop(faces);
         drop(edges);
-        // IN PLACE (`BREP_CONTINUATION_IN_PLACE`, default on; `=0` restores the clone): the join edits the solid itself and
-        // a refused join puts back the one edge and the two loops it touched, instead of cloning
-        // the whole solid for every join (a 800-face part's closing merge joined 358 edge pairs at
-        // 8.7 ms a clone). The solid after each join, accepted or refused, is the clone's.
-        let in_place = continuation_in_place_on();
-        let mut cloned = if in_place { None } else { Some(result.clone()) };
-        let candidate: &mut BrepSolid = match cloned.as_mut() {
-            Some(cloned) => cloned,
-            None => &mut result,
-        };
+        // IN PLACE: the join edits the solid itself and a refused join puts
+        // back the one edge and the two loops it touched, instead of cloning
+        // the whole solid for every join (a 800-face part's closing merge
+        // joined 358 edge pairs at 8.7 ms a clone). The solid after each join,
+        // accepted or refused, is the one a join on a clone would leave.
+        let candidate: &mut BrepSolid = &mut result;
         let new_edge_id = candidate
             .edges
             .iter()
@@ -977,11 +945,8 @@ fn merge_curve_continuation_edges_impl(
                 [face_splice, mate_splice]
             }
         };
-        let undo: Vec<(usize, usize, Vec<CoedgeRecord>)> = if in_place {
-            splices.iter().map(|(face, loop_index, _, _)| (*face, *loop_index, candidate_faces[*face].loops[*loop_index].coedges.clone())).collect()
-        } else {
-            Vec::new()
-        };
+        let undo: Vec<(usize, usize, Vec<CoedgeRecord>)> =
+            splices.iter().map(|(face, loop_index, _, _)| (*face, *loop_index, candidate_faces[*face].loops[*loop_index].coedges.clone())).collect();
         for (splice_face, splice_loop, splice_index, replacement) in splices {
             replace_adjacent(
                 &mut candidate_faces[splice_face].loops[splice_loop].coedges,
@@ -1018,14 +983,12 @@ fn merge_curve_continuation_edges_impl(
             } else {
                 (second_edge_id, first_edge_id)
             });
-            if in_place {
-                // Both saved loops predate both splices, so either order restores them.
-                for (face, loop_index, coedges) in undo {
-                    candidate_faces[face].loops[loop_index].coedges = coedges;
-                }
-                drop(candidate_faces);
-                candidate.edges.pop();
+            // Both saved loops predate both splices, so either order restores them.
+            for (face, loop_index, coedges) in undo {
+                candidate_faces[face].loops[loop_index].coedges = coedges;
             }
+            drop(candidate_faces);
+            candidate.edges.pop();
             continue;
         };
         drop(candidate_faces);
@@ -1044,9 +1007,6 @@ fn merge_curve_continuation_edges_impl(
         // intentionally still open. Requiring closed-solid validation here
         // misattributes those pre-existing one-use edges to this local
         // rewrite. The completed result is validated at the kernel boundary.
-        if let Some(cloned) = cloned {
-            result = cloned;
-        }
         if let Some(areas) = &mut committed_areas {
             areas.insert(face_index, after_face);
             areas.insert(first_mate.face, after_mate);

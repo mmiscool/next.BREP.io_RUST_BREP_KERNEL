@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:brep="https://brep.io/icons"
+     viewBox="0 0 24 24" width="24" height="24" brep:glyph-name="workbench_welding" brep:unicode="E12D">
+  <!-- Torch, arc and deposited metal between two plates. -->
+  <g stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M1 6H4.5V19H23V22.5H1Z" fill="#f0b840" stroke="#7a4d10"/>
+    <path d="M4.5 13Q6 18 11 19H4.5Z" fill="#a5e8c4" stroke="#125236"/>
+    <path d="M10 13 14 9" style="fill:none" stroke="#5c86a6" stroke-width="2"/>
+    <path d="M12 8 19 1 23 5 16 12 12.5 11.5Z" fill="#bcd7e8" stroke="#2b4c63"/>
+    <path d="M15 5 19 1 23 5 19 9Z" fill="#5c86a6" stroke="#2b4c63"/>
+    <path d="M8 6V9M14 15H17" style="fill:none" stroke="#d4901f" stroke-width="2"/>
+  </g>
+</svg>

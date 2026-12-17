@@ -56,7 +56,7 @@ impl SolidBuilder<'_> {
     }
 
     pub(super) fn cover_reconciled_trim_extents(&self, faces: &mut [PendingFace]) {
-        if !switch!("BREP_STEP_RECONCILED_TRIM_EXTENT", false) {
+        if !switch!("BREP_STEP_RECONCILED_TRIM_EXTENT", true) {
             return;
         }
         let mut expanded = 0;

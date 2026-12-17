@@ -610,7 +610,7 @@ pub(super) fn select_fragments(
     // coincident-On rescue's band (7e-6 on the wedge's 69-diagonal block)
     // reaches across a sliver between almost parallel faces and rescued the
     // wedge's top to On, so it is capped at a quarter of the sliver there.
-    let (classifier_a, classifier_b) = if crate::feature_scale::select_enabled() {
+    let (classifier_a, classifier_b) = if crate::feature_scale::select_switch() {
         let caps = crate::feature_scale::FeatureScale::between(pristine_a, pristine_b, tolerance)
             .or_refuse(KernelStage::Select, "feature_scale")?
             .regions();

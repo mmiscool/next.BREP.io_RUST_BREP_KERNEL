@@ -18,16 +18,10 @@ pub(super) struct TouchCensus {
     pub(super) with_pieces: u64,
     pub(super) with_splits: u64,
     pub(super) cosurface: u64,
-    /// Under [`changed_ring_on`]: the content of every edge the operands
+    /// The content of every edge the operands
     /// held ([`edge_content`]). A result edge outside this set is one the
     /// operation made (a section piece, a split piece, a refitted edge).
     pub(super) operand_edges: Option<HashSet<[u64; 2]>>,
-}
-
-/// Narrow the examined ring to the vertices the operation changed
-/// (`AssemblyScope::build`); `BREP_SCOPE_CHANGED_RING=0` reads the wide ring.
-pub(super) fn changed_ring_on() -> bool {
-    switch!("BREP_SCOPE_CHANGED_RING", true)
 }
 
 /// An edge's geometry, bit for bit: its curve and its range.
@@ -86,8 +80,9 @@ impl TouchCensus {
             cosurface.insert(*first);
             cosurface.insert(*second);
         }
-        let operand_edges = changed_ring_on()
-            .then(|| solids.iter().flat_map(|solid| &solid.edges).map(edge_content).collect());
+        // The examined ring is narrowed to the vertices the operation changed
+        // (`AssemblyScope::build`).
+        let operand_edges = Some(solids.iter().flat_map(|solid| &solid.edges).map(edge_content).collect());
         let mut touched = with_pieces.clone();
         touched.extend(with_splits.iter().copied());
         touched.extend(cosurface.iter().copied());

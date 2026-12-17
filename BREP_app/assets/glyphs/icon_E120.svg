@@ -1,5 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:brep="https://brep.io/icons"
      viewBox="0 0 24 24" width="24" height="24" brep:glyph-name="icon_assembly_reference_sets" brep:unicode="E120">
-  <path d="M2 16l10 5 10-5M2 11l10 5 10-5" stroke="#3688b9" stroke-width="2.1" fill="none"/>
-  <path d="M2 6.5 12 2l10 4.5-10 5Z" fill="#88c9e2" stroke="#234f72" stroke-width="1.5"/>
+  <!-- A part grouped with two planes of construction geometry. -->
+  <g stroke-linejoin="round" stroke-width="1.2">
+    <path d="M1 17 13 11.4 23 17 11 22.6Z" fill="#3d86c4" stroke="#1c5384"/>
+    <path d="M1 12 13 6.4 23 12 11 17.6Z" fill="#a8d4f7" stroke="#1c5384"/>
+    <path d="M6 4 13 1 18 4.5 11 7.5Z" fill="#ffd977" stroke="#7a4d10"/>
+    <path d="M6 4 11 7.5V14L6 10.5Z" fill="#f0b840" stroke="#7a4d10"/>
+    <path d="M11 7.5 18 4.5V11L11 14Z" fill="#d4901f" stroke="#7a4d10"/>
+  </g>
 </svg>

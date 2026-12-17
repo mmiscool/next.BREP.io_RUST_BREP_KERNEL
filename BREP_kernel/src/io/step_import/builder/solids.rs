@@ -263,8 +263,7 @@ pub(in crate::step_import) fn certify_brep_with_voids_containment(solid: &BrepSo
     // curved void (many samples) is O(samples x outer-faces) and can blow the
     // import timeout; a single build gives byte-identical results far faster.
     let outer_classifier = crate::SolidClassifier::new(&outer, tolerance).or_refuse(KernelStage::Validate, "brep_with_voids_classifier")?;
-    // VOID TOUCH (`BREP_STEP_VOID_TOUCH_BAND`, default on, =0 restores): a void
-    // edge sample the classifier reads Out is a TOUCH, not a void bowing out,
+    // A void edge sample the classifier reads Out is a TOUCH, not a void bowing out,
     // when its nearest point of the outer boundary is within the file's
     // identity band: the void meets the outer boundary within the precision
     // the file is read at. The distance is to the TRIMMED outer shell
@@ -275,9 +274,7 @@ pub(in crate::step_import) fn certify_brep_with_voids_containment(solid: &BrepSo
     // outer shell against a classifier tolerance of 1.1e-6 and the body was
     // refused, although the outer shell's own volume is confirmed by a
     // converging mesh. Read only for a sample that reads Out.
-    let touch_band = touch_band
-        .filter(|band| band.is_finite() && *band > tolerance)
-        .filter(|_| switch!("BREP_STEP_VOID_TOUCH_BAND", true));
+    let touch_band = touch_band.filter(|band| band.is_finite() && *band > tolerance);
     let mut void_bounds = Vec::new();
     for (shell_index, shell) in solid.shells.iter().enumerate().skip(1) {
         let ids = shell_vertex_ids(shell).map_err(brep_with_voids_input)?;
@@ -708,7 +705,7 @@ pub(in crate::step_import) fn build_solid_from_shell_captured(
     if prefits.is_some() {
         lap("prefit", &mut lap_started, &mut laps);
     }
-    // `BREP_STEP_ALIAS_VERDICTS`: the helpers' aliasing verdicts, taken with
+    // The helpers' aliasing verdicts, taken with
     // their faces' fits and read by the face loop (`builder/alias_verdicts.rs`).
     let alias_verdicts = super::alias_verdicts::MemoScope::open(prefits.as_ref().is_some_and(|prefits| prefits.verdicts()));
     let mut faces = Vec::with_capacity(pending.len());

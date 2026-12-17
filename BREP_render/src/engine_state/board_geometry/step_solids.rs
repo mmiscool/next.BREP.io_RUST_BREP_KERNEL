@@ -8,12 +8,12 @@
 //!
 //! What is made, all as kernel B-rep (never the display mesh):
 //!
-//!   * `PCB_Board` — the outline swept through `SUBSTRATE_THICKNESS`, DRILLED:
+//!   * `PCB_Board` — the outline swept through the laminate thickness, drilled:
 //!     every via and every through-hole pad is a cylindrical hole through it,
 //!     which the display substrate is not; and with the board's cutouts milled
 //!     through it, as the display substrate also has them;
 //!   * `PCB_<layer>/<net>#<n>` — one thin solid per copper primitive (track
-//!     segment, pad, via ring) on each layer, `COPPER_THICKNESS` thick, with
+//!     segment, pad, via ring) on each layer, at the foil's thickness, with
 //!     true circular arcs for round track ends and pads, and a drilled pad or
 //!     via ring a ring round its hole rather than a disc over it. They are NOT fused: a track overlaps the
 //!     pad it lands on, so the layer's copper is a set of overlapping solids,
@@ -49,9 +49,10 @@
 
 use super::{copper_and_nets, cutout_rings, mm, oriented_outline, xy, BOARD_SOLID_PREFIX, SUBSTRATE_SOLID, VIAS_SOLID};
 use brep_ecad_core::board::{self, Board, CopperRef, Shape};
+use brep_ecad_core::board::profile::ProfileSegment;
 use brep_ecad_core::Netlist;
 use brep_kernel::{
-    boolean_operation, extrude_profile_brep, make_arc, make_cylinder_brep, make_line, revolve_profile_brep_seamed,
+    boolean_operation, extrude_profile_brep_per_curve, make_arc, make_cylinder_brep, make_line, revolve_profile_brep_seamed,
     BooleanOperation, BooleanOptions, BrepSolid, NurbsCurve, Vec3,
 };
 
@@ -233,7 +234,7 @@ fn shape_curves(shape: &Shape, z: f64) -> Result<Vec<NurbsCurve>, String> {
 fn prism(curves: &[NurbsCurve], lo: f64, hi: f64) -> Result<BrepSolid, String> {
     // The kernel's extrusion refuses typed; this helper's callers are stringly
     // (the lossy exit above the typed stack).
-    extrude_profile_brep(curves, Vec3::new(0., 0., 1.), hi - lo).map_err(String::from)
+    extrude_profile_brep_per_curve(curves, Vec3::new(0., 0., 1.), hi - lo).map_err(String::from)
 }
 
 /// An exact ANNULUS about `centre`, `r_in`..`r_out`, from `lo` up to `hi`: a
@@ -337,6 +338,13 @@ fn cut_out(body: BrepSolid, board: &Board, lo: f64, hi: f64) -> Result<BrepSolid
         return Ok(body);
     }
     let (z0, z1) = (lo - 1., hi + 1.);
+    if board.profile_is_curved() {
+        let cutters = board.cutouts.iter().map(|cutout| {
+            let curves = step_profile_curves(&cutout.points.segments()?, cutout.points.area() > 0., z0)?;
+            prism(&curves, z0, z1)
+        }).collect::<Result<Vec<_>, String>>()?;
+        return subtract_cutouts(body, &cutters);
+    }
     let cutters = cutout_rings(board)
         .into_iter()
         .map(|mut ring| {
@@ -345,6 +353,13 @@ fn cut_out(body: BrepSolid, board: &Board, lo: f64, hi: f64) -> Result<BrepSolid
             prism(&polygon_curves(&ring, z0)?, z0, z1)
         })
         .collect::<Result<Vec<_>, String>>()?;
+    subtract_cutouts(body, &cutters)
+}
+
+fn subtract_cutouts(body: BrepSolid, cutters: &[BrepSolid]) -> Result<BrepSolid, String> {
+    if cutters.is_empty() {
+        return Ok(body);
+    }
     let operands: Vec<BrepSolid> = std::iter::once(body.clone()).chain(cutters.iter().cloned()).collect();
     if let Ok(cut) = brep_kernel::boolean_operation_nary(&operands, BooleanOperation::Subtract) {
         return Ok(cut);
@@ -358,11 +373,40 @@ fn cut_out(body: BrepSolid, board: &Board, lo: f64, hi: f64) -> Result<BrepSolid
     Ok(body)
 }
 
+/// Exact edges from a line/arc board ring, in the kernel's Y-up frame.
+fn step_profile_curves(ring: &[ProfileSegment], reverse: bool, z: f64) -> Result<Vec<NurbsCurve>, String> {
+    let board_point = |[x, y]: [f64; 2]| Vec3::new(x / 1e6, -y / 1e6, z);
+    (0..ring.len()).map(|i| {
+        let edge = ring[if reverse { ring.len() - 1 - i } else { i }];
+        match edge {
+        ProfileSegment::Line { start, end } => {
+            let (a, b) = if reverse { (end, start) } else { (start, end) };
+            make_line(board_point(a), board_point(b))
+        }
+        ProfileSegment::Arc { center, start, end, sweep } => {
+            let (from, sweep) = if reverse { (end, -sweep) } else { (start, sweep) };
+            let (dx, dy) = (from[0] - center[0], from[1] - center[1]);
+            let direction = sweep.signum();
+            let start = direction * dy.atan2(dx);
+            make_arc(
+                board_point(center), Vec3::new(1., 0., 0.), Vec3::new(0., -direction, 0.),
+                dx.hypot(dy) / 1e6, start, start + sweep.abs(),
+            )
+        }
+    }}).collect()
+}
+
 /// One piece of a zone's fill as an exact solid: its outer ring swept through the
 /// copper, with every hole cut out of it in one n-ary subtract (one at a time if
-/// the kernel refuses the set, as [`drill`] does). Straight edges only — a fill's
-/// rings are polygons.
+/// the kernel refuses the set, as [`drill`] does).
 fn fill_solid(piece: &board::FillPiece, lo: f64, hi: f64) -> Result<BrepSolid, String> {
+    if let Some(rings) = piece.analytic_rings() {
+        let body = prism(&step_profile_curves(&rings[0], true, lo)?, lo, hi)?;
+        let cutters = rings[1..].iter().map(|ring| {
+            prism(&step_profile_curves(ring, false, lo - 1.)?, lo - 1., hi + 1.)
+        }).collect::<Result<Vec<_>, String>>()?;
+        return subtract_cutouts(body, &cutters);
+    }
     let ring = |points: &[brep_ecad_core::Point], outward: bool| {
         let mut ring: Vec<[f64; 2]> = points.iter().copied().map(xy).collect();
         if (super::signed_area2(&ring) > 0.) != outward {
@@ -442,7 +486,7 @@ fn board_holes(board: &Board) -> Vec<Hole> {
         .filter(|via| via.kind(count) == board::ViaKind::Blind)
         .map(|via| {
             let (from, to) = via.layers(count);
-            let depth = (mm(board::layer_z(to, count)), mm(board::layer_z(from, count)));
+            let depth = (board.copper_plane_mm(to), board.copper_plane_mm(from));
             Hole { depth: Some(depth), ..Hole::round(xy(via.at), mm(via.drill)) }
         })
         .collect();
@@ -468,7 +512,7 @@ fn net_part(net: Option<&str>) -> String {
 /// The board's exact solids. `None` for a board with no usable outline — the
 /// same boards the display draws no substrate for.
 pub(crate) fn board_step_solids(board: &Board, netlist: Option<&Netlist>) -> Option<BoardStepSolids> {
-    let outline = oriented_outline(board)?;
+    let outline = if board.outline.is_curved() { Vec::new() } else { oriented_outline(board)? };
     let mut out = BoardStepSolids::default();
     let refilled;
     let board = if board.zones.is_empty() {
@@ -476,7 +520,10 @@ pub(crate) fn board_step_solids(board: &Board, netlist: Option<&Netlist>) -> Opt
     } else {
         let mut copy = board.clone();
         let empty = Netlist { version: 1, nets: vec![], diagnostics: vec![] };
-        copy.fill_zones(netlist.unwrap_or(&empty));
+        if let Err(error) = copy.try_fill_zones(netlist.unwrap_or(&empty)) {
+            out.skipped.push(error);
+            return Some(out);
+        }
         if copy.zones != board.zones {
             out.notices.push(
                 "STEP export: the zones' fill was out of date, so the file carries a fresh fill, as the fabrication \
@@ -488,10 +535,15 @@ pub(crate) fn board_step_solids(board: &Board, netlist: Option<&Netlist>) -> Opt
         &refilled
     };
     let holes = board_holes(board);
-    let (board_lo, board_hi) = (mm(-board::SUBSTRATE_THICKNESS), 0.);
+    let (board_lo, board_hi) = (board.seating_z_mm(true), 0.);
 
     // The substrate.
-    let substrate = polygon_curves(&outline, board_lo)
+    let perimeter = if board.outline.is_curved() {
+        board.outline.segments().and_then(|ring| step_profile_curves(&ring, board.outline.area() > 0., board_lo))
+    } else {
+        polygon_curves(&outline, board_lo)
+    };
+    let substrate = perimeter
         .and_then(|curves| prism(&curves, board_lo, board_hi))
         .and_then(|body| drill(body, &holes, board_lo, board_hi))
         .and_then(|body| cut_out(body, board, board_lo, board_hi));
@@ -507,7 +559,7 @@ pub(crate) fn board_step_solids(board: &Board, netlist: Option<&Netlist>) -> Opt
     let all_vias = board.all_vias();
     let (copper, nets) = copper_and_nets(board, netlist);
     for layer in 0..board.layer_count.max(1) {
-        let (lo, hi) = super::copper_span(layer, board.layer_count);
+        let (lo, hi) = super::copper_span(board, layer);
         let layer_name = format!("{BOARD_SOLID_PREFIX}{}", board::layer_name(layer, board.layer_count));
         let mut count = 0usize;
         for (item, net) in copper.iter().zip(&nets) {
@@ -558,8 +610,8 @@ pub(crate) fn board_step_solids(board: &Board, netlist: Option<&Netlist>) -> Opt
         let outer = inner + mm(board::COPPER_THICKNESS);
         let (from, to) = via.layers(board.layer_count);
         let (lo, hi) = (
-            mm(board::layer_z(to, board.layer_count)),
-            mm(board::layer_z(from, board.layer_count)),
+            board.copper_plane_mm(to),
+            board.copper_plane_mm(from),
         );
         let barrel = ring(xy(via.at), inner, outer, lo, hi);
         match barrel {

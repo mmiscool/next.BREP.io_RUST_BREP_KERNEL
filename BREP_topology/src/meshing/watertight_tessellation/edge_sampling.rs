@@ -4,6 +4,32 @@ use super::*;
 pub const MAX_EDGE_SPANS: usize = 512;
 pub(super) const MAX_REFINE_PASSES: usize = 12;
 
+thread_local! {
+    static EXPORT_ANGLE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn export_angle() -> Option<f64> {
+    EXPORT_ANGLE.get()
+}
+
+pub(super) struct ExportAngleScope(Option<f64>);
+
+impl ExportAngleScope {
+    pub(super) fn set(angle: Option<f64>) -> Self {
+        Self(EXPORT_ANGLE.replace(angle))
+    }
+}
+
+impl Drop for ExportAngleScope {
+    fn drop(&mut self) {
+        EXPORT_ANGLE.set(self.0);
+    }
+}
+
+pub(super) fn export_chord_for_radius(chord: f64, radius: f64) -> f64 {
+    export_angle().map_or(chord, |angle| chord.min(radius * 2.0 * (angle / 4.0).sin().powi(2)))
+}
+
 /// Curvature-adaptive (angular) interior refinement threshold, in radians —
 /// the surface-normal-deviation analog of OpenCASCADE's 0.5-rad angular
 /// deflection in `BRepMesh_IncrementalMesh(shape, linDefl, false, 0.5, false)`.
@@ -36,6 +62,9 @@ pub(super) const ANGULAR_CAP_DEGREES: f64 = 10.0;
 /// The cap in radians: [`ANGULAR_CAP_DEGREES`], or `BREP_TESS_ANGULAR_CAP_DEG`
 /// (a measurement knob for the cost of other caps; frozen builds take the const).
 pub(super) fn angular_cap_radians() -> f64 {
+    if let Some(angle) = export_angle() {
+        return angle;
+    }
     static CELL: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *CELL.get_or_init(|| {
         let degrees = if brep_geometry::env_read::FROZEN {
@@ -52,7 +81,7 @@ pub(super) fn angular_cap_radians() -> f64 {
 }
 
 pub(super) fn angular_cap_enabled() -> bool {
-    crate::switch!("BREP_TESS_ANGULAR_CAP", ANGULAR_CAP_DEFAULT)
+    export_angle().is_some() || crate::switch!("BREP_TESS_ANGULAR_CAP", ANGULAR_CAP_DEFAULT)
 }
 
 /// The face-interior angular threshold (radians): see [`ANGULAR_TOL_LEGACY`].
@@ -73,7 +102,13 @@ pub(super) const ANGULAR_SAG_FLOOR_LEGACY: f64 = 0.25;
 
 /// The interior sag floor (fraction of the chord): see [`ANGULAR_SAG_FLOOR_LEGACY`].
 pub(super) fn angular_sag_floor() -> f64 {
-    if angular_cap_enabled() { 0.0625 } else { ANGULAR_SAG_FLOOR_LEGACY }
+    if export_angle().is_some() {
+        0.0
+    } else if angular_cap_enabled() {
+        0.0625
+    } else {
+        ANGULAR_SAG_FLOOR_LEGACY
+    }
 }
 
 /// Curvature-adaptive (angular) EDGE-sampling threshold, in radians — the edge
@@ -130,12 +165,6 @@ pub fn deflection_to_chord(point: Vec3, a: Vec3, b: Vec3) -> f64 {
 /// (a 215-long ruled strip whose rails want ~7000 spans but are capped at 512
 /// drove `refine_interior` to 500k triangles chasing a tolerance the rails
 /// missed by ~180x).
-/// `BREP_TESS_KNOT_SEED_FLOOR` (default on; `=0` seeds every interior knot as
-/// before): a knot seed whose span to its neighbour is a hair long is dropped.
-fn knot_seed_floor_enabled() -> bool {
-    crate::switch!("BREP_TESS_KNOT_SEED_FLOOR", true)
-}
-
 pub fn edge_fractions(
     edge: &EdgeRecord,
     chord_tolerance: f64,
@@ -199,7 +228,7 @@ fn edge_fractions_with_guard(
         // measured, and both the chord and the midpoint must be under the
         // floor, so a seed is dropped only where the curve under its span is
         // that small. The seed nearer the edge's end goes; the ends stay.
-        if knot_seed_floor_enabled() && fractions.len() > 2 {
+        if fractions.len() > 2 {
             let floor_at = |a: Vec3, b: Vec3| (1e-6 * (1.0 + a.length().max(b.length()))).min(1e-3 * chord_tolerance);
             let hair = |f0: f64, f1: f64| -> Result<bool, String> {
                 if f1 - f0 >= 1e-4 {
@@ -241,7 +270,7 @@ fn edge_fractions_with_guard(
     // every sphere chart refuse its constraints. Both the chord and the midpoint
     // must be under the floor, so a span is left whole only where the curve under
     // it is that small.
-    let hook_floor = pinch_cusp_enabled();
+    let hook_floor = pinch_cusp_switch();
     loop {
         let mut refined = Vec::with_capacity(fractions.len() * 2);
         let mut split_any = false;
@@ -303,9 +332,16 @@ fn edge_fractions_with_guard(
     // harmlessly: the caller measures the sag it actually achieved, which is then
     // within tolerance and floors nothing.
     let capped = fractions.len() > MAX_EDGE_SPANS;
+    if capped && export_angle().is_some() {
+        return Err(format!(
+            "export quality exceeds the sampling budget of edge {}; choose a coarser quality",
+            edge.id
+        ));
+    }
     Ok((fractions, capped))
 }
 
+#[derive(Clone)]
 pub struct EdgeSamples {
     pub fractions: Vec<f64>,
     /// 3D positions; endpoints are the exact shared vertex-record points so
@@ -316,6 +352,19 @@ pub struct EdgeSamples {
     /// converged (the overwhelmingly common case, where the chain is within
     /// tolerance by construction and the floor must stay inert).
     pub worst_sag: f64,
+}
+
+impl EdgeSamples {
+    pub(super) fn same_bits(&self, other: &Self) -> bool {
+        self.worst_sag.to_bits() == other.worst_sag.to_bits()
+            && self.fractions.len() == other.fractions.len()
+            && self.fractions.iter().zip(&other.fractions).all(|(a, b)| a.to_bits() == b.to_bits())
+            && self.positions.len() == other.positions.len()
+            && self.positions.iter().zip(&other.positions).all(|(a, b)| {
+                [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()]
+                    == [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()]
+            })
+    }
 }
 
 /// Where an edge curve crosses a chart boundary of `atlas`, as fractions of the
@@ -380,7 +429,7 @@ fn chart_crossing_fractions(
                 // "crossing" 1e-8 along the curve, 1e-7 from the vertex: a sliver
                 // span every sphere chart refused. The sample itself is the
                 // boundary point, as `arc_chart_crossings` reads it.
-                if pinch_cusp_enabled() && low_value.abs().min(high_value.abs()) <= significant {
+                if pinch_cusp_switch() && low_value.abs().min(high_value.abs()) <= significant {
                     continue;
                 }
                 // 60 bisections exhaust the f64 mantissa over any bracket.
@@ -415,15 +464,26 @@ fn chart_crossing_fractions(
 /// curve end misses its vertex by more than the chord, but within the band
 /// `validate` accepts as one point, is certified against its own curve ends
 /// rather than failing the whole body (vendor edges that miss their vertices
-/// by a few um, meshed at a 1 um chord). `BREP_TESS_ENDPOINT_BAND=0` restores the
-/// failure. The typed [`sample_all_edges_checked`] stays strict.
+/// by a few um, meshed at a 1 um chord). The typed [`sample_all_edges_checked`]
+/// stays strict.
 pub fn sample_all_edges(
     solid: &BrepSolid,
     chord_tolerance: f64,
 ) -> Result<HashMap<u64, EdgeSamples>, String> {
+    sample_display_edges(solid, chord_tolerance, None, None, None)
+}
+
+pub(super) fn sample_display_edges(
+    solid: &BrepSolid,
+    chord_tolerance: f64,
+    chords: Option<&HashMap<u64, f64>>,
+    circular_edges: Option<&HashSet<u64>>,
+    ordinary: Option<&HashMap<u64, EdgeSamples>>,
+) -> Result<HashMap<u64, EdgeSamples>, String> {
     let strict = chord_budget::enabled();
-    let band = if strict && crate::switch!("BREP_TESS_ENDPOINT_BAND", true) { solid.vertex_match_band() } else { 0.0 };
-    sample_all_edges_banded(solid, chord_tolerance, strict, band).map_err(|e| e.to_string())
+    let band = if strict { solid.vertex_match_band() } else { 0.0 };
+    sample_all_edges_banded(solid, chord_tolerance, strict, band, chords, circular_edges, ordinary)
+        .map_err(|e| e.to_string())
 }
 
 pub fn sample_all_edges_checked(
@@ -431,14 +491,89 @@ pub fn sample_all_edges_checked(
     chord_tolerance: f64,
     strict: bool,
 ) -> Result<HashMap<u64, EdgeSamples>, TessellationError> {
-    sample_all_edges_banded(solid, chord_tolerance, strict, 0.0)
+    sample_all_edges_banded(solid, chord_tolerance, strict, 0.0, None, None, None)
 }
+
+/// Redistribute the stations of a complete, canonical rational quadratic
+/// circular edge by angle. Its tangent control is on the chord bisector at
+/// half the chord length times tan(half sweep), and the middle weight is
+/// cos(half sweep) times the common endpoint weight. All three controls
+/// therefore agree with one circle. Unproved, trimmed and multi-span curves
+/// keep the adaptive sampler.
+fn circular_edge_fractions(
+    edge: &EdgeRecord,
+    chord: f64,
+    start: Vec3,
+    end: Vec3,
+) -> Option<Vec<f64>> {
+    let [first, middle, last] = edge.curve.control_points.as_slice() else {
+        return None;
+    };
+    if edge.degenerate || edge.curve.degree != 2 || edge.curve.knots.len() != 6 {
+        return None;
+    }
+    let [lo, hi] = edge.curve.domain().ok()?;
+    if edge.curve.knots[..3] != [lo; 3]
+        || edge.curve.knots[3..] != [hi; 3]
+        || hi <= lo
+        || edge.t0.min(edge.t1) != lo
+        || edge.t0.max(edge.t1) != hi
+        || first.w != last.w
+        || first.w <= 0.0
+    {
+        return None;
+    }
+    let weight = middle.w / first.w;
+    if !(0.0 < weight && weight < 1.0) {
+        return None;
+    }
+    let half_sweep = weight.acos();
+    let (first, last) = (first.point().ok()?, last.point().ok()?);
+    let half_chord = last.sub(first).scale(0.5);
+    let rise = middle.point().ok()?.sub(first).sub(half_chord);
+    let length = half_chord.length();
+    let radius = length / half_sweep.sin();
+    let end_error = if edge.t0 == lo {
+        start.sub(first).length().max(end.sub(last).length())
+    } else {
+        start.sub(last).length().max(end.sub(first).length())
+    };
+    let band = 2e-12 * radius + 64.0 * f64::EPSILON * first.length().max(last.length());
+    let chord = chord - 4.0 * band - end_error;
+    if !(radius > 0.0
+        && band < 1e-7 * rise.length()
+        && (rise.length() - length * half_sweep.tan()).abs() <= band
+        && rise.dot(half_chord).abs() <= band * length
+        && chord > 0.0)
+    {
+        return None;
+    }
+    let sweep = 2.0 * half_sweep;
+    let chord_step = 4.0 * (chord / (2.0 * radius)).sqrt().min(1.0).asin();
+    let step = chord_step.min(angular_cap_radians()).min(edge_angular_tol());
+    let count = (sweep / step).ceil() as usize;
+    if !(1..MAX_EDGE_SPANS).contains(&count) {
+        return None;
+    }
+    let mut fractions = Vec::with_capacity(count + 1);
+    fractions.push(0.0);
+    for i in 1..count {
+        let angle = sweep * i as f64 / count as f64;
+        fractions.push(brep_geometry::circle_angle_to_parameter(1, sweep, angle));
+    }
+    fractions.push(1.0);
+    Some(fractions)
+}
+
 
 fn sample_all_edges_banded(
     solid: &BrepSolid,
     chord_tolerance: f64,
     strict: bool,
     endpoint_band: f64,
+    chords: Option<&HashMap<u64, f64>>,
+    circular_edges: Option<&HashSet<u64>>,
+    ordinary: Option<&HashMap<u64, EdgeSamples>>,
 ) -> Result<HashMap<u64, EdgeSamples>, TessellationError> {
     // id -> point index built once; the linear `vertices.iter().find(id==)`
     // below was called ~2x per edge, i.e. O(E*V) on every display refresh.
@@ -495,8 +630,24 @@ fn sample_all_edges_banded(
         .flat_map(|f| f.loops[0].coedges.iter().map(|c| c.edge_id))
         .collect();
     for edge in &solid.edges {
+        let chord = chords.and_then(|map| map.get(&edge.id)).copied().unwrap_or(chord_tolerance);
+        let circular = circular_edges.is_some_and(|edges| edges.contains(&edge.id));
+        if !circular && chord.to_bits() == chord_tolerance.to_bits() {
+            if let Some(known) = ordinary.and_then(|samples| samples.get(&edge.id)) {
+                samples.insert(edge.id, known.clone());
+                continue;
+            }
+        }
+        let chord_tolerance = chord;
         let guard = guarded.contains(&edge.id) && edge.curve.degree >= 3;
-        let (mut fractions, capped) = if strict && edge.curve.degree == 1 && edge.curve.control_points.len() == 2 {
+        let circular_fractions = if circular {
+            circular_edge_fractions(edge, chord_tolerance, vertex_point(edge.start_vertex_id)?, vertex_point(edge.end_vertex_id)?)
+        } else {
+            None
+        };
+        let (mut fractions, capped) = if let Some(fractions) = circular_fractions {
+            (fractions, false)
+        } else if strict && edge.curve.degree == 1 && edge.curve.control_points.len() == 2 {
             // A single positive-weight linear span cannot turn between its
             // endpoints. Let the full certificate validate it directly,
             // including weights, trim endpoints and displaced shared vertices.

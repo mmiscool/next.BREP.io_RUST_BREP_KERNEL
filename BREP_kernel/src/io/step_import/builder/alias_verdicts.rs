@@ -1,6 +1,5 @@
-//! `BREP_STEP_ALIAS_VERDICTS` (default on; `=0` scans every loop on the face
-//! loop's thread as before): under the `parallel` feature,
-//! the joint branch pass's aliasing scan is read on the prefit helpers.
+//! Under the `parallel` feature, the joint branch pass's aliasing scan is
+//! read on the prefit helpers.
 //!
 //! `joint_branch_pcurves` first scans every loop of a general open carrier for
 //! the wrap-aliasing signature (`aliasing_scan`): 65 single-seed inversions per
@@ -10,7 +9,7 @@
 //! The answer is a function of the carrier and the loop's edges alone (their
 //! curves, ranges and senses).
 //!
-//! With the switch on, the prefit helpers (`builder/prefit.rs`) scan their
+//! The prefit helpers (`builder/prefit.rs`) scan their
 //! faces' loops ahead of the face loop, and a face's loops that read no
 //! aliasing are taken with its fits into this body's memo, keyed by every
 //! input bit for bit. The face loop answers such a loop from the memo; a loop
@@ -23,12 +22,6 @@
 use super::*;
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
-
-/// The switch, read on the thread that builds the body when it spawns the
-/// helpers (they never read the environment or a test override).
-pub(super) fn alias_verdicts_enabled() -> bool {
-    crate::switch!("BREP_STEP_ALIAS_VERDICTS", true)
-}
 
 /// One coedge of a loop, as the scan reads it: the edge's curve over its
 /// range, in the coedge's sense, and whether the edge is degenerate.

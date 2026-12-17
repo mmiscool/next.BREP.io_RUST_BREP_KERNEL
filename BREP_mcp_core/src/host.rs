@@ -81,6 +81,16 @@ pub trait Platform: Send + Sync {
     /// — and answer with where it went.
     fn write_file(&self, path: String, bytes: Vec<u8>, overwrite: bool) -> PlatformFuture<'_, Result<String, String>>;
 
+    /// Deliver a complete KiCad project ZIP. A native destination must be new.
+    fn write_kicad_archive(&self, path: String, bytes: Vec<u8>) -> PlatformFuture<'_, Result<String, String>> {
+        self.write_file(path, bytes, false)
+    }
+
+    /// Publish a Bend schedule CSV atomically to an unused native path, or offer a browser download.
+    fn write_bend_schedule_csv(&self, _path: String, _bytes: Vec<u8>) -> PlatformFuture<'_, Result<String, String>> {
+        Box::pin(std::future::ready(Err("this host cannot publish a new export".into())))
+    }
+
     /// Keep shot number `n` of the session under `dir`: the full-resolution
     /// PNG, and its manifest when the capture made one.
     fn keep_shot(&self, dir: &std::path::Path, n: u64, png: &[u8], manifest: Option<&Value>) -> Result<KeptShot, String>;
@@ -93,10 +103,57 @@ pub trait Platform: Send + Sync {
 pub struct NativePlatform;
 
 #[cfg(feature = "server")]
+enum NewExport {
+    KiCadArchive,
+    BendSchedule,
+}
+
+#[cfg(feature = "server")]
 impl NativePlatform {
     fn epoch() -> &'static std::time::Instant {
         static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         EPOCH.get_or_init(std::time::Instant::now)
+    }
+
+    fn publish_new_file(path: &str, bytes: &[u8], kind: NewExport) -> Result<(), String> {
+        use std::{fs, io::Write, path::Path};
+        let (folder_label, file_label, prefix, file_name, collision) = match kind {
+            NewExport::KiCadArchive => (
+                "KiCad export", "KiCad project ZIP", ".brep-kicad-", "project.zip", "KiCad export destination",
+            ),
+            NewExport::BendSchedule => (
+                "export", "Bend schedule CSV", ".brep-export-", "schedule.csv", "overwrite_refused: Export destination",
+            ),
+        };
+        let target = Path::new(path);
+        let parent = target.parent().ok_or_else(|| format!("Choose a file name for the {file_label}"))?;
+        let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        fs::create_dir_all(parent).map_err(|error| format!("Open {folder_label} folder {}: {error}", parent.display()))?;
+        let stage = parent.join(format!("{prefix}{}", uuid::Uuid::new_v4()));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)] {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&stage).map_err(|error| format!("Stage {folder_label} in {}: {error}", parent.display()))?;
+        let staged_file = stage.join(file_name);
+        let publish = (|| {
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&staged_file)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            // Link the fully written content into place without replacing a
+            // file that another writer may have published during staging.
+            fs::hard_link(&staged_file, target)
+        })();
+        let _ = fs::remove_dir_all(stage);
+        publish.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("{collision} {path} already exists")
+            } else {
+                format!("Publish {file_label} {path}: {error}")
+            }
+        })
     }
 }
 
@@ -164,6 +221,20 @@ impl Platform for NativePlatform {
             Ok(path.clone())
         })();
         Box::pin(std::future::ready(result))
+    }
+
+    fn write_kicad_archive(&self, path: String, bytes: Vec<u8>) -> PlatformFuture<'_, Result<String, String>> {
+        Box::pin(std::future::ready(Self::publish_new_file(&path, &bytes, NewExport::KiCadArchive).map(|()| path)))
+    }
+
+    fn write_bend_schedule_csv(&self, path: String, bytes: Vec<u8>) -> PlatformFuture<'_, Result<String, String>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                Self::publish_new_file(&path, &bytes, NewExport::BendSchedule).map(|()| path)
+            })
+            .await
+            .map_err(|error| format!("external_io_failed: Bend schedule export: {error}"))?
+        })
     }
 
     fn keep_shot(&self, dir: &std::path::Path, n: u64, png: &[u8], manifest: Option<&Value>) -> Result<KeptShot, String> {

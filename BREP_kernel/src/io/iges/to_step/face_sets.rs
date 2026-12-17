@@ -131,8 +131,6 @@ pub(in super::super) fn analyse_face_sets(file: &IgesFile, scale: f64, pointers:
     // position alone they are two vertices and the loop is open. Such a pair
     // is one vertex, where it is no further apart than two statements of one
     // curve may be and joining it folds neither curve onto a point.
-    // `BREP_IGES_LOOP_JOIN` (default on; `=0` restores welding by position alone).
-    let join = crate::switch!("BREP_IGES_LOOP_JOIN", true);
     let mut same: Vec<usize> = Vec::new();
     fn root(same: &[usize], mut index: usize) -> usize {
         while same[index] != index {
@@ -161,7 +159,7 @@ pub(in super::super) fn analyse_face_sets(file: &IgesFile, scale: f64, pointers:
                     let (a, b) = (root(&same, pair.0), root(&same, pair.1));
                     a != b && [a, b].contains(&leaves) && [a, b].contains(&enters)
                 };
-                if join && gap <= SAME_CURVE_RESOLUTIONS * resolution && !folds(ends[index]) && !folds(ends[next]) {
+                if gap <= SAME_CURVE_RESOLUTIONS * resolution && !folds(ends[index]) && !folds(ends[next]) {
                     let (keep, drop) = (leaves.min(enters), leaves.max(enters));
                     same[drop] = keep;
                 }
@@ -241,9 +239,7 @@ pub(in super::super) fn analyse_face_sets(file: &IgesFile, scale: f64, pointers:
         }
         faces.push(SoupFace { pointer, surface, parent, loops, counter_clockwise });
     }
-    if crate::switch!("BREP_IGES_T_JUNCTIONS", true) {
-        split_at_t_junctions(&reader, &mut edges, &mut faces, &welder.points, resolution);
-    }
+    split_at_t_junctions(&reader, &mut edges, &mut faces, &welder.points, resolution);
     let (flips, bodies) = orient(&faces, &edges)?;
     Ok(FaceSets { faces, edges, vertices: welder.points, flips, bodies, resolution })
 }
@@ -282,8 +278,7 @@ fn match_edge(
             // rational spline's weights, its knots), so the points half way
             // along each by parameter can stand apart on the one locus: each
             // statement's probes lying on the other is the same curve.
-            // `BREP_IGES_LOCUS_MATCH` (default on; `=0` compares by parameter alone).
-            if crate::switch!("BREP_IGES_LOCUS_MATCH", true) && reader.same_locus(&curve, other, bar) {
+            if reader.same_locus(&curve, other, bar) {
                 return (index, a == edges[index].start);
             }
         } else {
@@ -319,8 +314,7 @@ fn match_edge(
 /// splits it there; the pieces are edges on the same curve between those
 /// vertices, and two pieces (or a piece and an edge) between the same
 /// vertices on one locus become one edge. Every face's loop walks the pieces
-/// in its edge's place. `BREP_IGES_T_JUNCTIONS` (default on; `=0` matches
-/// whole edges only).
+/// in its edge's place.
 fn split_at_t_junctions(
     reader: &Translator,
     edges: &mut Vec<SoupEdge>,
@@ -888,10 +882,9 @@ fn widest_joint(boundary: &[(CurveRef, bool)]) -> f64 {
 /// (whichever way those run), and the turned boundary is kept only when every
 /// joint then closes within `bar` (two statements of one point); a boundary
 /// that already closes, or that no turning closes, stays as the file states it.
-/// `BREP_IGES_MEMBER_TURN` (default on; `=0` walks every member as stated).
 fn orient_members(boundary: &mut [(CurveRef, bool)], bar: f64) {
     let count = boundary.len();
-    if count < 2 || widest_joint(boundary) <= bar || !crate::switch!("BREP_IGES_MEMBER_TURN", true) {
+    if count < 2 || widest_joint(boundary) <= bar {
         return;
     }
     let nearest = |point: Vec3, piece: &(CurveRef, bool)| {
@@ -928,12 +921,8 @@ impl Translator<'_> {
     /// nothing (a sliver of no width and no length) and would be one edge
     /// walked twice the same way round the face. A longer out-and-back pair is
     /// a seam's two sides on a periodic surface and stays. Pieces are removed
-    /// in such pairs while more than two remain. `BREP_IGES_DROP_SPIKES`
-    /// (default on; `=0` keeps them).
+    /// in such pairs while more than two remain.
     fn drop_spikes(&self, boundary: &mut Vec<(CurveRef, bool)>, bar: f64) {
-        if !crate::switch!("BREP_IGES_DROP_SPIKES", true) {
-            return;
-        }
         let mut index = 0;
         while boundary.len() > 2 && index < boundary.len() {
             let next = (index + 1) % boundary.len();

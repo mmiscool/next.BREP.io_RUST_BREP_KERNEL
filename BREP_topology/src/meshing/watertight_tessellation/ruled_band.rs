@@ -280,7 +280,8 @@ pub(super) fn tessellate_ruled_band(
 ) -> Result<bool, String> {
     let _ = closed_u; // a partial wall (cut short by a boolean) is as monotone as a whole one
     if !(ruled_band_enabled() || ruled_band_forced())
-        || !matches!(face.surface.analytic(), Some(crate::AnalyticSurface::RuledRevolution { .. }))
+        || (ruled_band_mode() != BandMode::PartialCylinder
+            && !matches!(face.surface.analytic(), Some(crate::AnalyticSurface::RuledRevolution { .. })))
         || polygon.len() < 4
     {
         return Ok(false);

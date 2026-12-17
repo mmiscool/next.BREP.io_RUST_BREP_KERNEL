@@ -35,29 +35,23 @@ const NEAR_AXIS_RELATIVE_TOLERANCE: f64 = 1e-4;
 /// stack-resident either way.
 pub const TENSOR_MAX_BLOCK: usize = 24;
 
-/// `BREP_SURFACE_TENSOR_FUSED` (default on): [`NurbsSurface::deriv1_tensor_each`]
-/// runs a patch of degrees 1 to 3 in each direction through its
-/// constant-degree loop, the same bits; `=0` keeps the run-time-degree loop,
-/// for a same-binary A/B.
-fn tensor_fused_on() -> bool {
-    switch!("BREP_SURFACE_TENSOR_FUSED", true)
+/// Use the fused tensor reader on the quintic section of a linear blend strip.
+fn tensor_quintic_strip_on() -> bool {
+    switch!("BREP_SURFACE_TENSOR_QUINTIC_STRIP", true)
 }
 
 /// The first partials of a degree-nine screw wall with a linear or
 /// quadratic section, read by the const-degree recurrence.
 fn degree_nine_deriv1_on() -> bool {
-    switch!("BREP_SURFACE_DERIV1_DEGREE_NINE", false)
+    switch!("BREP_SURFACE_DERIV1_DEGREE_NINE", true)
 }
 
 /// A rational B-spline surface.
 ///
-/// **Invariant: do not mutate the public fields after the surface has been
-/// evaluated.** The surface memoizes derived data (its analytic carrier, seam
-/// closure, projection grids, validation) the first time it is asked, and
-/// `Clone` copies those caches. Editing `control_points`, `knots_*` or a degree
-/// in place afterwards leaves every later query answering for the OLD
-/// geometry. Build a new value with [`NurbsSurface::new`] instead (lane K2
-/// audit 2026-10-16: no production path does this today; a test fixture did).
+/// Use [`NurbsSurface::control_points_mut`], [`NurbsSurface::knots_u_mut`]
+/// or [`NurbsSurface::knots_v_mut`] for in-place edits. Direct writes bypass
+/// cache invalidation, including on a clone. Construct a new surface with
+/// [`NurbsSurface::new`] to change degrees or the shape of the net.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NurbsSurface {
     pub degree_u: usize,
@@ -75,11 +69,11 @@ pub struct NurbsSurface {
     #[serde(skip, default)]
     linear_extrusion: std::cell::OnceCell<Option<crate::analytic_surface::ExtrusionStructure>>,
     /// The extrusion's profile reduced across its direction, with its seed samples
-    /// (`BREP_EXTRUSION_HELD_PROFILE`); built from `linear_extrusion` on first use.
+    /// Built from `linear_extrusion` on first use.
     #[serde(skip, default)]
     extrusion_profile: std::cell::OnceCell<Option<crate::analytic_surface::ReducedProfile>>,
     /// A general revolution's generatrix with its seed samples, when it lies on
-    /// a meridional half-plane (`BREP_REVOLUTION_HELD_GENERATRIX`); built from
+    /// a meridional half-plane, built from
     /// `analytic` on first use.
     #[serde(skip, default)]
     revolution_generatrix: std::cell::OnceCell<Option<crate::projection::HeldCurve>>,
@@ -122,7 +116,7 @@ pub struct NurbsSurface {
     pub(crate) bezier_patches: std::cell::OnceCell<Option<std::sync::Arc<crate::curve_clear::SurfacePatches>>>,
     /// Cached content hash of the net (degrees, knots, weighted controls),
     /// the surface's part of the projection memo's key
-    /// (`projection.rs`, `BREP_SURFACE_PROJECTION_MEMO`).
+    /// (see the general surface projector).
     #[serde(skip, default)]
     content_key: std::cell::OnceCell<[u64; 2]>,
     /// Cached span control boxes ([`crate::spatial::SurfaceSpanBoxes`]),
@@ -132,6 +126,48 @@ pub struct NurbsSurface {
 }
 
 impl NurbsSurface {
+    /// Mutably borrows the control rows after clearing all derived values.
+    pub fn control_points_mut(&mut self) -> &mut [Vec<Vec4>] {
+        self.clear_geometry_caches();
+        &mut self.control_points
+    }
+
+    /// Mutably borrows the U knots after clearing all derived values.
+    pub fn knots_u_mut(&mut self) -> &mut [f64] {
+        self.clear_geometry_caches();
+        &mut self.knots_u
+    }
+
+    /// Mutably borrows the V knots after clearing all derived values.
+    pub fn knots_v_mut(&mut self) -> &mut [f64] {
+        self.clear_geometry_caches();
+        &mut self.knots_v
+    }
+
+    fn clear_geometry_caches(&mut self) {
+        let Self {
+            degree_u: _, degree_v: _, knots_u: _, knots_v: _, control_points: _,
+            analytic, linear_extrusion, extrusion_profile, revolution_generatrix,
+            affine_sphere, validated, closed_directions, projection_grid,
+            projection_dense_grid, projection_ring_grid, projection_cells,
+            bezier_patches, content_key, span_boxes,
+        } = self;
+        analytic.take();
+        linear_extrusion.take();
+        extrusion_profile.take();
+        revolution_generatrix.take();
+        affine_sphere.take();
+        validated.set(false);
+        closed_directions.take();
+        projection_grid.take();
+        projection_dense_grid.take();
+        projection_ring_grid.take();
+        projection_cells.take();
+        bezier_patches.take();
+        content_key.take();
+        span_boxes.take();
+    }
+
     /// The net's content hash ([`crate::identity_hash::hash_surface`]),
     /// computed once per value and carried by its clones.
     /// The knot spans' control boxes, built on first use and carried by
@@ -317,6 +353,7 @@ impl NurbsSurface {
 
     /// The recognized affine sphere (an ellipsoid), under `BREP_AFFINE_SPHERE`
     /// and only when this net is not an analytic carrier; `None` otherwise.
+    #[allow(deprecated)]
     pub fn affine_sphere(&self) -> Option<&crate::affine_sphere::AffineSphere> {
         self.affine_sphere
             .get_or_init(|| {
@@ -533,6 +570,7 @@ impl NurbsSurface {
     pub fn evaluate_extended(&self, u: f64, v: f64) -> Result<Vec3, String> {
         let _reader = crate::reader_profile::Point::open(crate::reader_profile::SURFACE, std::panic::Location::caller());
     let _wall = crate::wall_profile::Scope::enter(crate::wall_profile::POINT);
+        #[allow(deprecated)]
         if small_derivatives_enabled() {
             return Ok(self.derivatives_extended_small(u, v, 0)?[0][0]);
         }
@@ -602,6 +640,7 @@ impl NurbsSurface {
         v: f64,
         derivative_count: usize,
     ) -> Result<Vec<Vec<Vec3>>, String> {
+        #[allow(deprecated)]
         if derivative_count <= 2 && small_derivatives_enabled() {
             let small = self.derivatives_extended_small(u, v, derivative_count)?;
             let order = derivative_count + 1;
@@ -1048,7 +1087,7 @@ impl NurbsSurface {
                 &mut basis_v[index][..=dv],
             );
         }
-        if tensor_fused_on() {
+        {
             let (count_u, count_v) = (us.len(), vs.len());
             let tables = (&span_u, &span_v, &basis_u, &basis_v);
             match (self.degree_u, self.degree_v) {
@@ -1061,6 +1100,9 @@ impl NurbsSurface {
                 (3, 1) => return self.deriv1_tensor_fused::<3, 1, F>(count_u, count_v, tables, &mut f),
                 (3, 2) => return self.deriv1_tensor_fused::<3, 2, F>(count_u, count_v, tables, &mut f),
                 (3, 3) => return self.deriv1_tensor_fused::<3, 3, F>(count_u, count_v, tables, &mut f),
+                (5, 1) if tensor_quintic_strip_on() => {
+                    return self.deriv1_tensor_fused::<5, 1, F>(count_u, count_v, tables, &mut f);
+                }
                 _ => {}
             }
         }
@@ -1360,7 +1402,7 @@ impl NurbsSurface {
                     _ => {}
                 }
             }
-            if analytic_deriv1_on() && matches!((self.degree_u, self.degree_v), (1, 1) | (2, 1) | (1, 2) | (2, 2))
+            if matches!((self.degree_u, self.degree_v), (1, 1) | (2, 1) | (1, 2) | (2, 2))
                 && matches!(self.analytic(), Some(crate::AnalyticSurface::Plane { .. }
                     | crate::AnalyticSurface::RuledRevolution { .. } | crate::AnalyticSurface::Sphere { .. }
                     | crate::AnalyticSurface::Torus { .. })) {
@@ -1492,6 +1534,7 @@ impl NurbsSurface {
     }
 
     pub fn normal(&self, u: f64, v: f64) -> Result<Vec3, String> {
+        #[allow(deprecated)]
         if small_derivatives_enabled() {
             let derivatives = self.derivatives_small(u, v, 1)?;
             return derivatives[1][0].cross(derivatives[0][1]).normalized();
@@ -1515,6 +1558,7 @@ impl NurbsSurface {
     /// `Su` and `Sv` it was read from, so a caller can judge how well
     /// conditioned the reading is without evaluating the surface twice.
     pub fn principal_curvatures_and_tangents(&self, u: f64, v: f64) -> Result<(f64, f64, Vec3, Vec3), String> {
+        #[allow(deprecated)]
         let derivatives: [[Vec3; 3]; 3] = if small_derivatives_enabled() {
             self.derivatives_small(u, v, 2)?
         } else {
@@ -2119,10 +2163,6 @@ fn normalized(parameters: &[f64]) -> Vec<f64> {
 
 
 
-fn analytic_deriv1_on() -> bool {
-    switch!("BREP_ANALYTIC_DERIV1", true)
-}
-
 
 /// Default-off until the evaluator's bitwise and complete-body gates qualify it.
 fn analytic_point_on() -> bool {
@@ -2135,6 +2175,7 @@ fn analytic_point_on() -> bool {
 /// [`NurbsSurface::derivatives_small`] instead of the heap grid. A third of the
 /// D2 outward shell's heap allocations were `NurbsSurface::derivatives` (a
 /// sampled-backtrace allocation census); the values are the same bits.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn small_derivatives_enabled() -> bool {
     switch!("BREP_SURFACE_SMALL_DERIVATIVES", true)
 }

@@ -1,6 +1,8 @@
 //! Public one-call operations on a solid's faces named by points.
 
 use crate::{thicken_sheet_faces, BrepSolid, KernelRefusal, KernelStage, OffsetCorners, Vec3};
+use brep_geometry::env_read::Mode;
+use brep_geometry::spatial::Aabb;
 use std::collections::BTreeSet;
 
 /// The solid the faces of `solid` that `face_points` lie on sweep moving from 0
@@ -51,7 +53,10 @@ pub fn solid_interference(a: &BrepSolid, b: &BrepSolid, tolerance: f64) -> Resul
     let [lb, hb] = crate::solid_least_box(b, tolerance)?;
     let apart = la.x > hb.x || lb.x > ha.x || la.y > hb.y || lb.y > ha.y || la.z > hb.z || lb.z > ha.z;
     if apart {
-        return Ok(Interference { volume: 0.0, gap: crate::solid_gap(a, b, tolerance)? });
+        return interference_after_sampled_separation(
+            a, b, tolerance, [[la, ha], [lb, hb]],
+            crate::mode_switch!("BREP_INTERFERENCE_CERTIFIED_APART", false),
+        );
     }
     let scale = crate::solid_model_scale(a).max(crate::solid_model_scale(b)).max(1.0);
     // Boundaries that stand apart leave each shell of one wholly inside or
@@ -63,26 +68,121 @@ pub fn solid_interference(a: &BrepSolid, b: &BrepSolid, tolerance: f64) -> Resul
     if !meet && !any_shell_inside(a, b, tolerance)? && !any_shell_inside(b, a, tolerance)? {
         return Ok(Interference { volume: 0.0, gap });
     }
-    let common = crate::boolean_operation(a, b, crate::BooleanOperation::Intersect, &crate::BooleanOptions::default())?;
-    let volume = if common.shells.iter().all(|shell| shell.faces.is_empty()) {
-        0.0
-    } else {
-        crate::solid_signed_volume(&common)
-            .map_err(|e| KernelRefusal::internal(KernelStage::Validate, "interference_volume", format!("interference: {e}")))?
-            .max(0.0)
-    };
-    // Where the boundaries meet, a shared volume no more than the smaller
-    // part's broadest side times the round-off of its coordinates is faces in
-    // contact, not an overlap; a part inside the other shares what it shares.
-    let side = |l: Vec3, h: Vec3| {
-        let mut e = [h.x - l.x, h.y - l.y, h.z - l.z];
-        e.sort_by(f64::total_cmp);
-        e[1] * e[2]
-    };
-    if volume > 0.0 && (!meet || volume > 1e-10 * scale * side(la, ha).min(side(lb, hb))) {
+    let volume = intersection_volume(a, b)?;
+    if volume > 0.0 && (!meet || volume > contact_volume(scale, [[la, ha], [lb, hb]])) {
         return Ok(Interference { volume, gap: 0.0 });
     }
     Ok(Interference { volume: 0.0, gap })
+}
+
+fn intersection_volume(a: &BrepSolid, b: &BrepSolid) -> Result<f64, KernelRefusal> {
+    let common = crate::boolean_operation(a, b, crate::BooleanOperation::Intersect, &crate::BooleanOptions::default())?;
+    if common.shells.iter().all(|shell| shell.faces.is_empty()) {
+        return Ok(0.0);
+    }
+    crate::solid_signed_volume(&common)
+        .map(|volume| volume.max(0.0))
+        .map_err(|e| KernelRefusal::internal(KernelStage::Validate, "interference_volume", format!("interference: {e}")))
+}
+
+fn contact_volume(scale: f64, boxes: [[Vec3; 2]; 2]) -> f64 {
+    // Where the boundaries meet, a shared volume no more than the smaller
+    // part's broadest side times the round-off of its coordinates is faces in
+    // contact.
+    let side = |[low, high]: [Vec3; 2]| {
+        let mut extents = [high.x - low.x, high.y - low.y, high.z - low.z];
+        extents.sort_by(f64::total_cmp);
+        extents[1] * extents[2]
+    };
+    1e-10 * scale * side(boxes[0]).min(side(boxes[1]))
+}
+
+fn interference_after_sampled_separation(
+    a: &BrepSolid, b: &BrepSolid, tolerance: f64, boxes: [[Vec3; 2]; 2], mode: Mode,
+) -> Result<Interference, KernelRefusal> {
+    let sampled = || Ok(Interference { volume: 0.0, gap: crate::solid_gap(a, b, tolerance)? });
+    if mode == Mode::Off {
+        return sampled();
+    }
+
+    if boundary_hulls_apart(a, b, tolerance) {
+        if mode == Mode::Check {
+            eprintln!("INTERFERENCE_HULL_CHECK separated");
+        }
+        return sampled();
+    }
+
+    let intersect = || {
+        let volume = intersection_volume(a, b)?;
+        let scale = crate::solid_model_scale(a).max(crate::solid_model_scale(b)).max(1.0);
+        if volume > contact_volume(scale, boxes) {
+            return Ok(Interference { volume, gap: 0.0 });
+        }
+        // The sampled boxes could have missed a feature. An empty or
+        // contact-sized Boolean result does not prove separation in this lane.
+        Err(KernelRefusal::internal(
+            KernelStage::Validate,
+            "interference_uncertain_overlap",
+            "interference: the boundary hulls do not prove separation and the intersection does not establish overlap",
+        ))
+    };
+
+    if mode == Mode::On {
+        return intersect();
+    }
+    let before = sampled();
+    let after = intersect();
+    eprintln!("INTERFERENCE_HULL_CHECK fallback off={before:?} on={after:?}");
+    before
+}
+
+/// Box the complete boundary carriers and curves. Positive rational weights
+/// make each evaluated point a convex combination of its Cartesian controls.
+fn boundary_control_hull(solid: &BrepSolid) -> Option<Aabb> {
+    let mut bounds = Aabb::empty();
+    let mut include = |point: Vec3| {
+        if ![point.x, point.y, point.z].iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        bounds.include_point(point);
+        Some(())
+    };
+    for vertex in &solid.vertices {
+        include(vertex.point)?;
+    }
+    let mut include_control = |control: &crate::Vec4| {
+        if !control.w.is_finite() || control.w <= 0.0 {
+            return None;
+        }
+        include(control.point().ok()?)
+    };
+    for face in solid.shells.iter().flat_map(|shell| &shell.faces) {
+        face.surface.domain_u().ok()?;
+        for control in face.surface.control_points.iter().flatten() {
+            include_control(control)?;
+        }
+    }
+    for edge in &solid.edges {
+        edge.curve.domain().ok()?;
+        for control in &edge.curve.control_points {
+            include_control(control)?;
+        }
+    }
+    bounds.minimum.x.is_finite().then_some(bounds)
+}
+
+fn boundary_hulls_apart(a: &BrepSolid, b: &BrepSolid, tolerance: f64) -> bool {
+    let (Some(a), Some(b)) = (boundary_control_hull(a), boundary_control_hull(b)) else {
+        return false;
+    };
+    let reach = [a.minimum, a.maximum, b.minimum, b.maximum]
+        .iter()
+        .map(|p| p.x.abs().max(p.y.abs()).max(p.z.abs()))
+        .fold(0.0f64, f64::max);
+    // As in the Boolean n-ary hull cull, pad for division of homogeneous
+    // controls and for the rounded comparison of their Cartesian boxes.
+    let margin = tolerance + 64.0 * f64::EPSILON * reach;
+    tolerance >= 0.0 && margin.is_finite() && !a.intersects_upper(b, margin)
 }
 
 /// Whether a point of any shell of `inner` (where its first face's first trim

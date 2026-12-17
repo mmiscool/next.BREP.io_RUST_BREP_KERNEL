@@ -2348,6 +2348,17 @@ impl Drop for PolylineFitScope {
     }
 }
 
+/// Folds `ledger` into this thread's open [`PolylineFitScope`], if any: the
+/// fits a reused result made when it was built, replayed for its new caller
+/// (the boolean's imprint memo).
+pub fn fold_into_open_polyline_scope(ledger: &PolylineFitLedger) {
+    POLYLINE_FIT_SCOPES.with(|scopes| {
+        if let Some(open) = scopes.borrow_mut().last_mut() {
+            open.fold(ledger);
+        }
+    });
+}
+
 fn record_polyline_fit(report: &PolylineFitReport) {
     // Per-fit trace for the fit bench and the lane census, the way
     // `BREP_DEBUG_PCURVE_FIT` traces a pcurve fit.

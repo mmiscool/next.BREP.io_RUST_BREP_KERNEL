@@ -12,7 +12,7 @@ use crate::AnalyticSurface;
 const ANGLE_BAR: f64 = 1e-8;
 
 pub(super) fn enabled() -> bool {
-    crate::switch!("BREP_FILLET_DRAFTED_PRISM_STAGING", false)
+    crate::switch!("BREP_FILLET_DRAFTED_PRISM_STAGING", true)
 }
 
 pub(super) fn recover(

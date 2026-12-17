@@ -1,6 +1,9 @@
 use super::*;
 use crate::{KernelRefusal, KernelStage, OrRefuse, RefusalClass};
 
+#[path = "trim_endpoint.rs"]
+mod trim_endpoint;
+
 // ====================================================================
 // OPEN edges (§6.9 transverse construction)
 // ====================================================================
@@ -2077,15 +2080,15 @@ pub(in crate::blend) fn exact_revolution_rows(
     let rail = extend_conic_ends(&circle, parameter_lo, parameter_hi)?;
     let [r0, r1] = rail.domain()?;
     let mut rail = rail;
-    for knot in rail.knots.iter_mut() {
+    for knot in rail.knots_mut() {
         *knot = ((*knot - r0) / (r1 - r0)).clamp(0.0, 1.0);
     }
     let degree = rail.degree;
-    for knot in rail.knots.iter_mut().take(degree + 1) {
+    for knot in rail.knots_mut().iter_mut().take(degree + 1) {
         *knot = 0.0;
     }
     let count = rail.knots.len();
-    for knot in rail.knots.iter_mut().skip(count - degree - 1) {
+    for knot in rail.knots_mut().iter_mut().skip(count - degree - 1) {
         *knot = 1.0;
     }
     let rail = NurbsCurve::new(degree, rail.knots.clone(), rail.control_points.clone())?;
@@ -2336,7 +2339,7 @@ pub(in crate::blend) fn plane_chart_pcurve(surface: &NurbsSurface, curve: &Nurbs
         [u0 + (c * r - b * s) / det, v0 + (a * s - b * r) / det]
     };
     let mut pcurve = curve.clone();
-    for control in &mut pcurve.control_points {
+    for control in pcurve.control_points_mut() {
         let weight = control.w;
         let [u, v] = affine(Vec3::new(control.x / weight, control.y / weight, control.z / weight));
         control.x = u * weight;
@@ -2596,7 +2599,12 @@ const END_CONTINUATION_BAND: f64 = 1e-4;
 /// manifest OK with it on, the fillet suites green).
 const END_CONTINUATION_DEFAULT: bool = true;
 
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn end_continuation_on() -> bool {
+    end_continuation_switch()
+}
+
+pub(crate) fn end_continuation_switch() -> bool {
     switch!(live "BREP_BLEND_END_CONTINUATION", END_CONTINUATION_DEFAULT)
 }
 
@@ -2658,7 +2666,7 @@ pub(in crate::blend) fn resolve_free_end(
         t < low - margin || t > high + margin
     };
     let continuation = |boundary: &EdgeRecord| -> Result<Option<KernelRefusal>, KernelRefusal> {
-        if !end_continuation_on() {
+        if !end_continuation_switch() {
             return Ok(None);
         }
         let away_blended = super::super::network::tangent_away_from(blended, vertex)?;
@@ -4490,6 +4498,9 @@ fn transverse_sliver(rows: &FittedRows, built: &(NurbsCurve, NurbsCurve, NurbsCu
     (area.length(), length)
 }
 
+#[path = "crossed_rounds.rs"]
+mod crossed_rounds;
+
 /// At a tangential crossing the normals give no line, but the two
 /// branches have distinct tangents. Along either branch the two surfaces
 /// have the same normal acceleration. Write the wall parameters as
@@ -4510,11 +4521,18 @@ fn tangent_cutback(
     let w = rows.surface.derivatives_extended_small(wall_uv.x, wall_uv.y, 2).ok()?;
     // A root round fills a hollow. At its smooth seam with the end
     // face, the section bends towards the exterior of that face.
-    // A convex round removing a sliver bends inward and must taper.
+    // A convex round bends inward. Only when it consumes the earlier
+    // quarter round's cap is there no sliver left to taper.
     let outward = if end.same_sense { normal } else { normal.scale(-1.0) };
-    if !(outward.dot(w[0][2]) > 0.0) {
-        return None;
-    }
+    let crossed = !(outward.dot(w[0][2]) > 0.0);
+    let end_uv = if crossed {
+        if !crate::switch!("BREP_BLEND_CROSSED_ROUNDS", true) {
+            return None;
+        }
+        crossed_rounds::contact(rows, wall_uv, end, end_uv, outward)?
+    } else {
+        end_uv
+    };
     let e = end.surface.derivatives_extended_small(end_uv[0], end_uv[1], 2).ok()?;
     if w[0][0].sub(e[0][0]).length() > crate::KernelTolerances::default().model {
         return None;
@@ -4543,6 +4561,9 @@ fn tangent_cutback(
     let chosen = candidates.next()?;
     if candidates.next().is_some() {
         return None;
+    }
+    if crossed && crate::debug_flag!("BREP_DEBUG_CROSSED_ROUNDS") {
+        eprintln!("crossed rounds: tangent at {:?}", w[0][0]);
     }
     if crate::debug_flag!("BREP_DEBUG_TANGENT_CUTBACK") {
         eprintln!("tangent cutback: dt/dz {} at z {}", chosen.1.x, wall_uv.y);
@@ -5015,7 +5036,15 @@ pub fn trim_edge_at(
                     if interior {
                         let split_q = trim_parameter_at_point(&face.surface, &coedge.pcurve, split_q, target, pcurve_band)?;
                         let keep_upper = trims_start == coedge.forward;
-                        let (low, high) = coedge.pcurve.split(split_q).or_refuse(KernelStage::Refine, "split")?;
+                        let split = coedge.pcurve.split(split_q);
+                        if split.is_err() && crate::switch!("BREP_TRIM_KEEPS_WHOLE_PCURVE", true)
+                            && trim_endpoint::coincident(
+                                &solid.edges, edge_id, old_vertex, &face.surface, &coedge.pcurve, target, split_q, keep_upper,
+                            ).is_some()
+                        {
+                            continue;
+                        }
+                        let (low, high) = split.or_refuse(KernelStage::Refine, "split")?;
                         coedge.pcurve = if keep_upper { high } else { low };
                     } else {
                         // EXTEND (§6.9): the boundary continues past its old
@@ -5033,7 +5062,7 @@ pub fn trim_edge_at(
                         let direction = b.sub(a);
                         let extended_fraction = (split_q - q0) / (q1 - q0);
                         let target = a.add(direction.scale(extended_fraction));
-                        let controls = &mut coedge.pcurve.control_points;
+                        let controls = coedge.pcurve.control_points_mut();
                         let end_index = if (trims_start == coedge.forward) == false {
                             controls.len() - 1
                         } else {

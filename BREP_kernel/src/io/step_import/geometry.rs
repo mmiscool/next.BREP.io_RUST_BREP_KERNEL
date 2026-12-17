@@ -1430,8 +1430,7 @@ pub(super) fn build_conic_edge(
     let theta_start = angle(p_start);
     let theta_end = angle(p_end);
     let tau = std::f64::consts::TAU;
-    // COINCIDENT ENDS (`BREP_STEP_COINCIDENT_CONIC_ENDS`, default on, =0
-    // restores the refusal): a conic edge between two DISTINCT vertices at
+    // A conic edge between two distinct vertices at
     // one point of the conic is a zero-length edge at that point, built as a
     // degenerate line like a pole's. abc_00017798's threaded bore starts both
     // thread helices at one point of its r 2.51 mm end circle and writes that
@@ -1443,7 +1442,6 @@ pub(super) fn build_conic_edge(
     if !closed
         && theta_start == theta_end
         && p_start.sub(p_end).length() <= crate::VERTEX_MATCH_FLOOR
-        && crate::switch!("BREP_STEP_COINCIDENT_CONIC_ENDS", true)
     {
         return crate::make_line(p_start, p_end).map_err(|error| error.to_string());
     }
@@ -1859,7 +1857,7 @@ pub(super) fn heal_imported_edge_endpoints(
     // (four Parasolid sheets written with quadratic B-spline edges were
     // refused 6-11 microns short of a vertex).
     let rational = curve.control_points.iter().any(|control| (control.w - 1.0).abs() > 1e-12);
-    let exact_conic = curve.degree == 2 && (rational || !switch!("BREP_STEP_HEAL_POLYNOMIAL_QUADRATICS", true));
+    let exact_conic = curve.degree == 2 && rational;
     if exact_conic
         || curve.degree == 0
         || curve.control_points.len() < curve.degree + 1

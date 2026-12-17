@@ -168,7 +168,7 @@ fn snap_curve_endpoint(curve: &mut NurbsCurve, target: Vec3, at_start: bool) {
         curve.control_points.len() - 1
     };
     let weight = curve.control_points[index].w;
-    curve.control_points[index] = Vec4::from_point(target, weight);
+    curve.control_points_mut()[index] = Vec4::from_point(target, weight);
 }
 
 /// Endpoint coincidence within [`JOIN_TOL`], PER AXIS — the per-axis metric,

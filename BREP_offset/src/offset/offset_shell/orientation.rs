@@ -174,7 +174,7 @@ pub(super) fn weld_coplanar_orphan_rims(solid: &mut BrepSolid, tolerance: f64) -
         // the cap between the two has no area (the rim of a wall the body
         // carries twice, `pipeline::refuse_coincident_offsets`). Refused by
         // name; a rim that only touches a loop is left to the weld.
-        if super::pipeline::coincident_offsets_refused() {
+        {
             let stations = [0.0, 0.25, 0.5, 0.75].map(|fraction| edge.curve.evaluate(edge.t0 + (edge.t1 - edge.t0) * fraction));
             let face = &solid.shells[shell_index].faces[face_index];
             for loop_record in &face.loops {

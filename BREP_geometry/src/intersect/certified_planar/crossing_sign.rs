@@ -69,7 +69,7 @@ fn derivative_nets(curve: &crate::NurbsCurve, from: f64, to: f64) -> Option<Vec<
     if !(from.is_finite() && to.is_finite() && from <= to) {
         return None;
     }
-    let pieces = spans(curve, true, None)?;
+    let pieces = spans(curve, None)?;
     let (lo, hi) = (pieces.first()?.start, pieces.last()?.end);
     if from < lo || to > hi {
         return None;

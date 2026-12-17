@@ -24,6 +24,54 @@ pub(super) struct Bead {
     pub joints: [String; 2],
 }
 
+/// Invert arc length on the original domain. Splitting the NURBS keeps
+/// every root point on the authored seam, including across internal knots.
+fn interval(curve: &NurbsCurve, total: f64, from: f64, to: f64) -> Result<NurbsCurve,String> {
+    let [start,end] = curve.domain()?;
+    let parameter = |s:f64| -> Result<f64,String> {
+        if s<=0. { return Ok(start); }
+        if s>=total { return Ok(end); }
+        let (mut low,mut high) = (start,end);
+        for _ in 0..56 {
+            let t = low+(high-low)*0.5;
+            if crate::curve_arc_length(curve,start,t)? < s { low=t; } else { high=t; }
+        }
+        Ok(high)
+    };
+    let (a,b) = (parameter(from)?,parameter(to)?);
+    let left = if b<end { curve.split(b)?.0 } else { curve.clone() };
+    let part = if a>start { left.split(a)?.1 } else { left };
+    let [lo,hi] = part.domain()?;
+    let read = crate::curve_arc_length(&part,lo,hi)?;
+    if !read.is_finite() || (read-(to-from)).abs()>1e-8*(to-from).max(1.) {
+        return Err("could not verify the spline segment length".into());
+    }
+    Ok(part)
+}
+
+pub(super) fn chain(scene:&SceneMap,id:&str,curve:&NurbsCurve,picks:&[String],legs:[f64;2],
+    segment:f64,pitch:f64) -> Result<Vec<(String,Bead)>,String> {
+    let [start,end]=curve.domain()?;
+    let total=crate::curve_arc_length(curve,start,end)?;
+    let ranges=super::stretches(total,segment,pitch,false)?;
+    if ranges.is_empty() { return Err("the seam is shorter than one spline segment".into()); }
+    let mut pieces: Vec<(String,Bead)> = Vec::new();
+    for (i,(a,b)) in ranges.into_iter().enumerate() {
+        let name = if i==0 { id.to_string() } else { format!("{id}:Bead{}",i+1) };
+        let part = interval(curve,total,a,b)?;
+        let built = bead(scene,&name,&part,picks,legs,id)?
+            .map_err(|why|format!("spline segment {}: {why}",i+1))?;
+        for (_,other) in &pieces {
+            if built.joints!=other.joints { return Err("spline segments change supporting solids".into()); }
+            if fit::common_volume(&built.body,&other.body)? > 0. {
+                return Err("the fitted spline segments overlap".into());
+            }
+        }
+        pieces.push((name,built));
+    }
+    Ok(pieces)
+}
+
 struct Face {
     solid: String,
     handle: u32,
@@ -99,7 +147,7 @@ fn span_ends(curve: &NurbsCurve) -> Result<Vec<f64>, String> {
 /// The curve translated by `by` (exact: every pole moved).
 fn translated(curve: &NurbsCurve, by: Vec3) -> NurbsCurve {
     let mut moved = curve.clone();
-    for pole in &mut moved.control_points {
+    for pole in moved.control_points_mut() {
         pole.x += by.x * pole.w;
         pole.y += by.y * pole.w;
         pole.z += by.z * pole.w;

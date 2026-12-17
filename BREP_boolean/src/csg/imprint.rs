@@ -289,6 +289,10 @@ pub struct ImprintOptions {
     /// (2026-12-12).
     #[serde(default)]
     pub shared_rim_tangency_band: Option<f64>,
+    /// Native area-query evidence, scoped to an exact cap attempt.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub section_area_pierces: Option<crate::split::SectionPierces>,
 }
 
 pub fn default_tolerance() -> f64 {
@@ -403,6 +407,7 @@ impl Default for ImprintOptions {
             march_starts: false,
             two_radius_junctions: false,
             shared_rim_tangency_band: None,
+            section_area_pierces: None,
         }
     }
 }
@@ -695,12 +700,6 @@ pub mod self_touch;
 pub mod sections;
 #[path = "imprint/tangent_contact.rs"]
 mod tangent_contact;
-
-/// `BREP_IMPRINT_SADDLE_NEAR_MISS`, read by the sector classifier too (see
-/// `tangent_contact::saddle_near_miss_on`).
-pub(crate) fn saddle_near_miss_on() -> bool {
-    tangent_contact::saddle_near_miss_on()
-}
 #[path = "imprint/second_start.rs"]
 mod second_start;
 #[path = "imprint/cubic_fallback.rs"]
@@ -714,6 +713,7 @@ pub mod work_profile;
 pub use crate::reuse_profile;
 #[path = "imprint/hermite.rs"]
 mod hermite;
+#[allow(deprecated)]
 pub use hermite::{carried_uv_enabled, carried_uv_min_stations};
 
 #[path = "imprint/gate_census.rs"]
@@ -745,12 +745,16 @@ pub use driver::{build_carrier_imprints, build_carrier_imprints_within, take_res
 pub use self_touch::self_touch_edge_splits;
 pub use support::clear_window_memo;
 pub use self_touch::clear_touch_memo;
+pub use imprint_memo::clear_imprint_memo;
+pub use pcurve_cache::clear_fit_memo;
 
 
 
 
 #[path = "imprint/pcurve_cache.rs"]
 mod pcurve_cache;
+#[path = "imprint/imprint_memo.rs"]
+mod imprint_memo;
 use pcurve_cache::cached_build_pcurve as build_pcurve_on_surface_marched;
 
 #[path = "imprint/pierce_clear.rs"]

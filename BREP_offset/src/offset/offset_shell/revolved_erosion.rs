@@ -29,17 +29,11 @@ use super::revolved_parallel::half_section_polygon;
 use super::*;
 use crate::{make_arc, make_line, revolve_profile_brep_seamed};
 
-/// `BREP_OFFSET_REVOLVED_EROSION` (default on; `=0` restores): [`revolved_erosion`].
-pub(super) fn revolved_erosion_on() -> bool {
-    switch!("BREP_OFFSET_REVOLVED_EROSION", true)
-}
-
-
 /// The shrunk rounded parallel body of `source` by `distance` (< 0), or `None`
 /// when the lane does not apply. With `only_new_topology` it answers only
 /// where the erosion drops an edge or leaves more than one body.
 pub(super) fn revolved_erosion(source: &BrepSolid, distance: f64, only_new_topology: bool) -> Option<OffsetShellResultRecord> {
-    if !revolved_erosion_on() || !(distance < 0.0) || !distance.is_finite() {
+    if !(distance < 0.0) || !distance.is_finite() {
         return None;
     }
     match revolved_erosion_impl(source, -distance, only_new_topology) {

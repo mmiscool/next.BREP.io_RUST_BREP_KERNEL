@@ -20,7 +20,7 @@ pub const BOM_PANEL_ID: &str = "assemblyBom";
 /// and the weld types (the Welding tab).
 fn includes(feature: &FeatureInfo<'_>) -> bool {
     super::welding::is_weld_type(feature.type_code)
-        || matches!(feature.type_code, "S" | "D" | "P" | "ACOMP" | "APAT")
+        || matches!(feature.type_code, "S" | "D" | "P" | "ACOMP" | "APAT" | "WELDMENT.CUT")
 }
 
 /// Add Component's id — named because the shell arm that answers for it and
@@ -72,37 +72,37 @@ static BUTTONS: [WorkbenchButton; 10] = [
     },
     WorkbenchButton {
         id: "assembly.reference_sets", glyph: "\u{E120}",
-        ribbon_path: "Home/Assembly/Reference sets", size: crate::workbench::CommandSize::Large,
+        ribbon_path: "Home/Linking/Reference sets", size: crate::workbench::CommandSize::Large,
         tooltip: "Group construction bodies or show sets on a component",
         when: Some(offer_links), pressed: None, disabled: None, caption: None, menu: &[],
     },
     WorkbenchButton {
         id: "assembly.link_geometry", glyph: "\u{E121}",
-        ribbon_path: "Home/Assembly/Link geometry", size: crate::workbench::CommandSize::Large,
+        ribbon_path: "Home/Linking/Link geometry", size: crate::workbench::CommandSize::Large,
         tooltip: "Copy a body into another component",
         when: Some(offer_links), pressed: None, disabled: None, caption: None, menu: &[],
     },
     WorkbenchButton {
         id: "assembly.create_linked_part", glyph: "\u{E124}",
-        ribbon_path: "Home/Assembly/Create linked part", size: crate::workbench::CommandSize::Large,
+        ribbon_path: "Home/Linking/Create linked part", size: crate::workbench::CommandSize::Large,
         tooltip: "Create a part from assembly or component geometry",
         when: Some(offer_links), pressed: None, disabled: None, caption: None, menu: &[],
     },
     WorkbenchButton {
         id: "assembly.create_members", glyph: "\u{E125}",
-        ribbon_path: "Home/Assembly/Create members", size: crate::workbench::CommandSize::Large,
+        ribbon_path: "Home/Linking/Create members", size: crate::workbench::CommandSize::Large,
         tooltip: "Build linked structural members from sketch lines",
         when: Some(offer_links), pressed: None, disabled: None, caption: None, menu: &[],
     },
     WorkbenchButton {
         id: "assembly.cutout", glyph: "\u{E122}",
-        ribbon_path: "Home/Assembly/Cutout", size: crate::workbench::CommandSize::Large,
+        ribbon_path: "Home/Linking/Cutout", size: crate::workbench::CommandSize::Large,
         tooltip: "Link mounting bodies from CUT OUT and add or subtract them",
         when: Some(offer_links), pressed: None, disabled: None, caption: None, menu: &[],
     },
     WorkbenchButton {
         id: "assembly.links", glyph: "\u{E123}",
-        ribbon_path: "Home/Assembly/Link manager", size: crate::workbench::CommandSize::Large,
+        ribbon_path: "Home/Linking/Link manager", size: crate::workbench::CommandSize::Large,
         tooltip: "Review and update linked bodies",
         when: Some(offer_links), pressed: None, disabled: None, caption: None, menu: &[],
     },
@@ -136,6 +136,9 @@ static BUTTONS: [WorkbenchButton; 10] = [
 /// copy of it, so the id, the picture, the tooltip and the shell arm that
 /// answers for it cannot drift apart.
 pub static ADD_COMPONENT: &WorkbenchButton = &BUTTONS[0];
+
+/// Modeling borrows this command to edit sets in a standalone part.
+pub static REFERENCE_SETS: &WorkbenchButton = &BUTTONS[2];
 
 /// The assembly panels this workbench claims (claim-based visibility —
 /// unclaimed panels stay visible everywhere; these show only here + All).

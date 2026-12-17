@@ -557,15 +557,11 @@ pub(super) fn tangency_runs_off_carrier(
     Ok(held(first, second)? || held(second, first)?)
 }
 
-/// `BREP_IMPRINT_SADDLE_NEAR_MISS` (default off; `=1` marches it): a tangency
-/// witness whose refinement settles, on neither carrier's open edge, where
-/// the two normals agree but the carriers stand apart by more than the
-/// tolerance, on a saddle of their height difference, is marched as an
-/// ordinary section instead of refused as an unproven contact. See
-/// [`tangency_near_misses_a_saddle`].
-pub(super) fn saddle_near_miss_on() -> bool {
-    switch!("BREP_IMPRINT_SADDLE_NEAR_MISS", false)
-}
+// SADDLE NEAR MISS: a tangency witness whose refinement settles, on neither
+// carrier's open edge, where the two normals agree but the carriers stand
+// apart by more than the tolerance, on a saddle of their height difference,
+// is marched as an ordinary section instead of refused as an unproven
+// contact. See [`tangency_near_misses_a_saddle`].
 
 /// Normal disagreement (radians) below which the refinement's best iterate
 /// counts as a point where the two normals agree. The suite's near misses

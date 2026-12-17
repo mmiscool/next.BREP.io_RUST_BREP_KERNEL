@@ -45,7 +45,12 @@ thread_local! {
 }
 
 /// `BREP_SOUNDNESS_SCAN_MESH` (default ON; `=0` meshes the scan with the display refinement).
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn enabled() -> bool {
+    scan_mesh_switch()
+}
+
+pub(crate) fn scan_mesh_switch() -> bool {
     crate::switch!(live "BREP_SOUNDNESS_SCAN_MESH", true)
 }
 
@@ -58,7 +63,7 @@ pub struct ScanMeshScope {
 
 impl ScanMeshScope {
     pub fn open() -> Self {
-        Self::set(enabled())
+        Self::set(scan_mesh_switch())
     }
 
     /// Carry the calling thread's mode onto a rayon worker for one face: set
@@ -120,7 +125,12 @@ pub enum FaceBound {
 /// spline face with a SOUND deviation bound ([`SplineBound::triangle`]) in
 /// the bounded refinement, in place of the display's sampled chord and
 /// angular checks (and its rectangle grid attempt).
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn spline_enabled() -> bool {
+    spline_enabled_switch()
+}
+
+pub(crate) fn spline_enabled_switch() -> bool {
     spline_force().unwrap_or_else(|| crate::switch!(live "BREP_SCAN_MESH_SPLINE", true))
 }
 
@@ -166,8 +176,7 @@ impl Drop for SplineForceScope {
 /// display refinement for one reason, stated there: within the chord band of
 /// an apex, two feet on different rulings read as one point, so a dense mesh
 /// offers the fold confirmation (`soundness::confirm_fold`) a fold that is not
-/// one. Since 2026-11-23 (`BREP_FOLD_ANALYTIC_EXEMPT`, default on) that
-/// confirmation rejects every same-face candidate on a face whose recognized
+/// one. That confirmation rejects every same-face candidate on a face whose recognized
 /// carrier is one to one on its period, BEFORE reading any foot, seed or mesh
 /// point (`soundness::carrier_cannot_fold`): a cylinder, or a cone that does
 /// not cross its axis, or that ends exactly at its apex. On such a face no
@@ -185,8 +194,7 @@ impl Drop for SplineForceScope {
 /// bound.
 ///
 /// What still goes to the display refinement: a cone through its apex (both
-/// nappes, `rho0 * rho1 < 0`), any carrier that is not one to one, and every
-/// apex face while `BREP_FOLD_ANALYTIC_EXEMPT=0`. A face the bounded
+/// nappes, `rho0 * rho1 < 0`) and any carrier that is not one to one. A face the bounded
 /// refinement does not settle within its pass budget falls back as before.
 ///
 /// Check: the scan runs twice, the exemption forced off and then on, and one
@@ -281,9 +289,62 @@ pub struct SplineBound {
     /// Spans `k` in `degree_u..rows`, `l` in `degree_v..columns`.
     spans_v: usize,
     table: Vec<[f64; 3]>,
+    periodic: Option<(usize, f64)>,
 }
 
 impl SplineBound {
+    pub(super) fn periodic_rational(
+        surface: &crate::NurbsSurface,
+        table: Vec<[f64; 3]>,
+        axis: usize,
+        seam_jump: f64,
+    ) -> Self {
+        Self {
+            knots_u: surface.knots_u.clone(),
+            knots_v: surface.knots_v.clone(),
+            degree_u: surface.degree_u,
+            degree_v: surface.degree_v,
+            spans_v: surface.control_points[0].len() - surface.degree_v,
+            table,
+            periodic: Some((axis, seam_jump)),
+        }
+    }
+
+    fn knots(&self, axis: usize) -> (&[f64], usize) {
+        if axis == 0 { (&self.knots_u, self.degree_u) } else { (&self.knots_v, self.degree_v) }
+    }
+
+    fn period(&self, axis: usize) -> Option<(f64, f64)> {
+        let (periodic_axis, _) = self.periodic?;
+        if axis != periodic_axis {
+            return None;
+        }
+        let (knots, degree) = self.knots(axis);
+        let origin = knots[degree];
+        Some((origin, knots[knots.len() - degree - 1] - origin))
+    }
+
+    fn proof_uv(&self, mut uv: [f64; 2]) -> [f64; 2] {
+        if let Some((axis, _)) = self.periodic {
+            // The trim assembler can put a station just outside the open
+            // domain. Use a valid point of the carrier and include the
+            // resulting displacement in the vertex residual.
+            let open = 1 - axis;
+            let (knots, degree) = self.knots(open);
+            uv[open] = uv[open].clamp(knots[degree], knots[knots.len() - degree - 1]);
+        }
+        uv
+    }
+
+    fn canonical_uv(&self, mut uv: [f64; 2]) -> [f64; 2] {
+        if let Some((axis, _)) = self.periodic {
+            if let Some((origin, period)) = self.period(axis) {
+                uv[axis] = (origin + (uv[axis] - origin).rem_euclid(period)).clamp(origin, origin + period);
+            }
+        }
+        uv
+    }
+
     pub fn new(surface: &crate::NurbsSurface) -> Option<Self> {
         let net = &surface.control_points;
         let (p, q) = (surface.degree_u, surface.degree_v);
@@ -362,7 +423,7 @@ impl SplineBound {
                 table[(k - p) * spans_v + (l - q)] = m;
             }
         }
-        Some(Self { knots_u: ku.clone(), knots_v: kv.clone(), degree_u: p, degree_v: q, spans_v, table })
+        Some(Self { knots_u: ku.clone(), knots_v: kv.clone(), degree_u: p, degree_v: q, spans_v, table, periodic: None })
     }
 
     /// The length of the uv edge `a`–`b` in the bound's own metric,
@@ -377,37 +438,56 @@ impl SplineBound {
         value.is_finite().then_some(value)
     }
 
-    /// The largest `[M_uu, M_uv, M_vv]` over the spans meeting `[u0, u1] ×
-    /// [v0, v1]`; `None` outside the domain.
+    /// The largest second-partial bounds over the spans in the rectangle.
+    /// Look up both native span ranges when a periodic interval crosses the seam.
     fn over(&self, [u0, u1, v0, v1]: [f64; 4]) -> Option<[f64; 3]> {
-        let span = |knots: &[f64], degree: usize, x: f64| -> Option<usize> {
-            let count = knots.len() - degree - 1;
-            if !(x >= knots[degree] && x <= knots[count]) {
-                return None;
-            }
-            // The last span whose start is at or below x (the closed spans
-            // meeting x are this one and, at a knot, the one before).
-            let mut k = degree;
-            while k + 1 < count && knots[k + 1] <= x {
-                k += 1;
-            }
-            Some(k)
-        };
-        let (p, q) = (self.degree_u, self.degree_v);
-        // A corner on a knot also touches the span that ends there.
-        let low = |knots: &[f64], degree: usize, x: f64| span(knots, degree, x).map(|k| if k > degree && knots[k] == x { k - 1 } else { k });
-        let (ka, kb) = (low(&self.knots_u, p, u0)?, span(&self.knots_u, p, u1)?);
-        let (la, lb) = (low(&self.knots_v, q, v0)?, span(&self.knots_v, q, v1)?);
+        let u_ranges = self.span_ranges(0, u0, u1)?;
+        let v_ranges = self.span_ranges(1, v0, v1)?;
         let mut m = [0.0f64; 3];
-        for k in ka..=kb {
-            for l in la..=lb {
-                let entry = self.table[(k - p) * self.spans_v + (l - q)];
-                for slot in 0..3 {
-                    m[slot] = m[slot].max(entry[slot]);
+        for (ka, kb) in u_ranges.into_iter().flatten() {
+            for (la, lb) in v_ranges.into_iter().flatten() {
+                for k in ka..=kb {
+                    for l in la..=lb {
+                        let entry = self.table[(k - self.degree_u) * self.spans_v + (l - self.degree_v)];
+                        for slot in 0..3 {
+                            m[slot] = m[slot].max(entry[slot]);
+                        }
+                    }
                 }
             }
         }
         Some(m)
+    }
+
+    fn span_ranges(&self, axis: usize, low: f64, high: f64) -> Option<[Option<(usize, usize)>; 2]> {
+        let (knots, degree) = self.knots(axis);
+        let count = knots.len() - degree - 1;
+        let span = |x: f64| -> Option<usize> {
+            if !(x >= knots[degree] && x <= knots[count]) {
+                return None;
+            }
+            Some(knots[..count].partition_point(|&knot| knot <= x) - 1)
+        };
+        let interval = |lo, hi| {
+            let begin = span(lo)?;
+            let begin = if begin > degree && knots[begin] == lo { begin - 1 } else { begin };
+            Some((begin, span(hi)?))
+        };
+        if let Some((origin, period)) = self.period(axis) {
+            let end = knots[count];
+            let rounding = pad(low.abs().max(high.abs()).max(origin.abs()).max(end.abs()));
+            let extent = high - low + 2.0 * rounding;
+            if extent >= period {
+                return Some([Some((degree, count - 1)), None]);
+            }
+            let lo = origin + (low - rounding - origin).rem_euclid(period);
+            let hi = lo + extent;
+            if hi <= end {
+                return Some([Some(interval(lo, hi)?), None]);
+            }
+            return Some([Some(interval(lo, end)?), Some(interval(origin, origin + (hi - end))?)]);
+        }
+        Some([Some(interval(low, high)?), None])
     }
 
     /// An upper bound on `|L(x) - S(x)|` over the uv triangle `uv`, where `L`
@@ -417,8 +497,9 @@ impl SplineBound {
     /// along each segment `x → v_i` gives
     /// `Σ λ_i S(v_i) − S(x) = Σ λ_i ∫₀¹ (1−t) D²S[v_i − x]² dt`.
     /// The linear terms cancel because `Σ λ_i (v_i − x) = 0`. This needs `S`
-    /// to be C1 with a bounded, piecewise continuous second derivative, which
-    /// holds without interior C0 lines.
+    /// to be continuous. Within a period the first derivative is continuous.
+    /// Crossing a seam adds at most the one-sided derivative jump times the
+    /// displacement in the periodic parameter to the integral remainder.
     ///
     /// Next, `|D²S[d]²| ≤ M_uu du² + 2 M_uv |du dv| + M_vv dv² ≤ Q(d)`, with
     /// `Q(d) = (M_uu + α M_uv) du² + (M_vv + M_uv / α) dv²` for any `α > 0`
@@ -455,9 +536,134 @@ impl SplineBound {
         let mid = |i: usize, j: usize| [(uv[i][0] + uv[j][0]) * 0.5, (uv[i][1] + uv[j][1]) * 0.5];
         let centroid = [(uv[0][0] + uv[1][0] + uv[2][0]) / 3.0, (uv[0][1] + uv[1][1] + uv[2][1]) / 3.0];
         let best = [form(centroid), form(mid(0, 1)), form(mid(1, 2)), form(mid(2, 0))].into_iter().fold(f64::INFINITY, f64::min);
-        let value = 0.5 * best;
+        let jump = if let Some((axis, magnitude)) = self.periodic {
+            let (origin, period) = self.period(axis)?;
+            let low = lo(axis);
+            let high = hi(axis);
+            let rounding = pad(low.abs().max(high.abs()).max(origin.abs()));
+            let crossings = ((high + rounding - origin) / period).floor()
+                - ((low - rounding - origin) / period).floor();
+            magnitude * crossings * (high - low)
+        } else {
+            0.0
+        };
+        let value = 0.5 * best + jump;
         value.is_finite().then_some(value)
     }
+}
+
+pub(super) fn spline_triangle_bound(
+    spline: &SplineBound,
+    face: &FaceRecord,
+    vertices: &[super::FaceVertex],
+    corners: [usize; 3],
+    residuals: &mut Vec<Option<f64>>,
+    tighten_to: Option<f64>,
+) -> Option<f64> {
+    if residuals.len() < vertices.len() {
+        residuals.resize(vertices.len(), None);
+    }
+    let [a, b, c] = corners.map(|index| {
+        let mut vertex = vertices[index];
+        vertex.uv = spline.proof_uv(vertex.uv);
+        let error = if let Some(value) = residuals[index] {
+            value
+        } else {
+            let uv = spline.canonical_uv(vertex.uv);
+            let on = face.surface.evaluate(uv[0], uv[1]).ok()?;
+            let value = on.sub(vertex.position).length();
+            residuals[index] = Some(value);
+            value
+        };
+        Some((vertex, error))
+    });
+    let samples = [a?, b?, c?];
+    let bound = spline_sample_bound(spline, samples)?;
+    if let Some(chord) = tighten_to {
+        if bound > chord {
+            if let Some(tight) = prove_spline_pieces(spline, face, samples, corners[1] == corners[2], chord, 5) {
+                return Some(tight);
+            }
+        }
+    }
+    Some(bound)
+}
+
+type SplineSample = (super::FaceVertex, f64);
+
+fn spline_sample_bound(spline: &SplineBound, samples: [SplineSample; 3]) -> Option<f64> {
+    let uv_bound = spline.triangle(samples.map(|(vertex, _)| vertex.uv))?;
+    let residual = samples.iter().map(|&(_, error)| error).fold(0.0f64, f64::max);
+    let scale = samples.iter().map(|(vertex, _)| {
+        let p = vertex.position;
+        p.x.abs().max(p.y.abs()).max(p.z.abs())
+    }).fold(1.0f64, f64::max);
+    let value = uv_bound + residual + pad(scale);
+    value.is_finite().then_some(value)
+}
+
+// Subdivide the proof, not the mesh. The midpoint position is on the
+// original flat facet. Each piece bounds that same facet on a smaller UV
+// region. This tightens a loose derivative estimate on a fixed trim edge
+// without asking its neighbour to move or add any sample.
+fn prove_spline_pieces(
+    spline: &SplineBound,
+    face: &FaceRecord,
+    samples: [SplineSample; 3],
+    segment: bool,
+    chord: f64,
+    depth: usize,
+) -> Option<f64> {
+    let bound = spline_sample_bound(spline, samples)?;
+    if bound <= chord {
+        return Some(bound);
+    }
+    if depth == 0 || samples.iter().any(|&(_, error)| error > chord) {
+        return None;
+    }
+    let (i, j, k) = if segment {
+        (0, 1, 2)
+    } else {
+        [(0, 1, 2), (1, 2, 0), (2, 0, 1)].into_iter().max_by(|&(a, b, _), &(c, d, _)| {
+            let metric = |a: usize, b: usize| spline.edge_metric(samples[a].0.uv, samples[b].0.uv).unwrap_or(0.0);
+            metric(a, b).total_cmp(&metric(c, d))
+        })?
+    };
+    let (a, b) = (samples[i].0, samples[j].0);
+    let mut uv = [(a.uv[0] + b.uv[0]) * 0.5, (a.uv[1] + b.uv[1]) * 0.5];
+    let position = a.position.add(b.position).scale(0.5);
+    let seed = spline.canonical_uv(uv);
+    let mut error = face.surface.evaluate(seed[0], seed[1]).ok()?.sub(position).length();
+    // Parameter speed can differ greatly from chord speed. Choose a closer
+    // surface point for the proof knot when the arithmetic UV midpoint
+    // uses much of the chord budget. The planar midpoint stays fixed and
+    // the new parameter is proved by evaluating the carrier again.
+    if error > 0.5 * chord {
+        if let Ok(foot) = crate::project_point_to_surface_seeded(&face.surface, position, seed[0], seed[1]) {
+            if let Ok(on) = face.surface.evaluate(foot.u, foot.v) {
+                let projected = on.sub(position).length();
+                if projected < error {
+                    let mut lifted = [foot.u, foot.v];
+                    if let Some((axis, _)) = spline.periodic {
+                        if let Some((_, period)) = spline.period(axis) {
+                            lifted[axis] += ((uv[axis] - lifted[axis]) / period).round() * period;
+                        }
+                    }
+                    uv = lifted;
+                    error = projected;
+                }
+            }
+        }
+    }
+    if error > chord {
+        return None;
+    }
+    let middle = (super::FaceVertex { uv, position }, error);
+    let first = [samples[i], middle, if segment { middle } else { samples[k] }];
+    let second = [middle, samples[j], samples[k]];
+    let first = prove_spline_pieces(spline, face, first, segment, chord, depth - 1)?;
+    let second = prove_spline_pieces(spline, face, second, segment, chord, depth - 1)?;
+    Some(first.max(second))
 }
 
 /// The bound kind of `face`, or `None` (keep the display refinement).
@@ -489,7 +695,7 @@ pub fn face_bound(face: &FaceRecord) -> Option<FaceBound> {
         }
         return Some(FaceBound::Affine { sphere: affine.clone(), largest_semi_axis: largest });
     }
-    if spline_enabled() && face.surface.analytic().is_none() {
+    if spline_enabled_switch() && face.surface.analytic().is_none() {
         return SplineBound::new(&face.surface).map(|bound| FaceBound::Spline(std::sync::Arc::new(bound)));
     }
     None

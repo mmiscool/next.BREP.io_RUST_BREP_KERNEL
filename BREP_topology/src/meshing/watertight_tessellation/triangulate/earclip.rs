@@ -1,4 +1,6 @@
 use super::*;
+use crate::env_read::Mode;
+use std::collections::hash_map::Entry;
 
 pub fn triangle_area(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
     ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) * 0.5
@@ -467,7 +469,7 @@ impl FaceMemo {
 /// table entry is 32 bytes with its packed key ([`edge_key`]) where it was 72:
 /// the flipper's time on a dense face is this table's cache misses. The
 /// caller bounds the indices ([`lawson_flips_incremental`]).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Owners {
     count: u32,
     inline: [u32; 3],
@@ -488,6 +490,53 @@ impl Owners {
 
     fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    fn pair(first: u32, second: u32) -> Self {
+        Self {
+            count: 2,
+            inline: [first.min(second), first.max(second), 0],
+            spill: None,
+        }
+    }
+
+    fn is_inline_pair(&self, first: u32, second: u32) -> bool {
+        self.spill.is_none()
+            && self.count == 2
+            && self.inline[0] == first.min(second)
+            && self.inline[1] == first.max(second)
+    }
+
+    /// Transfer one occurrence in the usual boundary or interior owner list.
+    /// The general update handles longer lists and spills.
+    fn transfer_inline(&mut self, from: u32, to: u32) -> bool {
+        if self.spill.is_some() {
+            return false;
+        }
+        let [first, second, _] = self.inline;
+        match self.count {
+            1 if first == from => self.inline[0] = to,
+            2 => {
+                let other = if first == from {
+                    second
+                } else if second == from {
+                    first
+                } else {
+                    return false;
+                };
+                self.inline[0] = other.min(to);
+                self.inline[1] = other.max(to);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn remove_pair(&mut self, first: u32, second: u32) {
+        for index in [first, second] {
+            let offset = self.as_slice().binary_search(&index).expect("old diagonal owner index");
+            self.remove(offset);
+        }
     }
 
     fn spilled(&mut self) -> &mut Vec<u32> {
@@ -545,7 +594,7 @@ pub(super) fn edge_key(a: usize, b: usize) -> u64 {
 // of (b,c) and (a,d). The other two edges keep their owners. Applying these
 // deltas after the scan yields exactly the rebuilt sorted owner multiset,
 // including repeated corners and any pre-existing coincident edge owners.
-fn apply_flip_patch(
+fn apply_flip_patch<const DIRECT: bool>(
     edge_owners: &mut FxHashMap<u64, Owners>,
     first: usize,
     second: usize,
@@ -554,26 +603,77 @@ fn apply_flip_patch(
     let key = edge_key;
     let (first32, second32) = (first as u32, second as u32);
     let old = key(a, b);
-    let empty = {
-        let owners = edge_owners.get_mut(&old).expect("old diagonal owners");
-        for index in [first32, second32] {
-            let offset = owners.as_slice().binary_search(&index).expect("old diagonal owner index");
-            owners.remove(offset);
+    if DIRECT {
+        let Entry::Occupied(mut entry) = edge_owners.entry(old) else {
+            panic!("old diagonal owners");
+        };
+        let owners = entry.get_mut();
+        let remove_entry = if owners.is_inline_pair(first32, second32) {
+            true
+        } else {
+            owners.remove_pair(first32, second32);
+            owners.is_empty()
+        };
+        if remove_entry {
+            entry.remove();
         }
-        owners.is_empty()
-    };
-    if empty { edge_owners.remove(&old); }
-    let owners = edge_owners.entry(key(c, d)).or_default();
-    for index in [first32, second32] {
-        let offset = owners.as_slice().binary_search(&index).unwrap_or_else(|i| i);
-        owners.insert(offset, index as usize);
+    } else {
+        let owners = edge_owners.get_mut(&old).expect("old diagonal owners");
+        owners.remove_pair(first32, second32);
+        if owners.is_empty() {
+            edge_owners.remove(&old);
+        }
+    }
+    let entry = edge_owners.entry(key(c, d));
+    match entry {
+        Entry::Vacant(entry) if DIRECT => {
+            entry.insert(Owners::pair(first32, second32));
+        }
+        entry => {
+            let owners = entry.or_default();
+            for index in [first32, second32] {
+                let offset = owners.as_slice().binary_search(&index).unwrap_or_else(|i| i);
+                owners.insert(offset, index as usize);
+            }
+        }
     }
     for (edge, from, to) in [(key(b, c), first32, second32), (key(a, d), second32, first32)] {
         let owners = edge_owners.get_mut(&edge).expect("transferred edge owners");
+        if DIRECT && owners.transfer_inline(from, to) {
+            continue;
+        }
         let offset = owners.as_slice().binary_search(&from).expect("transferred owner index");
         owners.remove(offset);
         let offset = owners.as_slice().binary_search(&to).unwrap_or_else(|i| i);
         owners.insert(offset, to as usize);
+    }
+}
+
+/// Check the ordered owners immediately after each patch. These four keys
+/// contain every table mutation, and the agenda uses only the written
+/// triangles. Equality here preserves the next scan's inputs by induction.
+fn check_flip_patch(
+    reference: &mut FxHashMap<u64, Owners>,
+    candidate: &mut FxHashMap<u64, Owners>,
+    first: usize,
+    second: usize,
+    [a, b, c, d]: [usize; 4],
+) {
+    let edges = [edge_key(a, b), edge_key(c, d), edge_key(b, c), edge_key(a, d)];
+    candidate.clear();
+    for edge in edges {
+        if let Some(owners) = reference.get(&edge) {
+            candidate.insert(edge, owners.clone());
+        }
+    }
+    apply_flip_patch::<true>(candidate, first, second, [a, b, c, d]);
+    apply_flip_patch::<false>(reference, first, second, [a, b, c, d]);
+    for edge in edges {
+        assert_eq!(
+            candidate.get(&edge).map(Owners::as_slice),
+            reference.get(&edge).map(Owners::as_slice),
+            "direct flip owners differ on edge {edge} after patch {first}/{second}"
+        );
     }
 }
 
@@ -674,6 +774,8 @@ fn lawson_flips_incremental(
     let mut corner_angles = vec![TriangleCornerAngles::default(); triangles.len()];
     let mut total_flips = 0usize;
     let mut converged = false;
+    let owner_update = crate::mode_switch!("BREP_TESS_DIRECT_FLIP_OWNER_UPDATE", true);
+    let mut checked_owners = (owner_update == Mode::Check).then(FxHashMap::default);
     let _timer = stage_timer(Stage::Flip);
     tess_profile(|p| p.flip_calls += 1);
     let build_started = profile_started();
@@ -850,7 +952,17 @@ fn lawson_flips_incremental(
         // multiset deltas commute even when different patches share an edge.
         agenda.clear();
         for &(first, second, corners) in &patches {
-            apply_flip_patch(&mut edge_owners, first, second, corners);
+            match owner_update {
+                Mode::Off => apply_flip_patch::<false>(&mut edge_owners, first, second, corners),
+                Mode::On => apply_flip_patch::<true>(&mut edge_owners, first, second, corners),
+                Mode::Check => check_flip_patch(
+                    &mut edge_owners,
+                    checked_owners.as_mut().expect("check owners"),
+                    first,
+                    second,
+                    corners,
+                ),
+            }
             // Keep ALL new triangle edges on the next agenda, including an
             // edge whose owner stayed the same but whose triangle changed.
             for index in [first, second] {
@@ -867,6 +979,9 @@ fn lawson_flips_incremental(
             converged = true;
             break;
         }
+    }
+    if owner_update == Mode::Check && total_flips != 0 {
+        eprintln!("TESS_DIRECT_FLIP_OWNER_UPDATE checked_patches={total_flips}");
     }
     if brep_geometry::env_read::var("BREP_DEBUG_TESS").is_ok() {
         eprintln!(

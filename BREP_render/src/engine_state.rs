@@ -240,6 +240,7 @@ pub struct EngineState {
     /// and `{id}:REF:{source}` is projected reference geometry).
     sketch_paths: Vec<(String, Vec<brep_kernel::NurbsCurve>)>,
     member_cuts: Vec<brep_kernel::feature_pipeline::MemberCut>,
+    member_bends: Vec<brep_kernel::feature_pipeline::MemberBend>,
     weld_records: std::collections::BTreeMap<String,crate::pipeline::WeldRecord>,
     pub(crate) groove_fills: Vec<brep_kernel::feature_pipeline::GrooveFill>,
     pub(crate) weld_path_limits: std::collections::BTreeMap<String,String>,
@@ -358,6 +359,8 @@ pub struct EngineState {
     /// on the sheet. Cleared with the selection; read through
     /// [`EngineState::sheet_selected_object`], which prunes a stale id.
     pub(crate) sheet_selected_object: Option<String>,
+    /// The projected weld callout accented inside the selected placement.
+    pub(crate) sheet_weld_callout: Option<String>,
     /// The last projected sheet, kept until the model or the block moves: a
     /// sheet is a hidden-line pass over the whole model and must never run
     /// per frame.
@@ -938,6 +941,7 @@ impl Default for EngineState {
             sketch_profiles: Vec::new(),
             sketch_paths: Vec::new(),
             member_cuts: Vec::new(),
+            member_bends: Vec::new(),
             weld_records: Default::default(),
             groove_fills: Vec::new(),
             weld_path_limits: Default::default(),
@@ -952,6 +956,7 @@ impl Default for EngineState {
             sheet_open_object: None,
             sheet_object_opens: 0,
             sheet_selected_object: None,
+            sheet_weld_callout: None,
             sheet_cache: None,
             sheet_lines: Default::default(),
             document_name: String::new(),
@@ -1143,6 +1148,9 @@ mod bom;
 /// occurrence-stored Mass/Material onto the part.
 pub mod part_mass;
 mod cut_list;
+mod joints;
+mod frame_accessories;
+pub mod marks;
 /// Camera & view commands (zoom-to-fit, resize, pointer/wheel ingestion,
 /// projection, standard views, camera state/matrices, world→screen) plus the
 /// widget-overlay feeds (datums/overlay/dimensions/transform JSON), the
@@ -1198,6 +1206,8 @@ pub mod rename_ops;
 /// Model I/O: `import_step_feature`, `export_step_text`, `export_stl_text`,
 /// `triangle_normal`, and the io tests.
 mod model_io;
+mod mesh_export;
+pub use mesh_export::{MeshExportAccuracy, MeshExportKind, MeshExportPayload, MeshExportQuality};
 /// Construction PLANES as ordinary pick candidates: the combined
 /// scene+plane-card candidate list (`pick_candidates_at`), the planes-aware
 /// single-hit pick (`pick_top_at`), the shared candidate ordering, and the
@@ -1209,6 +1219,8 @@ pub use box_select::BoxSelectMode;
 /// visibility + color overrides, `scene_listing_json`, `depth_range_bbox`,
 /// `scene_entities_json`/select-by-name, mass properties + object info, tests.
 mod scene_query;
+mod weld_joints;
+pub use weld_joints::{WeldJointRow, WeldJointReference, WeldJointParticipant, WeldJointCallout};
 /// The selection-filter state + kind gating (`SelectionFilter`,
 /// `select_filtered_at`, hide-selected) and its tests.
 mod selection_filter;
@@ -1292,6 +1304,10 @@ pub mod cam_ops;
 pub use pmi_ops::{pmi_view_params, pmi_view_schema, world_vertex_ref, PmiModelingSnapshot, PmiViewPatch};
 // Drawing sheets: the `sheets` block, the open sheet and the projection cache.
 mod sheet_ops;
+mod sheet_stages;
+mod spot_stack;
+mod spot_point_sets;
+pub use spot_point_sets::{SpotPointSet, SpotReviewPoint, SpotStockAttachment, SPOT_POINT_SETS_KEY};
 pub(crate) mod pmi_overlay;
 pub use pmi_overlay::PmiLabel;
 /// The 3D spline-anchor editor: the resolved anchor list, the value edits

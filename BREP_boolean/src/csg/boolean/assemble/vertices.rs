@@ -469,7 +469,7 @@ pub(super) fn align_period_branch(surface: &crate::NurbsSurface, mut rebuilt: cr
     let shift_u = if closed_u && u1 > u0 { ((old_u - new_u) / (u1 - u0)).round() } else { 0.0 };
     let shift_v = if closed_v && v1 > v0 { ((old_v - new_v) / (v1 - v0)).round() } else { 0.0 };
     if shift_u != 0.0 || shift_v != 0.0 {
-        for point in &mut rebuilt.control_points {
+        for point in rebuilt.control_points_mut() {
             point.x += shift_u * (u1 - u0) * point.w;
             point.y += shift_v * (v1 - v0) * point.w;
         }

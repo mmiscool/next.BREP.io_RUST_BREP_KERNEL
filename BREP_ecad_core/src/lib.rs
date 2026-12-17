@@ -29,6 +29,7 @@ pub mod fabrication;
 pub mod font;
 pub mod footprint;
 pub mod graphic;
+pub mod hierarchy;
 pub mod kicad;
 pub mod kicad_git;
 pub mod netlist;
@@ -723,6 +724,10 @@ pub struct Document {
     /// its parts and nets, read-only. Never on a schematic.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zones: Vec<sheet::SheetZone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hierarchy: Option<hierarchy::Hierarchy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeated_hierarchy: Option<hierarchy::repeated::RepeatedHierarchy>,
 }
 /// Current document format version.
 pub const DOCUMENT_VERSION: u32 = 4;
@@ -744,6 +749,8 @@ impl Default for Document {
             power_flags: vec![],
             board_zone: None,
             zones: vec![],
+            hierarchy: None,
+            repeated_hierarchy: None,
         }
     }
 }
@@ -1861,13 +1868,50 @@ impl Document {
         doc.validate()?;
         Ok(doc)
     }
-    pub fn validate(&self) -> Result<(), String> {
-        let version = match self.kind {
+    fn expected_version(&self) -> u32 {
+        if let Some(repeated) = &self.repeated_hierarchy
+            && self.kind != DocumentKind::Wiring
+        {
+            return if repeated.is_multi_file() {
+                hierarchy::repeated::MULTI_FILE_DOCUMENT_VERSION
+            } else {
+                hierarchy::repeated::DOCUMENT_VERSION
+            };
+        }
+        if self.hierarchy.is_some() && self.kind != DocumentKind::Wiring {
+            return hierarchy::DOCUMENT_VERSION;
+        }
+        if self.board.stackup.is_some() && self.kind != DocumentKind::Wiring {
+            return board::stackup::DOCUMENT_VERSION;
+        }
+        match self.kind {
             DocumentKind::Schematic => DOCUMENT_VERSION,
             DocumentKind::Wiring => WIRING_DOCUMENT_VERSION,
             DocumentKind::Sheet => sheet::SHEET_DOCUMENT_VERSION,
-        };
-        if self.version != version {
+        }
+    }
+
+    pub(crate) fn replace_board(&mut self, board: board::Board) {
+        self.board = board;
+        self.version = self.expected_version();
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.repeated_hierarchy.is_some() {
+            if self.kind == DocumentKind::Wiring {
+                return Err("A wiring diagram cannot carry repeated schematic sheets".into());
+            }
+            if self.hierarchy.is_some() {
+                return Err("A schematic cannot carry both hierarchy formats".into());
+            }
+        }
+        if self.kind == DocumentKind::Wiring && self.hierarchy.is_some() {
+            return Err("A wiring diagram cannot carry schematic hierarchy".into());
+        }
+        if self.kind == DocumentKind::Wiring && self.board.stackup.is_some() {
+            return Err("A wiring diagram cannot carry a physical stack".into());
+        }
+        if self.version != self.expected_version() {
             return Err(format!("Unsupported document version {}", self.version));
         }
         let mut ids = BTreeSet::new();
@@ -1970,6 +2014,12 @@ impl Document {
         {
             return Err("Invalid junction or label".into());
         }
+        if let Some(hierarchy) = &self.hierarchy {
+            hierarchy.validate(self, &mut ids, valid)?;
+        }
+        if let Some(hierarchy) = &self.repeated_hierarchy {
+            hierarchy.validate(self, &mut ids, valid)?;
+        }
         if self.kind == DocumentKind::Wiring {
             self.validate_wiring()?;
         }
@@ -2019,6 +2069,9 @@ impl Document {
         // own nets, never this board's.
         if !self.zones.is_empty() {
             return self.without_zones().netlist();
+        }
+        if self.schematic_hierarchy_root().is_some() {
+            return self.hierarchical_netlist(None);
         }
         // On a sheet, the nets are the board's: harness wires and parts off the
         // board join none.

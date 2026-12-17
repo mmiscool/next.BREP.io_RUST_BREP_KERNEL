@@ -198,12 +198,23 @@ fn neg(p: Point) -> Point {
     Point::new(-p.x, -p.y)
 }
 
-fn extent_of(components: &[Component]) -> Option<(Point, Point)> {
-    let boxes: Vec<(Point, Point)> =
-        components.iter().flat_map(Component::sheet_boxes).map(|(_, a, b)| (a, b)).collect();
+fn extent_of<'a>(components: impl IntoIterator<Item = &'a Component>) -> Option<(Point, Point)> {
+    extent_of_boxes(components.into_iter().flat_map(Component::sheet_boxes).map(|(_, a, b)| (a, b)))
+}
+
+fn extent_of_boxes(boxes: impl Iterator<Item = (Point, Point)>) -> Option<(Point, Point)> {
+    let boxes: Vec<_> = boxes.collect();
     let lo = Point::new(boxes.iter().map(|b| b.0.x).min()?, boxes.iter().map(|b| b.0.y).min()?);
     let hi = Point::new(boxes.iter().map(|b| b.1.x).max()?, boxes.iter().map(|b| b.1.y).max()?);
     Some((lo, hi))
+}
+
+fn extent_of_root(document: &Document) -> Option<(Point, Point)> {
+    let components = document.components.iter().filter(|component| {
+        !component.off_board && document.component_page(component.id) == crate::hierarchy::Page::Root
+    });
+    let symbols = document.schematic_children().map(|child| (child.symbol.min, child.symbol.max));
+    extent_of_boxes(components.flat_map(Component::sheet_boxes).map(|(_, a, b)| (a, b)).chain(symbols))
 }
 
 /// Whether two components are one assembly part drawn on both documents: the same
@@ -422,8 +433,7 @@ impl Document {
         if self.kind != DocumentKind::Sheet {
             return None;
         }
-        let on: Vec<Component> = self.components.iter().filter(|c| !c.off_board).cloned().collect();
-        extent_of(&on)
+        extent_of_root(self)
     }
     /// Put a part of a sheet on the board (`off_board == false`) or take it off.
     ///
@@ -577,7 +587,7 @@ impl Document {
         }
         let offset = diagram.as_ref().and_then(|d| d.board_zone).or(offset).unwrap_or_else(|| {
             match (
-                pcb.as_ref().and_then(|p| extent_of(&p.components)),
+                pcb.as_ref().and_then(|p| extent_of_root(p)),
                 diagram.as_ref().and_then(|d| extent_of(&d.components)),
             ) {
                 (Some((board_lo, _)), Some((diagram_lo, diagram_hi))) => Point::new(
@@ -594,7 +604,9 @@ impl Document {
             sheet.wires = p.wires.clone();
             sheet.junctions = p.junctions.clone();
             sheet.labels = p.labels.clone();
-            sheet.board = p.board.clone();
+            sheet.hierarchy.clone_from(&p.hierarchy);
+            sheet.repeated_hierarchy.clone_from(&p.repeated_hierarchy);
+            sheet.replace_board(p.board.clone());
             sheet.no_connects = p.no_connects.clone();
             sheet.power_flags = p.power_flags.clone();
         } else if let Some(d) = diagram.as_ref() {
@@ -764,6 +776,7 @@ impl Document {
             || !nets.is_empty()
             || !labels.is_empty()
             || !junctions.is_empty()
+            || self.schematic_hierarchy_root().is_some()
             || self.board != crate::board::Board::default();
         let pcb = board_has_content.then(|| {
             let mut p = source.pcb.clone().unwrap_or_else(|| Document::new(DocumentKind::Schematic));
@@ -771,7 +784,9 @@ impl Document {
             p.wires = nets;
             p.junctions = junctions;
             p.labels = labels;
-            p.board = self.board.clone();
+            p.hierarchy.clone_from(&self.hierarchy);
+            p.repeated_hierarchy.clone_from(&self.repeated_hierarchy);
+            p.replace_board(self.board.clone());
             p.board.placements.retain(|pl| on_ids.contains(&pl.component));
             p.no_connects = self.no_connects.clone();
             p.power_flags = self.power_flags.clone();

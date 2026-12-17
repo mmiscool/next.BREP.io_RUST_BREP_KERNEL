@@ -179,6 +179,7 @@ pub struct SheetViewport {
     /// (`EngineState::sheet_selected_object`), read once a frame before the
     /// projection is borrowed; it is drawn in the accent a drag uses.
     selected: Option<String>,
+    selected_weld_callout: Option<String>,
     /// The open RIGHT-CLICK menu: the object it belongs to (a placement, a
     /// dimension, an ordinate set, or the sheet itself) and the screen point
     /// it opened at. Its entries are that object's Sheets tree row menu.
@@ -409,7 +410,15 @@ impl Viewport {
         // needs to know whether to offer anchors, and the borrow below is what
         // keeps the drawing off a per-frame copy.
         let pick = sheet_pick(state);
-        self.sheet.selected = state.sheet_selected_object().map(String::from);
+        let selected = state.sheet_selected_object().map(String::from);
+        let weld_callout = state.sheet_selected_weld_callout().map(String::from);
+        if weld_callout.is_some()
+            && (self.sheet.selected != selected || self.sheet.selected_weld_callout != weld_callout)
+        {
+            self.sheet.request_fit();
+        }
+        self.sheet.selected = selected;
+        self.sheet.selected_weld_callout = weld_callout;
         let Some(drawing) = state.sheet_drawing_cached(&open) else {
             self.sheet.forget();
             return false;
@@ -725,12 +734,19 @@ impl Viewport {
             }
         }
         for annotation in &view.annotations {
+            let colour = if self.sheet.selected.as_deref() == Some(view.id.as_str())
+                && self.sheet.selected_weld_callout.as_deref() == Some(annotation.id.as_str())
+            {
+                crate::theme::Theme::of(ui).colors.accent_fill
+            } else {
+                ink
+            };
             for line in &annotation.lines {
                 let points: Vec<egui::Pos2> = line.iter().map(|p| self.sheet.to_screen(rect, *p)).collect();
-                painter.add(egui::Shape::line(points, egui::Stroke::new(ANNOTATION_WIDTH, ink)));
+                painter.add(egui::Shape::line(points, egui::Stroke::new(ANNOTATION_WIDTH, colour)));
             }
             for text in &annotation.texts {
-                self.paint_sheet_text(painter, rect, text, ink);
+                self.paint_sheet_text(painter, rect, text, colour);
             }
         }
         let _ = ui;

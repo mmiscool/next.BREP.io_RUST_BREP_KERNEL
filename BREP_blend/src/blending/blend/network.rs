@@ -313,7 +313,12 @@ impl MixedTilt {
 /// composition).
 const MIXED_STAR_DEFAULT: bool = true;
 
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn mixed_star_on() -> bool {
+    mixed_star_switch()
+}
+
+pub(crate) fn mixed_star_switch() -> bool {
     switch!(live "BREP_BLEND_MIXED_STAR", MIXED_STAR_DEFAULT)
 }
 
@@ -425,7 +430,12 @@ fn detect_mixed_star(
 /// two rails cross and reads a tapered sibling's own fitted wall
 /// ([`super::miter`]'s `wall_level`). On by default (promoted 2026-11-17);
 /// `BREP_BLEND_TAPERED_MITER=0` is the escape hatch.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn tapered_miter_on() -> bool {
+    tapered_miter_switch()
+}
+
+pub(crate) fn tapered_miter_switch() -> bool {
     switch!(live "BREP_BLEND_TAPERED_MITER", true)
 }
 
@@ -435,7 +445,12 @@ pub fn tapered_miter_on() -> bool {
 /// §6.9.7's curved-wall corner, upright or leaning in A's plane). On by
 /// default (promoted 2026-11-17); `BREP_BLEND_MIXED_STAR_CURVED=0` is the
 /// escape hatch.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn mixed_star_curved_on() -> bool {
+    mixed_star_curved_switch()
+}
+
+pub(crate) fn mixed_star_curved_switch() -> bool {
     switch!(live "BREP_BLEND_MIXED_STAR_CURVED", true)
 }
 
@@ -459,7 +474,7 @@ fn detect_mixed_star_curved(
     point: Vec3,
     radius: f64,
 ) -> Option<MixedStar> {
-    if !mixed_star_curved_on() {
+    if !mixed_star_curved_switch() {
         return None;
     }
     let (na, nc) = (planar_outward_normal(wall_a)?, planar_outward_normal(cap)?);
@@ -1232,7 +1247,7 @@ fn blend_star_network_building(
         // Lane L: a mixed star (one concave + two convex stripes at an
         // orthogonal planar corner) is its own kind, read before the faces'
         // sides are compared (they disagree there by construction).
-        if !chamfer && stripe_indices.len() == 3 && mixed_star_on() {
+        if !chamfer && stripe_indices.len() == 3 && mixed_star_switch() {
             let ends: Vec<f64> = stripe_indices
                 .iter()
                 .map(|&index| laws[index].end(mates[index].0.start_vertex_id == *vertex_id))
@@ -1303,12 +1318,12 @@ fn blend_star_network_building(
                 // star each stripe's law is held at its end radius from the
                 // corner station to the vertex, so near the corner its rows
                 // are the constant ones the ribbon fill closes.
-                if tapered_here && !(super::corner::n_sided_star_on() && !chamfer) {
+                if tapered_here && !(super::corner::n_sided_star_switch() && !chamfer) {
                     return Err(refuse_unequal("an unequal-radius star at a varying radius is not in this lane"));
                 }
                 ribbon_star = true;
             } else {
-                if tapered_here && !(tapered_miter_on() && !chamfer) {
+                if tapered_here && !(tapered_miter_switch() && !chamfer) {
                     return Err(refuse_unequal("an unequal-radius corner at a varying radius is not in this lane"));
                 }
             }
@@ -1337,7 +1352,7 @@ fn blend_star_network_building(
                 if unequal.is_some() {
                     return Err(refuse_unequal("a flush join at two radii is a step, not a corner, and is not in this lane"));
                 }
-                if tapered_here && !super::relief::tapered_flush_join_on() {
+                if tapered_here && !super::relief::relief_switch() {
                     return Err(KernelRefusal::unsupported(KernelStage::Classify, "tapered_flush_join", format!(
                         "blend network: a tapered stripe runs through the smooth vertex {vertex_id}; \
                          a flush join at a varying radius is not in this lane"
@@ -1539,7 +1554,7 @@ fn blend_star_network_building(
         let bar = 1e-7 * (1.0 + scale);
         if ball.residual > bar && !ribbon_star {
             if is_star && !tapered_here {
-                if !chamfer && super::ridge_star_on() {
+                if !chamfer && super::ridge_star_switch() {
                     if let Some([seat_a, seat_b]) = solve_ridge_seats(&faces, &stripe_indices, &mates, corner_radius) {
                         let mut mint = |seat: RidgeSeat| {
                             let tangency = seat
@@ -1686,7 +1701,7 @@ fn blend_star_network_building(
         // Under the tapered miter, a two-edge miter with a tapered stripe
         // starts its seam where the two rails cross, equal end radii or not:
         // its laws run linear to the vertex, so no ball's contact is on them.
-        let tapered_two_edge = tapered_here && tapered_miter_on() && !chamfer && miter.is_some() && outward;
+        let tapered_two_edge = tapered_here && tapered_miter_switch() && !chamfer && miter.is_some() && outward;
         if tapered_two_edge {
             tapered_miter_vertices.push(*vertex_id);
         }
@@ -1932,7 +1947,7 @@ fn blend_star_network_building(
                     // points on this stripe's faces, so the rails pass through
                     // both at the radius they were solved at.
                     if let Some((_, _, VertexKind::RibbonStar { corner })) = found {
-                        if super::corner::n_sided_star_on() {
+                        if super::corner::n_sided_star_switch() {
                             let at_vertex = if slot == 0 { edge.t0 } else { edge.t1 };
                             let mut farthest = at_vertex;
                             for (face_id, point, _) in &corner.tangency {
@@ -1968,7 +1983,7 @@ fn blend_star_network_building(
                         // so the stripe meets the ball tangentially.
                         // (a fillet's: a chamfer's law shapes flat bevels,
                         // which carry no crease to ease)
-                        eased[slot] = super::corner::n_sided_star_on() && !chamfer;
+                        eased[slot] = super::corner::n_sided_star_switch() && !chamfer;
                     }
                 }
             }
@@ -2059,7 +2074,7 @@ fn blend_star_network_building(
         // stopped converging 1.8 mm past the vertex. Such an end may stop at
         // its last converged station; the rails must still reach the join
         // (`corner_rails_reach`, read as the end's settlement below).
-        let tapered_flush = law.constant().is_none() && super::relief::tapered_flush_join_on();
+        let tapered_flush = law.constant().is_none() && super::relief::relief_switch();
         let bounded_ends = [edge.start_vertex_id, edge.end_vertex_id].map(|vertex| {
             match corners.iter().find(|(id, _, _)| *id == vertex) {
                 Some((_, _, VertexKind::Flush { join: None })) => tapered_flush,
@@ -2109,7 +2124,7 @@ fn blend_star_network_building(
         // MAX_OPEN_STATIONS). The ladder can read only the VERTEX window: the
         // shipped windows are fixed by the end plans, and are read again there
         // (step 7) before any claim is made about what ships.
-        let wall_check = !chamfer && wall_radius.is_some() && super::station_refinement_on();
+        let wall_check = !chamfer && wall_radius.is_some() && super::station_refinement_switch();
         let wall_bar = crate::KernelTolerances::for_solid(solid, 1e-7).intersection_fit;
         let model = crate::KernelTolerances::for_solid(solid, 1e-7).model;
         let accepts = |reading: &OpenRungReading| {
@@ -2258,7 +2273,7 @@ fn blend_star_network_building(
             } else {
                 let march = || march_open_stations_core(
                     edge, first, second, &radius_at, overshoot, ends, station_count, poles, bounded_ends,
-                    if probes_off { None } else { super::station_refinement_on().then_some(rail_bar) },
+                    if probes_off { None } else { super::station_refinement_switch().then_some(rail_bar) },
                     if wall_check && !probes_off { OPEN_WALL_CENTRES } else { 0 },
                     !probes_off,
                 );
@@ -3424,7 +3439,7 @@ fn blend_star_network_building(
                     // toward the vertex points back into the strip, and the rib
                     // runs along it the other way (the fill's corner condition is
                     // the rib's own derivative, whichever way the rail runs).
-                    if super::corner::n_sided_star_on() {
+                    if super::corner::n_sided_star_switch() {
                         let across = to.0[1] - from.0[1];
                         if t_from[1] * across < 0.0 {
                             t_from = [-t_from[0], -t_from[1]];
@@ -3469,7 +3484,7 @@ fn blend_star_network_building(
                         Ok(marched)
                     };
                     let surface = &stripe.rows.surface;
-                    let rungs: &[usize] = if super::corner::n_sided_star_on() { &[RIB_SAMPLES, 2 * RIB_SAMPLES, 4 * RIB_SAMPLES, 8 * RIB_SAMPLES] } else { &[RIB_SAMPLES] };
+                    let rungs: &[usize] = if super::corner::n_sided_star_switch() { &[RIB_SAMPLES, 2 * RIB_SAMPLES, 4 * RIB_SAMPLES, 8 * RIB_SAMPLES] } else { &[RIB_SAMPLES] };
                     let mut fitted = None;
                     for (rung, &samples) in rungs.iter().enumerate() {
                         match fit_marched(&march_rib(samples)?, "rib", &|point: Vec3| off_surface(surface, point), fit_tolerance) {
@@ -3562,7 +3577,7 @@ fn blend_star_network_building(
                         u_ball: station_on(stripe, shared.id, p_point)?,
                         other_face,
                         radius: stripe.end_radius[usize::from(!at_start)],
-                        tapered: tapered_miter_on() && stripe.law.constant().is_none(),
+                        tapered: tapered_miter_switch() && stripe.law.constant().is_none(),
                     })
                 };
                 let mut described = [describe(ia)?, describe(ib)?];
@@ -4629,7 +4644,7 @@ fn blend_star_network_building(
             // edge (t −1.34, 1.11) where the free end builds
             // (`fillet::tests::face_ring_fillet_builds_the_full_ring`).
             let concave = (stripe.first.rho > 0.0) == stripe.first.face.same_sense;
-            if concave && super::relief::relief_enabled() {
+            if concave && super::relief::relief_switch() {
                 if !chamfer {
                     if let Some(end) = cutback_at_root(solid, stripe, vertex, at_start) {
                         crossings.note(end.escalated);
@@ -5123,7 +5138,7 @@ fn blend_star_network_building(
             })
             .collect();
         // N ≠ 4 ribs: the N-sided fill (behind `BREP_BLEND_N_SIDED_STAR`).
-        if ribs.len() != 4 && super::corner::n_sided_star_on() {
+        if ribs.len() != 4 && super::corner::n_sided_star_switch() {
             let star = super::corner::build_n_sided_star(&ribs, patch.center, patch.outward, patch.name.as_deref(), &mut take_id)?;
             super::record_count("count.n_sided_star_fills", 1);
             result.vertices.extend(star.vertices);
@@ -5141,7 +5156,7 @@ fn blend_star_network_building(
                     .is_some_and(|(index, _, _)| stripes[*index].rows.exact_extrusion);
                 if transposed {
                     for pcurve in [&mut first_pcurve, &mut second_pcurve] {
-                        for control in &mut pcurve.control_points {
+                        for control in pcurve.control_points_mut() {
                             std::mem::swap(&mut control.x, &mut control.y);
                         }
                     }
@@ -5370,7 +5385,7 @@ fn blend_star_network_building(
                 let chamfer_ends = chamfer.then_some([(canal.poles[0].1, cap_point_a), (canal.poles[1].1, cap_point_b)]);
                 let crease_stripe = |index: usize, stop: f64| {
                     let stripe = &stripes[index];
-                    stripe.rows.center.as_ref().filter(|_| !chamfer && canal_crease_on()).map(|centre| CreaseStripe {
+                    stripe.rows.center.as_ref().filter(|_| !chamfer && canal_crease_switch()).map(|centre| CreaseStripe {
                         centre,
                         stop,
                         rows_above_stop: stripe.at_start(horn.vertex),
@@ -7458,7 +7473,12 @@ const CANAL_MAX_FOOT_HEIGHT: f64 = 0.25;
 /// neighbouring stripe ([`canal_stop_crease`]) instead of being bounded by
 /// [`CANAL_MAX_FOOT_HEIGHT`]: on unless `BREP_BLEND_CANAL_CREASE=0`/`off`
 /// (then the folded patch is admitted up to that bound, and refused past it).
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn canal_crease_on() -> bool {
+    canal_crease_switch()
+}
+
+pub(crate) fn canal_crease_switch() -> bool {
     switch!(live "BREP_BLEND_CANAL_CREASE", true)
 }
 
@@ -7532,7 +7552,7 @@ fn cylindrical_corner_footprint_limit(
             ),
         ));
     }
-    if canal_crease_on() { return None; }
+    if canal_crease_switch() { return None; }
     let bound = CANAL_MAX_FOOT_HEIGHT * cylinder_radius / (1.0 + CANAL_MAX_FOOT_HEIGHT);
     if radius <= bound + band { return None; }
     // A conservative, readable suggestion; never substitute it in the result.
@@ -8358,7 +8378,7 @@ fn split_rail_at_cap_seam(
                         let mid = pcurve.evaluate(0.5 * (r0 + r1)).or_refuse(KernelStage::Refine, "evaluate")?.x;
                         let shift = if mid > u1 { -period } else if mid < u0 { period } else { 0.0 };
                         if shift != 0.0 {
-                            for control in pcurve.control_points.iter_mut() {
+                            for control in pcurve.control_points_mut() {
                                 control.x += shift * control.w;
                             }
                             *shifted = true;
@@ -8491,8 +8511,8 @@ fn turn_end_tangents(curve: &mut NurbsCurve, start: Vec3, end: Vec3) {
     let point = |c: &crate::Vec4| Vec3::new(c.x, c.y, c.z);
     let (q0, q1) = (point(&curve.control_points[0]), point(&curve.control_points[1]));
     let (qm, qn) = (point(&curve.control_points[n - 2]), point(&curve.control_points[n - 1]));
-    curve.control_points[1] = crate::Vec4::from_point(q0.add(start.scale(q1.sub(q0).length())), 1.0);
-    curve.control_points[n - 2] = crate::Vec4::from_point(qn.sub(end.scale(qn.sub(qm).length())), 1.0);
+    curve.control_points_mut()[1] = crate::Vec4::from_point(q0.add(start.scale(q1.sub(q0).length())), 1.0);
+    curve.control_points_mut()[n - 2] = crate::Vec4::from_point(qn.sub(end.scale(qn.sub(qm).length())), 1.0);
 }
 
 /// The traversal fraction of edge parameter `t` along a coedge of `edge`.
@@ -9786,7 +9806,7 @@ pub(in crate::blend) fn apply_carrier_seam_split(
         let middle = piece.pcurve.evaluate(0.5 * (q0 + q1)).or_refuse(KernelStage::Refine, "evaluate")?.x;
         let shift = plan.period * ((middle - centre) / plan.period).round();
         if shift != 0.0 {
-            for control in piece.pcurve.control_points.iter_mut() {
+            for control in piece.pcurve.control_points_mut() {
                 control.x -= shift * control.w;
             }
         }
@@ -9799,7 +9819,7 @@ pub(in crate::blend) fn apply_carrier_seam_split(
     let band = 1e-6 * plan.period;
     let snap_band = 1e-3 * plan.period;
     for (index_of_piece, at_end) in [(0usize, true), (1usize, false)] {
-        let controls = &mut pieces[index_of_piece].pcurve.control_points;
+        let controls = pieces[index_of_piece].pcurve.control_points_mut();
         let index = if at_end { controls.len() - 1 } else { 0 };
         let u = controls[index].x / controls[index].w;
         let level = if (u - plan.level_in).abs() <= (u - plan.level_out).abs() {
@@ -9846,7 +9866,7 @@ pub(in crate::blend) fn apply_carrier_seam_split(
         let mut coedge = loop_record.coedges[position].clone();
         let shift = if plan.wrapped_before { plan.level_out - plan.level_in }
                     else { plan.level_in - plan.level_out };
-        for control in &mut coedge.pcurve.control_points { control.x += shift * control.w; }
+        for control in coedge.pcurve.control_points_mut() { control.x += shift * control.w; }
         coedge
     }).collect();
     let mut rebuilt = Vec::with_capacity(loop_record.coedges.len() + 1);
@@ -9964,7 +9984,7 @@ pub(in crate::blend) fn apply_carrier_seam_trim(
         (plan.leaving_position, false, plan.level_in),
         (plan.arriving_position, true, plan.level_out),
     ] {
-        let controls = &mut loop_record.coedges[position].pcurve.control_points;
+        let controls = loop_record.coedges[position].pcurve.control_points_mut();
         let index = if at_end { controls.len() - 1 } else { 0 };
         let u = controls[index].x / controls[index].w;
         if (u - level).abs() > snap_band {

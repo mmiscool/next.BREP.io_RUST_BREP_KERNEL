@@ -44,8 +44,7 @@ pub(super) fn tessellated_solids(entities: &HashMap<usize, Entity>, scale: f64) 
 /// Whether the file places its parts: an assembly usage, a transformed
 /// representation relationship, or a mapped item.
 ///
-/// `BREP_STEP_TESSELLATED_PRESENTATION_MAPS` (default on, `=0` restores; `check` reports a
-/// file the switch would read and refuses it as before): a mapped item that
+/// A mapped item that
 /// only draughting models use (a PMI saved view's placement of the part's
 /// shape, NIST ftc_08's `MBD_A`..`MBD_D`) draws the part for that view and
 /// places nothing in the shape the reader builds, so it does not count. A
@@ -57,10 +56,6 @@ fn places_parts(entities: &HashMap<usize, Entity>) -> bool {
     let mapped: rustc_hash::FxHashSet<usize> = entities.iter().filter(|(_, e)| e.has("MAPPED_ITEM")).map(|(&id, _)| id).collect();
     if mapped.is_empty() {
         return false;
-    }
-    let check = crate::env_read!("BREP_STEP_TESSELLATED_PRESENTATION_MAPS").as_deref() == Some("check");
-    if !check && !crate::switch!("BREP_STEP_TESSELLATED_PRESENTATION_MAPS", true) {
-        return true;
     }
     fn references(value: &Value, out: &mut Vec<usize>) {
         match value {
@@ -87,21 +82,7 @@ fn places_parts(entities: &HashMap<usize, Entity>) -> bool {
             placing = true;
         }
     }
-    let placing = placing || drawn.len() < mapped.len();
-    if check {
-        if !placing {
-            eprintln!("STEP_TESSELLATED_PRESENTATION_MAPS: {} mapped item(s), each only in draughting models; the switch reads the tessellated solid", mapped.len());
-        }
-        return true;
-    }
-    placing
-}
-
-/// `BREP_STEP_COMPLEX_TRIANGULATED_FACE` (default on, `=0` restores): a tessellated solid's
-/// `COMPLEX_TRIANGULATED_FACE`s (triangle strips and fans, NIST ftc_08) are
-/// read as their triangles; off, such a face is refused as before.
-fn complex_triangulated_face_enabled() -> bool {
-    crate::switch!("BREP_STEP_COMPLEX_TRIANGULATED_FACE", true)
+    placing || drawn.len() < mapped.len()
 }
 
 fn get(entities: &HashMap<usize, Entity>, id: usize) -> Result<&Entity, String> {
@@ -122,7 +103,7 @@ fn solid_of(entities: &HashMap<usize, Entity>, id: usize, scale: f64) -> Result<
         let face = get(entities, face_id)?;
         let (face, complex) = match (face.find("TRIANGULATED_FACE"), face.find("COMPLEX_TRIANGULATED_FACE")) {
             (Some(face), _) => (face, false),
-            (None, Some(face)) if complex_triangulated_face_enabled() => (face, true),
+            (None, Some(face)) => (face, true),
             _ => return Err(format!("step_import: tessellated solid: item #{face_id} is not a TRIANGULATED_FACE")),
         };
         // (name, coordinates, pnmax, normals, geometric_link, pnindex, triangles)

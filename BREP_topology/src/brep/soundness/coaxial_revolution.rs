@@ -1,6 +1,5 @@
-//! Coaxial revolution certificate (`BREP_SOUNDNESS_COAXIAL_REVOLUTION`, default
-//! on since the promotion of 2026-11-20, `=0` restores the full scan;
-//! `BREP_SOUNDNESS_COAXIAL_REVOLUTION_CHECK=1` runs the full scan as well,
+//! Coaxial revolution certificate
+//! (`BREP_SOUNDNESS_COAXIAL_REVOLUTION_CHECK=1` runs the full scan as well,
 //! returns ITS report, and says so on stderr when the scan flags a body the
 //! certificate passed).
 //!
@@ -80,10 +79,6 @@ const MIN_SINE: f64 = 1e-3;
 /// of the shared end, where the check below exempts it; and an arc this wide
 /// stays straight to far under the slack over the reach of a hidden crossing.
 const MIN_RADIUS: f64 = 1e-3;
-
-pub(super) fn enabled() -> bool {
-    crate::switch!("BREP_SOUNDNESS_COAXIAL_REVOLUTION", true)
-}
 
 pub(super) fn check_mode() -> bool {
     crate::switch!("BREP_SOUNDNESS_COAXIAL_REVOLUTION_CHECK", false)

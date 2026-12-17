@@ -112,7 +112,7 @@ fn local_cap(solid: &BrepSolid, id: u64) -> Option<BrepSolid> {
     }
     face.surface = chart;
     for ce in face.loops.iter_mut().flat_map(|l| &mut l.coedges) {
-        for p in &mut ce.pcurve.control_points {
+        for p in ce.pcurve.control_points_mut() {
             p.x -= lo[0] * p.w;
             p.y -= lo[1] * p.w;
         }

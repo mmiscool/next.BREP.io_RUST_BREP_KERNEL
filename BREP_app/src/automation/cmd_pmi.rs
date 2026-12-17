@@ -7,6 +7,7 @@
 //! `pmi_catalogue` returns the kernel's own schema catalogue, which is what
 //! `pmi_add_annotation` takes.
 use crate::automation::command::{app_command, engine_call, read_engine, parse_args, schema_of, CommandSpec, Ctx, NoArgs, Outcome};
+use crate::panels::weld_symbol_capabilities::{self, Matrix as WeldCapabilities};
 use brep_render::engine_state::PmiViewPatch;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -285,8 +286,16 @@ fn pmi_move_annotation_to_view(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome
     engine_call(ctx, args, |e, a: AnnotationToViewArgs| e.pmi_move_annotation_to_view(&a.id, &a.view_id))
 }
 
+fn pmi_weld_capabilities(_ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
+    let _: NoArgs = parse_args(args)?;
+    serde_json::to_value(weld_symbol_capabilities::matrix().map_err(str::to_owned)?)
+        .map(Outcome::Done)
+        .map_err(|error| error.to_string())
+}
+
 pub static COMMANDS: &[CommandSpec] = &[
     app_command!("pmi", "pmi_weld_standard", "Set the document standard for DOCUMENT weld callouts to AWS or ISO.", WeldStandardArgs, pmi_weld_standard, Mutate, MUTATE, standard_schema),
+    app_command!("pmi", "pmi_weld_capabilities", "Report the shipped weld symbol renderer by feature kind and groove shape in AWS and ISO modes. A null symbol means a text leader. Symbol rows give side choices, all-around and field marks, and text examples using the feature defaults.", NoArgs, pmi_weld_capabilities, Read, READ, schema_of::<WeldCapabilities>),
     app_command!("pmi", "pmi_state", "The document's PMI block: every view with its annotations, the active view, the datum letters in use and the last run's PMI report.", NoArgs, pmi_state, Read, READ, super::pmi_output_schema::pmi_state_schema),
     app_command!("pmi", "pmi_catalogue", "Every PMI annotation type the kernel offers, with its parameter schema — the types `pmi_add_annotation` takes.", NoArgs, pmi_catalogue, Read, READ, super::catalogue_output_schema::pmi_catalogue_schema),
     app_command!("pmi", "pmi_capture_view", "Capture the CURRENT camera, visibility and display style as a new PMI view (point the camera first with `standard_view` / `camera_set`). Returns the view id.", CaptureViewArgs, pmi_capture_view, Mutate, MUTATE, schema_of::<PmiAdded>),

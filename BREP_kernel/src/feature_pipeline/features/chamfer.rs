@@ -69,7 +69,7 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
         .collect();
     let blended = crate::with_registered_solid_typed(target.handle, |solid| {
         if let Some(d2) = d2 {
-            crate::chamfer_edges_asymmetric(
+            crate::chamfer_edges_asymmetric_as_selected(
                 solid,
                 &target.edge_points,
                 Some(&blend_names),

@@ -1,6 +1,5 @@
 //! A ball SCREWED along a helix that curves tighter than the ball, with its
-//! turns overlapping (`BREP_SWEEP_BALL_SCREW`, default on; `=0` restores the
-//! level engine): everything within the ball's radius r of the helix's arc,
+//! turns overlapping: everything within the ball's radius r of the helix's arc,
 //! built from the arc's distance itself, without the level engine (which
 //! refuses the fold).
 //!
@@ -29,11 +28,6 @@
 //! hand helix, turns that do not overlap, no fold, a third turn reaching) is
 //! declined (None), for the level engine to answer as before.
 use super::*;
-
-/// The switch (default on; `BREP_SWEEP_BALL_SCREW=0` restores the level engine).
-pub(super) fn ball_screw_on() -> bool {
-    crate::switch!("BREP_SWEEP_BALL_SCREW", true)
-}
 
 /// Rows of each tube piece's carrier, and the stations of each edge piece.
 const ROWS: usize = 33;

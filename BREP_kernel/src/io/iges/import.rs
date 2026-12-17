@@ -20,7 +20,7 @@ pub fn import_iges(text: &str) -> Result<Vec<BrepSolid>, String> {
 }
 
 /// [`import_iges_report`] for a caller that drops the report's diagnostics
-/// (the IMPORT3D feature): under `BREP_IMPORT_LEAN` the STEP builds skip their
+/// (the IMPORT3D feature): the STEP builds skip their
 /// trim readings, which only read the trims already chosen (on a 4917-face
 /// surface model they were most of the import). The bodies are the same.
 pub fn import_iges_bodies(text: &str) -> Result<IgesImportReport, String> {
@@ -30,20 +30,18 @@ pub fn import_iges_bodies(text: &str) -> Result<IgesImportReport, String> {
 
 std::thread_local! {
     /// Whether this thread's IGES import builds the trim readings: off inside
-    /// [`import_iges_bodies`] and [`read_iges_assembly`] under `BREP_IMPORT_LEAN`.
+    /// [`import_iges_bodies`] and [`read_iges_assembly`].
     static TRIM_READINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
-/// Turns the trim readings off on this thread for its lifetime (when
-/// `BREP_IMPORT_LEAN` is on), restoring what was there.
+/// Turns the trim readings off on this thread for its lifetime, restoring
+/// what was there.
 struct Lean(bool);
 
 impl Lean {
     fn enter() -> Self {
         let before = TRIM_READINGS.with(|readings| readings.get());
-        if crate::step_import::import_lean() {
-            TRIM_READINGS.with(|readings| readings.set(false));
-        }
+        TRIM_READINGS.with(|readings| readings.set(false));
         Lean(before)
     }
 }
@@ -596,16 +594,13 @@ fn face_set_solids(
 ) -> Result<(Vec<BrepSolid>, Vec<crate::KernelDiagnostics>), String> {
     let sets = analyse_face_sets(file, scale, surfaces)?;
     // A set that does not close bounds no volume: it comes in as the sheet it
-    // is, every face of it, not refused and not dropped. `BREP_IGES_OPEN_SHEETS`
-    // (default on; `=0` refuses the file, naming the open set).
-    let as_sheets = crate::switch!("BREP_IGES_OPEN_SHEETS", true);
+    // is, every face of it.
     let mut sheets = Vec::new();
     let mut sheet_readings = Vec::new();
     let mut closed = Vec::with_capacity(sets.bodies.len());
     for body in &sets.bodies {
         match sets.open_reason(body) {
             None => closed.push(body.as_slice()),
-            Some(reason) if !as_sheets => return Err(reason),
             Some(reason) => {
                 let (sheet, readings) = face_set_sheet(&sets, file, scale, body).map_err(|error| format!("{reason}; as a sheet: {error}"))?;
                 sheets.push(sheet);
@@ -948,34 +943,30 @@ const COLLAPSED_FACE_RATIO: f64 = 1e-5;
 /// builder read the wrong way round the carrier. It validates, and the solid
 /// then quietly lacks that face, so it is refused here.
 ///
-/// `BREP_IGES_AREA_SCREEN` (default on; `=0` integrates every face): a face's
-/// area is at least the length of its vector area, which its boundary alone
+/// A face's area is at least the length of its vector area, which its boundary alone
 /// gives (`boundary_vector_area`). A face whose boundary clears the ratio by a
 /// wide margin is not integrated; the exact area is read only for the rest.
 fn collapsed_face_refusal(solid: &BrepSolid) -> Result<(), String> {
-    let screen = crate::switch!("BREP_IGES_AREA_SCREEN", true);
     let mut readings = [0usize; 3]; // screened, unread by the screen, short of its margin
-    let outcome = collapsed_face_scan(solid, screen, &mut readings);
+    let outcome = collapsed_face_scan(solid, &mut readings);
     if crate::profile::profile_enabled() {
         profile_line!("iges.area_screen screened={} unread={} short={}", readings[0], readings[1], readings[2]);
     }
     outcome
 }
 
-fn collapsed_face_scan(solid: &BrepSolid, screen: bool, readings: &mut [usize; 3]) -> Result<(), String> {
+fn collapsed_face_scan(solid: &BrepSolid, readings: &mut [usize; 3]) -> Result<(), String> {
     for face in solid.shells.iter().flat_map(|shell| &shell.faces) {
         let Ok(length) = crate::face_boundary_length(solid, face) else {
             continue;
         };
-        if screen {
-            match boundary_vector_area(face) {
-                Some((vector_area, error)) if vector_area - error > AREA_SCREEN_MARGIN * COLLAPSED_FACE_RATIO * length * length => {
-                    readings[0] += 1;
-                    continue;
-                }
-                Some(_) => readings[2] += 1,
-                None => readings[1] += 1,
+        match boundary_vector_area(face) {
+            Some((vector_area, error)) if vector_area - error > AREA_SCREEN_MARGIN * COLLAPSED_FACE_RATIO * length * length => {
+                readings[0] += 1;
+                continue;
             }
+            Some(_) => readings[2] += 1,
+            None => readings[1] += 1,
         }
         let Ok(area) = crate::face_area(face) else {
             continue;

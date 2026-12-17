@@ -303,6 +303,15 @@ pub fn media_type(file_name: &str) -> &'static str {
 /// reserved application files the write-behind lane lands off the UI thread.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8], secret: bool) -> std::io::Result<()> {
+    write_atomic_with(path, bytes, secret, |temp| std::fs::rename(temp, path))
+}
+
+fn write_atomic_with(
+    path: &std::path::Path,
+    bytes: &[u8],
+    secret: bool,
+    publish: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -323,17 +332,39 @@ pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8], secret: bool) -
     }
     #[cfg(not(unix))]
     let _ = secret;
-    let written = options
-        .open(&temp)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&temp, path));
+    let mut file = options.open(&temp)?;
+    let staged = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let written = staged.and_then(|()| publish(&temp));
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
     written
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn rename_exclusive(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(std::io::Error::from)
+}
+
+#[cfg(windows)]
+pub(crate) fn rename_exclusive(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+    let wide = |path: &std::path::Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<_>>()
+    };
+    let from = wide(from);
+    let to = wide(to);
+    // Both UTF-16 buffers are terminated and live across the call.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 
@@ -697,6 +728,25 @@ pub trait ModelStore {
         Err("this storage backend cannot write a file at a location".into())
     }
 
+    /// Atomically publish a file in the selected folder under an unused name.
+    fn browser_write_new_bytes(&self, _file_name: &str, _contents: &[u8]) -> Result<String, String> {
+        Err("this storage backend cannot publish a new file at a location".into())
+    }
+
+    /// Publish a new KiCad project into the selected local directory.
+    fn browser_write_kicad_project(
+        &self,
+        _name: &str,
+        _files: &std::collections::BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        Err("this storage backend cannot publish a KiCad project directory".into())
+    }
+
+    /// Publish a new KiCad project archive without replacing an existing file.
+    fn browser_write_kicad_archive(&self, _name: &str, _bytes: &[u8]) -> Result<String, String> {
+        Err("this storage backend cannot publish a KiCad project archive".into())
+    }
+
     /// Files available to the in-app explorer for a foreign-format import.
     /// Names retain their extension. Browser storage returns none and offers an
     /// Upload button instead; desktop enumerates its application files directory.
@@ -852,6 +902,9 @@ pub async fn hydrate_web_store() {
 /// as `store::set_repaint_ctx` without knowing the platform module.
 #[cfg(target_arch = "wasm32")]
 pub use web_model::set_repaint_ctx;
+
+#[cfg(all(target_arch = "wasm32", feature = "mcp"))]
+pub(crate) use web_model::download_bytes;
 
 /// Ask for a frame from anywhere, any thread: an async answer has landed that
 /// the frame loop should pick up. Browser: the egui context registered at boot.
@@ -2764,6 +2817,54 @@ mod native_model {
             let identity = path.to_string_lossy().into_owned();
             self.write_file(path, contents)?;
             Ok(identity)
+        }
+
+        fn browser_write_new_bytes(&self, file_name: &str, contents: &[u8]) -> Result<String, String> {
+            if std::path::Path::new(file_name).file_name().is_none_or(|name| name != file_name) {
+                return Err("Enter a single file name".into());
+            }
+            let folder = self.browser_dir.borrow();
+            if !crate::files_root::allowed(&folder) {
+                return Err(format!("Export folder {} is outside the file workspace", folder.display()));
+            }
+            std::fs::create_dir_all(&*folder).map_err(|e| format!("create {}: {e}", folder.display()))?;
+            let path = folder.join(file_name);
+            // Publish only the fully written file. The exclusive operation also
+            // catches a destination that appears after the user chooses a name.
+            super::write_atomic_with(&path, contents, false, |temp| {
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                return super::rename_exclusive(temp, &path);
+                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+                {
+                    std::fs::hard_link(temp, &path)?;
+                    let _ = std::fs::remove_file(temp);
+                    Ok(())
+                }
+            }).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists || std::fs::symlink_metadata(&path).is_ok() {
+                    format!("Export destination {} already exists", path.display())
+                } else {
+                    format!("Publish export {}: {error}", path.display())
+                }
+            })?;
+            self.bump();
+            Ok(path.to_string_lossy().into_owned())
+        }
+
+        fn browser_write_kicad_project(
+            &self,
+            name: &str,
+            files: &std::collections::BTreeMap<String, String>,
+        ) -> Result<String, String> {
+            let output = crate::panels::kicad_export::local::directory(&self.browser_dir.borrow(), name, files)?;
+            self.bump();
+            Ok(output)
+        }
+
+        fn browser_write_kicad_archive(&self, name: &str, bytes: &[u8]) -> Result<String, String> {
+            let output = crate::panels::kicad_export::local::zip(&self.browser_dir.borrow(), name, bytes)?;
+            self.bump();
+            Ok(output)
         }
 
         fn list_external_files(&self, extensions: &[&str]) -> Vec<String> {
@@ -5190,7 +5291,7 @@ mod web_model {
 
     /// [`download`] for BINARY content: the bytes are handed to the Blob as a
     /// `Uint8Array`, so nothing on the way out reinterprets them as UTF-8.
-    fn download_bytes(file_name: &str, mime: &str, contents: &[u8]) -> Result<(), String> {
+    pub(crate) fn download_bytes(file_name: &str, mime: &str, contents: &[u8]) -> Result<(), String> {
         let array = js_sys::Uint8Array::new_with_length(contents.len() as u32);
         array.copy_from(contents);
         let parts = js_sys::Array::of1(&array);

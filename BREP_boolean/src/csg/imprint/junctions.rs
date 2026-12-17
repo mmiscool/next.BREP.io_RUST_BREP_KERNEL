@@ -105,7 +105,7 @@ fn rebuild_pcurve_preserving_branch(
     if shift_u == 0.0 && shift_v == 0.0 {
         return Ok(rebuilt);
     }
-    for point in &mut rebuilt.control_points {
+    for point in rebuilt.control_points_mut() {
         point.x += shift_u * (u1 - u0) * point.w;
         point.y += shift_v * (v1 - v0) * point.w;
     }
@@ -908,8 +908,7 @@ pub(super) fn merge_residual_coincident_vertices(
             .copied()
     };
     let operand_guard = brep_geometry::env_read::var("BREP_RESIDUAL_MERGE_OPERAND_GUARD").as_deref() != Ok("0");
-    // OPERAND-EDGE GUARD (`BREP_RESIDUAL_MERGE_EDGE_GUARD`, default on, `=0`
-    // off): the operand edges each junction lies on (within its evidence
+    // OPERAND-EDGE GUARD: the operand edges each junction lies on (within its evidence
     // radius, inside the edge's span). Two junctions on edges of one operand,
     // neither within the band of an edge the other lies on, are where a
     // section crosses two different edges: two points, whatever the union of
@@ -917,9 +916,6 @@ pub(super) fn merge_residual_coincident_vertices(
     // rulings 0.098 apart, every point between them within the band of the
     // plane and both near-tangent walls; merging them sent each half of the
     // cut onto the other's ends.
-    let edge_guard = crate::switch!("BREP_RESIDUAL_MERGE_EDGE_GUARD", true);
-    let evidence_reach = crate::switch!("BREP_RESIDUAL_MERGE_EDGE_GUARD_EVIDENCE", true);
-    let cylinder_secant_guard = crate::switch!("BREP_RESIDUAL_MERGE_CYLINDER_SECANT_GUARD", true);
     // HULL BOUND (exact): every point of a curve, and so every foot the
     // projector returns, lies in the box of its control points (positive
     // weights, a clamped domain), so a point farther than a reach from that
@@ -963,9 +959,6 @@ pub(super) fn merge_residual_coincident_vertices(
     };
     // Whether the junctions stand on two different operand edges (see above).
     let on_different_edges = |id_a: u64, p_a: Vec3, id_b: u64, p_b: Vec3| -> bool {
-        if !edge_guard {
-            return false;
-        }
         let (on_a, on_b) = (on_edges(id_a, p_a, radius_of(id_a)), on_edges(id_b, p_b, radius_of(id_b)));
         // A junction on no edge of an operand stands beside the nearest one
         // (a marched section's end run 7e-3 past a rim it ends on): it is on
@@ -1005,14 +998,13 @@ pub(super) fn merge_residual_coincident_vertices(
             let b: Vec<_> = on_b.iter().filter(|edge| edge.0 == operand).copied().collect();
             match (a.is_empty(), b.is_empty()) {
                 (false, false) => {
-                    // EVIDENCE REACH (`BREP_RESIDUAL_MERGE_EDGE_GUARD_EVIDENCE`,
-                    // default on, `=0` off): each junction stands within its
+                    // EVIDENCE REACH: each junction stands within its
                     // evidence radius of the edges it lies on, so one farther
                     // than twice the two radii from the other's edges is not
                     // that junction, however thin the body between them reads
                     // against the band (a lens 3.2e-4 deep cut across its two
                     // rulings, the band 1.7e-3).
-                    let reach = if evidence_reach { 2.0 * (radius_of(id_a) + radius_of(id_b)) } else { band };
+                    let reach = 2.0 * (radius_of(id_a) + radius_of(id_b));
                     a.iter().all(|&edge| edge_distance(edge, p_b) > reach) && b.iter().all(|&edge| edge_distance(edge, p_a) > reach)
                 }
                 (false, true) => beside_another(id_b, operand, p_b, &a),
@@ -1033,13 +1025,16 @@ pub(super) fn merge_residual_coincident_vertices(
             })
         })
     };
+    let distinct_section_pierces = |a, b| {
+        feature_scale.section_area_pierces.is_some_and(|proof| proof.separate(a, b))
+    };
     let must_stay_apart = |id_a, p_a, id_b, p_b| {
-        on_different_edges(id_a, p_a, id_b, p_b)
-            || (cylinder_secant_guard && separate_secant_roots(id_a, p_a, id_b, p_b))
+        distinct_section_pierces(p_a, p_b)
+            || on_different_edges(id_a, p_a, id_b, p_b)
+            || separate_secant_roots(id_a, p_a, id_b, p_b)
     };
 
-    // COSURFACE CARRIERS (`BREP_RESIDUAL_MERGE_COSURFACE_CARRIERS`): the
-    // proof below asks for three distinct carriers, and two faces
+    // COSURFACE CARRIERS: the proof below asks for three distinct carriers, and two faces
     // the imprint read as ONE surface (`cosurface_pairs`, each operand's copy
     // of a shared plane) are one carrier, not two. Two half-space boxes 3000
     // wide meeting in a slab 5 thick share their four side planes; each
@@ -1052,8 +1047,7 @@ pub(super) fn merge_residual_coincident_vertices(
     // every-edge-of-a-convex-polyhedron build their bases so).
     // The carrier-count proof is qualified for plane imprints. Mixed and
     // curved imprints keep the original residual junction proof.
-    let planar_cosurface_proof = crate::switch!("BREP_RESIDUAL_MERGE_COSURFACE_CARRIERS", true)
-        && face_map.values().all(|face| matches!(face.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. })));
+    let planar_cosurface_proof = face_map.values().all(|face| matches!(face.surface.analytic(), Some(crate::AnalyticSurface::Plane { .. })));
     let cosurface_classes: Option<HashMap<FaceKey, FaceKey>> = planar_cosurface_proof.then(|| {
         let mut class: HashMap<FaceKey, FaceKey> = HashMap::default();
         fn root(class: &HashMap<FaceKey, FaceKey>, mut key: FaceKey) -> FaceKey {
@@ -1135,7 +1129,9 @@ pub(super) fn merge_residual_coincident_vertices(
             }
             if must_stay_apart(id_a, p_a, id_b, p_b) {
                 if debug_junction {
-                    if on_different_edges(id_a, p_a, id_b, p_b) {
+                    if distinct_section_pierces(p_a, p_b) {
+                        eprintln!("residual-merge v{id_a}/v{id_b} sep={sep:.4e}: REFUSED distinct plane seam pierces");
+                    } else if on_different_edges(id_a, p_a, id_b, p_b) {
                         eprintln!("residual-merge v{id_a}/v{id_b} sep={sep:.4e}: REFUSED on two different operand edges");
                     } else {
                         eprintln!("residual-merge v{id_a}/v{id_b} sep={sep:.4e}: REFUSED distinct cylinder secant roots");
@@ -1246,17 +1242,15 @@ pub(super) fn merge_residual_coincident_vertices(
             }
             // The guard holds for the groups the two join, not the pair alone:
             // a third junction on neither edge would join both into one.
-            if edge_guard || cylinder_secant_guard {
-                let members = |parent: &mut HashMap<u64, u64>, root: u64| -> Vec<(u64, Vec3)> {
-                    verts.iter().copied().filter(|&(id, _)| junction_find(parent, id) == root).collect()
-                };
-                let (group_a, group_b) = (members(&mut parent, ra), members(&mut parent, rb));
-                if group_a.iter().any(|&(x, px)| group_b.iter().any(|&(y, py)| must_stay_apart(x, px, y, py))) {
-                    if debug_junction {
-                        eprintln!("residual-merge v{id_a}/v{id_b}: REFUSED, their groups hold distinct edge crossings");
-                    }
-                    continue;
+            let members = |parent: &mut HashMap<u64, u64>, root: u64| -> Vec<(u64, Vec3)> {
+                verts.iter().copied().filter(|&(id, _)| junction_find(parent, id) == root).collect()
+            };
+            let (group_a, group_b) = (members(&mut parent, ra), members(&mut parent, rb));
+            if group_a.iter().any(|&(x, px)| group_b.iter().any(|&(y, py)| must_stay_apart(x, px, y, py))) {
+                if debug_junction {
+                    eprintln!("residual-merge v{id_a}/v{id_b}: REFUSED, their groups hold distinct edge crossings");
                 }
+                continue;
             }
             if brep_geometry::env_read::var("BREP_DEBUG_JUNCTION").is_ok() {
                 eprintln!(
@@ -1400,7 +1394,7 @@ fn absorb_junctions_enclosed_by_merged_groups(
                 continue;
             };
             // Not into a group holding a junction on another operand edge
-            // than this one's (`BREP_RESIDUAL_MERGE_EDGE_GUARD`), the group as
+            // than this one's (the operand-edge guard), the group as
             // it stands now: a junction absorbed earlier in this pass is in it.
             let now: Vec<(u64, Vec3)> = verts.iter().copied().filter(|&(other, _)| junction_find(parent, other) == rep).collect();
             if now.iter().any(|&(other, other_point)| on_different_edges(id, point, other, other_point)) {

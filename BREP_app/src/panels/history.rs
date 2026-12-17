@@ -259,6 +259,17 @@ fn feature_suppressed_message(report: &serde_json::Value, id: &str) -> Option<St
     Some(if cause == id { "suppressed".to_string() } else { format!("no inputs: {cause} is suppressed") })
 }
 
+/// The form banner's text for a fulfilment summary and a note: both, the
+/// summary first, when the feature has both; the summary alone otherwise
+/// (`None` without one, so the note's own banner takes over).
+fn banner_partial_and_note(partial: Option<&str>, note: Option<&str>) -> Option<String> {
+    match (partial, note) {
+        (Some(partial), Some(note)) => Some(format!("{partial}\n{note}")),
+        (Some(partial), None) => Some(partial.to_string()),
+        (None, _) => None,
+    }
+}
+
 fn feature_note_message(report: &serde_json::Value, id: &str) -> Option<String> {
     let prefix = format!("{id}: ");
     let notes: Vec<String> = report
@@ -574,6 +585,7 @@ impl HistoryPanel {
         // dialog should hide for its CURRENT values (e.g. a SIMPLE hole hides the
         // countersink/counterbore fields). Recomputed every frame from the live
         // params, so it reacts to both opening the form and changing a field.
+        let section_edit = ty=="FRAME" && super::stock::editor(ui,state,&mut params,&mut fields,id);
         let hidden = features::feature_hidden_params(&ty, &params);
         // The schema's one-line help under each field that has one.
         let help = features::feature_help_lines(&ty);
@@ -607,11 +619,15 @@ impl HistoryPanel {
             (Some(rejected), None) => Some(rejected.to_string()),
             (None, error) => error,
         };
+        // A feature that both grew or trimmed its selection and changed its
+        // result (Follow tangent's added edges beside a radius reduced to fit)
+        // says both: the note must not hide behind the summary.
+        let partial_and_note = banner_partial_and_note(partial.as_deref(), note.as_deref());
         let banner = error
             .as_deref()
             .map(|message| FormBanner::error(message, status(ui).error))
             .or_else(|| suppressed_by.as_deref().map(|message| FormBanner::note(message, status(ui).info)))
-            .or_else(|| partial.as_deref().map(|message| FormBanner::note(message, status(ui).partial)))
+            .or_else(|| partial_and_note.as_deref().map(|message| FormBanner::note(message, status(ui).partial)))
             .or_else(|| note.as_deref().map(|message| FormBanner::note(message, status(ui).note)))
             .or_else(|| {
                 (!approximation_summaries.is_empty())
@@ -775,7 +791,7 @@ impl HistoryPanel {
         if out.pick_done {
             state.finish_ref_select();
         }
-        if out.changed {
+        if out.changed || section_edit {
             self.rejected_edit = state.update_feature_params(id, &params.to_string()).err().map(|e| (id.to_string(), e));
             ui.ctx().request_repaint();
             // An edit elsewhere on the form while a pick runs ends the pick

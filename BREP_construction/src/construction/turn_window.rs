@@ -1,6 +1,6 @@
 //! A prism standing along an axis, turned partway about it, asked for within an angular window
 //! about that axis that one end of the turn keeps clear of: what it passes over there, exactly,
-//! without the general region engine (`BREP_SWEEP_TURN_WINDOW`, default on; `=0` restores the engine).
+//! without the general region engine.
 //!
 //! Every circle about the axis meets the prism's section (in the plane square to the axis) in an
 //! arc, or in nothing. Where each such arc is ONE arc and all of them hold one angle α, the turn
@@ -21,12 +21,6 @@
 use crate::solid_sweep::{outline_signed_distance, OutlinePiece, SolidMotion, SweepClip, SweptTool};
 use crate::{extrude_profile_brep, make_arc, make_line, revolve_profile_brep_seamed, BrepSolid, KernelRefusal, KernelStage, NurbsCurve, OrRefuse, Vec3};
 use std::f64::consts::{PI, TAU};
-
-/// `BREP_SWEEP_TURN_WINDOW` (default on since its promotion; `=0` restores the engine): the
-/// turn-window route of `sweep_solid_within`.
-pub(crate) fn turn_window_on() -> bool {
-    crate::switch!("BREP_SWEEP_TURN_WINDOW", true)
-}
 
 type P = [f64; 2];
 

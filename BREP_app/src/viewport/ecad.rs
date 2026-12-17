@@ -1056,12 +1056,22 @@ pub(crate) fn host_frame(
             });
         });
     let tile = *last_rect;
+    host.outdated = match target {
+        _ if unreadable.is_some() => Vec::new(),
+        Target::Pcb => outdated_components(&ecad.pcb, &engine.history, ecad_outdated),
+        Target::Symbol | Target::Pads => Vec::new(),
+    };
     // Each clickable thing, by key, from the editor's own mapping and bounds:
-    // what the status strip names under the pointer, and what automation
-    // clicks.
+    // what the status strip names under the pointer, the rings of the
+    // outdated-parts card, and what automation clicks. The BOARD's line names
+    // what is under the pointer itself, so on the board they are built only
+    // when automation reads them or a part is out of date: on a 740-part board
+    // they cost 1.5 s a frame.
+    let board = target == Target::Pcb && ecad.pcb.view == brep_ecad_egui::View::Board;
+    let wanted = !board || crate::automation::registry::enabled() || !host.outdated.is_empty();
     let drawn = match (target, tile) {
         (_, None) => vec![],
-        _ if unreadable.is_some() => vec![],
+        _ if unreadable.is_some() || !wanted => vec![],
         (Target::Pcb, Some(canvas)) => ecad.pcb.hits(canvas),
         (Target::Symbol, Some(canvas)) => ecad.symbol.hits(canvas),
         (Target::Pads, Some(canvas)) => ecad.pads.hits(canvas),
@@ -1071,13 +1081,7 @@ pub(crate) fn host_frame(
         Some(_) => Status { text: format!("{} · could not be read", strip_name(target, ecad)), at: None, under: None },
         None => status_of(target, ecad, tile, pointer, &drawn, &engine.history),
     };
-    host.outdated = match target {
-        _ if unreadable.is_some() => Vec::new(),
-        Target::Pcb => outdated_components(&ecad.pcb, &engine.history, ecad_outdated),
-        Target::Symbol | Target::Pads => Vec::new(),
-    };
     if let Some(tile) = tile {
-        let board = target == Target::Pcb && ecad.pcb.view == brep_ecad_egui::View::Board;
         let sheet = match target {
             Target::Pcb => Some(&ecad.pcb.document),
             Target::Symbol | Target::Pads => None,
@@ -1763,8 +1767,8 @@ pub(crate) fn state_json(target: Target, editors: &Editors, sync: &BlockSync, hi
                             "layer": z.layer,
                             "outline": z.outline.iter().map(|p| point(*p)).collect::<Vec<_>>(),
                             "pieces": z.fill.len(),
-                            "holes": z.fill.iter().map(|p| p.holes.len()).sum::<usize>(),
-                            "vertices": z.fill.iter().map(|p| p.outer.len() + p.holes.iter().map(Vec::len).sum::<usize>()).sum::<usize>(),
+                            "holes": z.fill.iter().map(|p| p.hole_count()).sum::<usize>(),
+                            "vertices": z.fill.iter().map(|p| p.vertex_count()).sum::<usize>(),
                             "area": (z.fill_area() / 1000.).round() / 1000.,
                             "spokes": editor.zone_spokes(z.id).map(|spokes| {
                                 spokes.into_iter().map(|(pad, n)| json!({ "pad": pad, "spokes": n })).collect::<Vec<_>>()
@@ -1816,10 +1820,10 @@ pub(crate) fn state_json(target: Target, editors: &Editors, sync: &BlockSync, hi
                 // index (what a click on `drawing:<index>` selects) or null.
                 "drawings": document.board.graphics.iter().map(|g| graphic_json(&g.graphic)).collect::<Vec<_>>(),
                 "selectedDrawing": editor.selected_board_drawing(),
-                // The board's cutouts, holes milled through it, each its corners in
-                // micrometres; `selectedCutout` the selected one's index (what a
+                // The displayed cutout loops in micrometres. `selectedCutout`
+                // is the selected one's index (what a
                 // click on `cutout:<index>` selects) or null.
-                "cutouts": document.board.cutouts.iter().map(|c| c.points.iter().map(|p| point(*p)).collect::<Vec<_>>()).collect::<Vec<_>>(),
+                "cutouts": document.board.cutouts.iter().map(|c| c.points.display_points().iter().map(|p| point(*p)).collect::<Vec<_>>()).collect::<Vec<_>>(),
                 "selectedCutout": editor.selected_board_cutout(),
                 // The board's selected PAD, by part and number — what a click on
                 // `pad:<reference>.<number>` selects. `null` for any other board

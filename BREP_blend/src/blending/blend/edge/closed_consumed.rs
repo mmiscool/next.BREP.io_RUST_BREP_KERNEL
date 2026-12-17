@@ -131,7 +131,7 @@ pub(super) fn blend_consumed_strip(
         Some(rows) => rows?,
         None => {
             let mut rows = fit_closed_rows(&stations, &parameters, false)?;
-            let read_first = crate::blend::closed_trim_read_first_on();
+            let read_first = crate::blend::closed_trim_read_first_switch();
             for (rail, pcurve, surface) in [
                 (&rows.cr, &mut rows.cr_pcurve, &first.face.surface),
                 (&rows.cs, &mut rows.cs_pcurve, &second.face.surface),

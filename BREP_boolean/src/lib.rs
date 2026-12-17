@@ -80,7 +80,7 @@ pub use fragment::{
 pub mod boolean;
 pub use boolean::{
     boolean_operation, register_dedicated_boolean, DedicatedBoolean, without_perturbation, boolean_operation_nary, boolean_operation_nary_with_options, boolean_operation_with_diagnostics, boolean_operation_with_diagnostics_at_offset, boolean_split_operands,
-    BooleanOperation, BooleanOptions,
+    concatenate_disjoint_solids, BooleanOperation, BooleanOptions,
 };
 #[path = "csg/oracle.rs"]
 #[doc(hidden)]

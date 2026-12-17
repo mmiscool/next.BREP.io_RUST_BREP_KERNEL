@@ -457,7 +457,7 @@ impl Editor {
     /// Run an action by id, as a click on its button does. Returns false when there is
     /// no such action, or it is not offered or not enabled now.
     pub fn run_action(&mut self, id: &str) -> bool {
-        run_action(self, actions(), id)
+        self.on_schematic_page(|editor| run_action(editor, actions(), id))
     }
     pub(crate) fn run_shortcuts(&mut self, ctx: &egui::Context) {
         run_shortcuts(self, &actions().collect::<Vec<_>>(), ctx);

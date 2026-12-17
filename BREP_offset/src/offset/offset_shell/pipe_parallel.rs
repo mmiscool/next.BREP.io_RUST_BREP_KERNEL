@@ -1,7 +1,5 @@
-//! `BREP_OFFSET_PIPE_PARALLEL` (default on; `=0` restores the refusal): the
-//! rounded GROWTH of a CONVEX body whose faces are planes, cylinders and
-//! spheres and whose every sharp edge is a closed loop (no corners), built
-//! directly: each face moved out by `d` under the exact affine map of its own
+//! The rounded growth of a convex body with supported analytic faces,
+//! built directly: each face moved out by `d` under the exact affine map of its own
 //! surface (a plane translated, a cylinder or sphere scaled about its axis or
 //! centre), and each edge rounded by the PIPE of radius `d` about the SOURCE
 //! edge itself, between the two moved faces.
@@ -33,55 +31,6 @@ use super::*;
 use super::carrier_rebuild::{junction_mate, junction_stations, JunctionStation};
 use crate::{AnalyticSurface, KernelRefusal, KernelStage, NurbsCurve, NurbsSurface, OrRefuse, Vec4};
 
-pub(super) fn pipe_parallel_on() -> bool {
-    switch!("BREP_OFFSET_PIPE_PARALLEL", true)
-}
-
-/// `BREP_OFFSET_PIPE_CORNERS` (default on; `=0` restores the decline): edges
-/// that end in CORNERS, vertices where three faces or more meet at convex
-/// edges. Each pipe then ends in two arcs (its own iso lines) and each corner
-/// takes the sphere patch of radius `d` about the source vertex, bounded by
-/// the arcs of the pipes that end there (the rolling ball's centre stays on
-/// the vertex while it turns from one edge to the next).
-///
-/// Cause (brep-bench probe): a cylinder cut by two planes into a roof, grown
-/// rounded, was refused at every distance (the assembly of the grown body
-/// left the ridge open), and the lane declined every edge with an end.
-/// `BREP_OFFSET_PIPE_CONES` (default on; `=0` restores the decline): cone
-/// faces, material inside, apex off the face. A cone's offset is the same
-/// cone slid along its normals (each row of its net scaled about the axis and
-/// shifted along it, exactly); its normal along an edge is a ratio of affine
-/// forms in the point, so the pipe stays an exact rational, of degree 5p.
-///
-/// Cause (brep-bench probe): a frustum cut by a slanted plane, grown rounded,
-/// was refused at 60 degrees at every distance and at 45 degrees from d 2.
-pub(super) fn pipe_cones_on() -> bool {
-    switch!("BREP_OFFSET_PIPE_CONES", true)
-}
-
-/// `BREP_OFFSET_PIPE_SMOOTH_JOINS` (default on; `=0` restores): an edge whose
-/// two faces meet tangentially all along (no station of `junction_stations`
-/// left, and the two faces' movers carry nine stations of it to one point
-/// within 1e-9) needs no pipe. Both faces move it to the same curve, so it
-/// is one moved edge shared by the two moved faces, and its vertices are one
-/// moved point. A body rounded everywhere (a box grown once) then grows again
-/// by its moved faces alone: a box grown by a then by b is the box grown by
-/// a + b, exactly.
-fn pipe_smooth_joins_on() -> bool {
-    switch!("BREP_OFFSET_PIPE_SMOOTH_JOINS", true)
-}
-
-/// `BREP_OFFSET_PIPE_REVOLVED_CYLINDERS` (default on; `=0` restores): a
-/// partial revolution whose generatrix keeps one distance from its axis is
-/// read as the cylinder it lies on. The rounds this lane writes about a
-/// straight edge are quarter turns, which recognition reads as the general
-/// `Revolution`, so a body the lane grew was declined when grown again and
-/// the general pipeline refused it (brep-conformance chain-offset-twice: a
-/// box offset by 0.2, then by 0.6 or more).
-fn pipe_revolved_cylinders_on() -> bool {
-    switch!("BREP_OFFSET_PIPE_REVOLVED_CYLINDERS", true)
-}
-
 /// The one distance of `generatrix` from the axis through `origin` along
 /// `axis`, read at its ends and seven interior stations, when every reading
 /// agrees to 1e-12 of the radius: the revolved surface then lies on that
@@ -105,10 +54,6 @@ fn constant_radius(generatrix: &NurbsCurve, origin: Vec3, axis: Vec3) -> Result<
         }
     }
     Ok(Some(first))
-}
-
-pub(super) fn pipe_corners_on() -> bool {
-    switch!("BREP_OFFSET_PIPE_CORNERS", true)
 }
 
 /// How a face's points move out by `d`, and its outward unit normal there.
@@ -217,7 +162,7 @@ fn mover_of(face: &FaceRecord) -> Result<Option<Mover>, KernelRefusal> {
             let sign = if probe.normal(at).dot(outward) >= 0.0 { 1.0 } else { -1.0 };
             Mover::Cylinder { origin: frame.origin, axis: frame.axis, radius: *rho0, sign }
         }
-        Some(AnalyticSurface::RuledRevolution { frame, rho0, rho1, height }) if pipe_cones_on() && *height != 0.0 => {
+        Some(AnalyticSurface::RuledRevolution { frame, rho0, rho1, height }) if *height != 0.0 => {
             let slope = (rho1 - rho0) / height;
             let probe = Mover::Cone { origin: frame.origin, axis: frame.axis, rho0: *rho0, slope, sign: 1.0 };
             let sign = if probe.normal(at).dot(outward) >= 0.0 { 1.0 } else { -1.0 };
@@ -232,7 +177,7 @@ fn mover_of(face: &FaceRecord) -> Result<Option<Mover>, KernelRefusal> {
             }
             mover
         }
-        Some(AnalyticSurface::Revolution { frame, generatrix, .. }) if pipe_revolved_cylinders_on() => {
+        Some(AnalyticSurface::Revolution { frame, generatrix, .. }) => {
             let Some(radius) = constant_radius(generatrix, frame.origin, frame.axis)? else { return Ok(None) };
             let probe = Mover::Cylinder { origin: frame.origin, axis: frame.axis, radius, sign: 1.0 };
             let sign = if probe.normal(at).dot(outward) >= 0.0 { 1.0 } else { -1.0 };
@@ -361,20 +306,9 @@ fn pipe_surface(spine: &NurbsCurve, first: &Mover, second: &Mover, distance: f64
     if net.iter().flatten().any(|p| !(p.w > 0.0)) {
         return Ok(None);
     }
-    let (degree, knots_u, net) = if pipe_canonical_on() { canonical(degree, spine.degree, knots_u, net) } else { (degree, knots_u, net) };
+    let (degree, knots_u, net) = canonical(degree, spine.degree, knots_u, net);
     let surface = NurbsSurface::new(degree, 2, knots_u, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], net).or_refuse(KernelStage::Refine, "NurbsSurface::new")?;
     Ok(Some(surface))
-}
-
-/// `BREP_OFFSET_PIPE_CANONICAL` (default on; `=0` restores the raw net): a
-/// pipe written in the standard form of the surface it is, where it can be
-/// exactly. Raw, a round between two planes on a straight edge is a degree-3
-/// by rational-quadratic net with end weights 1 and 2 + 2k: the right surface,
-/// but not the layout of a cylinder, so the next offset of the grown body
-/// cannot read it as one and refused (brep-conformance chain-offset-twice: a
-/// box offset by a, then by b).
-fn pipe_canonical_on() -> bool {
-    switch!("BREP_OFFSET_PIPE_CANONICAL", true)
 }
 
 /// The net with, where each holds exactly, (a) the arc across the pipe
@@ -444,7 +378,7 @@ fn scaled(p: Vec4, factor: f64) -> Vec4 {
 pub(super) fn pipe_parallel(source: &BrepSolid, distance: f64) -> Option<OffsetShellResultRecord> {
     // The pipeline's own floor: a distance it refuses as too small is not
     // grown here either.
-    if !pipe_parallel_on() || !distance.is_finite() || distance <= MINIMUM_DISTANCE {
+    if !distance.is_finite() || distance <= MINIMUM_DISTANCE {
         return None;
     }
     match pipe_parallel_impl(source, distance) {
@@ -509,7 +443,7 @@ fn pipe_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<(BrepS
         if edge.degenerate {
             // A pole: a point every mover of its one face carries to a point
             // (a corner ball's apex), moved with that face.
-            if pipe_smooth_joins_on() && edge_uses.iter().all(|(face, _)| *face == edge_uses[0].0) {
+            if edge_uses.iter().all(|(face, _)| *face == edge_uses[0].0) {
                 continue;
             }
             return Ok(None);
@@ -517,10 +451,6 @@ fn pipe_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<(BrepS
         match edge_uses.as_slice() {
             [(first, _), (second, _)] if first == second => {}
             [(first, first_forward), (second, second_forward)] if first_forward != second_forward => {
-                if edge.start_vertex_id != edge.end_vertex_id && !pipe_corners_on() {
-                    os_debug!("pipe parallel lane: edge {edge_id} ends in corners");
-                    return Ok(None);
-                }
                 let face = faces.iter().find(|face| face.id == *first).expect("used face");
                 let coedge = face
                     .loops
@@ -533,7 +463,7 @@ fn pipe_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<(BrepS
                 // `junction_stations` skips every station where the two faces
                 // meet tangentially, so a join with none left is tangent
                 // all along; the movers' agreement below makes it exact.
-                if pipe_smooth_joins_on() && stations.is_empty() {
+                if stations.is_empty() {
                     smooth.push((*edge_id, *first, *second));
                     continue;
                 }
@@ -789,7 +719,7 @@ fn pipe_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<(BrepS
         // cylinder: written arc-first (u across, v along), the layout of a
         // cylinder of revolution, so the next offset reads it as one; its
         // pcurves swap their coordinates with it.
-        let across_first = pipe_canonical_on() && surface.degree_u == 1;
+        let across_first = surface.degree_u == 1;
         let surface = if across_first { transposed(&surface)? } else { surface };
         let at = |t: f64, s: f64| if across_first { (s, t) } else { (t, s) };
         let segment = |a: (f64, f64), b: (f64, f64)| {

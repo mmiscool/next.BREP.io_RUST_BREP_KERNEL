@@ -43,11 +43,10 @@
 //! Board coordinates are integer micrometres with +Y DOWN; BREP is millimetres
 //! with +Y up, so every point is `x / 1000, -y / 1000` — the same conversion
 //! the placement writer makes (`ecad_parts::follow_sheet`), which is what keeps
-//! a part's pins over its pads. `board::layer_z` puts F.Cu's plane at 0, B.Cu's
-//! at `-SUBSTRATE_THICKNESS` and the inner layers evenly between, so a 2-layer
-//! and a 4-layer board come out of the same arithmetic. The substrate fills
-//! `[-SUBSTRATE_THICKNESS, 0]`; copper stands `COPPER_THICKNESS` proud of its
-//! own plane, outward on the two outer layers and centred on an inner one.
+//! a part's pins over its pads. The substrate extends down from Z=0 to the
+//! back seating plane of the board. Authored stacks set the copper foil
+//! intervals and the mask thickness on each side. On an implicit stack the
+//! inner reference planes are evenly spaced and all foils share a thickness.
 
 use super::*;
 use brep_ecad_core::board::{self, Board, CopperItem, Shape};
@@ -108,11 +107,6 @@ const MASK_COLOR: [f32; 3] = [0x12 as f32 / 255., 0x44 as f32 / 255., 0x26 as f3
 /// Silkscreen ink.
 const SILK_COLOR: [f32; 3] = [0xec as f32 / 255., 0xec as f32 / 255., 0xe4 as f32 / 255.];
 
-/// How far the mask lacquer stands over the copper it covers, in board
-/// micrometres. A CONSTANT and not a [`board::DesignRules`] field, for the
-/// reason `SUBSTRATE_THICKNESS` is one: a new always-serialized field puts
-/// every `pcb` block written before it out of step with its editor.
-const MASK_OVER_COPPER: i32 = 20;
 /// How thick the silkscreen ink is drawn, on top of the lacquer.
 const SILK_THICKNESS: i32 = 15;
 
@@ -208,14 +202,11 @@ impl Soup {
     /// caps from the even-odd trapezoids of its rings (`zones::fill_triangles`,
     /// which draws the holes a fan or plain ear clipping cannot), and walls round
     /// the outer ring and every hole, each facing out of the copper.
-    fn slab(&mut self, piece: &board::FillPiece, lo: f64, hi: f64, face: u32) {
-        let rings: Vec<&[brep_ecad_core::Point]> = std::iter::once(piece.outer.as_slice())
-            .chain(piece.holes.iter().map(Vec::as_slice))
-            .collect();
+    fn slab(&mut self, rings: &[&[brep_ecad_core::Point]], lo: f64, hi: f64, face: u32) {
         // The caps SHARE their corners: the triangles are watertight, and a
         // hovered face is outlined by the edges only one triangle uses, so a
         // corner per triangle would outline every triangle of the fill.
-        let triangles = board::zones::fill_triangles(&rings);
+        let triangles = board::zones::fill_triangles(rings);
         for (z, up) in [(hi, true), (lo, false)] {
             let n = if up { [0., 0., 1.] } else { [0., 0., -1.] };
             let mut shared: std::collections::HashMap<(u64, u64), u32> = std::collections::HashMap::new();
@@ -384,7 +375,11 @@ fn shape_loop(shape: &Shape) -> Vec<[f64; 2]> {
 
 /// The z span of copper on `layer`: proud of the board on the two outer layers,
 /// centred on its own plane on an inner one (where there is no "outward").
-fn copper_span(layer: u8, layer_count: u8) -> (f64, f64) {
+fn copper_span(board: &Board, layer: u8) -> (f64, f64) {
+    if let Some((lo, hi)) = board.stackup.as_ref().and_then(|stackup| stackup.copper_span_nm(layer)) {
+        return (nm_mm(lo), nm_mm(hi));
+    }
+    let layer_count = board.layer_count;
     let plane = mm(board::layer_z(layer, layer_count));
     let t = mm(board::COPPER_THICKNESS);
     let last = layer_count.saturating_sub(1);
@@ -398,30 +393,36 @@ fn copper_span(layer: u8, layer_count: u8) -> (f64, f64) {
 }
 
 /// The OUTER plane of one side of the board and the direction that is "out of
-/// the board" there: the top side's plane is 0 and its outward `+1`, the bottom
-/// side's is `-SUBSTRATE_THICKNESS` and `-1`. Everything above the copper — the
-/// mask lacquer, its openings, the silkscreen — is stacked from here, so the
-/// two sides come out of one arithmetic the way the copper layers do.
-fn side_frame(top: bool) -> (f64, f64) {
+/// the board" there. Front is Z=0 with outward `+1`. Back is at the negative
+/// laminate thickness with outward `-1`. The mask and silkscreen use this frame.
+fn side_frame(board: &Board, top: bool) -> (f64, f64) {
     if top {
         (0., 1.)
     } else {
-        (mm(-board::SUBSTRATE_THICKNESS), -1.)
+        (board.seating_z_mm(true), -1.)
     }
 }
 
-/// A slab on one side of the board, `from`..`to` micrometres OUT from that
+/// A slab on one side of the board, `from_nm`..`to_nm` nanometres out from that
 /// side's plane, as an ordered `(lo, hi)` millimetre pair — [`Soup::prism`]
 /// wants its caps the right way up, and the bottom side's "out" is `-z`.
-fn side_span(top: bool, from: i32, to: i32) -> (f64, f64) {
-    let (plane, out) = side_frame(top);
-    let (a, b) = (plane + out * mm(from), plane + out * mm(to));
+fn side_span(board: &Board, top: bool, from_nm: i64, to_nm: i64) -> (f64, f64) {
+    let (plane, out) = side_frame(board, top);
+    let (a, b) = (plane + out * nm_mm(from_nm), plane + out * nm_mm(to_nm));
     (a.min(b), a.max(b))
 }
 
-/// The top of the mask lacquer, in micrometres out from its side's plane: over
-/// the copper, because the lacquer covers the copper it is not open over.
-const LACQUER_TOP: i32 = board::COPPER_THICKNESS + MASK_OVER_COPPER;
+/// Copper and mask thicknesses in nanometres for one exterior side.
+fn surface_thicknesses_nm(board: &Board, top: bool) -> (i64, i64) {
+    if let Some(stackup) = &board.stackup {
+        let layers = stackup.layers();
+        let foil = if top { layers.copper_nm[0] } else { layers.copper_nm[layers.copper_nm.len() - 1] };
+        return (foil as i64, layers.mask_nm[usize::from(!top)] as i64);
+    }
+    (i64::from(board::COPPER_THICKNESS) * 1000, i64::from(board::MASK_OVER_COPPER) * 1000)
+}
+
+fn nm_mm(value: i64) -> f64 { value as f64 / 1e6 }
 
 /// One copper primitive's shape grown by `grow` on every side — a pad's solder
 /// mask OPENING, which [`board::DesignRules::mask_expansion`] sizes. The same
@@ -434,7 +435,11 @@ fn grown(shape: Shape, grow: i32) -> Shape {
 /// walls. eCAD stores it in a +Y-down frame, so a polygon wound one way there
 /// is wound the other here. `None` for an outline that is not a polygon.
 fn oriented_outline(board: &Board) -> Option<Vec<[f64; 2]>> {
-    let mut outline: Vec<[f64; 2]> = board.outline.iter().copied().map(xy).collect();
+    oriented_outline_points(&board.outline.display_points())
+}
+
+fn oriented_outline_points(points: &[brep_ecad_core::Point]) -> Option<Vec<[f64; 2]>> {
+    let mut outline: Vec<[f64; 2]> = points.iter().copied().map(xy).collect();
     // Board documents may explicitly close their polygon, or repeat a point
     // between segments. Our loops close implicitly. Repeated vertices block
     // ear clipping (the duplicate lies on an ear) and create zero-length walls.
@@ -621,6 +626,7 @@ fn body(name: String, color: [f32; 3], faces: Vec<String>, soup: Soup) -> Option
                 .map(|(i, name)| (i as u64, Some(name)))
                 .collect(),
             mesh: soup.mesh,
+            viewport: None,
             edges: Vec::new(),
             vertices: Vec::new(),
             chord_tolerance: 0.,
@@ -637,9 +643,15 @@ fn body(name: String, color: [f32; 3], faces: Vec<String>, soup: Soup) -> Option
 /// have. Hiding `PCB_Board` in the Scene tree shows the barrels. So there is no
 /// hole rim to draw either: the drilled board is the STEP export's.
 fn substrate(board: &Board) -> Option<Body> {
-    let outline = oriented_outline(board)?;
-    let cutouts = cutout_rings(board);
-    let (lo, hi) = (mm(-board::SUBSTRATE_THICKNESS), 0.);
+    let cutouts: Vec<_> = board.cutouts.iter().map(|c| c.points.display_points()).collect();
+    let cutouts: Vec<_> = cutouts.iter().map(|ring| ring.as_ref()).collect();
+    substrate_from_points(&board.outline.display_points(), &cutouts, board.seating_z_mm(true))
+}
+
+fn substrate_from_points(outline_points: &[brep_ecad_core::Point], cutout_points: &[&[brep_ecad_core::Point]], lo: f64) -> Option<Body> {
+    let outline = oriented_outline_points(outline_points)?;
+    let cutouts: Vec<_> = cutout_points.iter().map(|points| clockwise_ring(points)).collect();
+    let hi = 0.;
     let n = outline.len();
     // The outline's SIDES: the runs between its corners. An outline with no
     // corner at all — a round board — is one side all the way round.
@@ -657,10 +669,10 @@ fn substrate(board: &Board) -> Option<Body> {
     let mut soup = Soup::default();
     // A board with no cutout keeps the ear-clipped caps it always had; one with
     // cutouts takes the even-odd caps a zone's fill uses, which draw holes.
-    let (corners_xy, triangles) = if board.cutouts.is_empty() {
+    let (corners_xy, triangles) = if cutouts.is_empty() {
         (outline.clone(), fan_or_ears(&outline))
     } else {
-        holed_cap(board)
+        holed_cap(outline_points, cutout_points)
     };
     soup.cap(&corners_xy, &triangles, hi, true, 0);
     soup.cap(&corners_xy, &triangles, lo, false, 1);
@@ -716,27 +728,23 @@ fn substrate(board: &Board) -> Option<Body> {
 /// The board's cutouts in millimetres (+Y up), each wound clockwise so walls
 /// swept round it face into the hole.
 fn cutout_rings(board: &Board) -> Vec<Vec<[f64; 2]>> {
-    board
-        .cutouts
-        .iter()
-        .map(|c| {
-            let mut ring: Vec<[f64; 2]> = c.points.iter().copied().map(xy).collect();
-            if signed_area2(&ring) > 0. {
-                ring.reverse();
-            }
-            ring
-        })
-        .collect()
+    board.cutouts.iter().map(|c| clockwise_ring(&c.points.display_points())).collect()
+}
+
+fn clockwise_ring(points: &[brep_ecad_core::Point]) -> Vec<[f64; 2]> {
+    let mut ring: Vec<[f64; 2]> = points.iter().copied().map(xy).collect();
+    if signed_area2(&ring) > 0. {
+        ring.reverse();
+    }
+    ring
 }
 
 /// The substrate's cap for a board with cutouts: the outline and every cutout
 /// as one even-odd region ([`board::zones::fill_triangles`]), as corners in
 /// millimetres (+Y up) and counter-clockwise triangles over them. Corners are
 /// shared, so the cap is watertight and only its rims are outline edges.
-fn holed_cap(board: &Board) -> (Vec<[f64; 2]>, Vec<[usize; 3]>) {
-    let rings: Vec<&[brep_ecad_core::Point]> = std::iter::once(board.outline.as_slice())
-        .chain(board.cutouts.iter().map(|c| c.points.as_slice()))
-        .collect();
+fn holed_cap(outline: &[brep_ecad_core::Point], cutouts: &[&[brep_ecad_core::Point]]) -> (Vec<[f64; 2]>, Vec<[usize; 3]>) {
+    let rings: Vec<_> = std::iter::once(outline).chain(cutouts.iter().copied()).collect();
     let mut corners: Vec<[f64; 2]> = vec![];
     let mut index: BTreeMap<(u64, u64), usize> = BTreeMap::new();
     let mut triangles = vec![];
@@ -798,9 +806,9 @@ fn copper_outline(regions: &[outlines::Region], z: f64) -> Vec<Vec<Vec3>> {
 
 /// The OUTER face of the copper on `layer`: the top of F.Cu, the underside of
 /// B.Cu, and the upper face of an inner layer (which has no outside).
-fn copper_face(layer: u8, layer_count: u8) -> f64 {
-    let (lo, hi) = copper_span(layer, layer_count);
-    if layer > 0 && layer + 1 >= layer_count { lo } else { hi }
+fn copper_face(board: &Board, layer: u8) -> f64 {
+    let (lo, hi) = copper_span(board, layer);
+    if layer > 0 && layer + 1 >= board.layer_count { lo } else { hi }
 }
 
 /// One copper layer: every copper primitive the board carries THROUGH that
@@ -825,7 +833,7 @@ fn copper_layer(
     nets: &[Option<String>],
     layer: u8,
 ) -> Option<Body> {
-    let (lo, hi) = copper_span(layer, board.layer_count);
+    let (lo, hi) = copper_span(board, layer);
     // Grouped in a BTreeMap so the faces come out in one order whatever order
     // the router laid the copper down in: a rebuild that reshuffled them would
     // move every face's metadata key, and a per-net colour the user stored
@@ -862,10 +870,11 @@ fn copper_layer(
             }
         }
         for piece in fill {
-            if piece.outer.len() >= 3 {
-                soup.slab(piece, lo, hi, face);
-                let rings = std::iter::once(&piece.outer)
-                    .chain(&piece.holes)
+            let raw = piece.display_rings();
+            if raw.first().is_some_and(|ring| ring.len() >= 3) {
+                let rings: Vec<_> = raw.iter().map(|ring| ring.as_ref()).collect();
+                soup.slab(&rings, lo, hi, face);
+                let rings = rings.into_iter()
                     .map(|ring| ring.iter().copied().map(xy).collect())
                     .collect();
                 regions.push(outlines::Region::Fill(rings));
@@ -878,7 +887,7 @@ fn copper_layer(
     }
     let mut body = body(name, COPPER_COLOR, faces, soup)?;
     body.aux_from = body.payload.edges.len();
-    for line in copper_outline(&regions, copper_face(layer, board.layer_count)) {
+    for line in copper_outline(&regions, copper_face(board, layer)) {
         let id = body.payload.edges.len() as u64;
         body.payload.edges.push((id, None, line));
     }
@@ -966,12 +975,15 @@ fn mask_layer(board: &Board, top: bool) -> Option<Body> {
         return None;
     }
     let mut soup = Soup::default();
-    let (lo, hi) = side_span(top, 0, LACQUER_TOP);
+    let (foil, mask) = surface_thicknesses_nm(board, top);
+    let (lo, hi) = side_span(board, top, 0, foil + mask);
     if board.cutouts.is_empty() {
         soup.prism(&outline, lo, hi, 0);
     } else {
         // The lacquer has the board's cutouts in it, as the substrate does.
-        let (corners_xy, triangles) = holed_cap(board);
+        let cutouts: Vec<_> = board.cutouts.iter().map(|cutout| cutout.points.display_points()).collect();
+        let cutouts: Vec<_> = cutouts.iter().map(|ring| ring.as_ref()).collect();
+        let (corners_xy, triangles) = holed_cap(&board.outline.display_points(), &cutouts);
         soup.cap(&corners_xy, &triangles, lo, false, 0);
         soup.cap(&corners_xy, &triangles, hi, true, 0);
         soup.walls(&outline, lo, hi, 0);
@@ -979,7 +991,7 @@ fn mask_layer(board: &Board, top: bool) -> Option<Body> {
             soup.walls(&ring, lo, hi, 0);
         }
     }
-    let (open_lo, open_hi) = side_span(top, 0, LACQUER_TOP + board::COPPER_THICKNESS);
+    let (open_lo, open_hi) = side_span(board, top, 0, foil + mask + foil);
     for loop_xy in &apertures {
         soup.prism(loop_xy, open_lo, open_hi, 1);
     }
@@ -1003,7 +1015,8 @@ fn mask_layer(board: &Board, top: bool) -> Option<Body> {
 ///
 /// Reference designators are NOT drawn here; the Gerber legend writes them.
 fn silkscreen(board: &Board, top: bool) -> Option<Body> {
-    let (lo, hi) = side_span(top, LACQUER_TOP, LACQUER_TOP + SILK_THICKNESS);
+    let (foil, mask) = surface_thicknesses_nm(board, top);
+    let (lo, hi) = side_span(board, top, foil + mask, foil + mask + i64::from(SILK_THICKNESS) * 1000);
     let mut soup = Soup::default();
     let layer = if top { GraphicLayer::FrontSilk } else { GraphicLayer::BackSilk };
     // What is drawn on the board itself, then each part's own.
@@ -1052,8 +1065,8 @@ fn via_barrels(board: &Board) -> Option<Body> {
     for via in &board.all_vias() {
         let (from, to) = via.layers(board.layer_count);
         let (lo, hi) = (
-            mm(board::layer_z(to, board.layer_count)),
-            mm(board::layer_z(from, board.layer_count)),
+            board.copper_plane_mm(to),
+            board.copper_plane_mm(from),
         );
         let centre = xy(via.at);
         let inner = mm(via.drill.max(1) / 2).max(1e-4);

@@ -3,7 +3,23 @@
 use super::*;
 use super::super::{Frame, frame_corner::{self, CornerKind, MemberEnd}};
 
+mod nodes;
+
+fn parameters(p:&Value,line:&str) -> Result<Value,String> {
+    let mut section = p.get("sections").and_then(|m|m.get(line)).unwrap_or(&p["section"]).clone();
+    let fields=section.as_object_mut().ok_or("Choose a section")?;
+    for key in fields.keys() {
+        if !matches!(key.as_str(),"profile"|"sectionData"|"insertion"|"width"|"height"|"wall"|"roll"|"offsetX"|"offsetY") {
+            return Err(format!("Unexpected section field {key}"));
+        }
+    }
+    section["id"]=json!("FRAME4");
+    section["path"]=json!(["LINK1:Curve","LINK2:Datum","LINK3:Datum"]);
+    Ok(section)
+}
+
 struct Member {
+    section:Value,
     ends: [MemberEnd;2],
     limits: [Frame;2],
 }
@@ -16,6 +32,7 @@ fn solve(scene: &SceneMap, p: &Value) -> Result<Vec<Member>,String> {
     let lines = p["lines"].as_array().filter(|v| !v.is_empty()).ok_or("Select sketch lines")?;
     let gap = p["gap"].as_f64().filter(|g| g.is_finite() && *g>=0.).ok_or("Enter a nonnegative gap")?;
     let kind = match text(p,"corner") {
+        "PRIORITY" => None,
         "MITER" => Some(CornerKind::Miter),
         "BUTT FIRST" => Some(CornerKind::ButtFirst),
         "BUTT SECOND" => Some(CornerKind::ButtSecond),
@@ -23,6 +40,12 @@ fn solve(scene: &SceneMap, p: &Value) -> Result<Vec<Member>,String> {
         "SQUARE" => return Err("Square ends do not take a corner gap".into()),
         _ => return Err("Choose a corner type".into()),
     };
+    if let Some(input)=p.get("sections") {
+        let overrides=input.as_object().ok_or("Expected section overrides keyed by line")?;
+        for name in overrides.keys() {
+            if !lines.iter().any(|l|l==name.as_str()) { return Err(format!("Section override on absent line {name}")); }
+        }
+    }
     let mut seen = BTreeSet::new();
     let mut members = Vec::new();
     for key in lines {
@@ -33,17 +56,20 @@ fn solve(scene: &SceneMap, p: &Value) -> Result<Vec<Member>,String> {
         };
         if curve.degree != 1 || curve.control_points.len()!=2 { return Err(format!("{name} must be straight")); }
         let [a,b] = curve.domain()?;
-        let ends = frame_corner::member_ends([curve.evaluate(a)?,curve.evaluate(b)?],&p["section"])?;
-        let [start,end] = ends.map(|e| Frame::from_origin_normal(e.node,e.inward));
-        members.push(Member { ends, limits:[start?,end?] });
+        let section=parameters(p,name)?;
+        let ends = frame_corner::member_ends([curve.evaluate(a)?,curve.evaluate(b)?],&section)?;
+        let [start,end] = ends.each_ref().map(|e| Frame::from_origin_normal(e.node,e.inward));
+        members.push(Member { section, ends, limits:[start?,end?] });
     }
-    if let Some(kind) = kind {
+    if p["corner"]=="PRIORITY" || p.get("corners").is_some() {
+        nodes::apply(&mut members,lines,p,gap)?;
+    } else if let Some(kind) = kind {
         let mut paired = BTreeSet::new();
         for i in 0..members.len() {
             for j in i+1..members.len() {
                 for a in 0..2 {
                     for b in 0..2 {
-                        let ends = [members[i].ends[a],members[j].ends[b]];
+                        let ends = [members[i].ends[a].clone(),members[j].ends[b].clone()];
                         if ends[0].node.sub(ends[1].node).length()>1e-7 { continue; }
                         if !paired.insert((i,a)) || !paired.insert((j,b)) {
                             return Err("More than two ends meet here. Select a pair or use square ends".into());
@@ -97,17 +123,9 @@ pub fn create(doc:&mut Value,context:&str,prefix:&str,ids:&[String],params:&Valu
     }
     if prefix.trim().is_empty() { return Err("Enter a member name".into()); }
     let available = lines(doc)?;
-    let mut section = params["section"].clone();
-    let fields = section.as_object_mut().ok_or("Choose a section")?;
-    for key in fields.keys() {
-        if !matches!(key.as_str(),"profile"|"width"|"height"|"wall"|"roll"|"offsetX"|"offsetY") {
-            return Err(format!("Unexpected section field {key}"));
-        }
-    }
     let mut staged = doc.clone();
     let id = &ids[0];
-    section["id"] = json!("FRAME4");
-    section["path"] = json!(["LINK1:Curve","LINK2:Datum","LINK3:Datum"]);
+    let section=parameters(params,"")?;
     let mut layout = params.clone();
     layout["memberParams"] = section.clone();
     layout["prefix"] = json!(prefix);
@@ -141,7 +159,7 @@ pub fn create(doc:&mut Value,context:&str,prefix:&str,ids:&[String],params:&Valu
         p["frameLayout"] = json!(id);
         p["frameIndex"] = json!(i);
         let mut entry:PartsLibraryEntry = serde_json::from_value(staged["partsLibrary"][&name].take()).map_err(|e|e.to_string())?;
-        entry.document["features"].as_array_mut().unwrap().push(json!({"type":"FRAME","inputParams":section}));
+        entry.document["features"].as_array_mut().unwrap().push(json!({"type":"FRAME","inputParams":solved[i].section}));
         entry.document["featureCounter"] = json!(4);
         rebuild(&mut entry)?;
         staged["partsLibrary"][&name] = serde_json::to_value(entry).map_err(|e|e.to_string())?;
@@ -153,13 +171,14 @@ pub fn create(doc:&mut Value,context:&str,prefix:&str,ids:&[String],params:&Valu
 /// Coordinates in the directed stock frame remove the world pose. Two
 /// different layout lengths may yield the same blank after trimming.
 struct Blank {
+    section:Value,
     pose: Pose,
     shape: [f64;5],
 }
 
 impl Member {
     fn blank(&self) -> Result<Blank,String> {
-        let e = self.ends[0];
+        let e = &self.ends[0];
         let (x,y,z) = (e.width_axis,e.height_axis,e.inward);
         let mut shape = [0.;5];
         let mut origin = e.centre;
@@ -173,12 +192,12 @@ impl Member {
             shape[2+i*2] = n.dot(y)/d;
         }
         let pose = Pose { elements:[x.x,y.x,z.x,origin.x,x.y,y.y,z.y,origin.y,x.z,y.z,z.z,origin.z,0.,0.,0.,1.] };
-        Ok(Blank {pose,shape})
+        Ok(Blank {pose,shape,section:self.section.clone()})
     }
 }
 
 fn equal(a:&Blank,b:&Blank) -> bool {
-    a.shape.iter().zip(b.shape).all(|(x,y)|(x-y).abs()<1e-10)
+    a.section==b.section && a.shape.iter().zip(b.shape).all(|(x,y)|(x-y).abs()<1e-10)
 }
 
 fn split_part(template:&PartsLibraryEntry,layout:&str,index:usize,line:&str,target:&str) -> PartsLibraryEntry {
@@ -220,7 +239,7 @@ pub(in crate::feature_pipeline) fn prepare(req:&HistoryRequest) -> Result<Option
                 let target = extract_id(p);
                 let owner = history[0]["inputParams"]["context"]["occurrence"]==target;
                 let plain = history.len()==4 && entry.document["metadata"].is_null()
-                    && history[3]["inputParams"]==layout.input_params["memberParams"];
+                    && history[3]["inputParams"]==blank.section;
                 let same = leaders.iter().find(|(other,name)|equal(other,&blank) &&
                     (*name==part || (plain && map.get(name).is_some_and(|e|features(&e.document).len()==4
                         && e.document["metadata"].is_null() && features(&e.document)[3]["inputParams"]==history[3]["inputParams"]))));

@@ -177,18 +177,6 @@ fn native(s: &NurbsSurface, reserve: f64) -> Option<Support> {
     })
 }
 
-/// `BREP_SOUNDNESS_CERTIFICATE_RING_CAPS` (default on; `=0` restores): a horizontal cap on a
-/// raw affine plane may be bounded by more than one loop (the annular flat of
-/// a bored revolution built as a plane with its two rims,
-/// `BREP_REVOLVE_FULL_FLAT_CAP`; the polar cap it replaces holds the same
-/// annulus in one loop across its seam). Nothing the proof says of a cap reads
-/// how many loops bound it: the cap is a piece of the plane z = h whatever its
-/// loops, every loop's trim controls stay in the stored carrier, and every
-/// loop's edges are bounded at z = h.
-fn ring_caps_on() -> bool {
-    crate::switch!("BREP_SOUNDNESS_CERTIFICATE_RING_CAPS", true)
-}
-
 pub fn bounded_wire(face: &FaceRecord) -> bool {
     face.loops.len() == 1 && bounded_wires(face)
 }
@@ -401,9 +389,15 @@ pub fn certifies(solid: &BrepSolid, options: SelfIntersectionOptions) -> bool {
         }
         let mut caps = Vec::new();
         let mut sides = Vec::new();
-        let ring_caps = ring_caps_on();
+        // RING CAPS: a horizontal cap on a raw affine plane may be bounded by
+        // more than one loop (the annular flat of a bored revolution built as
+        // a plane with its two rims; the polar cap it replaces holds the same
+        // annulus in one loop across its seam). Nothing the proof says of a
+        // cap reads how many loops bound it: the cap is a piece of the plane
+        // z = h whatever its loops, every loop's trim controls stay in the
+        // stored carrier, and every loop's edges are bounded at z = h.
         for f in faces {
-            if !(bounded_wire(f) || (ring_caps && bounded_wires(f))) {
+            if !(bounded_wire(f) || bounded_wires(f)) {
                 return None;
             }
             let s = &f.surface;
@@ -429,7 +423,7 @@ pub fn certifies(solid: &BrepSolid, options: SelfIntersectionOptions) -> bool {
                     return None;
                 }
                 // More than one loop: a raw affine cap only, and only when asked.
-                if f.loops.len() != 1 && !(ring_caps && affine) {
+                if f.loops.len() != 1 && !affine {
                     return None;
                 }
                 // Native polar caps charge constructor roundoff above. A raw

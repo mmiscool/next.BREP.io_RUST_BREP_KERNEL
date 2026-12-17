@@ -182,7 +182,7 @@ fn built(
             .iter()
             .map(|curve| {
                 let mut moved = curve.clone();
-                for cp in moved.control_points.iter_mut() {
+                for cp in moved.control_points_mut() {
                     cp.x += shift.x * cp.w;
                     cp.y += shift.y * cp.w;
                     cp.z += shift.z * cp.w;

@@ -1,7 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:brep="https://brep.io/icons"
      viewBox="0 0 24 24" width="24" height="24" brep:glyph-name="icon_assembly_links" brep:unicode="E123">
-  <path d="M5 4v14h5M5 8h5" fill="none" stroke="#435d78" stroke-width="2"/>
-  <circle cx="5" cy="4" r="3" fill="#3185bd"/>
-  <rect x="10" y="5" width="12" height="6" rx="2" fill="#279879"/>
-  <rect x="10" y="15" width="12" height="6" rx="2" fill="#3185bd"/>
+  <!-- Link tree with a single source feeding two occurrences. -->
+  <path d="M6 9V19H14M6 10H10V5H14" style="fill:none" stroke="#3d86c4" stroke-width="2.2" stroke-linejoin="round"/>
+  <g stroke-width="1.2" stroke-linejoin="round">
+    <path d="M1 5 6 2 10 5V10L5 13 1 10Z" fill="#f0b840" stroke="#7a4d10"/>
+    <path d="M1 5 6 2 10 5 5 8Z" fill="#ffd977" stroke="#7a4d10"/>
+    <path d="M5 8V13" style="fill:none" stroke="#7a4d10"/>
+    <path d="M14 3.5 19 1 23 3.5V8L18 10.5 14 8ZM14 16 19 13.5 23 16V20.5L18 23 14 20.5Z" fill="#8b6fd4" stroke="#3d2a6b"/>
+    <path d="M14 3.5 19 1 23 3.5 18 6ZM14 16 19 13.5 23 16 18 18.5Z" fill="#c9b6f0" stroke="#3d2a6b"/>
+    <path d="M18 6V10.5M18 18.5V23" style="fill:none" stroke="#3d2a6b"/>
+  </g>
 </svg>

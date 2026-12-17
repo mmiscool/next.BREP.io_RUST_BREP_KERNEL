@@ -40,7 +40,12 @@ use crate::{Aabb, KernelRefusal, NurbsCurve, NurbsSurface, Vec4};
 
 /// `BREP_WORKING_SCALE` (default on, `=0` off): operations on a model of box
 /// diagonal below [`FIRING_DIAGONAL`] run at a power-of-two working scale.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn enabled() -> bool {
+    working_scale_switch()
+}
+
+fn working_scale_switch() -> bool {
     crate::switch!("BREP_WORKING_SCALE", true)
 }
 
@@ -69,7 +74,7 @@ const SMALLEST_DIAGONAL: f64 = 1e-150;
 /// operands already at working scale have a diagonal of at least 1 and are
 /// left alone.
 pub fn guard_factor(bounds: Aabb) -> Option<f64> {
-    if !enabled() {
+    if !working_scale_switch() {
         return None;
     }
     factor_for_diagonal(bounds.diagonal())
@@ -82,8 +87,7 @@ pub fn guard_factor(bounds: Aabb) -> Option<f64> {
 /// carrier parameters and their pcurves through [`scale_operand`].
 pub fn large_guard_factor(bounds: Aabb) -> Option<f64> {
     let diagonal = bounds.diagonal();
-    if !enabled() || !crate::switch!("BREP_LARGE_WORKING_SCALE", true)
-        || !diagonal.is_finite() || diagonal <= 64.0 {
+    if !working_scale_switch() || !diagonal.is_finite() || diagonal <= 64.0 {
         return None;
     }
     let mut factor = 1.0;

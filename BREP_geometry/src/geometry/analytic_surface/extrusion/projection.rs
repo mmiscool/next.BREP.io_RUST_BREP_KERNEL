@@ -2,18 +2,12 @@ use super::*;
 
 /// An extrusion's profile reduced into the plane perpendicular to its direction, held on its
 /// surface (`NurbsSurface::held_extrusion_profile`) so the closed form does not rebuild the reduced
-/// curve, and the projector does not re-hash it, on every projection (`BREP_EXTRUSION_HELD_PROFILE`).
+/// curve, and the projector does not re-hash it, on every projection.
 #[derive(Clone, Debug)]
 pub struct ReducedProfile {
     axis: Vec3,
     origin: Vec3,
     held: crate::projection::HeldCurve,
-}
-
-/// `BREP_EXTRUSION_HELD_PROFILE` (default on since its promotion; `=0` rebuilds it every call): the extrusion closed form projects onto a reduced
-/// profile held on the surface, for the same answer as the one it rebuilds every call.
-fn held_profile_enabled() -> bool {
-    switch!("BREP_EXTRUSION_HELD_PROFILE", true)
 }
 
 /// `BREP_EXTRUSION_HELD_PROFILE_CHECK=1`: project both ways and stop on any difference.
@@ -47,19 +41,17 @@ impl ExtrusionStructure {
     /// whose free foot is inside. The general surface solver handles that
     /// constrained problem, including its boundary curves.
     pub fn project(&self, surface: &NurbsSurface, point: Vec3) -> Option<SurfaceProjection> {
-        let (on, check) = (held_profile_enabled(), held_profile_check());
-        if on || check {
-            if let Some(held) = surface.held_extrusion_profile(self) {
-                let answer = held.and_then(|reduced| self.project_reduced(surface, point, reduced));
-                if check {
-                    let fresh = self.reduce(false).and_then(|reduced| self.project_reduced(surface, point, &reduced));
-                    let bits = |a: &Option<SurfaceProjection>| a.as_ref().map(|p| [p.u, p.v, p.point.x, p.point.y, p.point.z, p.distance].map(f64::to_bits));
-                    if bits(&answer) != bits(&fresh) {
-                        panic!("extrusion held profile check: held {answer:?} differs from rebuilt {fresh:?} at {point:?}");
-                    }
+        let check = held_profile_check();
+        if let Some(held) = surface.held_extrusion_profile(self) {
+            let answer = held.and_then(|reduced| self.project_reduced(surface, point, reduced));
+            if check {
+                let fresh = self.reduce(false).and_then(|reduced| self.project_reduced(surface, point, &reduced));
+                let bits = |a: &Option<SurfaceProjection>| a.as_ref().map(|p| [p.u, p.v, p.point.x, p.point.y, p.point.z, p.distance].map(f64::to_bits));
+                if bits(&answer) != bits(&fresh) {
+                    panic!("extrusion held profile check: held {answer:?} differs from rebuilt {fresh:?} at {point:?}");
                 }
-                return answer;
             }
+            return answer;
         }
         let reduced = self.reduce(false)?;
         self.project_reduced(surface, point, &reduced)

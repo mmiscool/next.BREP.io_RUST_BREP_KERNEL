@@ -20,7 +20,12 @@ impl CertifiedPrimitive {
     }
 }
 
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn primitive_certificate_enabled() -> bool {
+    primitive_certificate_enabled_switch()
+}
+
+pub(crate) fn primitive_certificate_enabled_switch() -> bool {
     // Promoted after the 98/144-case byte census. Explicit =0 restores the
     // full constructor validator; eligibility never changes geometry or errors.
     switch!(live "BREP_CERTIFIED_PRIMITIVES", true)
@@ -173,7 +178,7 @@ pub fn make_sphere_brep_framed(
     profile.lap("construct");
     // The pole/seam topology above is fixed. A caller-selected seam keeps the
     // full validator until that separate construction is certified as well.
-    if primitive_certificate_enabled() && seam_direction.is_none()
+    if primitive_certificate_enabled_switch() && seam_direction.is_none()
         && primitive_domain(center, &[radius], Some(polar_axis)) {
         return Ok(CertifiedPrimitive { solid }.accept());
     }
@@ -265,7 +270,7 @@ pub fn make_torus_brep(
     profile.lap("construct");
     // Positive clearance makes the periodic tube a ring torus, not a horn or
     // spindle. Near-horn numerics keep the original validation path.
-    if primitive_certificate_enabled()
+    if primitive_certificate_enabled_switch()
         && major_radius - minor_radius >= minor_radius * 1e-3
         && primitive_domain(center, &[major_radius, minor_radius], Some(axis_direction)) {
         return Ok(CertifiedPrimitive { solid }.accept());

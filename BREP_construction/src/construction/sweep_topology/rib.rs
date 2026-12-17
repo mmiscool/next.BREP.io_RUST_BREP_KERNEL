@@ -905,10 +905,10 @@ fn join_free_offset(
     }
     let last = curve.control_points.len() - 1;
     if !matches!(at_start, OffsetEnd::Extend(_)) {
-        curve.control_points[0] = Vec4::from_point(start, 1.0);
+        curve.control_points_mut()[0] = Vec4::from_point(start, 1.0);
     }
     if !matches!(at_end, OffsetEnd::Extend(_)) {
-        curve.control_points[last] = Vec4::from_point(end, 1.0);
+        curve.control_points_mut()[last] = Vec4::from_point(end, 1.0);
     }
     if let OffsetEnd::Extend(point) = at_start {
         let [t0, _] = curve.domain().or_refuse(KernelStage::Fragment, "domain")?;

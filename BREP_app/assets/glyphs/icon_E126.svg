@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:brep="https://brep.io/icons"
+     viewBox="0 0 24 24" width="24" height="24" brep:glyph-name="structural_member" brep:unicode="E126">
+  <!-- The end of the I section faces the saw. -->
+  <g stroke="#7a4d10" stroke-width="1.2" stroke-linejoin="round">
+    <path d="M1 17 12 12H23L12 17Z" fill="#ffd977"/>
+    <path d="M12 17 23 12V15L12 20Z" fill="#d4901f"/>
+    <path d="M8 9 19 4V12L8 17Z" fill="#d4901f"/>
+    <path d="M1 6 12 1H23L12 6Z" fill="#ffd977"/>
+    <path d="M12 6 23 1V4L12 9Z" fill="#d4901f"/>
+    <path d="M1 6H12V9H8V17H12V20H1V17H5V9H1Z" fill="#f0b840"/>
+  </g>
+</svg>

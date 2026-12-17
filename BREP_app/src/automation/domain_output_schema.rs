@@ -27,6 +27,12 @@ pub(super) fn kicad_part_add() -> Value {
         "pads":{"type":"integer","minimum":0},"model":maybe,"notes":array(text)}), &[])
 }
 #[cfg(not(target_arch = "wasm32"))]
+pub(super) fn kicad_project_check() -> Value {
+    let text=json!({"type":"string"});
+    let refusal=closed_object_optional(json!({"file":text,"item":text,"reason":text}), &[]);
+    closed_object_optional(json!({"refusals":array(refusal),"warnings":array(text)}), &[])
+}
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn kicad_library_search() -> Value {
     let text=json!({"type":"string"});let count=json!({"type":"integer","minimum":0});
     let folder=closed_object_optional(json!({"path":text,"from":text,"exists":{"type":"boolean"}}), &[]);

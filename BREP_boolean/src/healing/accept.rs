@@ -409,6 +409,7 @@ fn scan(solid: &BrepSolid, entry: &str) -> Result<SelfIntersectionReport, Kernel
 /// did not settle them either (`brep/soundness/resolve.rs`). It is refused,
 /// naming the face pairs and why each stayed open. A report that is flagged is
 /// left to the crossing and fold refusals, which say what is wrong.
+#[allow(deprecated)] // calls a reader deprecated in 0.40.0 until it is removed
 pub fn undecided_refusal(report: &SelfIntersectionReport, entry: &str) -> Option<KernelRefusal> {
     if !crate::soundness::resolve::enabled() || !crate::soundness::resolve::refuse_enabled() {
         return None;
@@ -2537,10 +2538,8 @@ fn split_and_drop(
 
     // Several drops verified: the rebuilt bodies cannot say which material the
     // crossing enclosed, but the body that crossed itself can. Its winding
-    // number decides (`winding_choice`); `BREP_HEAL_WINDING_DECIDES=0` restores
-    // the refusal.
-    let winding_decides = switch!("BREP_HEAL_WINDING_DECIDES", true);
-    if verified.len() > 1 && winding_decides {
+    // number decides (`winding_choice`).
+    if verified.len() > 1 {
         let pieces: Vec<usize> = pieces_a.iter().chain(pieces_b.iter()).copied().collect();
         if let Some(index) = winding_choice(solid, &fragments, &pieces, &verified) {
             if trace_on() {
@@ -2627,7 +2626,6 @@ struct Candidate {
     retrimmed: Vec<u64>,
     solid: BrepSolid,
 }
-
 
 /// Which of several verified drops is the body that crossed itself meant to
 /// be? Its material is where its WINDING NUMBER is at least one: two holes

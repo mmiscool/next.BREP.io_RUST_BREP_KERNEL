@@ -162,10 +162,10 @@ pub fn thicken_sheet_faces(faces: &[BrepSolid], thickness: f64, corners: OffsetC
 
     // the slabs, face by face
     let mut parts = Vec::new();
-    // `BREP_THICKEN_GLUE`: each part's container (a point set whose hull holds
+    // Each part's container (a point set whose hull holds
     // it; `None` reads a polyhedral part's own vertices), and whether the
     // parts can be glued at all
-    let mut glueable = thicken_glue_on();
+    let mut glueable = true;
     for (_, face) in &records {
         let loops: Vec<Vec<NurbsCurve>> = face.loops.iter().map(|record| record.coedges.iter().map(|coedge| coedge.pcurve.clone()).collect()).collect();
         let along = if face.same_sense { thickness } else { -thickness };
@@ -291,19 +291,6 @@ pub fn thicken_sheet_faces(faces: &[BrepSolid], thickness: f64, corners: OffsetC
     let mut operands = vec![united];
     operands.extend(cuts);
     boolean_operation_nary(&operands, BooleanOperation::Subtract)
-}
-
-/// `BREP_THICKEN_GLUE` (default on since the promotion of
-/// 2026-11-20; `=0` restores the union): the parts of a sheet thickened across
-/// open creases only (slabs, crease fills, corner fills; no closing or smooth
-/// crease, no cut, no wedge past an axis) touch only along whole faces, a
-/// slab's end against a fill's flat side, a fill's end against a corner's.
-/// Their union is then their faces with each touching pair dropped, sewn and
-/// its coplanar neighbours merged, which [`glue_parts`] builds without the
-/// union's imprint. thicken/open-box-outward-rounded: seventeen parts, about
-/// 0.38 s of its 0.57 s in the union's imprint (host).
-fn thicken_glue_on() -> bool {
-    switch!("BREP_THICKEN_GLUE", true)
 }
 
 

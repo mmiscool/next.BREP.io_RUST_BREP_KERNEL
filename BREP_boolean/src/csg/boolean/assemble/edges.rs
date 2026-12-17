@@ -47,10 +47,8 @@ pub fn worst_residual(curve: &NurbsCurve, t0: f64, t1: f64, surfaces: &[&NurbsSu
 }
 
 pub fn worst_residual_uncached(curve: &NurbsCurve, t0: f64, t1: f64, surfaces: &[&NurbsSurface]) -> Result<f64, KernelRefusal> {
-    if segment_residual_enabled() {
-        if let Some(worst) = segment_plane_residual(curve, t0, t1, surfaces)? {
-            return Ok(worst);
-        }
+    if let Some(worst) = segment_plane_residual(curve, t0, t1, surfaces)? {
+        return Ok(worst);
     }
     let stations = carrier_stations(curve, t0, t1);
     RESIDUAL_WORK.with(|work| {
@@ -68,9 +66,7 @@ pub fn worst_residual_uncached(curve: &NurbsCurve, t0: f64, t1: f64, surfaces: &
     Ok(worst)
 }
 
-/// Lane O row 14 (2026-10-28; on by default since the batch 4 promotion,
-/// `BREP_RECONSTRUCT_SEGMENT_RESIDUAL=0` takes the stations): a straight edge
-/// on affine plane carriers in closed form. The plane's unclamped foot `(u, v)` is affine in the point, so
+/// A straight edge on affine plane carriers in closed form. The plane's unclamped foot `(u, v)` is affine in the point, so
 /// when both ends' feet lie inside the patch domain every foot of the segment
 /// does, the projector clamps nothing, and the distance to the plane is the
 /// absolute value of an affine function of the parameter: its worst lies at an
@@ -116,11 +112,6 @@ pub fn segment_plane_residual(curve: &NurbsCurve, t0: f64, t1: f64, surfaces: &[
     }
     Ok(Some(worst))
 }
-
-fn segment_residual_enabled() -> bool {
-    switch!("BREP_RECONSTRUCT_SEGMENT_RESIDUAL", true)
-}
-
 
 /// Uniform stations alone alias inherited polygon vertices. Include each
 /// represented knot span's quarters in both entry and candidate checks.

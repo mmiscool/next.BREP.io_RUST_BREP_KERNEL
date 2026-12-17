@@ -966,10 +966,9 @@ fn whole_least(tube: &Tube, q: Vec3, own: f64, range: f64) -> (f64, f64) {
     let count = 1024usize;
     let h = range / count as f64;
     let times: Vec<f64> = (0..=count).map(|k| tube.from + h * k as f64).collect();
-    let values: Vec<f64> = match whole_poses_on().then(|| whole_poses(tube, &times)) {
-        Some(poses) => poses.iter().map(|pose| tube.reach_at(pose, q)).collect(),
-        None => times.iter().map(|&t| tube.reach(q, t)).collect(),
-    };
+    // The sample poses are those kept for the tube's motion at the same
+    // times (a kept pose is the motion's pose at the very same time).
+    let values: Vec<f64> = whole_poses(tube, &times).iter().map(|pose| tube.reach_at(pose, q)).collect();
     let mut minima: Vec<usize> = (0..=count).filter(|&k| (k == 0 || values[k] <= values[k - 1]) && (k == count || values[k] <= values[k + 1])).collect();
     minima.sort_by(|&x, &y| values[x].total_cmp(&values[y]));
     let mut best = (f64::INFINITY, own);
@@ -1006,14 +1005,6 @@ fn whole_least(tube: &Tube, q: Vec3, own: f64, range: f64) -> (f64, f64) {
     }
     // No competitor at all: depth +∞ (uncovered), as the engine's sampled read.
     best
-}
-
-/// Whether the whole read takes its sample poses from those kept for the
-/// tube's motion at the same times (default on, `BREP_TUBE_WHOLE_POSES=0`
-/// builds each again; the same distances, bit for bit: a kept pose is the
-/// motion's pose at the very same time).
-fn whole_poses_on() -> bool {
-    crate::switch!("BREP_TUBE_WHOLE_POSES", true)
 }
 
 /// Poses kept on the thread: the motion's and the times' bits, and the poses.

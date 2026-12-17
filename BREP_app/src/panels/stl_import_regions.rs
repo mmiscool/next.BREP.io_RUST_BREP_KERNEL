@@ -305,7 +305,7 @@ impl RegionView {
                 mesh.face_ids.push(face as u32);
             }
         }
-        let payload = brep_kernel::DisplaySolidPayload { faces, mesh, edges: Vec::new(), vertices: Vec::new(), chord_tolerance: 0.0 };
+        let payload = brep_kernel::DisplaySolidPayload { faces, mesh, viewport: None, edges: Vec::new(), vertices: Vec::new(), chord_tolerance: 0.0 };
         self.display = Some(brep_render::scene::solid_display_from_payload(REGION_SOLID, payload));
         self.painted.clear();
     }

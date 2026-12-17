@@ -30,15 +30,6 @@ pub fn fit_parameter(value: f64, minimum: f64, maximum: f64, closed: bool) -> f6
     }
 }
 
-/// Escape hatch for tamper-verification: `BREP_PROJECTION_WITNESS=0` restores
-/// the pre-2026-09-14 answer — the Newton walk from the nearest seed and
-/// nothing else — so a fixture that depends on the rescue can be shown to
-/// depend on it. Read once; the projector is called about a million times in
-/// one boolean.
-fn witness_rescue_enabled() -> bool {
-    switch!("BREP_PROJECTION_WITNESS", true)
-}
-
 /// Squared distance from `point` to the SEGMENT `a`-`b`.
 ///
 /// The seed sweep's consecutive samples are the segments of a polyline that
@@ -125,28 +116,24 @@ fn bracketed_nearest(curve: &NurbsCurve, point: Vec3, low: f64, high: f64) -> Re
 }
 
 pub fn project_point_to_curve(curve: &NurbsCurve, point: Vec3) -> Result<CurveProjection, String> {
-    if projection_memo_enabled() {
-        if let Some(key) = straight_projection_key(curve, point) {
-            if let Some(hit) = PROJECTION_MEMO.with(|memo| memo.borrow().get(&key).copied()) {
-                return Ok(hit);
-            }
-            let projection = project_point_to_curve_uncached(curve, point)?;
-            PROJECTION_MEMO.with(|memo| {
-                let mut memo = memo.borrow_mut();
-                if memo.len() >= PROJECTION_MEMO_ENTRIES {
-                    memo.clear();
-                }
-                memo.insert(key, projection);
-            });
-            return Ok(projection);
+    if let Some(key) = straight_projection_key(curve, point) {
+        if let Some(hit) = PROJECTION_MEMO.with(|memo| memo.borrow().get(&key).copied()) {
+            return Ok(hit);
         }
+        let projection = project_point_to_curve_uncached(curve, point)?;
+        PROJECTION_MEMO.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            if memo.len() >= PROJECTION_MEMO_ENTRIES {
+                memo.clear();
+            }
+            memo.insert(key, projection);
+        });
+        return Ok(projection);
     }
     project_point_to_curve_uncached(curve, point)
 }
 
-/// PROJECTION MEMO (lane O row 22, 2026-10-29; on by default since the batch 6
-/// promotion, `BREP_PROJECTION_MEMO=0` projects every call). The projector is a pure function of the curve's net and the
-/// point. On the D2 outward shells every one of its 512 calls a shell call
+/// The projector is a pure function of the curve's net and the point. On the D2 outward shells every one of its 512 calls a shell call
 /// projects onto a straight two-point edge, and 209 of them repeat a call
 /// already made (the section's pierces, its ambiguity reads and the endpoint
 /// exchange re-project the same points; counted). A straight curve's
@@ -172,17 +159,12 @@ pub fn straight_projection_key(curve: &NurbsCurve, point: Vec3) -> Option<[u64; 
     ])
 }
 
-fn projection_memo_enabled() -> bool {
-    switch!("BREP_PROJECTION_MEMO", true)
-}
-
-
 // Immutable slices avoid retaining Vec spare capacity: cached sample payload
 // is at most 8 MiB per thread, plus at most 4096 map entries and Rc headers.
 type CurveSeeds = std::rc::Rc<SeedSet>;
 
 /// A curve's seed samples in their original sequence, and the boxes of consecutive blocks of them
-/// for [`blocked_seed_scan`] (`BREP_CURVE_SEED_BLOCKS`).
+/// for [`blocked_seed_scan`].
 #[derive(Clone)]
 pub(crate) struct SeedSet {
     samples: Box<[(f64, Vec3)]>,
@@ -225,13 +207,6 @@ impl SeedSet {
         }
         Self { samples: samples.into_boxed_slice(), blocks: blocks.into_boxed_slice() }
     }
-}
-
-/// `BREP_CURVE_SEED_BLOCKS` (default on since its promotion; `=0` scans every sample): the curve projector's seed scan reads only the blocks of
-/// samples whose box can hold the nearest sample or the nearest segment ([`blocked_seed_scan`]),
-/// for the same answer as the scan of every sample.
-fn seed_blocks_enabled() -> bool {
-    switch!("BREP_CURVE_SEED_BLOCKS", true)
 }
 
 /// `BREP_CURVE_SEED_BLOCKS_CHECK=1`: run both scans and stop on any difference.
@@ -371,7 +346,7 @@ fn visit_curve_seeds(curve: &NurbsCurve, start: f64, end: f64, mut visit: impl F
 /// Newton iterations and tie breaking. The content key includes every knot
 /// and homogeneous control bit; failed sampling is never retained.
 fn cached_curve_seeds(curve: &NurbsCurve, start: f64, end: f64) -> Result<Option<CurveSeeds>, String> {
-    if !switch!("BREP_CURVE_PROJECTION_SEEDS", true) { return Ok(None); }
+
     // Avoid allocating a giant one-off vector even when it would not be kept.
     let bound = curve.knots.len().saturating_add(1).saturating_mul(4usize.max(curve.degree + 2).saturating_add(1));
     if bound > CURVE_SEED_BUDGET { return Ok(None); }
@@ -438,7 +413,7 @@ impl HeldCurve {
     /// projector's own memo, and a curve whose samples are not held goes the projector's way.
     pub fn project(&self, point: Vec3) -> Result<CurveProjection, String> {
         match &self.seeds {
-            Some(seeds) if !(projection_memo_enabled() && straight_projection_key(&self.curve, point).is_some()) => {
+            Some(seeds) if straight_projection_key(&self.curve, point).is_none() => {
                 project_point_to_curve_seeded(&self.curve, point, Some(seeds))
             }
             _ => project_point_to_curve(&self.curve, point),
@@ -482,7 +457,7 @@ fn project_point_to_curve_seeded(curve: &NurbsCurve, point: Vec3, seeds: Option<
         }
         previous = Some((parameter, sample));
     };
-    match seeds.filter(|set| !set.samples.is_empty() && (seed_blocks_enabled() || seed_blocks_check())) {
+    match seeds.filter(|set| !set.samples.is_empty()) {
         Some(set) => {
             let scan = if seed_blocks_check() {
                 let linear = linear_seed_scan(&set.samples, point, start);
@@ -578,7 +553,6 @@ fn project_point_to_curve_seeded(curve: &NurbsCurve, point: Vec3, seeds: Option<
     // nothing better leaves the answer exactly where it was.
     const WITNESS_FACTOR: f64 = 2.0;
     if witness_distance_squared * (WITNESS_FACTOR * WITNESS_FACTOR) < best_distance_squared
-        && witness_rescue_enabled()
     {
         let bracketed = bracketed_nearest(curve, point, witness_low, witness_high)?;
         let polished = curve_newton(
@@ -697,26 +671,23 @@ fn surface_newton_impl(
     // cannot improve (every state of the stretch has been read, and the
     // comparison is strict), and the state the cap would leave is the stretch's
     // state at the cap's index. Take that state now instead of walking there
-    // (`BREP_PROJECTION_NEWTON_CYCLE_EXIT`, default on; `=0` walks). Measured
+    // by indexing the recorded states. Measured
     // on one import with fitted high-degree carriers and the projected-foot
     // refine on: about one Newton call in eighteen ran to the cap, those calls
     // held half of all Newton iterations, and at least three in five of them
     // were repeating a stretch of eight states or fewer.
-    let cycle_exit = switch!("BREP_PROJECTION_NEWTON_CYCLE_EXIT", true);
     let mut trail = [(0u64, 0u64); MAX_NEWTON_ITERATIONS];
     for iteration in 0..MAX_NEWTON_ITERATIONS {
-        if cycle_exit {
-            let state = (u.to_bits(), v.to_bits());
-            if let Some(first) = trail[..iteration].iter().position(|earlier| *earlier == state) {
-                let period = iteration - first;
-                let (last_u, last_v) = trail[first + (MAX_NEWTON_ITERATIONS - first) % period];
-                u = f64::from_bits(last_u);
-                v = f64::from_bits(last_v);
-                crate::work_counts::add(|c| c.newton_iterations += (MAX_NEWTON_ITERATIONS - iteration) as u64);
-                break;
-            }
-            trail[iteration] = state;
+        let state = (u.to_bits(), v.to_bits());
+        if let Some(first) = trail[..iteration].iter().position(|earlier| *earlier == state) {
+            let period = iteration - first;
+            let (last_u, last_v) = trail[first + (MAX_NEWTON_ITERATIONS - first) % period];
+            u = f64::from_bits(last_u);
+            v = f64::from_bits(last_v);
+            crate::work_counts::add(|c| c.newton_iterations += (MAX_NEWTON_ITERATIONS - iteration) as u64);
+            break;
         }
+        trail[iteration] = state;
         crate::work_counts::add(|c| c.newton_iterations += 1);
         let derivatives = surface.derivatives_small(u, v, if lazy { 0 } else { 2 })?;
         let residual = derivatives[0][0].sub(point);
@@ -842,10 +813,8 @@ pub fn project_point_to_surface(
             return Ok(projection);
         }
     }
-    if switch!("BREP_EXTRUSION_PROJECTION", true) {
-        if let Some(projection) = surface.linear_extrusion().and_then(|e| e.project(surface,point)) {
-            return Ok(projection);
-        }
+    if let Some(projection) = surface.linear_extrusion().and_then(|e| e.project(surface, point)) {
+        return Ok(projection);
     }
     project_point_to_surface_general(surface, point)
 }
@@ -870,10 +839,8 @@ pub fn project_point_to_surface_local(
             return Ok(projection);
         }
     }
-    if switch!("BREP_EXTRUSION_PROJECTION", true) {
-        if let Some(projection) = surface.linear_extrusion().and_then(|e| e.project(surface, point)) {
-            return Ok(projection);
-        }
+    if let Some(projection) = surface.linear_extrusion().and_then(|e| e.project(surface, point)) {
+        return Ok(projection);
     }
     project_point_to_surface_from_nearest_seed(surface, point)
 }
@@ -1312,55 +1279,21 @@ impl SampleBlock {
     }
 }
 
-/// `BREP_PROJECTION_PRUNED_SCAN=0` scans every sample, as before 2026-11-10,
-/// for a same-binary A/B. Read once per process.
-fn pruned_scan() -> bool {
-    switch!("BREP_PROJECTION_PRUNED_SCAN", true)
-}
-
 /// Replace `best` with the grid's nearest sample when that is strictly nearer,
 /// the first such in scan order: the bits of the linear scan, which this was
 /// until 2026-11-10. A run is skipped only when its box's floor is not below
 /// the distance held, so none of its samples could have replaced it (the
-/// strict `<`), or lies above the bound read first ([`bound_first_scan`]),
+/// strict `<`), or lies above the bound read first ([`nearest_sample_groups`]),
 /// and the runs are visited in scan order. ABC 00027566's
 /// 166-span rational faces take the dense fallback on 71% of their pcurve
 /// probes (the first Newton not converged), each scanning 22.7k samples: 9.1 s
 /// of a face's 11.5 s of local answers.
 fn nearest_sample(grid: &SampleGrid, point: Vec3, best: &mut NewtonResult) {
-    if !grid.tree.is_empty() && scan_tree() && pruned_scan() && bound_first_scan() {
+    if !grid.tree.is_empty() {
         nearest_sample_tree(grid, point, best);
         return;
     }
-    nearest_sample_with(grid, point, best, pruned_scan(), bound_first_scan());
-}
-
-/// `BREP_PROJECTION_SCAN_TREE=0` scans through the two levels of groups and
-/// runs alone, as before 2026-11-11, for a same-binary A/B. Read once per
-/// process.
-///
-/// With it on, a grid built with a tree ([`SampleGrid::with_tree`]: the dense
-/// grid, when it has more than one group) is scanned through
-/// [`SampleGrid::tree`]. ABC 00027566's dense fallback on its 166-span faces
-/// passed 52 of 287 group boxes per call (a group is a strip across the
-/// surface, and many strips' boxes hold a point on it) and then read 1680 run
-/// floors to scan 0.65 runs, never improving the answer it held: 26 s of floors
-/// at one pcurve site.
-fn scan_tree() -> bool {
-    switch!("BREP_PROJECTION_SCAN_TREE", true)
-}
-
-/// `BREP_PROJECTION_SCAN_HINT=0` reads the bound from the descent alone, as
-/// before 2026-11-11, for a same-binary A/B. Read once per process.
-///
-/// With it on, a bound-first scan also reads the run that held the answer of
-/// the last scan of the same grid on this thread. Consecutive queries are
-/// mostly neighbours (a pcurve's probes): ABC 00027566's busiest pcurve site
-/// found its answer in the previous answer's run on 98.8% of seed scans, while
-/// the descent's run held it on 40%; with the hint the bound is the answer on
-/// 99.4% and the seed scans there fell from 43.6 s to 18.4 s.
-fn scan_hint() -> bool {
-    switch!("BREP_PROJECTION_SCAN_HINT", true)
+    nearest_sample_groups(grid, point, best);
 }
 
 const HINT_SLOTS: usize = 8;
@@ -1383,9 +1316,7 @@ fn hint_slot(grid: &SampleGrid) -> (usize, usize) {
 /// sample distance, at least the grid's least distance `m`, which is all the
 /// bound-first argument asks of it.
 fn hinted_bound(grid: &SampleGrid, point: Vec3, mut bound: f64) -> f64 {
-    if !scan_hint() {
-        return bound;
-    }
+
     let (address, slot) = hint_slot(grid);
     let (held, run) = SCAN_HINTS.with(|hints| hints.get()[slot]);
     if held != address || run >= grid.blocks.len() || !grid.blocks[run].prunable {
@@ -1404,7 +1335,7 @@ fn hinted_bound(grid: &SampleGrid, point: Vec3, mut bound: f64) -> f64 {
 
 /// Remember the run that last improved the answer of a scan of `grid`.
 fn remember_hint(grid: &SampleGrid, run: Option<usize>) {
-    if let Some(run) = run.filter(|_| scan_hint()) {
+    if let Some(run) = run {
         let (address, slot) = hint_slot(grid);
         SCAN_HINTS.with(|hints| {
             let mut all = hints.get();
@@ -1414,7 +1345,7 @@ fn remember_hint(grid: &SampleGrid, run: Option<usize>) {
     }
 }
 
-/// [`nearest_sample_with`]'s bound-first scan over the box tree: the bound is
+/// [`nearest_sample_groups`]'s bound-first scan over the box tree: the bound is
 /// read from the run reached by descending from the root through the child of
 /// lowest floor (a real sample distance, or the incoming one, so never below
 /// the grid's least distance `m`), then the tree is visited depth first in
@@ -1423,7 +1354,7 @@ fn remember_hint(grid: &SampleGrid, run: Option<usize>) {
 /// children's as computed (the box faces are theirs, and IEEE rounding is
 /// monotone), so a box is skipped only when every run under it would have
 /// been, and the runs that are read are read in scan order: the bits of the
-/// linear scan, by the argument [`nearest_sample_with`] gives for its groups.
+/// linear scan, by the argument [`nearest_sample_groups`] gives for its groups.
 fn nearest_sample_tree(grid: &SampleGrid, point: Vec3, best: &mut NewtonResult) {
     let top = grid.tree.len() - 1;
     let mut bound = best.distance_squared;
@@ -1490,26 +1421,7 @@ fn nearest_sample_tree(grid: &SampleGrid, point: Vec3, best: &mut NewtonResult) 
     remember_hint(grid, answer_run);
 }
 
-/// `BREP_PROJECTION_BOUND_FIRST=0` prunes against the distance held alone, as
-/// on 2026-11-10 before this pass, for a same-binary A/B. Read once per
-/// process.
-///
-/// With it on, the runs are boxed again in groups of [`GROUP_BLOCKS`]. The scan
-/// first reads the run of lowest floor inside the group of lowest floor and
-/// takes the nearest of its samples as a BOUND, then visits the groups and
-/// their runs in scan order, skipping any whose floor is at or above the
-/// distance held or strictly above that bound. The runs alone started the seed
-/// scan from no answer (its incoming distance is infinite), so every run ahead
-/// of the nearest sample was read before the held distance fell, and every
-/// scan computed one floor per run: on ABC 00027566 the seed
-/// scans averaged 63k samples (361 s over 5M calls) and the dense ones 180k
-/// (167 s over 3.5M), while a bound over the runs alone cut the first to 190 s
-/// but doubled the second to 311 s with its extra pass of floors.
-fn bound_first_scan() -> bool {
-    switch!("BREP_PROJECTION_BOUND_FIRST", true)
-}
-
-/// The scan behind [`nearest_sample`]. With `bound_first`, the bound is the
+/// The grouped scan behind [`nearest_sample`]. The bound is the
 /// smaller of the incoming distance and one real sample distance, so it is
 /// never below the grid's least distance `m`. The first sample at `m` lies in
 /// a run whose floor is at most `m`, hence not above the bound and not at or
@@ -1518,16 +1430,7 @@ fn bound_first_scan() -> bool {
 /// linear scan takes it, and nothing after it is strictly nearer. A run whose
 /// floor is above the bound holds no sample at `m`. The bound pass reads only
 /// prunable runs, and updates on a strict `<`, so a NaN never enters it.
-fn nearest_sample_with(grid: &SampleGrid, point: Vec3, best: &mut NewtonResult, pruned: bool, bound_first: bool) {
-    if !(pruned && bound_first) {
-        for (block, chunk) in grid.blocks.iter().zip(grid.samples.chunks(SAMPLE_BLOCK)) {
-            if pruned && block.prunable && block.lower_bound(point) >= best.distance_squared {
-                continue;
-            }
-            scan_run(chunk, point, best);
-        }
-        return;
-    }
+fn nearest_sample_groups(grid: &SampleGrid, point: Vec3, best: &mut NewtonResult) {
     // The bound: one real sample distance (or the incoming one), from the run
     // of lowest floor inside the group of lowest floor.
     let mut bound = best.distance_squared;
@@ -1784,14 +1687,6 @@ fn nearest_seed_answer(
     Ok(best)
 }
 
-/// Escape hatch for A/B measurement: `BREP_PROJECTION_GLOBAL=0` returns the
-/// local answer alone ([`nearest_seed_answer`], the pre-2026-09-14 projector),
-/// so a population run can be repeated with and without the global stage from
-/// one binary. Read once.
-fn global_stage_enabled() -> bool {
-    switch!("BREP_PROJECTION_GLOBAL", true)
-}
-
 /// `BREP_PROJECTION_GLOBAL_SITES=<a,b,…>`: the global stage's answer is kept
 /// only for call sites whose `file:line` contains one of the comma-separated
 /// substrings, and the local answer is returned everywhere else — so a result
@@ -1915,7 +1810,8 @@ fn audit_record(caller: &std::panic::Location<'_>, surface: &NurbsSurface, local
 ///   definite) or a cell whose image turns back toward the query. A descent that
 ///   runs out of iterations without a verified minimum fails the same way, with
 ///   the same bound. Seeding every corner of every candidate cell was measured
-///   and changed no answer on the bench.
+///   and changed no answer on the bench. A clamped boundary with zero inward
+///   tangent is retried from the midpoint of the cell holding the answer.
 /// * **Certified on the analytic carriers** — the sphere, torus, cylinder and
 ///   cone, each a revolution of a circle or a line, and the plane. A lattice cell
 ///   there is an (azimuth × generatrix) rectangle under half a turn wide. In the
@@ -1952,7 +1848,7 @@ pub fn project_point_to_surface_general(
     surface: &NurbsSurface,
     point: Vec3,
 ) -> Result<SurfaceProjection, String> {
-    if !surface_projection_memo_enabled() || !surface_projection_memo_admitted() {
+    if !surface_projection_memo_admitted() {
         return project_point_to_surface_general_fresh(surface, point);
     }
     let key = (surface.content_key(), [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()], forced_switches_key());
@@ -1973,22 +1869,6 @@ pub fn project_point_to_surface_general(
         memo.insert(key, answer);
     });
     Ok(answer)
-}
-
-/// `BREP_SURFACE_PROJECTION_MEMO` (default on; =0 projects every call): the general projector keeps
-/// its answers per thread, keyed by the surface's content hash
-/// ([`NurbsSurface::content_key`]) and the point's bits, and answers a repeated
-/// query from the memo. The projector is a pure function of the net and the
-/// point (its grids and cells are built from the net), so a hit returns the
-/// answer it computed. On a ball screwed round a tight helix 37% of the
-/// general projections repeat one already made (the imprint's start points,
-/// pierces and pair readings ask the same points again). Bypassed while a
-/// call-site filter or the audit is set (they read the caller) and while
-/// switches are read live (`BREP_ENV_READ_ONCE=0`); the switches a test forces
-/// are part of the key. `BREP_SURFACE_PROJECTION_MEMO_CHECK=1` (with the memo
-/// on) projects afresh on every hit and stops on any bit difference.
-fn surface_projection_memo_enabled() -> bool {
-    switch!("BREP_SURFACE_PROJECTION_MEMO", true)
 }
 
 fn surface_projection_memo_check() -> bool {
@@ -2036,22 +1916,20 @@ fn project_point_to_surface_general_fresh(
     let (closed_u, closed_v) = surface.closed_directions()?;
     let local = nearest_seed_answer(surface, point, [u0, u1, v0, v1], closed_u, closed_v)?;
     let mut best = local;
-    if global_stage_enabled() {
-        global_minimum(
-            surface,
-            point,
-            [u0, u1, v0, v1],
-            (closed_u, closed_v),
-            &mut best,
-            &mut GlobalStats::default(),
-        )?;
-        if best.u != local.u || best.v != local.v {
-            let caller = std::panic::Location::caller();
-            if global_answer_admitted(caller) {
-                audit_record(caller, surface, &local, &best);
-            } else {
-                best = local;
-            }
+    global_minimum(
+        surface,
+        point,
+        [u0, u1, v0, v1],
+        (closed_u, closed_v),
+        &mut best,
+        &mut GlobalStats::default(),
+    )?;
+    if best.u != local.u || best.v != local.v {
+        let caller = std::panic::Location::caller();
+        if global_answer_admitted(caller) {
+            audit_record(caller, surface, &local, &best);
+        } else {
+            best = local;
         }
     }
     let projected = surface.evaluate(best.u, best.v)?;
@@ -2328,7 +2206,7 @@ fn lattice_parameters(knots: &[f64], degree: usize, closed: bool) -> Vec<f64> {
 }
 
 /// [`lattice_parameters`], with `coarse` the reading of
-/// [`coarse_lattice_enabled`]: an open direction of degree four or more takes
+/// An open direction of degree four or more takes
 /// [`COARSE_SAMPLES`] stations per span instead of `degree + 1`.
 /// Lattice stations per knot span of a direction.
 fn lattice_samples(degree: usize, closed: bool, coarse: bool) -> usize {
@@ -2637,29 +2515,16 @@ fn projection_cells(surface: &NurbsSurface) -> Result<Option<&ProjectionCells>, 
         return Ok(cells.as_ref());
     }
     tables_within_limit(surface)?;
-    let cells = build_projection_cells_at(surface, coarse_lattice_enabled())?;
+    let cells = build_projection_cells_at(surface, true)?;
     Ok(surface.projection_cells.get_or_init(|| cells).as_ref())
 }
 
-/// Stations per knot span of an open direction of degree four or more under
-/// [`coarse_lattice_enabled`]. The default `degree + 1` cut a quintic sweep
+/// Stations per knot span of an open direction of degree four or more.
+/// The finer `degree + 1` cut a quintic sweep
 /// net's 124 spans into 745 stations, and a 745 × 97 lattice (72k cells, a
 /// refined net of 1.8M control points) cost 300 ms to build, a third of
 /// brep-bench swept/ball-on-a-leaning-stem-swung-partway.
 const COARSE_SAMPLES: usize = 3;
-
-/// `BREP_PROJECTION_COARSE_LATTICE` (default on; `=0` restores the default
-/// lattice): the projection lattice of a
-/// direction of degree four or more takes [`COARSE_SAMPLES`] stations per span.
-/// Every cell's box still encloses its piece of the surface (the hull bound
-/// holds at any cell size), so no cell a nearer point could lie in is skipped;
-/// a larger cell is a larger region one descent is seeded in.
-/// `BREP_PROJECTION_COARSE_LATTICE_CHECK=1` turns it on and also runs every
-/// global stage on the default lattice, panicking where the coarse answer is
-/// farther than the default's by more than the bar of [`coarse_check_bar`].
-fn coarse_lattice_enabled() -> bool {
-    coarse_lattice_check() || crate::switch!("BREP_PROJECTION_COARSE_LATTICE", true)
-}
 
 fn coarse_lattice_check() -> bool {
     crate::switch!("BREP_PROJECTION_COARSE_LATTICE_CHECK", false)
@@ -2740,15 +2605,14 @@ fn tables_within_limit(surface: &NurbsSurface) -> Result<(), String> {
 /// the carrier has.
 fn general_tables_bytes(surface: &NurbsSurface) -> u64 {
     let Ok((closed_u, closed_v)) = surface.closed_directions() else { return 0 };
-    let coarse = coarse_lattice_enabled();
     let spans = |knots: &[f64], degree: usize| interior_knots(knots, degree).len() as u64 + 1;
     let (spans_u, spans_v) = (spans(&surface.knots_u, surface.degree_u), spans(&surface.knots_v, surface.degree_v));
     let seed = |closed: bool, degree: usize| if closed { 8usize.max(degree * 4) } else { 3usize.max(degree + 1) } as u64 + 1;
     let sample = std::mem::size_of::<(f64, f64, Vec3)>() as u64;
     let seed_grid = (spans_u * spans_v).saturating_mul(seed(closed_u, surface.degree_u) * seed(closed_v, surface.degree_v)).saturating_mul(sample);
     let dense_grid = (32u64.max(spans_u * 8) + 1).saturating_mul(16u64.max(spans_v * 8) + 1).saturating_mul(sample);
-    let cells_u = spans_u * lattice_samples(surface.degree_u, closed_u, coarse) as u64;
-    let cells_v = spans_v * lattice_samples(surface.degree_v, closed_v, coarse) as u64;
+    let cells_u = spans_u * lattice_samples(surface.degree_u, closed_u, true) as u64;
+    let cells_v = spans_v * lattice_samples(surface.degree_v, closed_v, true) as u64;
     let refined = (cells_u * surface.degree_u as u64 + 1).saturating_mul(cells_v * surface.degree_v as u64 + 1);
     let net = refined.saturating_mul(2 * std::mem::size_of::<Vec4>() as u64 + std::mem::size_of::<Vec3>() as u64);
     let per_cell = 3 * std::mem::size_of::<CellBox>() as u64 + 2 * std::mem::size_of::<CellTreeNode>() as u64 + std::mem::size_of::<(Vec3, f64)>() as u64 + std::mem::size_of::<Vec3>() as u64;
@@ -3060,13 +2924,6 @@ fn confined_descent(
 /// the surface's scale.
 const NODE_BOX_MARGIN: f64 = 1e-9;
 
-/// `BREP_PROJECTION_NODE_BOXES` (default on): the cell-tree walk also reads
-/// each internal node's box, not only its sphere. `=0` walks on spheres alone,
-/// as before. Read once.
-fn node_boxes_enabled() -> bool {
-    switch!("BREP_PROJECTION_NODE_BOXES", true)
-}
-
 /// The walk of the global stage: every cell whose box comes nearer `point`
 /// than `bound`, with its box bound, in the walk's order, and the least bound
 /// over everything the walk excluded.
@@ -3087,9 +2944,9 @@ fn node_boxes_enabled() -> bool {
 /// of `m` for the rounding of the box corners themselves. Only the excluded
 /// bound (the certificate in `GlobalStats::hull_lower_bound`) can differ: it
 /// is still a lower bound, read from a tighter box.
-fn hull_candidates(cells: &ProjectionCells, point: Vec3, bound: f64, node_boxes: bool) -> (Vec<(f64, usize)>, f64) {
+fn hull_candidates(cells: &ProjectionCells, point: Vec3, bound: f64) -> (Vec<(f64, usize)>, f64) {
     let read_error = 32.0 * f64::EPSILON * (point.x.abs() + point.y.abs() + point.z.abs() + 4.0 * cells.scale);
-    let boxes = node_boxes && !cells.node_boxes.is_empty() && 4.0 * read_error <= cells.node_margin;
+    let boxes = !cells.node_boxes.is_empty() && 4.0 * read_error <= cells.node_margin;
     let mut candidates: Vec<(f64, usize)> = Vec::new();
     let mut excluded = f64::INFINITY;
     let mut stack: Vec<u32> = Vec::with_capacity(64);
@@ -3148,9 +3005,12 @@ fn global_minimum(
     if coarse_lattice_check() {
         let start = *best;
         global_minimum_with(surface, cells, point, domains, periodic, best, stats)?;
+        retry_zero_tangent_edge(surface, cells, point, periodic, best, stats);
         if let Some(default) = default_cells_for_check(surface)?.as_ref() {
             let mut reference = start;
-            global_minimum_with(surface, default, point, domains, periodic, &mut reference, &mut GlobalStats::default())?;
+            let mut reference_stats = GlobalStats::default();
+            global_minimum_with(surface, default, point, domains, periodic, &mut reference, &mut reference_stats)?;
+            retry_zero_tangent_edge(surface, default, point, periodic, &mut reference, &mut reference_stats);
             let (coarse, fine) = (best.distance_squared.sqrt(), reference.distance_squared.sqrt());
             if coarse > fine + coarse_check_bar(default.resolution) {
                 panic!("BREP_PROJECTION_COARSE_LATTICE_CHECK: the coarse lattice reads {coarse:e} where the default reads {fine:e} for {point:?} (degrees {}x{})", surface.degree_u, surface.degree_v);
@@ -3158,7 +3018,81 @@ fn global_minimum(
         }
         return Ok(());
     }
-    global_minimum_with(surface, cells, point, domains, periodic, best, stats)
+    global_minimum_with(surface, cells, point, domains, periodic, best, stats)?;
+    retry_zero_tangent_edge(surface, cells, point, periodic, best, stats);
+    Ok(())
+}
+
+/// A clamped edge whose first two control rows (or columns) agree has zero
+/// inward tangent. A descent seeded there can stall at the edge even with a
+/// closer foot inside that cell. Retry from its midpoint after the regular
+/// search so the new seed can only improve the completed answer.
+fn retry_zero_tangent_edge(
+    surface: &NurbsSurface,
+    cells: &ProjectionCells,
+    point: Vec3,
+    (closed_u, closed_v): (bool, bool),
+    best: &mut NewtonResult,
+    stats: &mut GlobalStats,
+) {
+    if best.distance_squared.sqrt() <= LINEAR_TOLERANCE {
+        return;
+    }
+    let edge_pair = |at: f64, knots: &[f64], degree: usize, count: usize| {
+        if degree == 0 {
+            return None;
+        }
+        let low = knots[degree];
+        let high = knots[count];
+        // The legacy iteration can finish a few ulps inside the edge.
+        let slack = 32.0 * f64::EPSILON * low.abs().max(high.abs()).max(high - low);
+        if at - low <= slack && low == knots[0] && knots[degree + 1] > low {
+            Some((0, 1))
+        } else if high - at <= slack && high == knots[knots.len() - 1] && knots[count - 1] < high {
+            Some((count - 1, count - 2))
+        } else {
+            None
+        }
+    };
+    let equal_control = |a: &Vec4, b: &Vec4| {
+        a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w
+    };
+    let net = &surface.control_points;
+    let zero_u = !closed_u
+        && edge_pair(best.u, &surface.knots_u, surface.degree_u, net.len())
+            .is_some_and(|(a, b)| net[a].iter().zip(&net[b]).all(|(a, b)| equal_control(a, b)));
+    let zero_v = !closed_v
+        && edge_pair(best.v, &surface.knots_v, surface.degree_v, net[0].len())
+            .is_some_and(|(a, b)| net.iter().all(|row| equal_control(&row[a], &row[b])));
+    if !zero_u && !zero_v {
+        return;
+    }
+
+    let interval = |stations: &[f64], at: f64| {
+        let index = stations.partition_point(|&value| value <= at).clamp(1, stations.len() - 1);
+        [stations[index - 1], stations[index]]
+    };
+    let [ua, ub] = interval(&cells.us, best.u);
+    let [va, vb] = interval(&cells.vs, best.v);
+    let seed = (ua.midpoint(ub), va.midpoint(vb));
+    stats.refinements += 1;
+    let Ok((mut candidate, _)) =
+        confined_descent(surface, point, seed, [ua, ub, va, vb], (false, false))
+    else {
+        return;
+    };
+    // Compare the same evaluations from which the public answer is built.
+    let distance_squared = |u, v| surface.evaluate(u, v).map(|p| p.sub(point).length_squared());
+    if let (Ok(before), Ok(after)) = (
+        distance_squared(best.u, best.v),
+        distance_squared(candidate.u, candidate.v),
+    ) {
+        if after.sqrt() < before.sqrt() - cells.resolution {
+            candidate.distance_squared = after;
+            *best = candidate;
+            stats.replaced = true;
+        }
+    }
 }
 
 /// [`global_minimum`] over the given cells.
@@ -3179,7 +3113,7 @@ fn global_minimum_with(
 
     // Every cell whose box comes nearer than the answer; the least bound over
     // what the walk excluded is the certificate.
-    let (mut candidates, excluded) = hull_candidates(cells, point, bound, node_boxes_enabled());
+    let (mut candidates, excluded) = hull_candidates(cells, point, bound);
     stats.candidates = candidates.len();
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
     stats.hull_lower_bound = candidates
@@ -3407,6 +3341,7 @@ fn curve_foot_newton_state(
     let mut nearest_squared = f64::INFINITY;
     let mut best = if monotone { distance(u)? } else { f64::INFINITY };
     for _ in 0..policy.iterations {
+        #[allow(deprecated)]
         let derivatives = if extended {
             let values = curve.derivatives_extended(u, 2)?;
             [values[0], values[1], values[2]]
@@ -3478,6 +3413,7 @@ pub fn curve_foot_newton(
     let (_, nearest, squared) = curve_foot_newton_state(curve, point, seed, bracket, policy)?;
     Ok((nearest, squared))
 }
+
 
 
 

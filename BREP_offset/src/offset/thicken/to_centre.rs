@@ -1,5 +1,4 @@
-//! A sheet of REVOLUTION thickened to the centre its offset collapses to
-//! (`BREP_THICKEN_TO_CENTER`, default on; `=0` restores the refusal).
+//! A sheet of revolution thickened to the centre its offset collapses to.
 //!
 //! A sheet whose every normal segment of length |thickness| ends at ONE point
 //! (a spherical sheet thickened by its own radius toward its centre) has no
@@ -20,18 +19,10 @@
 use crate::{KernelRefusal, KernelStage, NurbsSurface, OrRefuse, Vec3};
 use crate::topology::BrepSolid;
 
-pub(super) fn enabled() -> bool {
-    switch!("BREP_THICKEN_TO_CENTER", true)
-}
-
-
 /// The solid of the whole-domain `surface` thickened by `thickness` along its
 /// normal `Su × Sv` (negative: against it), where that offset is one point on
 /// the surface's revolution axis; `None` otherwise.
 pub(super) fn build(surface: &NurbsSurface, thickness: f64) -> Result<Option<BrepSolid>, KernelRefusal> {
-    if !enabled() {
-        return Ok(None);
-    }
     let Some(crate::AnalyticSurface::Revolution { frame, sweep, .. }) = surface.analytic() else {
         return Ok(None);
     };

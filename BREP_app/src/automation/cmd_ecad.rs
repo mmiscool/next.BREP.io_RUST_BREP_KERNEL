@@ -104,7 +104,8 @@ fn ecad_action(ctx: &mut Ctx<'_>, args: Value) -> Result<Outcome, String> {
             ));
         }
         if doc.ecad.pcb.routing() {
-            return Err(format!("`{id}` is not enabled now: the autorouter is running"));
+            let running = if doc.ecad.pcb.checking() { "the design rule check" } else { "the autorouter" };
+            return Err(format!("`{id}` is not enabled now: {running} is running"));
         }
         if to != workbench {
             doc.engine.apply_settings_json(&json!({ "workbench": to }).to_string())?;

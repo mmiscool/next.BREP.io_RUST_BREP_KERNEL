@@ -1,5 +1,5 @@
 //! Carry a spherical pocket's complete material loop to a new chart when a
-//! closed two-edge fillet across the old chart fails the shell-closure check.
+//! closed two-edge fillet across the old chart fails to close.
 
 use rustc_hash::FxHashMap;
 
@@ -7,13 +7,56 @@ use super::analyze::edge_and_faces;
 use super::cone_sphere_chart::{refit_loop, same_sphere};
 use super::edges::resolve_edge_by_point;
 use super::{BrepSolid, Vec3};
-use crate::{AnalyticSurface, KernelRefusal};
+use crate::{AnalyticSurface, KernelRefusal, KernelStage, RefusalClass};
 
 pub(super) fn enabled() -> bool {
-    crate::switch!("BREP_FILLET_CONIC_SPHERE_CHART_RETRY", false)
+    crate::switch!("BREP_FILLET_CONIC_SPHERE_CHART_RETRY", true)
 }
 
-pub(super) fn retry(
+pub(super) fn retry_after_refusal(
+    solid: &BrepSolid,
+    points: &[Vec3],
+    refusal: &KernelRefusal,
+    build: impl FnOnce(&BrepSolid) -> Result<BrepSolid, KernelRefusal>,
+) -> Option<BrepSolid> {
+    if refusal.stage == KernelStage::Sew
+        && matches!(&refusal.class, RefusalClass::Internal { what } if what == "shell_not_closed")
+    {
+        return retry(solid, points, build);
+    }
+    if !miter_retry_on(refusal) {
+        return None;
+    }
+
+    let notes = crate::blend::blend_notes_mark();
+    let approximations = crate::blend::blend_approximations_mark();
+    let trace = crate::debug_flag!("BREP_DEBUG_FALLBACK_FIRES");
+    let result = retry(solid, points, |scratch| {
+        if trace {
+            eprintln!("fillet.conic_miter_rechart attempted");
+        }
+        build(scratch)
+    });
+    if result.is_none() {
+        crate::blend::blend_notes_truncate(notes);
+        crate::blend::blend_approximations_truncate(approximations);
+    } else if trace {
+        eprintln!("fillet.conic_miter_rechart accepted");
+    }
+    result
+}
+
+fn miter_retry_on(refusal: &KernelRefusal) -> bool {
+    // The strict pcurve bar can stop the old chart's miter before the shell
+    // check. The two open edges and the complete conic pocket proof below
+    // qualify a fresh build on the same spherical carrier.
+    crate::switch!("BREP_FILLET_CONIC_MITER_RECHART", true)
+        && crate::switch!("BREP_VALIDATE_KERNEL_PCURVE_BAR", false)
+        && refusal.stage == KernelStage::Validate
+        && matches!(refusal.class, RefusalClass::DegenerateArrangement { open_edges: 2, issues: 1.. })
+}
+
+fn retry(
     solid: &BrepSolid,
     points: &[Vec3],
     build: impl FnOnce(&BrepSolid) -> Result<BrepSolid, KernelRefusal>,

@@ -7,6 +7,8 @@ pub struct DisplaySolidPayload {
     pub faces: Vec<(u64, Option<String>)>,
     /// Watertight display mesh (chord-tolerance driven).
     pub mesh: Mesh,
+    /// Alternate mesh and edge polylines for the interactive viewport only.
+    pub viewport: Option<brep_topology::watertight_tessellation::PartialCylinderDisplay>,
     /// Non-degenerate edges `(edge_id, name, polyline)`, sorted by edge id.
     pub edges: Vec<(u64, Option<String>, Vec<Vec3>)>,
     /// Topology vertices `(vertex_id, point)`.
@@ -405,13 +407,30 @@ fn posed_payload(base: &DisplaySolidPayload, pose: &RigidPose, solid: &BrepSolid
         .map(|(id, _, points)| (*id, edge_names.get(id).map(|name| (*name).clone()), points.iter().map(|p| pose.point(*p)).collect()))
         .collect();
     let vertices = solid.vertices.iter().map(|vertex| (vertex.id, vertex.point)).collect();
-    DisplaySolidPayload { faces, mesh, edges, vertices, chord_tolerance: base.chord_tolerance }
+    let viewport = base.viewport.clone().map(|mut view| {
+        for p in view.mesh.positions.chunks_exact_mut(3) {
+            let q = pose.point(Vec3::new(p[0], p[1], p[2]));
+            p.copy_from_slice(&[q.x, q.y, q.z]);
+        }
+        for n in view.mesh.normals.chunks_exact_mut(3) {
+            let q = pose.direction(Vec3::new(n[0], n[1], n[2]));
+            n.copy_from_slice(&[q.x, q.y, q.z]);
+        }
+        for (_, points) in &mut view.edges {
+            for p in points {
+                *p = pose.point(*p);
+            }
+        }
+        view
+    });
+    DisplaySolidPayload { faces, mesh, viewport, edges, vertices, chord_tolerance: base.chord_tolerance }
 }
 
 /// The display payload of one solid; see [`display_payload_handle_native`].
 pub(crate) fn display_payload_of_solid(solid: &BrepSolid, lod_factor: f64) -> Result<DisplaySolidPayload, String> {
     let chord = display_chord_tolerance(solid, lod_factor);
-    let mesh = tessellate_brep_watertight(solid, chord)?;
+    let brep_topology::watertight_tessellation::ViewportTessellation { mesh, viewport, ordinary_edges } =
+        brep_topology::watertight_tessellation::tessellate_native_viewport(solid, chord)?;
     let mut faces = Vec::new();
     for shell in &solid.shells {
         for face in &shell.faces {
@@ -423,7 +442,10 @@ pub(crate) fn display_payload_of_solid(solid: &BrepSolid, lod_factor: f64) -> Re
         .iter()
         .filter_map(|edge| edge.name.as_ref().map(|name| (edge.id, name.clone())))
         .collect();
-    let edges = sample_edge_polylines(solid, chord)?
+    let edges = match ordinary_edges {
+        Some(edges) => edges,
+        None => sample_edge_polylines(solid, chord)?,
+    }
         .into_iter()
         .map(|(id, points)| (id, edge_names.get(&id).cloned(), points))
         .collect();
@@ -435,6 +457,7 @@ pub(crate) fn display_payload_of_solid(solid: &BrepSolid, lod_factor: f64) -> Re
     Ok(DisplaySolidPayload {
         faces,
         mesh,
+        viewport,
         edges,
         vertices,
         chord_tolerance: chord,
@@ -548,6 +571,7 @@ pub fn sketch_profile_display_payload(
     DisplaySolidPayload {
         faces,
         mesh,
+        viewport: None,
         edges,
         vertices,
         chord_tolerance: 0.0,
@@ -605,6 +629,7 @@ pub fn sketch_display_payload(
         None => DisplaySolidPayload {
             faces: Vec::new(),
             mesh: Mesh::default(),
+            viewport: None,
             edges: Vec::new(),
             vertices: Vec::new(),
             chord_tolerance: 0.0,

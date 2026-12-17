@@ -306,6 +306,7 @@ struct SpanLeaf {
 /// `BREP_SSI_SEPARATION_PREFILTER` (default on, `0` off): the boolean imprint
 /// culls a face pair whose carriers [`hull_sets_proved_apart`] before its
 /// classification and seeding.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn separation_prefilter_enabled() -> bool {
     crate::switch!(live "BREP_SSI_SEPARATION_PREFILTER", true)
 }
@@ -415,6 +416,7 @@ fn quartered(hull: &SpanHull) -> Option<[SpanHull; 4]> {
 /// carriers at each level. Off, a pair of 22 x 11-span lofted faces that touch
 /// along an edge (never provable) paid ~140 ms building ~15 000 span hulls per
 /// carrier by the third level.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn separation_local_refine_enabled() -> bool {
     crate::switch!(live "BREP_SSI_SEPARATION_LOCAL_REFINE", true)
 }
@@ -594,6 +596,7 @@ pub fn hull_sets_proved_apart(first: &SpanHullSet, second: &SpanHullSet, margin:
             }
         }
     }
+    #[allow(deprecated)]
     if separation_local_refine_enabled() {
         // Each level's hulls are the quarters of the previous level's unproved
         // spans only; a pair's children are its spans' quarters.
@@ -1053,6 +1056,7 @@ fn splice(backward: Trace, forward: Trace) -> Spliced {
 
 /// Preserve complete tangents for UV reuse without asking the marcher to
 /// measure or change its spans. Deviation remains absent unless measured.
+#[allow(deprecated)]
 fn curve_from(all: Spliced, closed: bool, measured: bool) -> SurfaceIntersectionCurve {
     let complete = all.tangents.len() == all.points.len();
     SurfaceIntersectionCurve {
@@ -1316,20 +1320,16 @@ fn ceiling_step(
     }
 }
 
-/// The switches a trace reads, taken from the environment once per
-/// intersection call rather than once per trace.
+/// Settings shared by the traces in one intersection call.
 #[derive(Clone, Copy)]
 struct TraceSwitches {
     /// `BREP_SSI_FIRST_STEP_BUDGET=0` lets the first step skip the §4.12
     /// ceiling, as every trace did before 2026-09-15.
     first_step_ceiling: bool,
-    /// Use orientation changes to trigger a geometric continuation check.
-    oriented_continuation: bool,
     /// `BREP_DEBUG_SSI_TRACE=1`: every start and every accepted station.
     debug: bool,
-    /// `BREP_SSI_TURN_RATE_RETRACE` (default on): a trace that exhausts its
-    /// step budget is marched again with [`normal_turn_rate_step`] as its
-    /// ceiling (see [`trace`]). `=0` keeps the exhaustion refusal.
+    /// Retry an exhausted trace with [`normal_turn_rate_step`] as its ceiling.
+    /// Supplemental transversal traces use only the first pass.
     turn_rate_retrace: bool,
     /// Set only on that retrace: the ceiling is the normal's measured turn
     /// along the march instead of [`normal_turn_step`]'s per-parameter one.
@@ -1340,9 +1340,8 @@ impl TraceSwitches {
     fn from_env() -> Self {
         Self {
             first_step_ceiling: crate::env_read::var("BREP_SSI_FIRST_STEP_BUDGET").as_deref() != Ok("0"),
-            oriented_continuation: crate::switch!(live "BREP_SSI_ORIENTED_CONTINUATION", true),
             debug: crate::env_read::var_os("BREP_DEBUG_SSI_TRACE").is_some(),
-            turn_rate_retrace: crate::switch!(live "BREP_SSI_TURN_RATE_RETRACE", true),
+            turn_rate_retrace: true,
             turn_rate_ceiling: false,
         }
     }
@@ -1373,7 +1372,7 @@ const TRACE_EXHAUSTED: &str = "surface intersection trace exhausted";
 /// more, with the same budget, under the normal's measured turn rate
 /// ([`normal_turn_rate_step`]); only a branch that also exhausts that refuses.
 /// Every branch that completes under the default ceiling is unchanged, station
-/// for station. `BREP_SSI_TURN_RATE_RETRACE=0` restores the refusal.
+/// for station.
 #[allow(clippy::too_many_arguments)]
 fn trace(
     first: SurfaceInfo<'_>,
@@ -1472,7 +1471,7 @@ fn trace_once(
                 // continuation of this branch. At a narrow neck a corrector
                 // can land on the opposite arc with its cross-normal reversed.
                 // Preserve that evidence instead of aligning away the reversal.
-                if switches.oriented_continuation && !boundary {
+                if !boundary {
                     let next = tangent_at(first, second, corrected)?.map(|t| t.scale(field_direction));
                     // Polished parameter-boundary stops terminate the trace;
                     // they do not request continuation past a tangent rim.
@@ -1593,7 +1592,7 @@ fn trace_once(
             let follows_start = next_tangent.dot(tangents[0]) > 0.0
                 && (to_start.length() <= tolerance || to_start.dot(tangents[0]) > 0.0);
             if (to_start.length() <= EPSILON || to_start.dot(next_tangent) >= 0.0)
-                && (!switches.oriented_continuation || follows_start
+                && (follows_start
                     || chord_in_carrier_bands(first, second, candidate.point, start.point, tolerance)?)
             {
                 points.push(start);
@@ -1894,33 +1893,7 @@ pub fn intersect_surfaces(
     second_surface: &NurbsSurface,
     options: &SurfaceIntersectionOptions,
 ) -> Result<Vec<SurfaceIntersectionCurve>, String> {
-    let check = crate::switch!(live "BREP_SSI_ORIENTED_CONTINUATION_CHECK", false);
-    let mut switches = TraceSwitches::from_env();
-    if check { switches.oriented_continuation = true; }
-    let result = intersect_surfaces_with_switches(first_surface, second_surface, options, switches);
-    if check {
-        switches.oriented_continuation = false;
-        let old = intersect_surfaces_with_switches(first_surface, second_surface, options, switches);
-        match (&old, &result) {
-            (Ok(before), Ok(after)) => {
-                eprintln!("ssi.continuation_check branches {} -> {}", before.len(), after.len());
-                for i in 0..before.len().max(after.len()) {
-                    match (before.get(i), after.get(i)) {
-                        (Some(a), Some(b)) => {
-                            let changed = a.points.iter().zip(&b.points).position(|(p, q)| p.sub(*q).length() > options.tolerance);
-                            if changed.is_some() || a.points.len() != b.points.len() || a.closed != b.closed {
-                                eprintln!("ssi.continuation_check branch={i} stations={}->{} closed={}->{} first_changed={changed:?}", a.points.len(), b.points.len(), a.closed, b.closed);
-
-                            }
-                        }
-                        _ => eprintln!("ssi.continuation_check branch={i} added_or_removed"),
-                    }
-                }
-            }
-            _ => eprintln!("ssi.continuation_check old_error={:?} guarded_error={:?}", old.as_ref().err(), result.as_ref().err()),
-        }
-    }
-    result
+    intersect_surfaces_with_switches(first_surface, second_surface, options, TraceSwitches::from_env())
 }
 
 fn intersect_surfaces_with_switches(

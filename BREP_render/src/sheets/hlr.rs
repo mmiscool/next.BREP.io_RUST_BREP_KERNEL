@@ -2163,6 +2163,8 @@ pub fn hidden_line_drawing(solid: &BrepSolid, direction: [f64; 3], tolerance: f6
         scale,
         projection: super::ORTHOGRAPHIC.into(),
         flatten_text: false,
+        stage: None,
+        stage_table: false,
         three_d: false,
         section: None,
         detail: None,

@@ -1,4 +1,4 @@
-//! `BREP_SSI_NODE_NEAR_MISS` (default off): a saddle witness whose contact
+//! `BREP_SSI_NODE_NEAR_MISS` (default on): a saddle witness whose contact
 //! refinement misses the tolerance by a hair is still a crossing node.
 //!
 //! A rod of radius 2 set across one of radius 5,
@@ -19,7 +19,7 @@
 pub(crate) const NEAR_MISS_BAND: f64 = 4.0;
 
 pub(crate) fn enabled() -> bool {
-    crate::switch!("BREP_SSI_NODE_NEAR_MISS", false)
+    crate::switch!("BREP_SSI_NODE_NEAR_MISS", true)
 }
 
 /// `BREP_DEBUG_FALLBACK_FIRES`: one stderr line per retry, so a suite run can

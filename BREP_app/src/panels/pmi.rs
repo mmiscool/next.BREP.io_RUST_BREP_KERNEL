@@ -292,8 +292,9 @@ impl PmiPanel {
         // The shared parse and a BORROWED report: this runs every frame, and a
         // 500-step view's block is milliseconds to parse and its report to copy.
         let pmi = state.pmi_state_shared();
-        if pmi.weld_standard.is_some() || (0..state.history_len()).any(|i|
-            state.feature_type_at(i).is_some_and(|code|brep_render::brep_kernel::is_weld_type(&code))) {
+        let weld_controls = pmi.weld_standard.is_some() || (0..state.history_len()).any(|i|
+            state.feature_type_at(i).is_some_and(|code|brep_render::brep_kernel::is_weld_type(&code)));
+        if weld_controls {
             let current = pmi.weld_standard.as_deref().unwrap_or("AWS");
             let mut standard = current;
             ui.add_enabled_ui(self.locked.is_none(),|ui| {
@@ -302,6 +303,10 @@ impl PmiPanel {
                 });
             });
             if standard!=current { let _ = state.set_weld_standard(standard); }
+        }
+        if weld_controls || state.settings.workbench == "welding" {
+            let capabilities = super::weld_symbol_capabilities::show(ui);
+            self.hits.insert("pmi:weld-capabilities".into(), capabilities.rect);
         }
         let stale_form = self.plugin_form.as_ref().is_some_and(|form| {
             if let Some(id) = &form.id {
@@ -883,6 +888,7 @@ impl PmiPanel {
 
 /// The hit keys this panel publishes (see `automation::hit_keys`).
 pub static HIT_KEYS: &[HitKeyDoc] = &[
+    HitKeyDoc { panel: "pmi", prefix: "pmi:weld-capabilities", meaning: "open the renderer's weld symbol capability matrix", command: Some("pmi_weld_capabilities") },
     HitKeyDoc { panel: "pmi", prefix: "pmi:capture", meaning: "capture the current camera as a PMI view", command: Some("pmi_capture_view") },
     HitKeyDoc { panel: "pmi", prefix: "pmi:add", meaning: "open the add-annotation menu", command: None },
     HitKeyDoc { panel: "pmi", prefix: "pmi:add:", meaning: "add an annotation of that type", command: Some("pmi_add_annotation") },

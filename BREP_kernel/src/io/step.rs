@@ -6,7 +6,13 @@ use rustc_hash::FxHashMap as HashMap;
 
 #[path = "step/pcurve.rs"]
 pub(crate) mod pcurve;
-use pcurve::{build_pcurve, EmittedCurve, EmittedFrame, EmittedSurface, Pcurve2d};
+use pcurve::{build_pcurve, EmittedCurve, EmittedFrame, EmittedSurface, Pcurve2d, StoredSector};
+#[path = "step/partial_spline_revolution.rs"]
+mod partial_spline_revolution;
+use brep_geometry::{
+    PartialConeTorus, PartialConeTorusKind, RevolutionFrame, partial_cone_torus_output_mode,
+    partial_cylinder_output_mode, recognize_partial_cone_torus, recognize_partial_cylinder,
+};
 #[path = "step/pmi.rs"]
 pub(crate) mod pmi;
 pub use pmi::StepPmi;
@@ -308,6 +314,124 @@ pub(crate) fn write_placement(
     )))
 }
 
+fn cylinder_chart(frame: &brep_geometry::RevolutionFrame, radius: f64) -> EmittedSurface {
+    EmittedSurface::Cylinder {
+        frame: EmittedFrame {
+            origin: frame.origin,
+            x_axis: frame.x_axis,
+            y_axis: frame.y_axis,
+            axis: frame.axis,
+            azimuth_sign: 1.0,
+            sector: None,
+        },
+        radius,
+    }
+}
+
+fn write_cylinder(
+    writer: &mut StepWriter,
+    frame: &brep_geometry::RevolutionFrame,
+    radius: f64,
+    flipped: bool,
+) -> Result<(usize, bool, EmittedSurface), String> {
+    let placement = write_placement(writer, frame.origin, frame.axis, frame.x_axis)?;
+    let id = writer.add_fmt(format_args!("CYLINDRICAL_SURFACE('',#{placement},{})", real(radius)?));
+    Ok((id, flipped, cylinder_chart(frame, radius)))
+}
+
+fn cone_chart(
+    frame: &RevolutionFrame,
+    radius: f64,
+    slope: f64,
+    sector: Option<StoredSector>,
+) -> EmittedSurface {
+    // STEP semi-angles are positive; the placement axis points to increasing radius.
+    let sign = if slope >= 0.0 { 1.0 } else { -1.0 };
+    let axis = if slope >= 0.0 { frame.axis } else { frame.axis.scale(-1.0) };
+    EmittedSurface::Cone {
+        frame: EmittedFrame {
+            origin: frame.origin,
+            x_axis: frame.x_axis,
+            y_axis: axis.cross(frame.x_axis),
+            axis,
+            azimuth_sign: sign,
+            sector,
+        },
+        radius,
+        semi_angle: slope.abs().atan(),
+    }
+}
+
+fn torus_chart(
+    frame: &RevolutionFrame,
+    major_radius: f64,
+    minor_radius: f64,
+    sector: Option<StoredSector>,
+) -> EmittedSurface {
+    EmittedSurface::Torus {
+        frame: EmittedFrame {
+            origin: frame.origin,
+            x_axis: frame.x_axis,
+            y_axis: frame.y_axis,
+            axis: frame.axis,
+            azimuth_sign: 1.0,
+            sector,
+        },
+        major_radius,
+        minor_radius,
+    }
+}
+
+fn write_cone_or_torus(
+    writer: &mut StepWriter,
+    chart: EmittedSurface,
+    flipped: bool,
+) -> Result<(usize, bool, EmittedSurface), String> {
+    let id = match &chart {
+        EmittedSurface::Cone { frame, radius, semi_angle } => {
+            let placement = write_placement(writer, frame.origin, frame.axis, frame.x_axis)?;
+            writer.add_fmt(format_args!(
+                "CONICAL_SURFACE('',#{placement},{},{})", real(*radius)?, real(*semi_angle)?
+            ))
+        }
+        EmittedSurface::Torus { frame, major_radius, minor_radius } => {
+            let placement = write_placement(writer, frame.origin, frame.axis, frame.x_axis)?;
+            writer.add_fmt(format_args!(
+                "TOROIDAL_SURFACE('',#{placement},{},{})", real(*major_radius)?, real(*minor_radius)?
+            ))
+        }
+        _ => unreachable!("expected a conical or toroidal chart"),
+    };
+    Ok((id, flipped, chart))
+}
+
+fn cone_clears_reader_apex(radius0: f64, radius1: f64, height: f64, slope: f64) -> bool {
+    // Keep the bounded net when a reader's axial padding could reach the apex.
+    let apex_margin = 2.0 * (1e-4 * height.abs().max(1.0) + 1e-9) * slope.abs();
+    radius0.min(radius1) > apex_margin
+}
+
+fn partial_cone_torus_chart(carrier: &PartialConeTorus) -> Option<EmittedSurface> {
+    let angular_is_u = carrier.angular_is_u;
+    match carrier.kind {
+        PartialConeTorusKind::Cone { radius0, radius1, height } => {
+            let slope = (radius1 - radius0) / height;
+            if !cone_clears_reader_apex(radius0, radius1, height, slope) {
+                return None;
+            }
+            let angular_end = carrier.sweep.copysign(slope);
+            Some(cone_chart(&carrier.frame, radius0, slope, Some(StoredSector {
+                angular_is_u, angular_end, meridian: None,
+            })))
+        }
+        PartialConeTorusKind::Torus { major, minor, meridian_start, meridian_sweep } => {
+            Some(torus_chart(&carrier.frame, major, minor, Some(StoredSector {
+                angular_is_u, angular_end: carrier.sweep, meridian: Some((meridian_start, meridian_sweep)),
+            })))
+        }
+    }
+}
+
 /// Emit the analytic AP242 surface entity (PLANE / CYLINDRICAL_SURFACE /
 /// CONICAL_SURFACE / SPHERICAL_SURFACE / TOROIDAL_SURFACE) for a recognized
 /// carrier, or `None` when the surface must stay a B-spline. The second value
@@ -321,30 +445,28 @@ fn write_analytic_surface(
     surface: &NurbsSurface,
 ) -> Result<Option<(usize, bool, EmittedSurface)>, String> {
     let Some(analytic) = surface.analytic() else {
-        if crate::switch!("BREP_EXTRUSION_EXPORT", true) {
-            if let Some(extrusion) = surface.linear_extrusion() {
-                let magnitude = extrusion.direction.length();
-                let axis = extrusion.direction.normalized()?;
-                // A swept entity's reader rebuilds the finite axial band from
-                // its boundary. That coordinate is unambiguous for a profile
-                // in an axis-normal plane. An advancing profile (for example
-                // a helix) can project onto itself on several turns; retain
-                // the original finite NURBS chart rather than lose its turn.
-                let anchor = extrusion.profile.control_points[0].point()?;
-                let points = extrusion.profile.control_points.iter().map(|p|p.point()).collect::<Result<Vec<_>,_>>()?;
-                let extent = points.iter().map(|p|p.sub(anchor).length()).fold(magnitude,f64::max);
-                let coordinate = points.iter().map(|p|p.length()).fold(anchor.length(),f64::max);
-                let band = 1e-11*extent + 32.0*f64::EPSILON*coordinate;
-                if points.iter().any(|p|p.sub(anchor).dot(axis).abs()>band) { return Ok(None); }
-                let profile = write_curve(writer,&extrusion.profile)?;
-                let direction = write_direction(writer,axis)?;
-                let vector = writer.add_fmt(format_args!("VECTOR('',#{direction},1.)"));
-                let entity = writer.add_fmt(format_args!("SURFACE_OF_LINEAR_EXTRUSION('',#{profile},#{vector})"));
-                return Ok(Some((entity,!extrusion.profile_is_u,EmittedSurface::Extrusion {
-                    profile:extrusion.profile.clone(), direction:axis,
-                    profile_is_u:extrusion.profile_is_u, sweep_start:extrusion.sweep_domain[0], magnitude,
-                })));
-            }
+        if let Some(extrusion) = surface.linear_extrusion() {
+            let magnitude = extrusion.direction.length();
+            let axis = extrusion.direction.normalized()?;
+            // A swept entity's reader rebuilds the finite axial band from
+            // its boundary. That coordinate is unambiguous for a profile
+            // in an axis-normal plane. An advancing profile (for example
+            // a helix) can project onto itself on several turns; retain
+            // the original finite NURBS chart rather than lose its turn.
+            let anchor = extrusion.profile.control_points[0].point()?;
+            let points = extrusion.profile.control_points.iter().map(|p|p.point()).collect::<Result<Vec<_>,_>>()?;
+            let extent = points.iter().map(|p|p.sub(anchor).length()).fold(magnitude,f64::max);
+            let coordinate = points.iter().map(|p|p.length()).fold(anchor.length(),f64::max);
+            let band = 1e-11*extent + 32.0*f64::EPSILON*coordinate;
+            if points.iter().any(|p|p.sub(anchor).dot(axis).abs()>band) { return Ok(None); }
+            let profile = write_curve(writer,&extrusion.profile)?;
+            let direction = write_direction(writer,axis)?;
+            let vector = writer.add_fmt(format_args!("VECTOR('',#{direction},1.)"));
+            let entity = writer.add_fmt(format_args!("SURFACE_OF_LINEAR_EXTRUSION('',#{profile},#{vector})"));
+            return Ok(Some((entity,!extrusion.profile_is_u,EmittedSurface::Extrusion {
+                profile:extrusion.profile.clone(), direction:axis,
+                profile_is_u:extrusion.profile_is_u, sweep_start:extrusion.sweep_domain[0], magnitude,
+            })));
         }
         return Ok(None);
     };
@@ -391,66 +513,13 @@ fn write_analytic_surface(
                 if *rho0 <= 0.0 {
                     return Ok(None);
                 }
-                let placement = write_placement(writer, frame.origin, frame.axis, frame.x_axis)?;
-                return Ok(Some((
-                    writer.add_fmt(format_args!(
-                        "CYLINDRICAL_SURFACE('',#{placement},{})",
-                        real(*rho0)?
-                    )),
-                    flipped,
-                    EmittedSurface::Cylinder {
-                        frame: EmittedFrame {
-                            origin: frame.origin,
-                            x_axis: frame.x_axis,
-                            y_axis: frame.y_axis,
-                            axis: frame.axis,
-                            azimuth_sign: 1.0,
-                        },
-                        radius: *rho0,
-                    },
-                )));
+                return write_cylinder(writer, frame, *rho0, flipped).map(Some);
             }
-            // Cone. The importer re-sizes the carrier from edge samples with a
-            // 1e-4-scaled axial margin and clamps a negative extended-end
-            // radius to zero — which BENDS the rebuilt slope when the apex sits
-            // at an end of the face's axial range. Keep apex-touching cones as
-            // exact NURBS instead of exporting a distorted carrier.
             let slope = (rho1 - rho0) / height;
-            let apex_margin = 2.0 * (1e-4 * height.abs().max(1.0) + 1e-9) * slope.abs();
-            if rho0.min(*rho1) <= apex_margin {
+            if !cone_clears_reader_apex(*rho0, *rho1, *height, slope) {
                 return Ok(None);
             }
-            // Orient the placement axis so the radius grows along +axis: STEP
-            // semi-angles are positive. Radius at the placement origin stays
-            // rho0 either way because the origin is on-axis at the v = 0 base.
-            let axis = if slope >= 0.0 {
-                frame.axis
-            } else {
-                frame.axis.scale(-1.0)
-            };
-            let placement = write_placement(writer, frame.origin, axis, frame.x_axis)?;
-            Ok(Some((
-                writer.add_fmt(format_args!(
-                    "CONICAL_SURFACE('',#{placement},{},{})",
-                    real(*rho0)?,
-                    real(slope.abs().atan())?
-                )),
-                flipped,
-                EmittedSurface::Cone {
-                    frame: EmittedFrame {
-                        origin: frame.origin,
-                        x_axis: frame.x_axis,
-                        // Reversing the placement axis reverses the derived
-                        // second axis with it, so the emitted azimuth runs
-                        // opposite the stored carrier's u.
-                        y_axis: axis.cross(frame.x_axis),
-                        axis,
-                        azimuth_sign: if slope >= 0.0 { 1.0 } else { -1.0 },
-                    },
-                    radius: *rho0,
-                    semi_angle: slope.abs().atan(),
-                },
-            )))
+            write_cone_or_torus(writer, cone_chart(frame, *rho0, slope, None), flipped).map(Some)
         }
         AnalyticSurface::Sphere { frame, radius } => {
             // Recognition template and importer reconstruction share the same
@@ -469,39 +538,18 @@ fn write_analytic_surface(
                         y_axis: frame.y_axis,
                         axis: frame.axis,
                         azimuth_sign: 1.0,
+                        sector: None,
                     },
                     radius: *radius,
                 },
             )))
         }
-        AnalyticSurface::Torus {
-            frame,
-            major_radius,
-            minor_radius,
-        } => {
-            let placement = write_placement(writer, frame.origin, frame.axis, frame.x_axis)?;
-            Ok(Some((
-                writer.add_fmt(format_args!(
-                    "TOROIDAL_SURFACE('',#{placement},{},{})",
-                    real(*major_radius)?,
-                    real(*minor_radius)?
-                )),
-                false,
-                EmittedSurface::Torus {
-                    frame: EmittedFrame {
-                        origin: frame.origin,
-                        x_axis: frame.x_axis,
-                        y_axis: frame.y_axis,
-                        axis: frame.axis,
-                        azimuth_sign: 1.0,
-                    },
-                    major_radius: *major_radius,
-                    minor_radius: *minor_radius,
-                },
-            )))
+        AnalyticSurface::Torus { frame, major_radius, minor_radius } => {
+            write_cone_or_torus(writer, torus_chart(frame, *major_radius, *minor_radius, None), false)
+                .map(Some)
         }
-        // No SURFACE_OF_REVOLUTION reader exists yet; general revolutions keep
-        // their exact NURBS form — except a sphere, which a reader knows.
+        // Specific analytic carriers take precedence over the optional
+        // spline-revolution writer, which is tried before the B-spline fallback.
         AnalyticSurface::Revolution { frame, generatrix, .. } => {
             let Some((center, radius, reversed)) = polar_meridian_sphere(frame, generatrix) else {
                 return Ok(None);
@@ -520,20 +568,13 @@ fn write_analytic_surface(
                         y_axis: frame.y_axis,
                         axis: frame.axis,
                         azimuth_sign: 1.0,
+                        sector: None,
                     },
                     radius,
                 },
             )))
         }
     }
-}
-
-/// `BREP_STEP_SPHERE_OF_REVOLUTION` (default on, `=0` restores the B-spline):
-/// a revolution whose generatrix is an arc of a circle centred on the axis is
-/// written as a SPHERICAL_SURFACE, whatever its sweep, whichever way the arc
-/// runs and whether or not it reaches a pole.
-fn sphere_of_revolution_on() -> bool {
-    crate::switch!("BREP_STEP_SPHERE_OF_REVOLUTION", true)
 }
 
 /// The centre and radius of the sphere a general revolution lies on when its
@@ -548,14 +589,13 @@ fn sphere_of_revolution_on() -> bool {
 /// (knots and end weights no longer `make_arc`'s) is taken too: each rational
 /// quadratic span is a circular arc about `centre` exactly when its ends are
 /// at the radius, its middle control point is where the end tangents meet,
-/// and its weights satisfy w1² = w0·w2·cos²(half the span's angle).
+/// and its weights satisfy w1² = w0·w2·cos²(half the span's angle). Such a
+/// revolution is written as a SPHERICAL_SURFACE, whatever its sweep, whichever
+/// way the arc runs and whether or not it reaches a pole.
 fn polar_meridian_sphere(
     frame: &crate::analytic_surface::RevolutionFrame,
     generatrix: &NurbsCurve,
 ) -> Option<(Vec3, f64, bool)> {
-    if !sphere_of_revolution_on() {
-        return None;
-    }
     let controls = &generatrix.control_points;
     let count = controls.len();
     if generatrix.degree != 2 || count < 3 || count % 2 == 0 || generatrix.knots.len() != count + 3 {
@@ -803,6 +843,35 @@ fn write_curve(writer: &mut StepWriter, curve: &NurbsCurve) -> Result<usize, Str
         .map(|control| write_point(writer, control.point()?))
         .collect::<Result<Vec<_>, _>>()?;
     write_bspline_curve(writer, curve, &points)
+}
+
+fn write_edge_geometry(
+    writer: &mut StepWriter,
+    edge: &EdgeRecord,
+) -> Result<(usize, EmittedCurve), String> {
+    let subcurve = edge_subcurve(edge)?;
+    if let Some(pair) = write_analytic_curve(writer, &subcurve)? {
+        Ok(pair)
+    } else {
+        Ok((
+            write_curve(writer, &subcurve)?,
+            EmittedCurve::Spline { curve: subcurve },
+        ))
+    }
+}
+
+fn write_spline_revolution(
+    writer: &mut StepWriter,
+    chart: &EmittedSurface,
+) -> Result<usize, String> {
+    let EmittedSurface::SplineRevolution { frame, profile, .. } = chart else {
+        unreachable!("expected a spline-revolution chart");
+    };
+    let profile = write_curve(writer, profile)?;
+    let origin = write_point(writer, frame.origin)?;
+    let direction = write_direction(writer, frame.axis)?;
+    let placement = writer.add_fmt(format_args!("AXIS1_PLACEMENT('',#{origin},#{direction})"));
+    Ok(writer.add_fmt(format_args!("SURFACE_OF_REVOLUTION('',#{profile},#{placement})")))
 }
 
 /// The B_SPLINE_CURVE_WITH_KNOTS entity (or its rational complex form) over
@@ -1658,12 +1727,12 @@ pub(crate) fn write_product_geometry(
     for (body_index, (solid_name, solid)) in bodies.iter().enumerate() {
         let solid = *solid;
         let solid_name = solid_name.as_str();
-        let band = KernelTolerances::for_solid(solid, 1e-7).export_knit;
+        let tolerances = KernelTolerances::for_solid(solid, 1e-7);
+        let band = tolerances.export_knit;
         // Reader trim repair couples adjacent faces through shared edges. If
         // an extrusion boundary already misses the export band, preserve the
         // solid's bounded extrusion charts together, not just the loose face.
-        let retain_extrusion_charts = crate::switch!("BREP_EXTRUSION_EXPORT", true)
-            && solid.shells.iter().flat_map(|s|&s.faces)
+        let retain_extrusion_charts = solid.shells.iter().flat_map(|s|&s.faces)
                 .filter(|face|face.surface.analytic().is_none() && face.surface.linear_extrusion().is_some())
                 .any(|face|face.loops.iter().flat_map(|l|&l.coedges).any(|coedge| {
                     let Ok(edge) = edge_for(solid,coedge.edge_id) else { return true; };
@@ -1673,6 +1742,12 @@ pub(crate) fn write_product_geometry(
         let mut vertex_ids = HashMap::<u64, usize>::default();
         let mut edge_ids = HashMap::<u64, usize>::default();
         let mut surfaces = HashMap::<usize, (usize, bool, EmittedSurface)>::default();
+        use brep_geometry::env_read::Mode;
+        let partial_mode = partial_cylinder_output_mode();
+        let cone_torus_mode = partial_cone_torus_output_mode();
+        let spline_revolution_mode = partial_spline_revolution::output_mode();
+        let mut spline_revolution_trims = HashMap::<(usize, u64), pcurve::PcurveOutcome>::default();
+        let mut partial_checks = HashMap::<usize, (&str, EmittedSurface)>::default();
         let mut emitted_shells = Vec::new();
         for (shell_index, shell) in solid.shells.iter().enumerate() {
             // Pass 1 — SURFACES. A pcurve references the surface entity it
@@ -1684,9 +1759,61 @@ pub(crate) fn write_product_geometry(
                 if surfaces.contains_key(&key) {
                     continue;
                 }
-                let analytic = if retain_extrusion_charts && face.surface.analytic().is_none() {
+                let retained = retain_extrusion_charts && face.surface.analytic().is_none();
+                let partial = (partial_mode != crate::env_read::Mode::Off && !retained)
+                    .then(|| recognize_partial_cylinder(&face.surface)).flatten();
+                let sector = if cone_torus_mode != Mode::Off && !retained && partial.is_none() {
+                    recognize_partial_cone_torus(&face.surface)
+                        .and_then(|carrier| Some((partial_cone_torus_chart(&carrier)?, carrier)))
+                } else {
                     None
-                } else { write_analytic_surface(writer, &face.surface)? };
+                };
+                if let Some(cylinder) = &partial {
+                    if partial_mode == Mode::Check {
+                        eprintln!("partial-cylinder STEP face={} radius={:.9e} sweep={:.9e} reversed={}",
+                            face.id, cylinder.radius, cylinder.sweep, cylinder.reversed());
+                        partial_checks.insert(key, ("partial-cylinder", cylinder_chart(&cylinder.frame, cylinder.radius)));
+                    }
+                }
+                if let Some((chart, carrier)) = &sector {
+                    if cone_torus_mode == Mode::Check {
+                        eprintln!("partial-cone-torus STEP face={} carrier={:?} sweep={:.9e} reversed={}",
+                            face.id, carrier.kind, carrier.sweep, carrier.reversed());
+                        partial_checks.insert(key, ("partial-cone-torus", chart.clone()));
+                    }
+                }
+                let analytic = if retained {
+                    None
+                } else if let Some(cylinder) = partial.filter(|_| partial_mode == Mode::On) {
+                    Some(write_cylinder(writer, &cylinder.frame, cylinder.radius, cylinder.reversed())?)
+                } else if let Some((chart, carrier)) = sector.filter(|_| cone_torus_mode == Mode::On) {
+                    Some(write_cone_or_torus(writer, chart, carrier.reversed())?)
+                } else {
+                    write_analytic_surface(writer, &face.surface)?
+                };
+                if analytic.is_none() && spline_revolution_mode != Mode::Off {
+                    if let Some((chart, flipped)) = partial_spline_revolution::chart(&face.surface) {
+                        match partial_spline_revolution::preflight(solid, face, &chart, tolerances.model) {
+                            Ok(trims) if spline_revolution_mode == Mode::On => {
+                                let id = write_spline_revolution(writer, &chart)?;
+                                spline_revolution_trims.extend(
+                                    trims.into_iter().map(|(coedge, trim)| ((key, coedge), trim)),
+                                );
+                                surfaces.insert(key, (id, flipped, chart));
+                                continue;
+                            }
+                            Ok(trims) => {
+                                let worst = trims.iter().map(|(_, trim)| trim.deviation).fold(0.0, f64::max);
+                                eprintln!("partial spline revolution STEP face={} accepted trims={} worst={worst:.9e}",
+                                    face.id, trims.len());
+                            }
+                            Err(reason) if spline_revolution_mode == Mode::Check => {
+                                eprintln!("partial spline revolution STEP face={} declined: {reason}", face.id);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
                 let entry = match analytic {
                     Some(triple) => triple,
                     None => (
@@ -1728,14 +1855,7 @@ pub(crate) fn write_product_geometry(
                     continue;
                 }
                 let edge = edge_for(solid, *edge_id)?;
-                let subcurve = edge_subcurve(edge)?;
-                let (curve, emitted_curve) = match write_analytic_curve(writer, &subcurve)? {
-                    Some(pair) => pair,
-                    None => (
-                        write_curve(writer, &subcurve)?,
-                        EmittedCurve::Spline { curve: subcurve },
-                    ),
-                };
+                let (curve, emitted_curve) = write_edge_geometry(writer, edge)?;
                 let uses = &edge_uses[edge_id];
                 // Two uses on ONE surface is a periodic seam: the two halves of
                 // the edge sit on opposite domain boundaries and the reader is
@@ -1762,13 +1882,26 @@ pub(crate) fn write_product_geometry(
                             coedge_use.coedge.pcurve.reversed()?
                         };
                         let (surface_id, _, emitted_surface) = &surfaces[&coedge_use.surface_key];
-                        let outcome = build_pcurve(
-                            &coedge_use.face.surface,
-                            emitted_surface,
-                            &emitted_curve,
-                            &oriented,
-                            band,
-                        )?;
+                        let outcome = if let Some(trim) =
+                            spline_revolution_trims.remove(&(coedge_use.surface_key, coedge_use.coedge.id))
+                        {
+                            trim
+                        } else {
+                            build_pcurve(
+                                &coedge_use.face.surface,
+                                emitted_surface,
+                                &emitted_curve,
+                                &oriented,
+                                band,
+                            )?
+                        };
+                        if let Some((label, chart)) = partial_checks.get(&coedge_use.surface_key) {
+                            match build_pcurve(&coedge_use.face.surface, chart, &emitted_curve, &oriented, band) {
+                                Ok(candidate) => eprintln!("{label} STEP coedge={} legacy={} proposed={} deviation={:.9e}",
+                                    coedge_use.coedge.id, outcome.curve.is_some(), candidate.curve.is_some(), candidate.deviation),
+                                Err(error) => eprintln!("{label} STEP coedge={} proposed error: {error}", coedge_use.coedge.id),
+                            }
+                        }
                         match outcome.curve {
                             Some(curve_2d) => {
                                 report.max_pcurve_deviation =

@@ -168,9 +168,6 @@ impl<'a> SolidBuilder<'a> {
     /// the others within [`crate::VERTEX_MATCH_FLOOR`], and the vertex moves
     /// no further than [`VENDOR_ENDPOINT_HEAL_CEILING`].
     pub(super) fn seat_vertices_on_conic_ends(&mut self) -> Result<(), String> {
-        if !switch!("BREP_STEP_SEAT_VERTICES_ON_CONICS", true) {
-            return Ok(());
-        }
         // Per vertex: every incident end, and each end's conic flag.
         let mut ends: HashMap<u64, Vec<(Vec3, bool)>> = HashMap::default();
         for edge in &self.edges {

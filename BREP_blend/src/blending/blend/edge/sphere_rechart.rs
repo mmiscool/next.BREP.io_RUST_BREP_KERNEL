@@ -4,7 +4,100 @@
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
-use crate::{AnalyticSurface, BrepSolid, FaceRecord, Vec3};
+use crate::{AnalyticSurface, BrepSolid, FaceRecord, KernelRefusal, Vec3};
+
+/// Retry a failed closed fillet on an inward through-bore. Check mode runs
+/// the trial and reports its outcome while the caller keeps its old refusal.
+pub(super) fn retry_inward(
+    solid: &BrepSolid,
+    first: &FaceRecord,
+    second: &FaceRecord,
+    edge_id: u64,
+    radius: f64,
+    build: impl FnOnce(&BrepSolid) -> Result<BrepSolid, KernelRefusal>,
+) -> Option<BrepSolid> {
+    use crate::env_read::Mode;
+    let mode = crate::mode_switch!("BREP_FILLET_INWARD_SPHERE_CHART_RETRY", true);
+    if mode == Mode::Off || !through_bore(solid, first, second, edge_id, radius) {
+        return None;
+    }
+
+    let notes = crate::blend::blend_notes_mark();
+    let reports = crate::blend::blend_approximations_mark();
+    let candidate = away_from_cylinder(solid, first, second)
+        .and_then(|charted| build(&charted).ok())
+        .filter(|built| built.validate().is_empty());
+    if mode == Mode::On && candidate.is_some() {
+        return candidate;
+    }
+    crate::blend::blend_notes_truncate(notes);
+    crate::blend::blend_approximations_truncate(reports);
+    if mode == Mode::Check {
+        eprintln!(
+            "fillet.inward_sphere_chart_retry edge={edge_id} radius={radius} built={}",
+            candidate.is_some(),
+        );
+    }
+    None
+}
+
+fn through_bore(
+    solid: &BrepSolid,
+    first: &FaceRecord,
+    second: &FaceRecord,
+    edge_id: u64,
+    fillet_radius: f64,
+) -> bool {
+    let [shell] = solid.shells.as_slice() else { return false };
+    if shell.faces.len() != 2 {
+        return false;
+    }
+    let (sphere, cylinder) = if matches!(first.surface.analytic(), Some(AnalyticSurface::Sphere { .. })) {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let Some(AnalyticSurface::Sphere { frame, radius }) = sphere.surface.analytic() else { return false };
+    let Some(AnalyticSurface::RuledRevolution { frame: rod, rho0, rho1, .. }) = cylinder.surface.analytic() else {
+        return false;
+    };
+    if !sphere.same_sense || sphere.loops.len() != 3
+        || ![radius, rho0, rho1, &fillet_radius].into_iter().all(|r| r.is_finite() && *r > 0.0)
+        || (rho0 - rho1).abs() > 1e-10 * rho0
+    {
+        return false;
+    }
+
+    let Ok(d) = cylinder.surface.derivatives(0.5, 0.5, 1) else { return false };
+    let offset = d[0][0].sub(rod.origin);
+    let radial = offset.sub(rod.axis.scale(offset.dot(rod.axis)));
+    let normal = d[1][0].cross(d[0][1]);
+    let (Ok(radial), Ok(normal)) = (radial.normalized(), normal.normalized()) else { return false };
+    let orientation = if cylinder.same_sense { 1.0 } else { -1.0 };
+    if !(orientation * normal.dot(radial) < -1.0 + 1e-8) {
+        return false;
+    }
+
+    // The rolling centre lies on the contracted sphere and expanded
+    // cylinder. Keep both complete offset intersection loops separated
+    // from the plane through the sphere centre normal to the bore axis.
+    let offset = rod.origin.sub(frame.origin);
+    let distance = offset.sub(rod.axis.scale(offset.dot(rod.axis))).length();
+    if !(distance + rho0.max(*rho1) + 2.0 * fillet_radius < radius * (1.0 - 1e-9)) {
+        return false;
+    }
+
+    // The rechart will also verify both rims are whole closed edges and
+    // prove their carried pcurves before calling the builder.
+    let mut shared = sphere.loops.iter().filter_map(|lp| {
+        let [rim] = lp.coedges.as_slice() else { return None };
+        cylinder.loops.iter().flat_map(|lp| &lp.coedges)
+            .any(|coedge| coedge.edge_id == rim.edge_id)
+            .then_some(rim.edge_id)
+    });
+    let (Some(a), Some(b), None) = (shared.next(), shared.next(), shared.next()) else { return false };
+    a != b && [a, b].contains(&edge_id)
+}
 
 pub(super) fn away_from_cylinder(
     solid: &BrepSolid,

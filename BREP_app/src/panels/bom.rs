@@ -245,28 +245,181 @@ impl NestedCache {
     }
 }
 
+fn process_view(ui: &mut egui::Ui, state: &mut EngineState) {
+    use brep_render::brep_kernel::feature_pipeline::weldment::View;
+    let current = state.weldment_state();
+    let last = (0..state.history_len()).rfind(|&i|
+        state.feature_type_at(i).is_some_and(|kind| brep_render::brep_kernel::is_weld_type(&kind)));
+    let bore = (0..state.history_len()).find(|&i| state.feature_type_at(i).as_deref()==Some("WELDMENT.CUT"));
+    if last.is_none() && bore.is_none() && current == Default::default() { return; }
+    let mut next = current.clone();
+    let label = |view| match view {
+        View::Prepared => "Prepared", View::AsWelded => "As welded", View::AsMachined => "As machined",
+    };
+    ui.add_enabled_ui(state.history.locked().is_none(), |ui| {
+        egui::ComboBox::from_label("Weldment view").selected_text(label(next.view)).show_ui(ui, |ui| {
+            for view in [View::Prepared, View::AsWelded, View::AsMachined] {
+                ui.selectable_value(&mut next.view, view, label(view));
+            }
+        });
+        egui::ComboBox::from_label("First machining feature")
+            .selected_text(next.machining_start.as_deref().unwrap_or(if bore.is_some() {"First bore"} else {"None"})).show_ui(ui, |ui| {
+                ui.selectable_value(&mut next.machining_start, None, if bore.is_some() {"First bore"} else {"None"});
+                for i in last.map_or(state.history_len(), |i| i + 1)..bore.unwrap_or(state.history_len()) {
+                    if let Some(id) = state.feature_id_at(i) {
+                        ui.selectable_value(&mut next.machining_start, Some(id.clone()), id);
+                    }
+                }
+            });
+        if next.view != View::AsMachined {
+            ui.small("Switch to As machined to include the machining feature and all later steps.");
+        }
+    });
+    if next != current {
+        if let Err(reason) = state.set_weldment_state(next) { ui.label(reason); }
+    }
+}
+
 impl Default for BomPanel {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[derive(Clone)]
+struct WeldReview {
+    leg:f64,
+    second:f64,
+    chosen:std::collections::BTreeSet<String>,
+    view:String,
+}
+impl Default for WeldReview {
+    fn default() -> Self { Self { leg:2.,second:0.,chosen:Default::default(),view:String::new() } }
+}
+
+fn batch_panel(ui:&mut egui::Ui,state:&mut EngineState) {
+    let selection=state.selection_value();
+    let picks=|key:&str|selection[key].as_array().map_or(0,Vec::len);
+    if picks("edges")==0 && picks("solids")<2 && !has_welds(state) { return; }
+    ui.collapsing("Weld joints and callouts",|ui| {
+        let id=ui.id().with("weld-joints");
+        let mut review=ui.ctx().data_mut(|m|m.get_temp::<WeldReview>(id)).unwrap_or_default();
+        ui.label("Pick seam edges or select two or more bodies. Bounds suggest edges. Fit checks run on Apply.");
+        let names=|field:&str|selection[field].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+        let edges=names("edges");
+        let members=names("solids");
+        if !edges.is_empty() || members.len()>1 {
+            match state.joint_candidates(&edges,&members) {
+                Err(e)=>{ui.label(e);}
+                Ok(rows)=>{
+                    let mut accepted=Vec::new();
+                    egui::ScrollArea::vertical().id_salt("weld-candidates").max_height(145.).show(ui,|ui| {
+                        for row in rows["candidates"].as_array().into_iter().flatten() {
+                            let edge=row["edge"].as_str().unwrap_or_default();
+                            if let Some(owner)=row["coveredBy"].as_str() {
+                                ui.label(format!("{edge}  ·  {owner}"));
+                                continue;
+                            }
+                            let mut chosen=review.chosen.contains(edge);
+                            let label=if row["ambiguous"]==true {format!("{edge}  ·  several supports")} else {edge.to_owned()};
+                            if crate::ui_kit::checkbox(ui,&mut chosen,&label).on_hover_text(row["supports"].to_string()).changed() {
+                                if chosen { review.chosen.insert(edge.into()); } else { review.chosen.remove(edge); }
+                            }
+                            if chosen { accepted.push(edge.to_owned()); }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(egui::DragValue::new(&mut review.leg).range(0.01..=1e6).speed(0.1).prefix("Leg mm "));
+                        ui.add(egui::DragValue::new(&mut review.second).range(0.0..=1e6).speed(0.1).prefix("Second mm ")).on_hover_text("Zero uses equal legs");
+                    });
+                    if !accepted.is_empty() && ui.button(format!("Apply {} fitted fillets",accepted.len())).clicked() {
+                        match state.fit_selected_seams(&accepted,review.leg,Some(review.second)) {
+                            Ok(_)=>review.chosen.clear(),
+                            Err(e)=>state.push_notice(e),
+                        }
+                    }
+                }
+            }
+        }
+        let pmi=state.pmi_state();
+        if !pmi.views.is_empty() {
+            if pmi.find_view(&review.view).is_none() { review.view=pmi.views[0].id.clone(); }
+            egui::ComboBox::from_label("PMI view").selected_text(&review.view).show_ui(ui,|ui| {
+                for v in &pmi.views { ui.selectable_value(&mut review.view,v.id.clone(),format!("{}  ·  {}",v.id,v.name)); }
+            });
+            if let Ok(report)=state.callout_review(&review.view,&[]) {
+                for (key,title) in [("missing","Missing"),("duplicate","Duplicate"),("stale","Unresolved"),("textOnly","Text only"),("disabled","Disabled")] {
+                    let values=report[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
+                    if !values.is_empty() { ui.label(format!("{title}  ·  {}",values.join(", "))); }
+                }
+                let add=report["missing"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
+                if !add.is_empty() && ui.button("Add missing linked callouts").clicked() {
+                    if let Err(e)=state.callout_review(&review.view,&add) { state.push_notice(e); }
+                }
+            }
+        } else { ui.label("Capture a PMI view to review callouts."); }
+        ui.ctx().data_mut(|m|m.insert_temp(id,review));
+    });
+}
+
+fn has_welds(state:&EngineState) -> bool {
+    (0..state.history_len()).any(|i|state.feature_type_at(i).is_some_and(|s|brep_render::brep_kernel::is_weld_type(&s)))
+}
+
 /// The same schedule appears alongside playback and in the document BOM.
-pub(super) fn weld_schedule(ui: &mut egui::Ui, state: &EngineState) {
-    if !(0..state.history_len()).any(|i| state.feature_type_at(i).is_some_and(|s|brep_render::brep_kernel::is_weld_type(&s))) {
+pub(super) fn weld_schedule(
+    ui: &mut egui::Ui,
+    state: &mut EngineState,
+    mut hits: Option<&mut HashMap<String, egui::Rect>>,
+) {
+    if !has_welds(state) {
         return;
     }
-    ui.collapsing("Weld list", |ui| {
-        let list = state.weld_list();
+    let mut selected = None;
+    let schedule = ui.collapsing("Weld list", |ui| {
+        let review = ui.id().with("spot-review");
+        let stamp = (state as *const EngineState as usize, state.history_revision(),
+            state.applied_generation(), brep_render::brep_kernel::parts_library_revision());
+        let list = match super::procedures::schedule(state) {
+            Ok(v)=>v,Err(message)=>{ui.label(message);return;}
+        };
+        let planned=state.history.document_block("weldProcedures").is_some();
         if ui.button("Copy weld CSV").clicked() {
             ui.ctx().copy_text(list["csv"].as_str().unwrap_or_default().to_owned());
         }
         egui::ScrollArea::both().id_salt("weld-list").max_height(180.).show(ui,|ui| {
             egui::Grid::new("welds").striped(true).show(ui,|ui| {
-                for title in ["Weld","Kind","Status","Size","Run","Seam mm","Deposited mm","Bodies","Volume mm³","Mass","Joint solids","Prepared solids"] { ui.strong(title); }
+                ui.strong("Weld");
+                if planned {
+                    for title in ["Order","Revision","Arc min","Setup min","Deposit kg","Extra kg","Labor","Currency"] { ui.strong(title); }
+                }
+                for title in ["Kind","Status","Size","Run","Seam mm","Deposited mm","Bodies","Volume mm³","Mass","Joint solids","Prepared solids"] { ui.strong(title); }
                 ui.end_row();
                 for row in list["welds"].as_array().into_iter().flatten() {
-                    for key in ["id","name","status","size","run"] { ui.label(row[key].as_str().unwrap_or_default()); }
+                    let id = row["id"].as_str().unwrap_or_default();
+                    ui.vertical(|ui| {
+                        if let Some(hits) = hits.as_deref_mut() {
+                            let button = ui.add_enabled(!state.run_pending(),
+                                egui::Button::selectable(state.weld_joint_selected(id), id));
+                            hits.insert(format!("bom:weld-row:{id}"), button.rect);
+                            if button.clicked() { selected = Some(id.to_owned()); }
+                        } else {
+                            ui.label(id);
+                        }
+                        if row["type"] == "WELD.SPOT" && ui.small_button("Review stack").clicked() {
+                            let report = state.spot_stack(id);
+                            ui.data_mut(|d|d.insert_temp(review, (stamp,report)));
+                        }
+                    });
+                    if planned {
+                        ui.label(row["order"].to_string());
+                        ui.label(row["procedure"].as_str().unwrap_or("—"));
+                        for key in ["arcMin","setupMin","depositedKg","allowanceKg","laborCost"] {
+                            ui.label(row["estimate"][key].as_f64().map(|v|brep_render::formatting::compact_decimal(v,6)).unwrap_or_else(||"—".into()));
+                        }
+                        ui.label(row["estimate"]["currency"].as_str().unwrap_or("—"));
+                    }
+                    for key in ["name","status","size","run"] { ui.label(row[key].as_str().unwrap_or_default()); }
                     for key in ["seamLength","depositedLength","bodies","volume","mass"] {
                         ui.label(row[key].as_f64().map(|v|brep_render::formatting::compact_decimal(v,4)).unwrap_or_else(||"—".into()));
                     }
@@ -277,7 +430,53 @@ pub(super) fn weld_schedule(ui: &mut egui::Ui, state: &EngineState) {
                 }
             });
         });
+        type Review = ((usize,u64,u64,u64),Result<Value,String>);
+        if let Some((saved,report)) = ui.data(|d|d.get_temp::<Review>(review)) {
+            if stamp != saved || ui.small_button("Close stack review").clicked() {
+                ui.data_mut(|d|d.remove::<Review>(review));
+            } else {
+                match report {
+                    Err(reason) => { ui.label(reason); }
+                    Ok(data) => {
+                        let weld = data["weld"].as_str().unwrap_or_default();
+                        stack_table(ui, &data, &format!("{weld} · stock at welding (mm)"));
+                    }
+                }
+            }
+        }
     });
+    if let Some(hits) = hits { hits.insert("bom:weld-list".into(), schedule.header_response.rect); }
+    if let Some(id) = selected { state.select_weld_joint(&id); }
+}
+
+pub(super) fn stack_table(ui: &mut egui::Ui, data: &Value, caption: &str) -> egui::Rect {
+    let heading = ui.strong(caption).rect;
+    ui.label("Contact shows touching stock. It does not establish nugget penetration.");
+    let measure = |v: &Value| v.as_f64().map(|n|format!("{n:.4}")).unwrap_or_else(||"—".into());
+    egui::ScrollArea::both().id_salt("stack-table").max_height(240.).show(ui,|ui| {
+        for spot in data["spots"].as_array().into_iter().flatten() {
+            ui.strong(spot["station"].as_str().unwrap_or_default());
+            for warning in spot["warnings"].as_array().into_iter().flatten() {
+                ui.colored_label(ui.visuals().warn_fg_color,warning.as_str().unwrap_or_default());
+            }
+            if spot["layers"].as_array().is_none_or(Vec::is_empty) { continue; }
+            egui::Grid::new(("stack",spot["station"].as_str())).striped(true).show(ui,|ui| {
+                for key in ["Body","Material","Thickness","Edge","Gap","Interface","In stack","Entry","Exit"] {
+                    ui.strong(key);
+                }
+                ui.end_row();
+                for row in spot["layers"].as_array().into_iter().flatten() {
+                    for key in ["body","material"] { ui.label(row[key].as_str().unwrap_or("—")); }
+                    for key in ["thicknessMm","edgeMm","gapMm"] { ui.label(measure(&row[key])); }
+                    ui.label(row["interface"].as_str().unwrap_or_default());
+                    ui.label(if row["inStack"]==true { "Yes" } else { "No" });
+                    for key in ["entryFace","exitFace"] { ui.label(row[key].as_str().unwrap_or("—")); }
+                    ui.end_row();
+                }
+            });
+        }
+    });
+    heading
 }
 
 impl BomPanel {
@@ -321,6 +520,7 @@ impl BomPanel {
         store: &dyn ModelStore,
         updates: &UpdateComponents,
         document: Option<&str>,
+        document_id: u64,
     ) -> BomOutcome {
         self.hits.clear();
         // The PLM half (S6): answered edits land first, and the source
@@ -347,10 +547,47 @@ impl BomPanel {
         self.hits.insert("bom:panel:clip".into(), ui.clip_rect());
         let mut outcome = BomOutcome::default();
 
-        if !self.plm.active { weld_schedule(ui,state); }
+        if !self.plm.active { process_view(ui,state); batch_panel(ui,state); if has_welds(state) { super::procedures::editor(ui,state); }
+            if has_welds(state) || state.history.document_block("weldInspections").is_some() {
+                super::weld_inspections::editor(ui,state);
+            }
+            if cfg!(not(target_arch = "wasm32"))
+                && (state.settings.workbench == crate::workbench::welding::WELDING.id
+                    || state.history.document_block(brep_render::engine_state::SPOT_POINT_SETS_KEY).is_some())
+            {
+                super::spot_point_sets::show(ui, state, document_id, &mut self.hits);
+            }
+            weld_schedule(ui,state,Some(&mut self.hits)); }
         if state.has_member_cuts() && !self.plm.active {
             ui.collapsing("Member cut list", |ui| {
                 let list = state.cut_list();
+                ui.horizontal_wrapped(|ui| {
+                    for (draw,label) in [(false,"Issue marks and copy CSV"),(true,"Issue marks and sheets")] {
+                        if ui.button(label).clicked() {
+                            match state.issue_members(draw,&[],&[]) {
+                                Ok(report)=>ui.ctx().copy_text(report["csv"].as_str().unwrap_or_default().to_string()),
+                                Err(e)=>state.push_notice(e),
+                            }
+                        }
+                    }
+                });
+                ui.collapsing("Last issued pieces",|ui| {
+                    for piece in state.issued_pieces() {
+                        let separate=piece["separate"]==true;
+                        ui.label(format!("{}   /   {}   × {}",piece["piece"].as_str().unwrap_or("?"),piece["blank"].as_str().unwrap_or("?"),piece["quantity"]));
+                        for id in piece["members"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                            ui.horizontal(|ui| {
+                                ui.label(id);
+                                if ui.small_button(if separate {"Allow reuse"} else {"Separate"}).clicked() {
+                                    let ids=[id.to_string()];
+                                    let result=if separate { state.issue_members(false,&[],&ids) }
+                                        else { state.issue_members(false,&ids,&[]) };
+                                    if let Err(e)=result { state.push_notice(e); }
+                                }
+                            });
+                        }
+                    }
+                });
                 if ui.button("Copy CSV").clicked() {
                     ui.ctx().copy_text(list["csv"].as_str().unwrap_or_default().to_owned());
                 }
@@ -493,6 +730,85 @@ impl BomPanel {
                 .on_hover_text("Load the latest saved source models and rebuild every affected instance. One undo step.");
             self.hits.insert("bom:update-components".into(), refresh.rect);
             outcome.update_components |= refresh.clicked();
+        }
+        if has_welds(state) {
+            super::weld_joint_tree::show(ui, state, &mut self.hits);
+        }
+        if state.settings.workbench == "welding" {
+            super::feet::editor(ui, state);
+            if cfg!(not(target_arch = "wasm32")) {
+                super::gusset_pairs::show(ui, state, document_id, &mut self.hits);
+            }
+            let bends = state.member_bends();
+            if !bends.is_empty() {
+                let schedule = ui.collapsing("Bend schedule", |ui| {
+                    for bend in bends {
+                        use brep_render::brep_kernel::feature_pipeline::{MemberBendProfile, MemberBendSection};
+
+                        let triplet = |[x,y,z]: [f64; 3]| format!("({x:.3}, {y:.3}, {z:.3})");
+                        let stations = bend.stations.as_ref();
+                        let name = stations.map_or_else(|| bend.id.clone(), |row| {
+                            format!("{} · Bend {}", bend.id, row.bend_number)
+                        });
+                        let (size, roll, insertion) = match &bend.profile {
+                            MemberBendProfile::Hollow { section, wall_mm } => match section {
+                                MemberBendSection::Round { diameter_mm } => {
+                                    (format!("Ø{diameter_mm} × {wall_mm}"), None, None)
+                                }
+                                MemberBendSection::Rectangular { width_mm, height_mm, roll_deg } => {
+                                    (format!("{width_mm} × {height_mm} × {wall_mm}"), Some(*roll_deg), None)
+                                }
+                            },
+                            MemberBendProfile::Company { company_section } => (
+                                format!("{} · {}", company_section.code, company_section.revision),
+                                Some(company_section.roll_deg),
+                                Some(company_section.insertion.as_str()),
+                            ),
+                        };
+                        ui.push_id((&bend.id, stations.map(|row| row.bend_number)), |ui| {
+                            ui.collapsing(format!("{} · {} · R{:.2} · {:.2}°", name,
+                                size, bend.radius_mm, bend.angle_deg), |ui| {
+                                ui.label(format!("Centreline  {:.3} mm", bend.centerline_length_mm));
+                                if let Some(roll) = roll {
+                                    ui.label(format!("Section roll  {roll}°"));
+                                }
+                                if let Some(insertion) = insertion {
+                                    ui.label(format!("Insertion datum  {insertion}"));
+                                }
+                                if let Some(frame) = bend.company_frame {
+                                    ui.label("Rotation-minimising frame (authored roll at path entry)");
+                                    ui.label(format!("Bend plane change  {:.2}°", frame.plane_change_deg));
+                                }
+                                if let Some(row) = stations {
+                                    ui.label(format!("Stations  {:.3}–{:.3} mm", row.start_mm, row.end_mm));
+                                    let label = if bend.end_trim.is_some() || bend.stock_plan.is_some() {
+                                        "Authored centreline"
+                                    } else {
+                                        "Member length"
+                                    };
+                                    ui.label(format!("{label}  {:.3} mm", row.total_length_mm));
+                                }
+                                if let Some(trim) = bend.end_trim {
+                                    ui.label(format!("Finished centreline  {:.3} mm", trim.finished_length_mm));
+                                    ui.label(format!("Start trim offset  {:.3} mm", trim.start_offset_mm));
+                                    ui.label(format!("End trim offset  {:.3} mm", trim.end_offset_mm));
+                                }
+                                if let Some(plan) = bend.stock_plan {
+                                    if bend.end_trim.is_none() {
+                                        ui.label(format!("Finished centreline  {:.3} mm", plan.finished_length_mm));
+                                    }
+                                    ui.label(format!("Shop allowance  {:.3} mm", plan.allowance_mm));
+                                    ui.label(format!("Planned blank length  {:.3} mm", plan.planned_blank_length_mm));
+                                }
+                                ui.label(format!("Start  {} mm", triplet(bend.start_mm)));
+                                ui.label(format!("End  {} mm", triplet(bend.end_mm)));
+                                ui.label(format!("Bend axis  {}", triplet(bend.axis)));
+                            });
+                        });
+                    }
+                });
+                self.hits.insert("bom:bend-schedule".into(), schedule.header_response.rect);
+            }
         }
         ui.add_space(2.0);
 
@@ -1213,7 +1529,7 @@ impl BomPanel {
     }
 
     fn publish_hits(&self) {
-        crate::automation::registry::publish("__brepBomHit", "BOM widget rects (BOM:, cell:)", &self.hits_json());
+        crate::automation::registry::publish("__brepBomHit", "BOM widget rects (BOM:, cell:, bom:spot-point-sets, bom:spot-points-* and bom:gusset-pair*)", &self.hits_json());
     }
 }
 
@@ -1679,6 +1995,12 @@ pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "bom", prefix: "bom:update-components", meaning: "update all outdated components from saved sources", command: Some("component_update") },
     HitKeyDoc { panel: "bom", prefix: "badge:", meaning: "an actionable row badge (badge:<row>:update-components)", command: Some("component_update") },
     HitKeyDoc { panel: "bom", prefix: "bom:packed", meaning: "packed view", command: None },
+    HitKeyDoc { panel: "bom", prefix: "bom:weld-list", meaning: "open or close the weld schedule", command: None },
+    HitKeyDoc { panel: "bom", prefix: "bom:weld-row:", meaning: "select a weld by its feature ID in the schedule", command: None },
+    HitKeyDoc { panel: "bom", prefix: "bom:weld-joints", meaning: "open or close the weld joint tree", command: None },
+    HitKeyDoc { panel: "bom", prefix: "bom:weld-joint:", meaning: "select a weld by its feature ID in the joint tree", command: None },
+    HitKeyDoc { panel: "bom", prefix: "bom:weld-callout:", meaning: "activate the view and select the linked PMI callout by view and annotation IDs", command: None },
+    HitKeyDoc { panel: "bom", prefix: "bom:weld-drawing:", meaning: "open a linked weld callout by sheet, placement and annotation IDs", command: Some("weld_show_drawing") },
     HitKeyDoc { panel: "bom", prefix: "bom:unpacked", meaning: "unpacked view", command: None },
     HitKeyDoc { panel: "bom", prefix: "bom:panel:clip", meaning: "the visible region of the pane", command: None },
     HitKeyDoc { panel: "bom", prefix: "bom:source:", meaning: "the BOM's source, document or plm (only for a PLM revision in a PLM session)", command: None },

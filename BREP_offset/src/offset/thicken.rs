@@ -74,25 +74,12 @@ fn ensure_offsets_regular(
 ) -> Result<(), KernelRefusal> {
     let region = TrimRegion::from_pcurve_loops(surface, loops)
         .map_err(|error| error.with_message(|error| format!("thickenSheet: {error}")))?;
-    let mode = fold_certificate_mode();
-    let certified = mode != crate::env_read::Mode::Off && carrier_cannot_fold(surface, distances);
-    if certified && mode == crate::env_read::Mode::On {
+    if carrier_cannot_fold(surface, distances) {
         return Ok(());
     }
     let mut scan = scan_offset_regularity(surface, &region, distances, FOLD_FACTOR, ScanBudget::SHEET)
         .map_err(|error| error.with_message(|error| format!("thickenSheet: {error}")))?;
-    let verdict = ensure_scan_regular(surface, &region, distances, &mut scan);
-    if mode == crate::env_read::Mode::Check {
-        eprintln!(
-            "thicken.fold_certificate_check certified={certified} scan={} {}",
-            match &verdict {
-                Ok(()) => "regular".to_string(),
-                Err(refusal) => format!("{:?}", refusal.class),
-            },
-            if !certified { "UNDECIDED" } else if verdict.is_ok() { "AGREES" } else { "DISAGREES" }
-        );
-    }
-    verdict
+    ensure_scan_regular(surface, &region, distances, &mut scan)
 }
 
 /// The least fold factor [`carrier_cannot_fold`] answers for. The scan's level
@@ -125,7 +112,7 @@ const CERTIFIED_FOLD_FACTOR: f64 = 0.1;
 /// [`CERTIFIED_FOLD_FACTOR`], so the scan cannot answer "folded". The scan's
 /// third answer, "could not decide" (its descent budget spent on a carrier
 /// with more dips than it can follow), is a refusal the certificate does not
-/// reproduce; `BREP_THICKEN_FOLD_CERTIFICATE=check` prints `DISAGREES` for it.
+/// reproduce.
 fn carrier_cannot_fold(surface: &NurbsSurface, distances: &[f64]) -> bool {
     use crate::analytic_surface::AnalyticSurface;
     let reach = distances.iter().fold(0.0f64, |worst, distance| worst.max(distance.abs()));
@@ -223,11 +210,6 @@ fn exact_meridian_arc(
     }
     Some((centre, radius))
 }
-
-fn fold_certificate_mode() -> crate::env_read::Mode {
-    crate::mode_switch!("BREP_THICKEN_FOLD_CERTIFICATE", true)
-}
-
 
 /// The gate's verdict on a scan already taken: the fold refusal on a collapsed
 /// sample, the certainty refusal where the scan could not decide, `Ok` where
@@ -937,7 +919,7 @@ fn thicken_one_region(
     let mut bottom_cap_loops: Vec<LoopRecord> = Vec::new();
     let mut bottom_junction_points: Vec<Vec3> = Vec::new();
     let mut next_id = 1u64;
-    // A seamed sheet with a pole (`BREP_THICKEN_SEAMED_POLE`) is a cap, not a
+    // A seamed sheet with a pole is a cap, not a
     // ring: the seam adds no handle once one end of the strip closes at a point.
     let mut seamed_pole_closes = false;
 
@@ -958,11 +940,9 @@ fn thicken_one_region(
         // no wall, and on each cap it stays as a degenerate coedge so the
         // parameter loop still closes. Lane O 2026-10-28; before this the two
         // ends read as coincident junctions and the sheet was refused. ----
-        // A SEAMED sheet (a revolved cap, its pole the shared end of the two
-        // seam meridians) keeps the path it had before: both pole ends are
-        // seam junctions there, so the merge below would weld the pole to
-        // itself and drop its vertex (brep-bench thicken/spherical-cap, a pass
-        // at 0.11.0, refused "edge 9 references missing end vertex 5").
+        // A seamed cap closes only where both neighbors of the pole are
+        // seam meridians. Other coincident junctions use the ordinary seam
+        // rules so a pole is never welded to itself.
         let pole_band = 1e-9 * sheet_scale.max(1.0);
         let mut pole = vec![false; count];
         for (index, curve) in loop_curves.iter().enumerate() {
@@ -972,14 +952,9 @@ fn thicken_one_region(
                 let uv = curve.evaluate(q0 + (q1 - q0) * fraction).or_refuse(KernelStage::Refine, "evaluate")?;
                 images.push(surface.evaluate(uv.x, uv.y).or_refuse(KernelStage::Refine, "evaluate")?);
             }
-            // A seamed sheet's pole joins the pole path only behind
-            // `BREP_THICKEN_SEAMED_POLE`, and only where both its neighbours
-            // are the seam meridians (a revolved cap).
             let seamed_pole = seam.is_some_and(|[first, second]| {
-                thicken_seamed_pole_on() && {
-                    let neighbours = [(index + 1) % count, (index + count - 1) % count];
-                    neighbours.contains(&first) && neighbours.contains(&second)
-                }
+                let neighbours = [(index + 1) % count, (index + count - 1) % count];
+                neighbours.contains(&first) && neighbours.contains(&second)
             });
             pole[index] = (seam.is_none() || seamed_pole)
                 && images.iter().all(|point| point.sub(images[0]).length() <= pole_band);
@@ -987,8 +962,7 @@ fn thicken_one_region(
         // A sheet closed at BOTH poles (a whole sphere's skin, brep-bench
         // `thicken/sphere-skin`) thickens to two concentric spheres, a body
         // with a void, which `periodic::closed_poles_body` builds before this
-        // path is reached; with `BREP_THICKEN_CLOSED_POLES=0` it comes here and
-        // keeps its pole walls (the path it had before).
+        // path is reached. The remaining two-pole cases keep their walls.
         if seam.is_some() && pole.iter().filter(|is_pole| **is_pole).count() > 1 {
             pole.fill(false);
         }
@@ -1426,17 +1400,6 @@ pub fn thicken_trimmed_sheet_proved_regular(
 }
 
 
-/// `BREP_THICKEN_SEAMED_POLE` (default on; `=0` restores): a seamed
-/// sheet's pole (a revolved cap's, brep-bench `thicken/hemisphere-both-sides`)
-/// is a degenerate edge on each cap like an unseamed sheet's, with no wall.
-/// Without it the pole gets a ruled wall of zero area on the axis segment
-/// between the offset poles, which the mesher writes as slivers that use that
-/// segment twice each way: the measures are exact, the mesh is not closed.
-fn thicken_seamed_pole_on() -> bool {
-    switch!("BREP_THICKEN_SEAMED_POLE", true)
-}
-
-
 /// §5.9 THICKEN a sheet (an open surface patch over its full parameter
 /// domain) into a closed solid.
 ///
@@ -1458,7 +1421,7 @@ pub fn thicken_face_sheet(
     if !thickness.is_finite() || thickness.abs() <= 1e-12 {
         return Err(KernelRefusal::input(KernelStage::Collect, "thicken_thickness", "thickenSheet: thickness must be a nonzero finite value"));
     }
-    // `BREP_THICKEN_TO_CENTER` (default on; `=0` restores): an offset that is one point on
+    // An offset that is one point on
     // the revolution axis (`to_centre`).
     if !symmetric {
         if let Some(solid) = to_centre::build(surface, thickness)? {

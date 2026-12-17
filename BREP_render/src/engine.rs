@@ -254,7 +254,7 @@ impl Engine {
         let settings_generation = state.settings_generation;
         render
             .core
-            .sync_scene(&mut render.gpu_scene, &state.scene, &state.settings, settings_generation);
+            .sync_viewport_scene(&mut render.gpu_scene, &state.scene, &state.settings, settings_generation);
 
         let frame = match render.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)

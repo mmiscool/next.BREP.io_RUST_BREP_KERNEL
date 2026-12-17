@@ -28,7 +28,12 @@ use crate::topology::{CoedgeRecord, EdgeRecord, FaceRecord, LoopRecord, ShellRec
 use crate::{interpolate_curve, make_plane, BodyKind, BrepSolid, KernelRefusal, KernelStage, NurbsCurve, NurbsSurface, OutlinePiece, Vec3, Vec4};
 
 /// The switch for the direct build in [`UprightSlot::solid`] (default on).
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn upright_direct_on() -> bool {
+    upright_direct_on_switch()
+}
+
+pub(crate) fn upright_direct_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_UPRIGHT_DIRECT", true)
 }
 

@@ -183,7 +183,7 @@ pub fn blend_closed_edge(
             let (first, loop_index, _) = locate_mate(solid, edge_id, None).ok()?;
             let (second, _, _) = locate_mate(solid, edge_id, Some((first.id, loop_index))).ok()?;
             if ![first, second].into_iter().any(external_cylinder) {
-                return None;
+                return sphere_rechart::retry_inward(solid, first, second, edge_id, radius, build);
             }
             let recharted = sphere_rechart::away_from_cylinder(solid, first, second)?;
             let built = build(&recharted).ok()?;
@@ -954,7 +954,7 @@ fn blend_closed_edge_impl(
             // Lane G row 2 (behind `closed_trim_read_first_on`): each trim
             // is first read as shipped at the floor and refitted only on a
             // miss (`closed_support_trim`); off the switch, the refit as before.
-            let read_first = crate::blend::closed_trim_read_first_on();
+            let read_first = crate::blend::closed_trim_read_first_switch();
             let refit_timing = crate::blend::BlendTimer::start("timing.closed.rows.refit_first_ms");
             rows.cr_pcurve = if read_first {
                 closed_support_trim(&rows.cr, &rows.cr_pcurve, &first_mate.face.surface)?
@@ -1340,7 +1340,7 @@ fn separate_spherical_domain_cut(
                     let first =
                         coedge.pcurve.control_points[0].x / coedge.pcurve.control_points[0].w;
                     let offset = -(first - shift).floor() - shift;
-                    for p in &mut coedge.pcurve.control_points {
+                    for p in coedge.pcurve.control_points_mut() {
                         p.x += offset * p.w;
                     }
                 }
@@ -1722,7 +1722,7 @@ fn plane_affine_pcurve(rail: &NurbsCurve, surface: &NurbsSurface) -> Option<Nurb
         return None;
     }
     let mut pcurve = rail.clone();
-    for control in &mut pcurve.control_points {
+    for control in pcurve.control_points_mut() {
         let weight = control.w;
         let offset = Vec3::new(control.x / weight, control.y / weight, control.z / weight).sub(origin);
         let (r, s) = (offset.dot(du), offset.dot(dv));
@@ -1869,7 +1869,7 @@ fn fit_and_read_support(
     // The fitter's parameter is the track fraction; the surgery reads the
     // pcurve at the rail's own parameter.
     let [f0, f1] = fitted.domain().or_refuse(KernelStage::Refine, "domain")?;
-    for knot in fitted.knots.iter_mut() {
+    for knot in fitted.knots_mut() {
         *knot = d0 + (*knot - f0) / (f1 - f0) * (d1 - d0);
     }
     let debug = brep_geometry::env_read::var_os("BREP_DEBUG_TRACK_FIT").is_some();
@@ -1891,7 +1891,7 @@ fn fit_and_read_support(
     // Whole periods only: the same carrier point, in the old pcurve's period.
     let shift = |closed: bool, from: f64, to: f64, period: f64| if closed { ((to - from) / period).round() * period } else { 0.0 };
     let (shift_u, shift_v) = (shift(closed_u, new_start.x, old_start.x, u1 - u0), shift(closed_v, new_start.y, old_start.y, v1 - v0));
-    for point in fitted.control_points.iter_mut() {
+    for point in fitted.control_points_mut() {
         point.x += shift_u * point.w;
         point.y += shift_v * point.w;
     }
@@ -1901,7 +1901,7 @@ fn fit_and_read_support(
     };
     let last = fitted.control_points.len() - 1;
     for (index, end) in [(0, old_start), (last, old_end)] {
-        let point = &mut fitted.control_points[index];
+        let point = &mut fitted.control_points_mut()[index];
         if on_seam(closed_u, end.x, u0, u1) {
             point.x = end.x * point.w;
         }
@@ -2096,7 +2096,7 @@ fn build_surgery(
         let (pc_a, pc_b) = rows.cs_pcurve.split(p).or_refuse(KernelStage::Refine, "split")?;
         // Bring the wrapped second piece back into the carrier's domain.
         let mut pc_b = pc_b;
-        for point in pc_b.control_points.iter_mut() {
+        for point in pc_b.control_points_mut() {
             point.x -= split.period * point.w;
         }
         let w2s = take_id();
@@ -2706,7 +2706,7 @@ pub(in crate::blend) fn replace_rim_in_face(
                     )));
                 }
                 let w = coedge.pcurve.control_points[target].w;
-                coedge.pcurve.control_points[target] = crate::Vec4::from_point(
+                coedge.pcurve.control_points_mut()[target] = crate::Vec4::from_point(
                     Vec3::new(target_uv[0], target_uv[1], 0.0), w,
                 );
             }

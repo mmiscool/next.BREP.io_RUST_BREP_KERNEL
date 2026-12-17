@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:brep="https://brep.io/icons"
+     viewBox="0 0 24 24" width="24" height="24" brep:glyph-name="frame_plate" brep:unicode="E128">
+  <!-- A projecting steel end plate on a square member. -->
+  <g stroke-width="1.2" stroke-linejoin="round">
+    <path d="M5 8 16 3 23 8 12 13Z" fill="#ffd977" stroke="#7a4d10"/>
+    <path d="M12 13 23 8V16L12 21Z" fill="#d4901f" stroke="#7a4d10"/>
+    <path d="M1 5 4 3.6 14 10.8 11 12.2Z" fill="#bcd7e8" stroke="#2b4c63"/>
+    <path d="M11 12.2 14 10.8V21.6L11 23Z" fill="#5c86a6" stroke="#2b4c63"/>
+    <path d="M1 5 11 12.2V23L1 15.8Z" fill="#bcd7e8" stroke="#2b4c63"/>
+  </g>
+</svg>

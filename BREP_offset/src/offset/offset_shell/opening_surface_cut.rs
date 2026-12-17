@@ -35,14 +35,6 @@ use crate::{
     KernelRefusal, KernelStage, OrRefuse, Vec2, Vec3,
 };
 
-/// `BREP_OFFSET_OPENING_SURFACE_CUT` (default on; `=0` restores the refusal):
-/// an outward shell the direct pipeline refuses at a curved opening on a
-/// sphere or a cylinder is built as the grown body cut by the opening's own
-/// surface.
-pub(super) fn opening_surface_cut_on() -> bool {
-    crate::switch!("BREP_OFFSET_OPENING_SURFACE_CUT", true)
-}
-
 /// The direct refusals this lane answers: the curved-opening and ruled-wall
 /// refusals of an outward shell.
 pub(super) fn answers(refusal: &KernelRefusal) -> bool {

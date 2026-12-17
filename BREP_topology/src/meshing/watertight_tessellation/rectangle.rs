@@ -12,6 +12,9 @@
 //! overshoot, not by a whole bisection, so a diagonal 0.15 % over the bar
 //! costs a tenth more lines rather than four times the triangles.
 pub use super::*;
+use crate::env_read::Mode;
+use brep_geometry::{PartialConeTorus, PartialConeTorusKind};
+use rustc_hash::FxHashSet;
 use std::cell::Cell;
 
 const RECTANGLE_DEFAULT: bool = true;
@@ -26,6 +29,19 @@ const SAG_SIZING_FRACTION: f64 = 0.9;
 /// (sag scales as the inverse square of the count), at least by this factor
 /// so every pass makes progress, at most by two (the old bisection).
 const MIN_REFINE_FACTOR: f64 = 1.1;
+
+pub(super) fn sparse_rectangle_mode() -> Mode {
+    crate::mode_switch!("BREP_TESS_SPARSE_RECTANGLE", false)
+}
+
+pub(super) fn sparse_rectangle_eligible(face: &FaceRecord) -> bool {
+    !super::scan_mesh::active()
+        && angular_tol() >= 20.0_f64.to_radians()
+        && face.loops.len() == 1
+        && face.loops[0].coedges.len() == 4
+        && face.surface.analytic().is_none()
+        && face.surface.control_points.iter().flatten().all(|point| point.w == 1.0)
+}
 thread_local! {
     static RECTANGLE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
 }
@@ -125,6 +141,7 @@ fn rectangle_sides(
     face: &FaceRecord,
     samples: &HashMap<u64, EdgeSamples>,
     chord: f64,
+    sector: Option<&SectorRectangle>,
 ) -> Result<Option<([f64; 4], [Vec<FaceVertex>; 4])>, String> {
     let mut sides: [Vec<FaceVertex>; 4] = std::array::from_fn(|_| Vec::new());
     let mut ends = Vec::new();
@@ -203,7 +220,15 @@ fn rectangle_sides(
         for (&f, &position) in edge.fractions.iter().zip(&edge.positions) {
             let f = if c.forward { f } else { 1. - f };
             let uv = c.pcurve.evaluate(t0 + f * (t1 - t0))?;
-            let uv = [uv.x, uv.y];
+            let mut uv = [uv.x, uv.y];
+            if let Some(sector) = sector.filter(|_| f > 0.0 && f < 1.0) {
+                let lo = corners[side][varying].min(corners[(side + 1) % 4][varying]);
+                let hi = corners[side][varying].max(corners[(side + 1) % 4][varying]);
+                uv[varying] = sector.station_from_point(
+                    varying, uv[varying], position, [domain_u, domain_v][varying],
+                ).clamp(lo, hi);
+                uv[fixed] = corners[side][fixed];
+            }
             if ![position.x, position.y, position.z]
                 .iter()
                 .all(|x| x.is_finite())
@@ -267,11 +292,18 @@ fn knot_lines(knots: &[f64], lo: f64, hi: f64) -> Vec<f64> {
 /// road emits 21 314 at the bar; this estimate reads 262 x 51 (26 054).
 /// The bounds are estimates, not interval proofs; emitted triangles are
 /// checked independently below, and a failed check refines or declines.
+struct CurvatureGrid {
+    us: Vec<f64>,
+    vs: Vec<f64>,
+    concentrated: bool,
+}
+
 fn curvature_grid(
     face: &FaceRecord,
     bounds: [f64; 4],
     chord: f64,
-) -> Result<Option<(Vec<f64>, Vec<f64>)>, String> {
+    inspect_density: bool,
+) -> Result<Option<CurvatureGrid>, String> {
     let [u0, u1, v0, v1] = bounds;
     let us = knot_lines(&face.surface.knots_u, u0, u1);
     let vs = knot_lines(&face.surface.knots_v, v0, v1);
@@ -400,7 +432,14 @@ fn curvature_grid(
         lines.push(*spans.last().unwrap());
         Some(lines)
     };
-    Ok(expand(&us, &nu).zip(expand(&vs, &nv)))
+    Ok(expand(&us, &nu).zip(expand(&vs, &nv)).map(|(us, vs)| {
+        let concentrated = |counts: &[usize], lines: usize| {
+            counts.iter().any(|&n| n >= 32 && 4 * n >= 3 * (lines - 1))
+        };
+        let concentrated = inspect_density
+            && (concentrated(&nu, us.len()) || concentrated(&nv, vs.len()));
+        CurvatureGrid { us, vs, concentrated }
+    }))
 }
 
 /// A monotone triangulation of the strip between two station chains. Each
@@ -413,12 +452,14 @@ fn strip(
     inner: &[usize],
     vertices: &[FaceVertex],
     triangles: &mut Vec<[usize; 3]>,
+    varying: Option<usize>,
 ) {
     let distance = |a: usize, b: usize| {
-        vertices[a]
-            .position
-            .sub(vertices[b].position)
-            .length_squared()
+        if let Some(axis) = varying {
+            (vertices[a].uv[axis] - vertices[b].uv[axis]).abs()
+        } else {
+            vertices[a].position.sub(vertices[b].position).length_squared()
+        }
     };
     let (mut i, mut j) = (0, 0);
     while i + 1 < outer.len() || j + 1 < inner.len() {
@@ -435,12 +476,7 @@ fn strip(
     }
 }
 
-fn build_grid(
-    face: &FaceRecord,
-    sides: &[Vec<FaceVertex>; 4],
-    us: &[f64],
-    vs: &[f64],
-) -> Result<(Vec<FaceVertex>, Vec<[usize; 3]>, usize), String> {
+fn rectangle_boundary(sides: &[Vec<FaceVertex>; 4]) -> (Vec<FaceVertex>, [Vec<usize>; 4]) {
     let mut vertices = Vec::new();
     let mut boundary: [Vec<usize>; 4] = std::array::from_fn(|_| Vec::new());
     // Share each corner between its two strips; retain every original segment.
@@ -452,6 +488,17 @@ fn build_grid(
         }
         boundary[i].push(starts[(i + 1) % 4]);
     }
+    (vertices, boundary)
+}
+
+fn build_grid(
+    face: &FaceRecord,
+    sides: &[Vec<FaceVertex>; 4],
+    us: &[f64],
+    vs: &[f64],
+    directional_strips: bool,
+) -> Result<(Vec<FaceVertex>, Vec<[usize; 3]>, usize), String> {
+    let (mut vertices, boundary) = rectangle_boundary(sides);
     let boundary_count = vertices.len();
     let nu = us.len() - 2;
     let nv = vs.len() - 2;
@@ -478,7 +525,7 @@ fn build_grid(
         (0..nv).rev().map(|j| at(0, j)).collect(),
     ];
     for i in 0..4 {
-        strip(&boundary[i], &inner[i], &vertices, &mut triangles);
+        strip(&boundary[i], &inner[i], &vertices, &mut triangles, directional_strips.then_some(i % 2));
     }
     Ok((vertices, triangles, boundary_count))
 }
@@ -504,6 +551,18 @@ pub fn within_tolerance(
     boundary_count: usize,
     bounds: [f64; 4],
     chord: f64,
+) -> Result<GridCheck, String> {
+    check_tolerance(face, vertices, triangles, boundary_count, bounds, chord, None)
+}
+
+fn check_tolerance(
+    face: &FaceRecord,
+    vertices: &[FaceVertex],
+    triangles: &[[usize; 3]],
+    boundary_count: usize,
+    bounds: [f64; 4],
+    chord: f64,
+    boundary_pairs: Option<&FxHashSet<(usize, usize)>>,
 ) -> Result<GridCheck, String> {
     let normals: Vec<Vec3> = vertices
         .iter()
@@ -537,8 +596,9 @@ pub fn within_tolerance(
             return Ok(failure(2.0));
         }
         for (i, j) in [(a, b), (b, c), (c, a)] {
-            // Both boundary endpoints: the shared sampler owns the angular
-            // decision. All other edges use the generic interior angle bar.
+            // The shared sampler owns angular decisions on boundary edges.
+            // A sparse triangulation can connect two rim stations across the
+            // interior, so its constraints distinguish those diagonals.
             let uv = [
                 (vertices[i].uv[0] + vertices[j].uv[0]) * 0.5,
                 (vertices[i].uv[1] + vertices[j].uv[1]) * 0.5,
@@ -546,7 +606,9 @@ pub fn within_tolerance(
             let p = face.surface.evaluate(uv[0], uv[1])?;
             let sag = deflection_to_chord(p, vertices[i].position, vertices[j].position);
             let cos = normals[i].dot(normals[j]);
-            let angular = (i >= boundary_count || j >= boundary_count)
+            let interior = i >= boundary_count || j >= boundary_count
+                || boundary_pairs.is_some_and(|pairs| !pairs.contains(&(i.min(j), i.max(j))));
+            let angular = interior
                 && sag >= angular_sag_floor() * chord
                 && cos < angular_tol().cos();
             if sag > chord || angular {
@@ -588,12 +650,118 @@ pub fn within_tolerance(
     Ok(GridCheck::Passed)
 }
 
+fn sparse_rectangle(
+    face: &FaceRecord,
+    sides: &[Vec<FaceVertex>; 4],
+    samples: &HashMap<u64, EdgeSamples>,
+    bounds: [f64; 4],
+    chord: f64,
+    triangle_limit: usize,
+) -> Result<Option<(Vec<FaceVertex>, Vec<[usize; 3]>)>, String> {
+    let [u0, u1] = face.surface.domain_u()?;
+    let [v0, v1] = face.surface.domain_v()?;
+    if bounds != [u0, u1, v0, v1] || face.surface.closed_directions()? != (false, false) {
+        return Ok(None);
+    }
+    // Use the general route's authored ring order, ear clip and seed. When
+    // the legacy rectangle would decline, that order also keeps its ordinary
+    // fallback layout. The rectangle route has already checked the stations.
+    let mut outer = loop_chain(&face.loops[0].coedges, samples)?;
+    if signed_area(&outer) < 0.0 {
+        outer.reverse();
+    }
+    let (rectangle, _) = rectangle_boundary(sides);
+    if outer.len() != rectangle.len() || outer.len() < 4 {
+        return Ok(None);
+    }
+    let position_bits = |vertex: &FaceVertex| {
+        [vertex.position.x, vertex.position.y, vertex.position.z].map(f64::to_bits)
+    };
+    let start = rectangle
+        .iter()
+        .position(|vertex| position_bits(vertex) == position_bits(&outer[0]));
+    if !start.is_some_and(|start| {
+        outer
+            .iter()
+            .zip(rectangle.iter().cycle().skip(start))
+            .all(|(a, b)| position_bits(a) == position_bits(b))
+    }) || !polygon_is_simple(&outer)
+    {
+        return Ok(None);
+    }
+    let scale = face_metric_scale(face, bounds)?;
+    let ring: Vec<_> = (0..outer.len()).collect();
+    let guard = RegionGuard {
+        vertices: &outer,
+        ring: &ring,
+        max_split_span: None,
+    };
+    let mut indices = ring.clone();
+    let mut triangles = ear_clip(&outer, &mut indices, &guard);
+    if !certified_planar_trim(&outer, &triangles, &outer, &[]) {
+        return Ok(None);
+    }
+    let boundary_pairs = (0..outer.len())
+        .map(|i| {
+            let next = (i + 1) % outer.len();
+            (i.min(next), i.max(next))
+        })
+        .collect();
+    let mut vertices = outer.clone();
+    let seeded = seed_interior_grid(
+        face,
+        &mut vertices,
+        &mut triangles,
+        &boundary_pairs,
+        chord,
+        bounds,
+        scale,
+        false,
+        BoundaryForm::SingleRing,
+        triangle_limit,
+    )?;
+    refine_interior(
+        face,
+        &mut vertices,
+        &mut triangles,
+        &boundary_pairs,
+        chord,
+        scale,
+        false,
+        seeded,
+        None,
+        triangle_limit,
+    )?;
+    if !certified_planar_trim(&vertices, &triangles, &outer, &[])
+        || !matches!(
+            check_tolerance(
+                face, &vertices, &triangles, outer.len(), bounds, chord, Some(&boundary_pairs),
+            )?,
+            GridCheck::Passed
+        )
+    {
+        return Ok(None);
+    }
+    Ok(Some((vertices, triangles)))
+}
+
 pub fn tessellate_rectangle_watertight(
     face: &FaceRecord,
     samples: &HashMap<u64, EdgeSamples>,
     chord: f64,
     face_id: u32,
     mesh: &mut Mesh,
+) -> Result<bool, String> {
+    tessellate_rectangle_with_uv(face, samples, chord, face_id, mesh, None)
+}
+
+pub(super) fn tessellate_rectangle_with_uv(
+    face: &FaceRecord,
+    samples: &HashMap<u64, EdgeSamples>,
+    chord: f64,
+    face_id: u32,
+    mesh: &mut Mesh,
+    uv_capture: Option<&mut Vec<[f64; 2]>>,
 ) -> Result<bool, String> {
     if !enabled() {
         return Ok(false);
@@ -622,15 +790,244 @@ pub fn tessellate_rectangle_watertight(
         return Ok(false);
     }
     let _timer = stage_timer(Stage::Rectangle);
-    let Some((bounds, sides)) = rectangle_sides(face, samples, chord)? else {
+    let Some((bounds, sides)) = rectangle_sides(face, samples, chord, None)? else {
         return decline(
             face_id,
             "not a nondegenerate iso rectangle with shared samples",
         );
     };
-    let Some((mut us, mut vs)) = curvature_grid(face, bounds, chord)? else {
+    let mode = sparse_rectangle_mode();
+    let try_sparse = mode != Mode::Off && sparse_rectangle_eligible(face);
+    let Some(CurvatureGrid { us, vs, concentrated }) =
+        curvature_grid(face, bounds, chord, try_sparse)?
+    else {
         return decline(face_id, "singular or over-budget curvature grid");
     };
+    if concentrated {
+        let boundary_count = sides.iter().map(|side| side.len() - 1).sum::<usize>();
+        // A rectangle with I interior and B boundary stations has 2I+B-2
+        // facets. Try an alternative only against a dense estimate, and cap
+        // the work at half that estimate and at 512 facets.
+        let estimate = 2 * (us.len() - 2) * (vs.len() - 2) + boundary_count - 2;
+        if boundary_count <= 128 && estimate >= (8 * boundary_count).max(128) {
+            let candidate =
+                sparse_rectangle(face, &sides, samples, bounds, chord, (estimate / 2).min(512));
+            if mode == Mode::Check {
+                let before = mesh.face_ids.len();
+                let legacy = mesh_rectangle_grid(
+                    face, &sides, bounds, chord, face_id, mesh, us, vs, false, uv_capture,
+                );
+                let candidate_count = candidate.as_ref().ok().and_then(|value| value.as_ref())
+                    .map(|(_, triangles)| triangles.len());
+                eprintln!(
+                    "TESS_SPARSE_RECTANGLE face={face_id} id={} estimate={estimate} legacy_grid={} candidate={candidate_count:?}",
+                    face.id, mesh.face_ids.len() - before,
+                );
+                return legacy;
+            }
+            if let Ok(Some((vertices, triangles))) = candidate {
+                if emit_rectangle(face, &vertices, triangles, bounds, face_id, mesh).is_ok() {
+                    if let Some(uv) = uv_capture {
+                        uv.extend(vertices.iter().map(|vertex| vertex.uv));
+                    }
+                    tess_profile(|p| {
+                        p.rectangle_faces += 1;
+                        p.rectangle_vertices += vertices.len() as u64;
+                    });
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    mesh_rectangle_grid(face, &sides, bounds, chord, face_id, mesh, us, vs, false, uv_capture)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CircularDirection {
+    pub sweep: f64,
+    pub spans: usize,
+    pub radius: f64,
+}
+
+impl CircularDirection {
+    fn angle(self, t: f64) -> f64 {
+        let scaled = t.clamp(0.0, 1.0) * self.spans as f64;
+        let index = (scaled as usize).min(self.spans - 1);
+        let t = scaled - index as f64;
+        let segment = self.sweep / self.spans as f64;
+        let (sin, cos) = (segment * 0.5).sin_cos();
+        index as f64 * segment + 2.0 * (t * sin).atan2(1.0 - t + t * cos)
+    }
+
+    fn stations(self, trim: [f64; 2], domain: [f64; 2], chord: f64) -> Option<Vec<f64>> {
+        let extent = domain[1] - domain[0];
+        let angle = |parameter: f64| self.angle((parameter - domain[0]) / extent);
+        let start = angle(trim[0]);
+        let end = angle(trim[1]);
+        let step_at_chord = 4.0 * (chord / (2.0 * self.radius)).sqrt().min(1.0).asin();
+        let step = angular_cap_radians().min(step_at_chord);
+        let count = ((end - start) / step).ceil().max(2.0) as usize;
+        if count >= MAX_LINES {
+            return None;
+        }
+        let mut lines = Vec::with_capacity(count + 1);
+        lines.push(trim[0]);
+        for index in 1..count {
+            let angle = start + (end - start) * index as f64 / count as f64;
+            lines.push(domain[0] + extent * brep_geometry::circle_angle_to_parameter(self.spans, self.sweep, angle));
+        }
+        lines.push(trim[1]);
+        Some(lines)
+    }
+}
+
+/// A proved chart and its independently sized circular directions.
+pub(super) struct SectorRectangle {
+    pub carrier: PartialConeTorus,
+    pub directions: [Option<CircularDirection>; 2],
+}
+
+impl SectorRectangle {
+    fn station_from_point(&self, direction: usize, guess: f64, point: Vec3, domain: [f64; 2]) -> f64 {
+        let carrier = &self.carrier;
+        let frame = &carrier.frame;
+        let angular = usize::from(!carrier.angular_is_u);
+        let offset = point.sub(frame.origin);
+        let height = offset.dot(frame.axis);
+        let extent = domain[1] - domain[0];
+        let x = offset.dot(frame.x_axis);
+        let y = offset.dot(frame.y_axis);
+        if direction == 1 - angular {
+            if let PartialConeTorusKind::Cone { height: rise, .. } = carrier.kind {
+                return domain[0] + extent * (height / rise);
+            }
+        }
+        let Some(circle) = self.directions[direction] else { return guess };
+        let angle = if direction == angular {
+            y.atan2(x)
+        } else {
+            let PartialConeTorusKind::Torus { major, meridian_start, meridian_sweep, .. } = carrier.kind else {
+                return guess;
+            };
+            (height.atan2(x.hypot(y) - major) - meridian_start) * meridian_sweep.signum()
+        };
+        // Fitted isoparametric pcurves can follow the same circular image at a
+        // different speed from the edge. Use their parameter only to choose
+        // a period; read the actual station off the proved chart.
+        let aim = circle.angle((guess - domain[0]) / extent);
+        let turn = std::f64::consts::TAU;
+        let angle = angle + turn * ((aim - angle) / turn).round();
+        domain[0] + extent * brep_geometry::circle_angle_to_parameter(circle.spans, circle.sweep, angle)
+    }
+}
+
+/// If both pairs of opposite chains agree in their own varying parameter,
+/// join their matching stations by a tensor grid. A rounded outer corner can
+/// be too thin for a strip whose stations drift along the sweeps: the chord
+/// of the large-radius rim then falls past the first inner line and inverts
+/// a strip triangle. Matched columns preserve the shared stations exactly.
+fn matched_sector_grid(
+    face: &FaceRecord,
+    sides: &[Vec<FaceVertex>; 4],
+    bounds: [f64; 4],
+    chord: f64,
+    face_id: u32,
+    mesh: &mut Mesh,
+) -> Result<bool, String> {
+    let matches = |axis: usize| {
+        let first = &sides[axis];
+        let opposite = &sides[axis + 2];
+        let band = 1e-12 * (bounds[2 * axis + 1] - bounds[2 * axis]);
+        first.len() == opposite.len() && first.iter().zip(opposite.iter().rev())
+            .all(|(a, b)| (a.uv[axis] - b.uv[axis]).abs() <= band)
+    };
+    if !matches(0) || !matches(1) {
+        return Ok(false);
+    }
+    let (nu, nv) = (sides[0].len(), sides[1].len());
+    if nu * nv > MAX_VERTICES {
+        return Ok(false);
+    }
+    let (mut vertices, boundary) = rectangle_boundary(sides);
+    let boundary_count = vertices.len();
+    for vertical in &sides[1][1..nv - 1] {
+        for horizontal in &sides[0][1..nu - 1] {
+            let uv = [horizontal.uv[0], vertical.uv[1]];
+            vertices.push(FaceVertex { uv, position: face.surface.evaluate(uv[0], uv[1])? });
+        }
+    }
+    let at = |i: usize, j: usize| {
+        if j == 0 { boundary[0][i] }
+        else if i == nu - 1 { boundary[1][j] }
+        else if j == nv - 1 { boundary[2][nu - 1 - i] }
+        else if i == 0 { boundary[3][nv - 1 - j] }
+        else { boundary_count + (j - 1) * (nu - 2) + (i - 1) }
+    };
+    let mut triangles = Vec::with_capacity(2 * (nu - 1) * (nv - 1));
+    for j in 0..nv - 1 {
+        for i in 0..nu - 1 {
+            triangles.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+            triangles.push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+        }
+    }
+    if !matches!(within_tolerance(face, &vertices, &triangles, boundary_count, bounds, chord)?, GridCheck::Passed) {
+        return Ok(false);
+    }
+    emit_rectangle(face, &vertices, triangles, bounds, face_id, mesh)?;
+    Ok(true)
+}
+
+/// The two independently sized directions of a proved revolution. A straight
+/// ruling needs only the one interior station the shared strips join to.
+pub(super) fn tessellate_sector_rectangle(
+    face: &FaceRecord,
+    samples: &HashMap<u64, EdgeSamples>,
+    chord: f64,
+    face_id: u32,
+    mesh: &mut Mesh,
+    sector: &SectorRectangle,
+) -> Result<bool, String> {
+    if face.loops.len() != 1 || face.loops[0].coedges.len() != 4 {
+        return Ok(false);
+    }
+    let _timer = stage_timer(Stage::Rectangle);
+    let Some((bounds, sides)) = rectangle_sides(face, samples, chord, Some(sector))? else {
+        return Ok(false);
+    };
+    if matches!(sector.carrier.kind, PartialConeTorusKind::Torus { .. })
+        && matched_sector_grid(face, &sides, bounds, chord, face_id, mesh)?
+    {
+        return Ok(true);
+    }
+    let [u0, u1, v0, v1] = bounds;
+    let axes = [[u0, u1], [v0, v1]];
+    let domains = [face.surface.domain_u()?, face.surface.domain_v()?];
+    let lines = |index: usize| match sector.directions[index] {
+        Some(direction) => direction.stations(axes[index], domains[index], chord),
+        None => {
+            let [lo, hi] = axes[index];
+            Some(vec![lo, lo + (hi - lo) * 0.5, hi])
+        }
+    };
+    let Some((us, vs)) = lines(0).zip(lines(1)) else {
+        return Ok(false);
+    };
+    mesh_rectangle_grid(face, &sides, bounds, chord, face_id, mesh, us, vs, true, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mesh_rectangle_grid(
+    face: &FaceRecord,
+    sides: &[Vec<FaceVertex>; 4],
+    bounds: [f64; 4],
+    chord: f64,
+    face_id: u32,
+    mesh: &mut Mesh,
+    mut us: Vec<f64>,
+    mut vs: Vec<f64>,
+    directional_strips: bool,
+    uv_capture: Option<&mut Vec<[f64; 2]>>,
+) -> Result<bool, String> {
     for pass in 0..4 {
         // `build_grid` needs an interior line in each direction (its counts are lines less two).
         if us.len() < 3
@@ -641,28 +1038,14 @@ pub fn tessellate_rectangle_watertight(
         {
             return decline(face_id, "grid budget exhausted");
         }
-        let (vertices, triangles, boundary_count) = build_grid(face, &sides, &us, &vs)?;
+        let (vertices, triangles, boundary_count) = build_grid(face, sides, &us, &vs, directional_strips)?;
         let check = within_tolerance(face, &vertices, &triangles, boundary_count, bounds, chord)?;
         if matches!(check, GridCheck::Passed) {
             // Commit only a completely checked grid. A failed candidate has
             // never written into the caller's mesh, including its normals.
-            let normals: Vec<_> = vertices
-                .iter()
-                .map(|p| face_normal_at(face, p.uv, bounds))
-                .collect::<Result<_, _>>()?;
-            let base = (mesh.positions.len() / 3) as u32;
-            for (p, n) in vertices.iter().zip(normals) {
-                mesh.positions
-                    .extend([p.position.x, p.position.y, p.position.z]);
-                mesh.normals.extend([n.x, n.y, n.z]);
-            }
-            for [a, mut b, mut c] in triangles {
-                if !face.same_sense {
-                    std::mem::swap(&mut b, &mut c);
-                }
-                mesh.indices
-                    .extend([base + a as u32, base + b as u32, base + c as u32]);
-                mesh.face_ids.push(face_id);
+            emit_rectangle(face, &vertices, triangles, bounds, face_id, mesh)?;
+            if let Some(uv) = uv_capture {
+                uv.extend(vertices.iter().map(|vertex| vertex.uv));
             }
             tess_profile(|p| {
                 p.rectangle_faces += 1;
@@ -721,5 +1104,34 @@ pub fn tessellate_rectangle_watertight(
         }
     }
     decline(face_id, "triangle chord/normal check did not converge")
+}
+
+fn emit_rectangle(
+    face: &FaceRecord,
+    vertices: &[FaceVertex],
+    triangles: Vec<[usize; 3]>,
+    bounds: [f64; 4],
+    face_id: u32,
+    mesh: &mut Mesh,
+) -> Result<(), String> {
+    let normals: Vec<_> = vertices
+        .iter()
+        .map(|p| face_normal_at(face, p.uv, bounds))
+        .collect::<Result<_, _>>()?;
+    let base = (mesh.positions.len() / 3) as u32;
+    for (p, n) in vertices.iter().zip(normals) {
+        mesh.positions
+            .extend([p.position.x, p.position.y, p.position.z]);
+        mesh.normals.extend([n.x, n.y, n.z]);
+    }
+    for [a, mut b, mut c] in triangles {
+        if !face.same_sense {
+            std::mem::swap(&mut b, &mut c);
+        }
+        mesh.indices
+            .extend([base + a as u32, base + b as u32, base + c as u32]);
+        mesh.face_ids.push(face_id);
+    }
+    Ok(())
 }
 

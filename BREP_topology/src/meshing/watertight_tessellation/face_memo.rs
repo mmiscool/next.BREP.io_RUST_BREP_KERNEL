@@ -111,6 +111,35 @@ pub(in crate::watertight_tessellation) fn key(
             lane.bool(true);
         }
     }
+    if super::trimmed_torus::mode() == crate::env_read::Mode::On
+        && !super::scan_mesh::active()
+        && matches!(face.surface.analytic(), Some(crate::AnalyticSurface::Torus { .. }))
+    {
+        lane.u64(0x7472_696d_746f_7275);
+    }
+    if super::rational_trim::mode() == crate::env_read::Mode::On
+        && !super::scan_mesh::active()
+        && super::rational_trim::eligible(face)
+    {
+        lane.u64(0x7472_696d_7261_7469);
+    }
+    if super::skew_cone_trim::mode() == crate::env_read::Mode::On
+        && !super::scan_mesh::active()
+        && matches!(face.surface.analytic(), Some(crate::AnalyticSurface::RuledRevolution { .. }))
+    {
+        lane.u64(0x7472_696d_636f_6e65);
+    }
+    if super::rectangle::sparse_rectangle_mode() == crate::env_read::Mode::On
+        && super::rectangle::sparse_rectangle_eligible(face)
+    {
+        lane.u64(0x7370_6172_7365_7265);
+    }
+    if super::sphere_atlas::metric_interior_mode() == crate::env_read::Mode::On
+        && super::sphere_certificate::mode() == crate::env_read::Mode::On
+        && crate::SphereAtlas::of_surface(&face.surface).is_some()
+    {
+        lane.u64(0x7370_685f_6d65_7472);
+    }
     lane.finish()
 }
 

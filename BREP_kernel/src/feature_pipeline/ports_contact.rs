@@ -37,8 +37,7 @@
 //!   sole's normal. When the path cannot tell a cap (a thick strip whose
 //!   outer side runs longer than a short shoulder), the caps are the two
 //!   four-sided flat faces between two opposite pairs of flat faces
-//!   (`rectangular_caps`). A cube still has no distinct ends under it
-//!   (`BREP_CONTACT_STRIP_ENDS`, on; `0` turns it off). With
+//!   (`rectangular_caps`). A cube still has no distinct ends under it. With
 //!   `BREP_CONTACT_STRIP_AXIS` (off) it also takes a body the axis rule would
 //!   read across: one whose only round face is a bend (a lead with one round
 //!   bend, a right-angle header pin), which reaches farther from that axis
@@ -99,7 +98,7 @@ pub enum ContactRule {
     /// The point's Direction, on a body with no distinct ends.
     Direction,
     /// The end caps at the ends of a bent strip's longest path, each seated
-    /// on its sole when it has one (`BREP_CONTACT_STRIP_ENDS`).
+    /// on its sole when it has one.
     Strip,
     /// The point's Direction is a flat face of the body itself: that face is
     /// the exit, ahead of every other rule.
@@ -541,7 +540,7 @@ fn body_ends(solid: &crate::BrepSolid, name: &str, direction: Option<Vec3>) -> R
 
     // No distinct ends and no Direction: a bent strip (a gull-wing lead) still
     // has two, at the ends of its longest path along its edges.
-    if direction.is_none() && strip_ends_enabled() {
+    if direction.is_none() {
         if let Some(ends) = strip_body_ends(solid, &points, scale) {
             return Ok((ends, scale));
         }
@@ -588,19 +587,12 @@ fn body_ends(solid: &crate::BrepSolid, name: &str, direction: Option<Vec3>) -> R
     Ok((ends, scale))
 }
 
-/// Whether the strip rule runs: `BREP_CONTACT_STRIP_ENDS`, on unless `0` or
-/// `off`. It only answers a body every earlier rule refused with no
-/// Direction, so turning it on moves no seat that resolved before.
-fn strip_ends_enabled() -> bool {
-    crate::switch!("BREP_CONTACT_STRIP_ENDS", true)
-}
-
 /// Whether the strip rule also takes a body the AXIS rule would seat, when
 /// it reaches farther from its one axis than it runs along it (a lead with
 /// one round bend): `BREP_CONTACT_STRIP_AXIS`, OFF unless set. It moves a
 /// seat that resolved before, so it waits for promotion.
 fn strip_axis_enabled() -> bool {
-    strip_ends_enabled() && crate::switch!("BREP_CONTACT_STRIP_AXIS", false)
+    crate::switch!("BREP_CONTACT_STRIP_AXIS", false)
 }
 
 /// The two ends of a bent strip (a gull-wing or J lead, a bent tab): the

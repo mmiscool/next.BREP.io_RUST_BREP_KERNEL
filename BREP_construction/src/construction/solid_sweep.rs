@@ -512,19 +512,9 @@ pub const SOLID_SWEEP_REFUSAL: &str = "sweepSolidWithin";
 const WHOLE_LEVEL: &str = "the sweep covers every angle at level";
 
 /// Turns of a thread each row of faces carries (measured: shorter rows cost more
-/// meshing, longer ones more edge reading).
+/// meshing, longer ones more edge reading). A thread is built a few turns at a
+/// time, since readings over a face cost the square of its length.
 const TURNS_PER_ROW: f64 = 2.0;
-
-/// `BREP_SWEEP_THREAD_ROWS` (default on; `=0` one body-long face per wall and the
-/// boolean for the clip): a thread is built a few turns at a time, since readings
-/// over a face cost the square of its length.
-/// Faster level reading (default on; `BREP_SWEEP_FAST_LEVELS=0` restores the plain reading): an edge source's samples are reduced
-/// once, not at every level (their levels do not depend on the level read),
-/// and a face's extremum Newton stops once its residual is settled far inside
-/// the acceptance (the differenced Jacobian is noise past that).
-fn fast_levels_on() -> bool {
-    crate::switch!("BREP_SWEEP_FAST_LEVELS", true)
-}
 
 /// `BREP_SWEEP_EXTREMUM_JET` (default on; `=0` differences it): a face's extremum Newton
 /// reads the residual's gradients of the reduced coordinates exactly (from the
@@ -688,80 +678,6 @@ fn jet_check_residual(engine: &Engine, source: Source, level: f64, u: f64, v: f6
     });
 }
 
-/// `BREP_SWEEP_LEVEL_EDGES` (default on; `=0` scans the whole grid): a face's crossings of a
-/// level are read from the grid edges whose levels span it, binned once,
-/// instead of every edge of the grid at every level. The same crossings in
-/// the same order: the reading is unchanged to the bit.
-fn level_edges_on() -> bool {
-    crate::switch!("BREP_SWEEP_LEVEL_EDGES", true)
-}
-
-/// `BREP_SWEEP_EDGE_TIPS` (default on; `=0` skips them): a closed edge's
-/// extremum of the level at its parameter's seam is one of its critical
-/// levels too (the scan read interior samples only, so a circle whose seam
-/// sits at its farthest or nearest point lost that tip).
-/// `BREP_SWEEP_APEX_BREAKS` (default on; `=0` reads them as events only): a
-/// solid of revolution's point on its own axis breaks the bands at its level.
-fn apex_breaks_on() -> bool {
-    crate::switch!("BREP_SWEEP_APEX_BREAKS", true)
-}
-
-/// `BREP_SWEEP_BAR_JET` (default on; `=0` differences it): the extremum
-/// Newton's exact residual on a bar's sides too.
-fn bar_jet_on() -> bool {
-    crate::switch!("BREP_SWEEP_BAR_JET", true)
-}
-
-fn edge_tips_on() -> bool {
-    crate::switch!("BREP_SWEEP_EDGE_TIPS", true)
-}
-
-
-fn thread_rows_on() -> bool {
-    crate::switch!("BREP_SWEEP_THREAD_ROWS", true)
-}
-
-/// `BREP_SWEEP_WHOLE_TURN` (default on; `=0` restores the refusal): a turn
-/// through a whole revolution or more about the clip's axis is built even where
-/// its ends lie in the clip; its sweep is the tool's (ρ, z) shadow turned round.
-fn whole_turn_on() -> bool {
-    crate::switch!("BREP_SWEEP_WHOLE_TURN", true)
-}
-
-/// `BREP_SWEEP_WHOLE_LEVEL` (default on; `=0` restores the refusal): a screw's
-/// sweep whose turns meet at a crest, built as the clip less what stays.
-fn whole_level_on() -> bool {
-    crate::switch!("BREP_SWEEP_WHOLE_LEVEL", true)
-}
-
-/// `BREP_SWEEP_SCREW_CARRY` (default on; `=0` restores the cubic loft): every
-/// screw sweep's walls are carried along the screw to high order, as a bar's
-/// and a crest's always are, instead of lofted as a cubic through 64 sections a
-/// turn (which stands r·h⁴/384 off the screw: 1e-6 at a groove's floor).
-fn screw_carry_on() -> bool {
-    crate::switch!("BREP_SWEEP_SCREW_CARRY", true)
-}
-
-/// `BREP_SWEEP_APEX_TIP` (default on; `=0` off): a point of a solid of
-/// revolution on its own axis (a cone's apex) is a critical point of the faces
-/// that meet there. It revolves into nothing, so no edge carries it, and a
-/// groove whose tip it cuts would end where bisection first sees the level's
-/// contour (3.5e-7 short of a cone point's tip) instead of at the point itself.
-fn apex_tip_on() -> bool {
-    crate::switch!("BREP_SWEEP_APEX_TIP", true)
-}
-
-/// `BREP_SWEEP_SEED_BANDS` (default on; `=0` seeds from every tip at every
-/// level): a face's tip seeds the extremum Newton only at levels whose contour
-/// about it could miss every grid node, those within the grid's levels about
-/// it. Beyond them the contour reaches a node and the grid's own crossings
-/// seed it. A face whose level does not change along the motion (a prism's
-/// side turned about its own axis) has a ridge of near-ties that reads as
-/// hundreds of tips, and seeding each at every level was nearly all of a
-/// clipped sweep's time.
-fn seed_bands_on() -> bool {
-    crate::switch!("BREP_SWEEP_SEED_BANDS", true)
-}
 
 /// `BREP_SWEEP_LEAN_WALLS` (default on; `=0` restores the quintic through 48
 /// sections a turn and the cubic through every sample): a carried screw
@@ -924,7 +840,7 @@ struct Engine<'a> {
     /// wheel, one and a half of the tool), so there are no end positions; piece
     /// `k` at the end continues as piece `wrap[k]` at the start.
     wrap: Option<Vec<usize>>,
-    /// Per edge source (under `fast_levels_on`): its samples' parameters and
+    /// Per edge source: its samples' parameters and
     /// levels, which do not depend on the level read.
     edge_samples: std::cell::RefCell<std::collections::HashMap<usize, std::rc::Rc<Vec<(f64, f64)>>>>,
     /// Debug counters: (levels evaluated, oracle calls, oracle steps, seconds in
@@ -945,7 +861,7 @@ struct Grid {
     v: [f64; 2],
     v_periodic: bool,
     values: Vec<(f64, f64)>,
-    /// Its edges by the levels they span ([`level_edges_on`]), made on first use.
+    /// Its edges by the levels they span, made on first use.
     edges: std::cell::OnceCell<EdgeIndex>,
 }
 
@@ -1034,10 +950,12 @@ struct Interval {
     hi_source: usize,
 }
 
-/// The switch for the level engine's walk speed about one line (default
-/// on; `BREP_SWEEP_LINE_SPEED=0` restores the reach grown by every advance).
+/// Always true: the level engine's walk speed is read about the one line
+/// every step turns about and slides along, where there is one. This was a
+/// switch, on by default since 0.27.0; it no longer reads one.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn line_speed_on() -> bool {
-    crate::switch!("BREP_SWEEP_LINE_SPEED", true)
+    true
 }
 
 /// The frame a tool's points are read in: a solid of revolution's axis and
@@ -1176,13 +1094,13 @@ impl<'a> Engine<'a> {
 
     /// A face source's world point and its derivatives along its two
     /// parameters, where they are read exactly (a solid of revolution's face, a
-    /// prism's side at its own place or carried through the motion); `None` for
-    /// a bar's side, whose caller differences instead.
+    /// prism's side at its own place or carried through the motion, a bar's
+    /// side); `None` elsewhere, whose caller differences instead.
     fn source_point_jet(&self, source: Source, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)> {
         if let Some(bar) = &self.bar {
-            // A bar's side at its own place (`BREP_SWEEP_BAR_JET`, default on; `=0` differences it).
+            // A bar's side at its own place.
             return match source {
-                Source::BarSide { piece } if bar_jet_on() => bar.side_jet(piece, u, v),
+                Source::BarSide { piece } => bar.side_jet(piece, u, v),
                 _ => None,
             };
         }
@@ -1354,10 +1272,10 @@ impl<'a> Engine<'a> {
             [l - level, (ou * lv - ov * lu) / norm]
         };
         let mut f = residual(u, v);
-        // Under `fast_levels_on`, stop once the residual is far inside what
+        // Stop once the residual is far inside what
         // is accepted below (1e-10 of the scale, 1e-6): past that the
         // differenced Jacobian is noise, and the line search only fails.
-        let settled = |f: [f64; 2]| fast_levels_on() && f[0].abs() <= 1e-13 * self.scale && f[1].abs() <= 1e-10;
+        let settled = |f: [f64; 2]| f[0].abs() <= 1e-13 * self.scale && f[1].abs() <= 1e-10;
         for _ in 0..60 {
             if settled(f) {
                 break;
@@ -1460,7 +1378,6 @@ impl<'a> Engine<'a> {
 
     /// Candidates of one source at a level: (o, source index).
     fn source_candidates(&self, index: usize, level: f64, out: &mut Vec<(f64, usize)>) {
-        let gated = seed_bands_on();
         let source = self.sources[index];
         if Self::is_face(source) {
             let grid = self.grids[index].as_ref().expect("face grid");
@@ -1493,28 +1410,15 @@ impl<'a> Engine<'a> {
                     crossings.push((i, j, o, u0 + (u1 - u0) * w, v));
                 }
             };
-            if level_edges_on() {
-                // Only the edges whose levels span this one, in the order the
-                // whole scan below meets them.
-                for id in grid.edges().spanning(level) {
-                    let id = id as usize;
-                    if id < grid.nu * jmax {
-                        along_v(&mut crossings, id / jmax, id % jmax);
-                    } else {
-                        let id = id - grid.nu * jmax;
-                        along_u(&mut crossings, id / grid.nv, id % grid.nv);
-                    }
-                }
-            } else {
-                for i in 0..grid.nu {
-                    for j in 0..jmax {
-                        along_v(&mut crossings, i, j);
-                    }
-                }
-                for i in 0..grid.nu.saturating_sub(1) {
-                    for j in 0..grid.nv {
-                        along_u(&mut crossings, i, j);
-                    }
+            // Only the edges whose levels span this one, in the order a scan
+            // of every edge (along v, then along u) meets them.
+            for id in grid.edges().spanning(level) {
+                let id = id as usize;
+                if id < grid.nu * jmax {
+                    along_v(&mut crossings, id / jmax, id % jmax);
+                } else {
+                    let id = id - grid.nu * jmax;
+                    along_u(&mut crossings, id / grid.nv, id % grid.nv);
                 }
             }
             let mut found: Vec<(f64, f64, f64)> = Vec::new();
@@ -1535,11 +1439,11 @@ impl<'a> Engine<'a> {
                 let bands = self.critical_bands.get(index);
                 let pad = 1e-9 * self.scale;
                 for (k, &(u, v)) in params.iter().enumerate() {
-                    if gated {
-                        if let Some(Some([low, high])) = bands.and_then(|bands| bands.get(k)) {
-                            if level < low - pad || level > high + pad {
-                                continue;
-                            }
+                    // Only at levels whose contour about the tip could miss
+                    // every grid node: beyond them the grid's own crossings seed it.
+                    if let Some(Some([low, high])) = bands.and_then(|bands| bands.get(k)) {
+                        if level < low - pad || level > high + pad {
+                            continue;
                         }
                     }
                     for (du, dv) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
@@ -1617,19 +1521,15 @@ impl<'a> Engine<'a> {
                 }
                 samples.into_iter().map(|p| (p, self.source_reduced(source, p, 0.0).0)).collect()
             };
-            // The samples' levels do not depend on the level read: once, where on.
-            let table = if fast_levels_on() {
-                let cached = self.edge_samples.borrow().get(&index).cloned();
-                match cached {
-                    Some(t) => t,
-                    None => {
-                        let t = std::rc::Rc::new(table());
-                        self.edge_samples.borrow_mut().insert(index, t.clone());
-                        t
-                    }
+            // The samples' levels do not depend on the level read: once.
+            let cached = self.edge_samples.borrow().get(&index).cloned();
+            let table = match cached {
+                Some(t) => t,
+                None => {
+                    let t = std::rc::Rc::new(table());
+                    self.edge_samples.borrow_mut().insert(index, t.clone());
+                    t
                 }
-            } else {
-                std::rc::Rc::new(table())
             };
             let samples: Vec<f64> = table.iter().map(|x| x.0).collect();
             let mut previous = table[0].1 - level;
@@ -1763,13 +1663,13 @@ impl<'a> Engine<'a> {
     }
 
     /// The distance from `x` to the line every step turns about and slides
-    /// along, where there is one (behind `BREP_SWEEP_LINE_SPEED`).
+    /// along, where there is one.
     fn line_distance(&self, x: Vec3) -> Option<f64> {
         let (first, axis) = (self.motion.steps.first()?, *self.axes.first()?);
         let tolerance = 1e-12 * self.scale.max(1e-300);
         let on_line = |p: Vec3| p.sub(first.axis_origin).cross(axis).length() <= tolerance;
         let one = self.motion.steps.iter().zip(&self.axes).all(|(step, a)| a.cross(axis).length() <= 1e-12 && on_line(step.axis_origin));
-        if !(one && line_speed_on()) {
+        if !one {
             return None;
         }
         Some(x.sub(first.axis_origin).cross(axis).length())
@@ -2273,7 +2173,7 @@ impl<'a> Engine<'a> {
             let values: Vec<f64> = (0..=n).map(|k| self.source_reduced(source, param(k), 0.0).0).collect();
             // A closed edge (a circle) has no ends: its seam sample is read
             // between its neighbours across the seam like any other.
-            let periodic = edge_tips_on() && self.edge_periodic(source);
+            let periodic = self.edge_periodic(source);
             let first = if periodic { 0 } else { 1 };
             for k in first..n {
                 let (a, b, c) = if k == 0 { (values[n - 1], values[0], values[1]) } else { (values[k - 1], values[k], values[k + 1]) };
@@ -2444,57 +2344,53 @@ fn sweep_solid_within_routes(
         }
     }
     // A disc's prism turned partway about an axis along it, held whole by the
-    // clip: its region of arcs, exactly, extruded (`turned_disc`,
-    // `BREP_SWEEP_TURNED_DISC`, default on); None leaves it to the routes below.
+    // clip: its region of arcs, exactly, extruded (`turned_disc`); None leaves
+    // it to the routes below.
     if let Some(parts) = crate::turned_disc::turned_disc(tool, motion, clip)? {
         return Ok(parts);
     }
     // A straight-sided prism turned about axes along it: its exact planar
     // region, extruded (default off).
-    if crate::planar_region::planar_region_on() {
+    if crate::planar_region::planar_region_on_switch() {
         if let Some(bodies) = crate::planar_region::sweep_prism_planar_region(tool, motion, clip)? {
             return Ok(bodies);
         }
     }
     // A prism standing along the clip's axis, turned partway about it, one end of the turn clear
     // of the clip's angle window: the band it passes over and its pose at the other end, exactly
-    // (`turn_window`, `BREP_SWEEP_TURN_WINDOW`, default on); None leaves it to the engine below.
-    if crate::turn_window::turn_window_on() {
-        if let Some(parts) = crate::turn_window::turn_window(tool, motion, clip)? {
-            return Ok(parts);
-        }
+    // (`turn_window`); None leaves it to the engine below.
+    if let Some(parts) = crate::turn_window::turn_window(tool, motion, clip)? {
+        return Ok(parts);
     }
     // A convex prism with arcs in its outline slid in its own plane: its whole sweep, exactly
-    // (`slide_prism`, `BREP_SWEEP_SLIDE_PRISM`, on unless =0); None leaves it to the engine below.
-    if crate::slide_prism::slide_prism_on() {
-        if let Some(parts) = crate::slide_prism::slide_prism(tool, motion, clip)? {
-            return Ok(parts);
-        }
+    // (`slide_prism`); None leaves it to the engine below.
+    if let Some(parts) = crate::slide_prism::slide_prism(tool, motion, clip)? {
+        return Ok(parts);
     }
     level_sweep(tool, motion, clip, false).map(|bodies| bodies.unwrap_or_default())
 }
 
-/// The clip region less the sweep of `tool` along `motion` (default on;
-/// `BREP_SWEEP_CLIP_LESS=0` answers None, so the caller subtracts the sweep): the workpiece the clip names (a rod: radius
+/// The clip region less the sweep of `tool` along `motion`: the workpiece the clip names (a rod: radius
 /// from 0, no angle window) with everything the tool passes through taken
 /// out, built by the level engine directly, without a boolean. At each level
 /// the material is what the sweep leaves; its walls are the sweep's own, and
 /// at the clip's outer radius the boundary is the circle less the sweep's
-/// spans there. Over a crest (`BREP_SWEEP_CLIP_LESS_CREST`, on unless =0) it is
-/// what stays below the crest. `None` where this is not built (another class than a screw,
-/// a crest with that switch off, a sweep that never reaches the outer radius or leaves more than
+/// spans there. Over a crest it is what stays below the crest. `None` where
+/// this is not built (another class than a screw, a sweep that never reaches the outer radius or leaves more than
 /// one region, or anything the level engine refuses): the caller subtracts
 /// the sweep instead, and that route answers for its own refusals.
 pub fn sweep_clip_less(tool: &SweptTool, motion: &SolidMotion, clip: &SweepClip) -> Result<Option<Vec<BrepSolid>>, KernelRefusal> {
-    if !clip_less_on() || clip.radius[0] != 0.0 || clip.angle.is_some() {
+    if clip.radius[0] != 0.0 || clip.angle.is_some() {
         return Ok(None);
     }
     Ok(level_sweep(tool, motion, clip, true).unwrap_or(None))
 }
 
-/// The switch for [`sweep_clip_less`] (default on).
+/// Always true: [`sweep_clip_less`] builds the clip less the sweep where it
+/// can. This was a switch, on by default since 0.27.0; it no longer reads one.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn clip_less_on() -> bool {
-    crate::switch!("BREP_SWEEP_CLIP_LESS", true)
+    true
 }
 
 /// Whether a closed loop of curves is shown simple: no two of its pieces meet
@@ -2677,22 +2573,18 @@ fn segment_distance(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> f64 {
     a0.add(u.scale(s)).sub(b0.add(v.scale(t))).length()
 }
 
-/// The switch for the screw route's loft without its self-intersection scan
-/// where the walls are carried (default on; `=0` scans as before).
-fn screw_loft_unscanned_on() -> bool {
-    crate::switch!("BREP_SWEEP_SCREW_LOFT_UNSCANNED", true)
-}
-
-/// The switch for [`sweep_clip_less`] over a screw whose turns meet at a crest
-/// (default on; `=0` answers None): above the crest the sweep takes all the clip holds, so the
-/// clip less the sweep is what stays below it, which the engine builds anyway.
+/// Always true: [`sweep_clip_less`] answers over a screw whose turns meet at
+/// a crest (above the crest the sweep takes all the clip holds, so the clip
+/// less the sweep is what stays below it, which the engine builds anyway).
+/// This was a switch, on by default since 0.27.0; it no longer reads one.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn clip_less_crest_on() -> bool {
-    crate::switch!("BREP_SWEEP_CLIP_LESS_CREST", true)
+    true
 }
 
 /// The level engine: the sweep within the clip, or (`complement`) the clip
 /// less the sweep, `None` where the complement is not built.
-fn level_sweep(tool: &SweptTool, motion: &SolidMotion, clip: &SweepClip, complement: bool) -> Result<Option<Vec<BrepSolid>>, KernelRefusal> {
+pub(crate) fn level_sweep(tool: &SweptTool, motion: &SolidMotion, clip: &SweepClip, complement: bool) -> Result<Option<Vec<BrepSolid>>, KernelRefusal> {
     let narrowed: SweepClip;
     // --- Frame and classification.
     let ez = clip
@@ -2987,7 +2879,7 @@ fn level_sweep(tool: &SweptTool, motion: &SolidMotion, clip: &SweepClip, complem
     // The levels of the tool's points on its own axis (a cone's apex): the
     // envelope turns a corner there.
     let mut apex_levels: Vec<f64> = Vec::new();
-    if let (SweptTool::Revolved { axis_origin, axis_direction, meridian, .. }, true) = (tool, apex_tip_on()) {
+    if let SweptTool::Revolved { axis_origin, axis_direction, meridian, .. } = tool {
         let axis = axis_direction.normalized_or(*axis_direction);
         let count = meridian.len();
         for piece in 0..count {
@@ -3011,7 +2903,6 @@ fn level_sweep(tool: &SweptTool, motion: &SolidMotion, clip: &SweepClip, complem
     //     carries the tool round onto itself, so its sweep is invariant
     //     under the turn wherever its ends lie.
     let whole_turn = class == Class::Turn
-        && whole_turn_on()
         && (motion.steps[0].turn * (motion.to - motion.from)).abs() >= TAU * (1.0 - 1e-12);
     if matches!(class, Class::Screw(_) | Class::Turn) && !whole_turn {
         check_ends_clear(&engine)?;
@@ -3024,15 +2915,12 @@ fn level_sweep(tool: &SweptTool, motion: &SolidMotion, clip: &SweepClip, complem
 
     // --- A screw whose grooves meet: above a crest level nothing stays. Build
     //     what stays below it, and take that from the clip at the end.
-    //     The clip less the sweep is then what stays itself (on unless =0).
+    //     The clip less the sweep is then what stays itself.
     let mut crest = None;
     let mut kept_only = false;
-    if matches!(class, Class::Screw(_)) && clip.radius[0] == 0.0 && clip.angle.is_none() && whole_level_on() {
+    if matches!(class, Class::Screw(_)) && clip.radius[0] == 0.0 && clip.angle.is_none() {
         crest = crest_level(&engine)?;
         if complement && crest.is_some() {
-            if !clip_less_crest_on() {
-                return Ok(None);
-            }
             kept_only = true;
         }
         if let Some(level) = crest {
@@ -3047,7 +2935,7 @@ fn level_sweep(tool: &SweptTool, motion: &SolidMotion, clip: &SweepClip, complem
     // --- A straight-sided prism along a screw's axis: its reduced section
     //     exactly (default off), built as the levels' pieces would be.
     if let (Class::Screw(c), None, None, true, SweptTool::Prism { origin, normal, x_axis, outline, from, to }) =
-        (class, crest, engine.bar.as_ref(), crate::planar_region::screw_section_on() && !complement, tool)
+        (class, crest, engine.bar.as_ref(), crate::planar_region::screw_section_on_switch() && !complement, tool)
     {
         let n = normal.normalized_or(*normal);
         let xa = x_axis.sub(n.scale(x_axis.dot(n))).normalized_or(*x_axis);
@@ -3172,11 +3060,9 @@ fn level_sweep(tool: &SweptTool, motion: &SolidMotion, clip: &SweepClip, complem
     // An apex's level is a break even where no source hands over there: the
     // face's own contour turns a corner at the apex, and one band through it
     // could not be fitted (an upright cone turned in a window was refused).
-    if apex_breaks_on() {
-        for &level in &apex_levels {
-            if level > l0 + 1e-9 * scale && level < l1 - 1e-9 * scale && !breaks.iter().any(|b| (b - level).abs() < 1e-9 * scale) {
-                breaks.push(level);
-            }
+    for &level in &apex_levels {
+        if level > l0 + 1e-9 * scale && level < l1 - 1e-9 * scale && !breaks.iter().any(|b| (b - level).abs() < 1e-9 * scale) {
+            breaks.push(level);
         }
     }
     breaks.sort_by(|a, b| a.total_cmp(b));
@@ -4083,10 +3969,8 @@ fn clip_less(clip: &SweepClip, base: Vec3, kept: &BrepSolid) -> Result<Vec<BrepS
     let direction = clip.axis_direction.normalized().or_refuse(KernelStage::Collect, "clip_axis")?;
     let cylinder = crate::make_cylinder_brep(base, direction, clip.radius[1], clip.axial[1] - clip.axial[0])
         .or_refuse(KernelStage::Fragment, "clip_cylinder")?;
-    if thread_rows_on() {
-        if let Some(direct) = clip_less_direct(&cylinder, base, direction, kept)? {
-            return Ok(vec![direct]);
-        }
+    if let Some(direct) = clip_less_direct(&cylinder, base, direction, kept)? {
+        return Ok(vec![direct]);
     }
     let r = crate::boolean_operation(&cylinder, kept, crate::BooleanOperation::Subtract, &Default::default())?;
     Ok(vec![r])
@@ -4957,23 +4841,20 @@ fn build_body(engine: &Engine, pieces: &[Piece]) -> Result<BrepSolid, KernelRefu
     match engine.class {
         Class::Screw(c) => {
             let span = (clip.axial[1] - clip.axial[0]) / c; // radians of screw
-            // Over a crest the walls are re-carried below to high order, so 12 a turn is enough.
-            // A bar's walls are carried to high order too: a cubic through 64
-            // sections a turn stands r·h⁴/384 off the screw (1e-6 at a groove's
-            // floor), the quintic through 48 below 1e-9.
-            let carried = engine.crest_gap || engine.bar.is_some() || screw_carry_on();
+            // The walls are carried along the screw to high order: a cubic
+            // through 64 sections a turn would stand r·h⁴/384 off the screw
+            // (1e-6 at a groove's floor), the quintic through 48 below 1e-9.
+            // Over a crest they are re-carried below, so 12 a turn is enough.
             let per_turn = if engine.crest_gap {
                 12.0
-            } else if carried && lean_walls_on() {
+            } else if lean_walls_on() {
                 LEAN_CARRY_PER_TURN
-            } else if carried {
-                48.0
             } else {
-                64.0
+                48.0
             };
             // Every turn is the screw image of the first: build one and stack
             // copies, so no surface or edge runs the thread's whole length.
-            let rows = if carried && thread_rows_on() { (span.abs() / TAU / TURNS_PER_ROW).round().max(1.0) as usize } else { 1 };
+            let rows = (span.abs() / TAU / TURNS_PER_ROW).round().max(1.0) as usize;
             let span = span / rows as f64;
             let sections = ((span.abs() / TAU * per_turn).ceil() as usize).max(8) + 1;
             let mut lofted = Vec::with_capacity(sections);
@@ -4988,15 +4869,13 @@ fn build_body(engine: &Engine, pieces: &[Piece]) -> Result<BrepSolid, KernelRefu
             }
             // Carried, every level is the section turned (its pieces disjoint,
             // the engine's intervals), so the loft's self-intersection scan finds
-            // nothing the carry keeps (`BREP_SWEEP_SCREW_LOFT_UNSCANNED`, on unless =0).
-            let mut body = if carried && screw_loft_unscanned_on() && section_is_simple(&profile, engine.frame.ez, engine.scale) {
+            // nothing the carry keeps.
+            let mut body = if section_is_simple(&profile, engine.frame.ez, engine.scale) {
                 crate::loft_topology::loft_profile_brep_unscanned(&lofted)?
             } else {
                 loft_profile_brep(&lofted)?
             };
-            if carried {
-                carry_along_screw(&mut body, &ScrewAxis::of(engine), c, span, sections - 1)?;
-            }
+            carry_along_screw(&mut body, &ScrewAxis::of(engine), c, span, sections - 1)?;
             if rows > 1 {
                 body = stack_screw_rows(&body, &ScrewAxis::of(engine), c, span, sections - 1, rows)?;
             }

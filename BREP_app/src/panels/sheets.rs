@@ -111,6 +111,7 @@ enum Action {
     Edit(Option<String>),
     /// A placed view's **Show PMI view in 3D**: Modeling, its PMI view active.
     ShowPmiView(String),
+    ReviewWeld { placement: String, annotation: String },
     /// A single click on a placement, dimension or ordinate row.
     Select(String),
     DeleteSheet(String),
@@ -171,6 +172,7 @@ fn apply(state: &mut EngineState, action: Action) -> Result<(), String> {
             state.sheet_set_object_open(None);
             state.sheet_show_pmi_view(&id)
         }
+        Action::ReviewWeld { placement, annotation } => state.review_weld_from_sheet(&placement, &annotation),
         Action::Edit(id) => {
             state.sheet_set_object_open(id.as_deref());
             Ok(())
@@ -835,7 +837,7 @@ impl SheetsPanel {
         };
         let revision_rows = std::cell::RefCell::new(revisions);
         let revision_intents: std::cell::RefCell<Vec<RevisionIntent>> = std::cell::RefCell::new(Vec::new());
-        let revision_hits: std::cell::RefCell<Vec<(String, egui::Rect)>> = std::cell::RefCell::new(Vec::new());
+        let extra_hits: std::cell::RefCell<Vec<(String, egui::Rect)>> = std::cell::RefCell::new(Vec::new());
         let bom = std::cell::RefCell::new(serde_json::from_value::<Option<brep_render::sheets::BomTable>>(seed.get("bomTable").cloned().unwrap_or(Value::Null)).unwrap_or_default());
         let bom_changed = std::cell::Cell::new(false);
         let mut columns = if is_sheet { state.sheet_bom_columns() } else { Vec::new() };
@@ -848,20 +850,31 @@ impl SheetsPanel {
             let mut table = bom.borrow_mut();
             let mut enabled = table.is_some();
             let response = ui_kit::checkbox(ui, &mut enabled, "Show BOM table");
-            revision_hits.borrow_mut().push(("sheets:bom:enabled".into(), response.rect));
+            extra_hits.borrow_mut().push(("sheets:bom:enabled".into(), response.rect));
             if response.changed() {
                 *table = enabled.then(brep_render::sheets::BomTable::default); bom_changed.set(true);
             }
             if let Some(table) = table.as_mut() {
                 use brep_render::sheets::TableSource;
                 let before = table.source;
-                egui::ComboBox::from_id_salt(("schedule",id)).selected_text(match before {
-                    TableSource::Parts => "Parts", TableSource::Cuts => "Member cuts", TableSource::Welds => "Welds",
-                }).show_ui(ui,|ui| {
-                    for (source,label) in [(TableSource::Parts,"Parts"),(TableSource::Cuts,"Member cuts"),(TableSource::Welds,"Welds")] {
-                        ui.selectable_value(&mut table.source,source,label);
+                let label = match before {
+                    TableSource::Parts => "Parts",
+                    TableSource::Cuts => "Member cuts",
+                    TableSource::Welds => "Welds",
+                    TableSource::Bends => "Bend schedule",
+                };
+                let picker = egui::ComboBox::from_id_salt(("schedule", id)).selected_text(label).show_ui(ui, |ui| {
+                    for (source, label, key) in [
+                        (TableSource::Parts, "Parts", "parts"),
+                        (TableSource::Cuts, "Member cuts", "cuts"),
+                        (TableSource::Welds, "Welds", "welds"),
+                        (TableSource::Bends, "Bend schedule", "bends"),
+                    ] {
+                        let option = ui.selectable_value(&mut table.source, source, label);
+                        extra_hits.borrow_mut().push((format!("sheets:bom:source:{key}"), option.rect));
                     }
                 });
+                extra_hits.borrow_mut().push(("sheets:bom:source".into(), picker.response.rect));
                 if table.source != before { bom_changed.set(true); }
                 ui.horizontal(|ui| {
                     ui.label("Position (mm)");
@@ -874,7 +887,7 @@ impl SheetsPanel {
                 for column in &columns {
                     let mut selected = table.columns.contains(column);
                     let response = ui_kit::checkbox(ui, &mut selected, &(column.replace('_', " ")));
-                    revision_hits.borrow_mut().push((format!("sheets:bom:column:{column}"), response.rect));
+                    extra_hits.borrow_mut().push((format!("sheets:bom:column:{column}"), response.rect));
                     if response.changed() {
                         if selected { table.columns.push(column.clone()); } else { table.columns.retain(|c| c != column); }
                         bom_changed.set(true);
@@ -885,7 +898,7 @@ impl SheetsPanel {
             }
             ui.separator();
             ui.label("Revisions");
-            draw_revision_rows(ui, id, &revision_rows, &revision_intents, &revision_hits);
+            draw_revision_rows(ui, id, &revision_rows, &revision_intents, &extra_hits);
         };
         // A placed view (a placement, a section or a detail) leads back to the
         // PMI view it draws, in 3D.
@@ -895,16 +908,26 @@ impl SheetsPanel {
             .filter(|view| !is_sheet && !matches!(catalogue_index, 2 | 3) && !view.is_empty())
             .map(str::to_owned);
         let show_pmi = std::cell::Cell::new(false);
-        let show_pmi_hit = std::cell::Cell::new(None);
+        let review_weld = std::cell::Cell::new(None);
+        let welds = state.sheet_open().filter(|_| pmi_view.is_some())
+            .map(|sheet| state.welds_on_sheet_view(sheet, id))
+            .unwrap_or_default();
         let draw_pmi_view = |ui: &mut egui::Ui| {
             let view = pmi_view.as_deref().unwrap_or_default();
             let exists = state.pmi_state().find_view(view).is_some();
             let response = ui_kit::button::add_enabled(ui, exists, ui_kit::Button::new("Show PMI view in 3D"))
                 .on_hover_text(format!("Switch to Modeling with {view} active"))
                 .on_disabled_hover_text(format!("The PMI view {view} no longer exists"));
-            show_pmi_hit.set(Some(response.rect));
+            extra_hits.borrow_mut().push(("sheets:form:show-pmi-view".into(), response.rect));
             if response.clicked() {
                 show_pmi.set(true);
+            }
+            for (index, (annotation, weld)) in welds.iter().enumerate() {
+                let button = ui.add(ui_kit::Button::new(&format!("Review weld {weld} · {annotation}")));
+                extra_hits.borrow_mut().push((format!("sheets:form:review-weld:{annotation}"), button.rect));
+                if button.clicked() {
+                    review_weld.set(Some(index));
+                }
             }
         };
         let extra: Option<(&str, &dyn Fn(&mut egui::Ui))> = if is_sheet {
@@ -936,7 +959,7 @@ impl SheetsPanel {
         };
         let mut out = form_view(ui, &spec, &mut params, Some(&mut self.hits));
         if is_sheet && bom_changed.get() { params["bomTable"] = serde_json::to_value(bom.into_inner()).unwrap_or(Value::Null); out.changed = true; }
-        for (key, rect) in revision_hits.into_inner() {
+        for (key, rect) in extra_hits.into_inner() {
             self.hits.insert(key, rect);
         }
         // ONE revision edit per frame, and only when the schema fields did not
@@ -952,11 +975,11 @@ impl SheetsPanel {
                 });
             }
         }
-        if let Some(rect) = show_pmi_hit.get() {
-            self.hits.insert("sheets:form:show-pmi-view".into(), rect);
-        }
         if show_pmi.get() {
             *action = Some(Action::ShowPmiView(id.to_string()));
+        }
+        if let Some(index) = review_weld.get() {
+            *action = Some(Action::ReviewWeld { placement: id.to_owned(), annotation: welds[index].0.clone() });
         }
         let anchor = self.hits.get("sheets:form:feature").map(|rect| rect.min).unwrap_or(egui::Pos2::ZERO);
         self.hits.insert(format!("sheets:form:object:{id}"), egui::Rect::from_min_size(anchor, egui::Vec2::ZERO));
@@ -1086,9 +1109,10 @@ pub static HIT_KEYS: &[HitKeyDoc] = &[
     HitKeyDoc { panel: "sheets", prefix: "sheets:menu:", meaning: "a row's action-menu trigger cell (sheets:menu:<row id>); a right-click on the row opens the same menu", command: None },
     HitKeyDoc { panel: "sheets", prefix: "sheets:menuitem:", meaning: "one entry of the OPEN row action menu (sheets:menuitem:<row id>:<action>) \u{2014} published only while the menu is up", command: None },
     HitKeyDoc { panel: "sheets", prefix: "sheets:form:", meaning: "the open sheet / placement form (sheets:form:object:<id>, sheets:form:feature, sheets:form:return)", command: Some("sheet_update") },
+    HitKeyDoc { panel: "sheets", prefix: "sheets:form:review-weld:", meaning: "return from a placed weld callout to its weld geometry in Welding", command: None },
     HitKeyDoc { panel: "sheets", prefix: "sheets:field:", meaning: "one schema field of the open form (sheets:field:<path>) \u{2014} the paper size, the placed view, its position and scale, `sheets:field:flattenText`, the checkbox that lays that view's annotation text flat on the sheet, and a sheet dimension's kind, alignment, offset and precision and its tolerance block — `sheets:field:tolMode` (none / symmetric / deviation / limits), `sheets:field:tolUpper`, `sheets:field:tolLower` and the `sheets:field:isReference` checkbox, which an ordinate set's form carries too. `sheets:field:anchors#activate` focuses the field and opens the anchor pick on the paper (anchors are clicked as `sheet/anchor:<ref>`; the same key, now Done, commits a list, and a single field commits on its pick), `sheets:field:anchors#line<n>` is one anchor row and `sheets:field:anchors#x<n>` drops it. An ORDINATE SET's form adds `sheets:field:axis` and its two reference fields `sheets:field:datum` and `sheets:field:members`; a SECTION's form its `sheets:field:cut` (the cutting line), `sheets:field:sectionLabel` and `sheets:field:sectionFlip`; a DETAIL's form its `sheets:field:centre`, `sheets:field:rim` and `sheets:field:detailLabel` \u{2014} each reference field with the same `#activate`, `#line<n>` and `#x<n>` keys", command: Some("sheet_update_dimension") },
     HitKeyDoc { panel: "sheets", prefix: "sheets:group:", meaning: "a collapsible group header of the open form (sheets:group:<name>)", command: None },
-    HitKeyDoc { panel: "sheets", prefix: "sheets:bom:", meaning: "the sheet BOM table toggle and column choices: sheets:bom:enabled, sheets:bom:column:<attribute>", command: Some("sheet_update") },
+    HitKeyDoc { panel: "sheets", prefix: "sheets:bom:", meaning: "the sheet BOM table toggle, source and column choices: sheets:bom:enabled, sheets:bom:source, sheets:bom:source:<parts|cuts|welds|bends>, sheets:bom:column:<attribute>", command: Some("sheet_update") },
     HitKeyDoc { panel: "sheets", prefix: "sheets:rev:", meaning: "the SHEET dialog's Revisions section: `sheets:rev:add` appends a row (the next letter, today's date), and per row `sheets:rev:<n>:rev`, `sheets:rev:<n>:date` and `sheets:rev:<n>:description` are its three text edits and `sheets:rev:<n>:remove` removes it. Rows keep their order; the sheet draws them as the revision table beside its title block", command: Some("sheet_add_revision") },
 ];
 

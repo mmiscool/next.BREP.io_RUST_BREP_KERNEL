@@ -42,6 +42,19 @@ impl SurfaceSpanBoxes {
         &self.runs
     }
 
+    /// Whether a segment can intersect any span's positive-weight hull.
+    /// Check a run's box before its individual span boxes. The roundoff
+    /// cushion covers the rounded Cartesian controls and slab arithmetic.
+    pub(crate) fn may_meet_segment(&self, start: Vec3, end: Vec3, band: f64) -> bool {
+        let delta = end.sub(start);
+        let scale = self.reach + start.length() + end.length();
+        let tolerance = band + 64.0 * f64::EPSILON * scale;
+        self.runs.iter().zip(self.boxes.chunks(SPAN_RUN)).any(|(run, members)| {
+            run.intersects_segment(start, delta, tolerance)
+                && members.iter().any(|member| member.intersects_segment(start, delta, tolerance))
+        })
+    }
+
     /// `None` where the hull property does not hold (a control or weight not
     /// finite, a weight not positive) or the net is not a valid layout.
     pub fn of(surface: &NurbsSurface) -> Option<Self> {

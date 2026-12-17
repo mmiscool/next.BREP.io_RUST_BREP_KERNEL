@@ -68,7 +68,7 @@
 
 use crate::feature_pipeline::features::common;
 use crate::feature_pipeline::{FeatureContext, FeatureRefusal, FeatureResult, SketchProfile};
-use crate::{extrude_profile_brep, extrude_profile_brep_draft, BrepSolid, NurbsCurve, Vec3};
+use crate::{extrude_profile_brep_draft, BrepSolid, NurbsCurve, Vec3};
 
 pub fn execute(ctx: &FeatureContext) -> FeatureResult {
     match build(ctx) {
@@ -199,7 +199,7 @@ fn build_straight(
             outer.curves.clone()
         };
 
-        let mut solid = extrude_profile_brep(&outer_curves, direction, total).map_err(|refusal| {
+        let mut solid = crate::extrude_profile_brep_per_curve(&outer_curves, direction, total).map_err(|refusal| {
             // A loop that crosses itself is the sketch's to fix: name it, so the owner of the
             // document knows where to look (the point is already in the message).
             let crossed = matches!(&refusal.class, crate::RefusalClass::InvalidInput { what } if what == "profile_crossing");

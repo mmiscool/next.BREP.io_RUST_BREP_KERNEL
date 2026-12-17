@@ -227,8 +227,8 @@ pub fn apply_edge_splits_with_map(
             continue;
         }
         // `claim_vertex` reads the band only through `SPLIT_VERTEX_FLOOR.max(band)`:
-        // an edge whose affine bound is under half that floor (lane O row 25,
-        // `BREP_EDGE_BAND_AFFINE_BOUND=1`) gets the floor without sampling.
+        // an edge whose affine bound is under half that floor gets the floor
+        // without sampling.
         let entity_band = if entity.edge_bound_under(edge.id, 0.5 * SPLIT_VERTEX_FLOOR) {
             0.0
         } else {

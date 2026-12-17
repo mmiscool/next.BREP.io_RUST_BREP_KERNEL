@@ -420,7 +420,7 @@ fn adopt_unbound_components(doc: &mut Document) {
                         }
                     };
                     let id = doc.engine.history.next_feature_id("ACOMP");
-                    let transform = placements.iter().find(|p| p.component == component.id).map(board_transform)
+                    let transform = placements.iter().find(|p| p.component == component.id).map(|p| board_transform(p, &sheet.board))
                         .unwrap_or_else(|| serde_json::json!({ "translate": [0, 0, 0], "rotateEulerDeg": [0, 0, 0] }));
                     features.push(serde_json::json!({
                         "type": "ACOMP",
@@ -553,9 +553,9 @@ fn under(chain: &str, occurrence: &str) -> bool {
 /// it. Until the board had a thickness both sides were written at 0, which put
 /// every bottom-side part inside the board the moment there was a board to be
 /// inside (`board_geometry`).
-pub(crate) fn board_transform(placement: &brep_ecad_core::board::Placement) -> Value {
+pub(crate) fn board_transform(placement: &brep_ecad_core::board::Placement, board: &brep_ecad_core::board::Board) -> Value {
     let angle = f64::from(placement.rotation % 4) * 90.;
-    let z = if placement.bottom { -f64::from(brep_ecad_core::board::SUBSTRATE_THICKNESS) / 1000. } else { 0. };
+    let z = board.seating_z_mm(placement.bottom);
     serde_json::json!({
         "translate": [f64::from(placement.at.x) / 1000., -f64::from(placement.at.y) / 1000., z],
         "rotateEulerDeg": [0., if placement.bottom {180.} else {0.}, if placement.bottom {angle} else {-angle}],
@@ -846,7 +846,7 @@ pub(crate) fn answer_board_checks(doc: &mut Document) {
         let Some(component) = sheet.components.iter().find(|c| c.id == placement.component) else { continue };
         let Some(occurrence) = component.part.as_ref().and_then(|part| part.instance.as_deref()) else { continue };
         let Some(document) = occurrence_document(&top, library, occurrence) else { continue };
-        let verdict = super::pin_seats::part_pin_seats(document);
+        let verdict = super::pin_seats::part_pin_seats(document, sheet.board.laminate_nm());
         let reference = component.reference.clone();
         match verdict.as_ref() {
             Ok(seats) => {
@@ -1456,7 +1456,7 @@ pub(crate) fn follow_sheet(
             // thickness both sides were written at 0, which put every
             // bottom-side part inside the board the moment there was a board to
             // be inside (`board_geometry`).
-            document["features"][index]["inputParams"]["transform"] = board_transform(placement);
+            document["features"][index]["inputParams"]["transform"] = board_transform(placement, &sheet.board);
         }
     } else if block == "diagram" {
         let mut connections = document["wireHarness"]["connections"].as_array().cloned().unwrap_or_default();

@@ -15,7 +15,7 @@ pub enum CornerKind {
 
 /// A node is on the original line, before offsets or end extensions.
 /// Both ends retain the directed line's section axes. Only inward reverses.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct MemberEnd {
     pub node: Vec3,
     pub inward: Vec3,
@@ -25,6 +25,7 @@ pub struct MemberEnd {
     pub(crate) width: f64,
     pub(crate) height: f64,
     pub(crate) wall: f64,
+    pub(crate) stock: Option<std::sync::Arc<super::frame_section::Stock>>,
     pipe: bool,
     angle: bool,
 }
@@ -32,6 +33,7 @@ pub struct MemberEnd {
 impl MemberEnd {
     /// Maximum of u*x+v*y relative to the section bounding box centre.
     pub(crate) fn support(&self,[u,v]:[f64;2]) -> f64 {
+        if let Some(stock)=&self.stock { return stock.resolved.support([u,v]); }
         if self.pipe { return self.width*0.5*u.hypot(v); }
         let full = 0.5*(self.width*u.abs()+self.height*v.abs());
         // The angle lacks its positive width, positive height corner.
@@ -50,12 +52,25 @@ impl MemberEnd {
 pub fn member_ends(line:[Vec3;2],params:&Value) -> Result<[MemberEnd;2],String> {
     if !params.is_object() { return Err("expected FRAME inputParams".into()); }
     let profile = params.get("profile").map_or(Some("TUBE"),Value::as_str).ok_or("invalid profile")?;
-    evaluated_ends(line,profile,|key,default| {
+    evaluated_ends(line,profile,params,&|key,default| {
         params.get(key).map_or(Some(default),Value::as_f64).ok_or_else(||format!("evaluate {key} before solving a corner"))
     })
 }
 
-pub(crate) fn evaluated_ends([a,b]:[Vec3;2],profile:&str,number:impl Fn(&str,f64)->Result<f64,String>) -> Result<[MemberEnd;2],String> {
+pub(crate) fn evaluated_ends([a,b]:[Vec3;2],profile:&str,params:&Value,number:&dyn Fn(&str,f64)->Result<f64,String>) -> Result<[MemberEnd;2],String> {
+    if profile=="COMPANY" {
+        let stock=std::sync::Arc::new(super::frame_section::Stock::from_params(params)?);
+        let datum=stock.resolved.datum(params.get("insertion").map_or(Ok("Center"),|v|v.as_str().ok_or("Choose an insertion datum"))?)?;
+        let mut ends=evaluated_ends([a,b],"FLAT",params,&|key,default|match key {
+            "width"=>Ok(stock.resolved.size[0]),
+            "height"=>Ok(stock.resolved.size[1]),
+            "offsetX"=>Ok(number(key,default)?-datum[0]),
+            "offsetY"=>Ok(number(key,default)?-datum[1]),
+            _=>number(key,default),
+        })?;
+        for end in &mut ends { end.stock=Some(stock.clone()); }
+        return Ok(ends);
+    }
     if !matches!(profile,"TUBE"|"PIPE"|"ANGLE"|"CHANNEL"|"I_BEAM"|"FLAT") { return Err("unknown profile".into()); }
     let w = number("width",40.)?;
     let h = if profile=="PIPE" { w } else { number("height",20.)? };
@@ -75,7 +90,7 @@ pub(crate) fn evaluated_ends([a,b]:[Vec3;2],profile:&str,number:impl Fn(&str,f64
     let dy = y.scale(number("offsetY",0.)?);
     let end = |node:Vec3,inward| MemberEnd {
         node, inward, width_axis:x, height_axis:y, centre:node.add(dx).add(dy),
-        width:w, height:h, wall:t, pipe:profile=="PIPE", angle:profile=="ANGLE",
+        width:w, height:h, wall:t, stock:None, pipe:profile=="PIPE", angle:profile=="ANGLE",
     };
     let ends = [end(a,axis),end(b,axis.scale(-1.))];
     if ends.iter().any(|e| !e.centre.length().is_finite()) { return Err("invalid member placement".into()); }

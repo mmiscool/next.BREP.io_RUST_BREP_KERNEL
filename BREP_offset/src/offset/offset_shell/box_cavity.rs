@@ -1,5 +1,5 @@
 //! An INWARD shell of a rectangular box whose cavity is empty
-//! (`BREP_OFFSET_BOX_EMPTY_CAVITY`, default on; `=0` restores): the solid unchanged, every
+//! returns the solid unchanged, every
 //! face its own `Source` image, read exactly in front of the pipeline.
 //!
 //! Exact by the box's product form. For a point x inside the box, the foot of x
@@ -22,18 +22,12 @@
 //! joining two corners that differ along one axis; each face one loop of four
 //! edges on its own plane; `validate()` clean; the box's centre classifies In;
 //! every opening a face of the box. A cavity that is not empty declines to the
-//! pipeline, which builds the shell. With `BREP_OFFSET_SHELL_EMPTY_CAVITY=0`
-//! (the pipeline's own empty-cavity answer off) the lane stands down too.
+//! pipeline, which builds the shell.
 use super::*;
 use crate::{KernelRefusal, OrRefuse};
 
 /// Recognition slack relative to the box's size.
 const DELTA: f64 = 1e-12;
-
-pub(super) fn enabled() -> bool {
-    switch!("BREP_OFFSET_BOX_EMPTY_CAVITY", true)
-}
-
 
 macro_rules! decline {
     ($why:expr) => {{
@@ -49,9 +43,7 @@ pub(super) fn box_empty_cavity_shell(
     opening_face_ids: &[u64],
     distance: f64,
 ) -> Result<Option<OffsetShellResultRecord>, KernelRefusal> {
-    // The answer is the empty cavity's (`BREP_OFFSET_SHELL_EMPTY_CAVITY`), read
-    // exactly: with that switch off the shell refuses as before.
-    if !enabled() || !super::pipeline::empty_cavity_enabled() || !(distance > MINIMUM_DISTANCE) || !distance.is_finite() || opening_face_ids.is_empty() {
+    if !(distance > MINIMUM_DISTANCE) || !distance.is_finite() || opening_face_ids.is_empty() {
         return Ok(None);
     }
     let [shell] = source.shells.as_slice() else { decline!("not one shell") };

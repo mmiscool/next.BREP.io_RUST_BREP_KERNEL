@@ -87,7 +87,7 @@ impl Editor {
         if !self.erc.run {
             return;
         }
-        let findings = self.document.erc();
+        let findings = self.active_erc();
         if findings.is_empty() {
             ui.label(egui::RichText::new("No findings.").color(accent(ui)));
             return;
@@ -194,7 +194,7 @@ impl Editor {
         if !self.erc.run {
             return;
         }
-        for f in self.document.erc() {
+        for f in self.active_erc() {
             let color = match f.severity {
                 ErcSeverity::Error => ERROR,
                 ErcSeverity::Warning => WARNING,
@@ -210,7 +210,7 @@ impl Editor {
     /// What `ecad_state` reports of the check: whether it has run, and its findings
     /// (the same list whether or not it has).
     pub fn erc_state(&self) -> (bool, Vec<ErcFinding>) {
-        (self.erc.run, self.document.erc())
+        (self.erc.run, self.active_erc())
     }
 }
 

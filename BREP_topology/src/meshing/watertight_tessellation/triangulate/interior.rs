@@ -2,6 +2,46 @@ use super::*;
 use super::earclip::{edge_key, lawson_flips, lawson_flips_guarded_with_memo, FaceMemo};
 use std::cell::Cell;
 
+#[derive(Clone, Copy)]
+pub(in crate::watertight_tessellation) struct AzimuthCap {
+    origin: Vec3,
+    x_axis: Vec3,
+    y_axis: Vec3,
+    cosine: f64,
+}
+
+impl AzimuthCap {
+    pub(in crate::watertight_tessellation) fn new(frame: &brep_geometry::RevolutionFrame, angle: f64) -> Self {
+        Self { origin: frame.origin, x_axis: frame.x_axis, y_axis: frame.y_axis, cosine: (angle + 1e-12).cos() }
+    }
+
+    fn exceeds(self, a: Vec3, b: Vec3) -> bool {
+        let a = a.sub(self.origin);
+        let b = b.sub(self.origin);
+        let (ax, ay) = (a.dot(self.x_axis), a.dot(self.y_axis));
+        let (bx, by) = (b.dot(self.x_axis), b.dot(self.y_axis));
+        ax * bx + ay * by < ax.hypot(ay) * bx.hypot(by) * self.cosine
+    }
+}
+
+thread_local! {
+    static AZIMUTH_CAP: Cell<Option<AzimuthCap>> = const { Cell::new(None) };
+}
+
+pub(in crate::watertight_tessellation) struct AzimuthCapScope(Option<AzimuthCap>);
+
+impl AzimuthCapScope {
+    pub(in crate::watertight_tessellation) fn set(cap: AzimuthCap) -> Self {
+        Self(AZIMUTH_CAP.replace(Some(cap)))
+    }
+}
+
+impl Drop for AzimuthCapScope {
+    fn drop(&mut self) {
+        AZIMUTH_CAP.set(self.0);
+    }
+}
+
 /// `BREP_TESS_RULING_SEED`: the seed's diagonal correction with a relative
 /// slack, so a twist at rounding level never opens a station row across a
 /// straight ruling (the plate scan's remaining cost).
@@ -103,6 +143,7 @@ pub(in crate::watertight_tessellation) fn seed_interior_grid(
     // from the host-triangle search below (the CDT covers exactly the trimmed
     // region, so "lands in a triangle" IS "inside the trim").
     boundary: BoundaryForm,
+    triangle_limit: usize,
 ) -> Result<bool, String> {
     let _timer = stage_timer(Stage::Seed);
     let [u0, u1, v0, v1] = domains;
@@ -311,6 +352,9 @@ pub(in crate::watertight_tessellation) fn seed_interior_grid(
     };
     tess_profile(|p| p.stations += (nu.saturating_sub(1) * nv.saturating_sub(1)) as u64);
     let station_count = nu.saturating_sub(1).saturating_mul(nv.saturating_sub(1));
+    if triangle_limit < MAX_FACE_TRIANGLES && triangles.len() + 2 * station_count > triangle_limit {
+        return Err("tessellation budget: interior seed would exceed the candidate limit".into());
+    }
     let mut hosts = super::host_index::HostIndex::new(vertices, triangles, [u0, u1, v0, v1], station_count);
     for iu in 1..nu {
         for iv in 1..nv {
@@ -381,6 +425,27 @@ fn report_seed_reuse(triangles: usize) {
     }
 }
 
+/// Maximum first-derivative magnitude per UV axis, used to judge CDT and
+/// Lawson flip quality in approximately unrolled world-space proportions.
+pub(in crate::watertight_tessellation) fn face_metric_scale(
+    face: &FaceRecord,
+    [u0, u1, v0, v1]: [f64; 4],
+) -> Result<[f64; 2], String> {
+    let mut scale = [1e-12f64, 1e-12f64];
+    for i in 0..=3 {
+        for j in 0..=3 {
+            let derivatives = face.surface.derivatives_small(
+                u0 + (u1 - u0) * i as f64 / 3.0,
+                v0 + (v1 - v0) * j as f64 / 3.0,
+                1,
+            )?;
+            scale[0] = scale[0].max(derivatives[1][0].length());
+            scale[1] = scale[1].max(derivatives[0][1].length());
+        }
+    }
+    Ok(scale)
+}
+
 pub(in crate::watertight_tessellation) fn refine_interior(
     face: &FaceRecord,
     vertices: &mut Vec<FaceVertex>,
@@ -395,8 +460,10 @@ pub(in crate::watertight_tessellation) fn refine_interior(
     // surface. Every non-periodic face passes `false` (bit-identical path).
     periodic: bool,
     seed_fixed_point: bool,
+    skew_cone: Option<&crate::watertight_tessellation::skew_cone_trim::TrimDomain>,
+    triangle_limit: usize,
 ) -> Result<(), String> {
-    let seed_fixed_point = seed_fixed_point && switch!("BREP_TESS_SEED_FIXED_POINT", true);
+    let azimuth = AZIMUTH_CAP.get();
     let _timer = stage_timer(Stage::Refine);
     // The soundness scan's bounded mesh (`scan_mesh.rs`, default on): an
     // analytic face refines until every triangle's closed-form deviation bound
@@ -404,7 +471,7 @@ pub(in crate::watertight_tessellation) fn refine_interior(
     // meshes from its seed with the display refinement below.
     if let Some(bound) = crate::watertight_tessellation::scan_mesh::face_bound(face) {
         let (seed_vertices, seed_triangles) = (vertices.clone(), triangles.clone());
-        if refine_interior_bounded(&bound, face, vertices, triangles, boundary_pairs, chord_tolerance, scale, periodic, seed_fixed_point)? {
+        if refine_interior_bounded(BoundedCarrier::Scan(&bound), face, vertices, triangles, boundary_pairs, chord_tolerance, scale, periodic, seed_fixed_point)? {
             crate::watertight_tessellation::scan_mesh::count(true);
             return Ok(());
         }
@@ -476,7 +543,9 @@ pub(in crate::watertight_tessellation) fn refine_interior(
             let surface_mid = memo.midpoint(face, vertices, a, b, periodic)?;
             let chord_sag =
                 deflection_to_chord(surface_mid, vertices[a].position, vertices[b].position);
-            if chord_sag <= chord_tolerance {
+            if chord_sag <= chord_tolerance
+                && !azimuth.is_some_and(|cap| cap.exceeds(vertices[a].position, vertices[b].position))
+            {
                 // Chord sag is within tolerance; the curvature-adaptive
                 // criterion can still force a split where the surface normal
                 // swings too far across this interior edge (OCC angular
@@ -492,6 +561,12 @@ pub(in crate::watertight_tessellation) fn refine_interior(
                 if angular_gated {
                     continue;
                 }
+            }
+            // The midpoint of an interior diagonal in the sampled UV
+            // polygon can sit past the exact skew trim. That evaluated point
+            // would add an exterior station. Ambiguous UVs use the old split.
+            if skew_cone.is_some_and(|trim| trim.excludes(uv_mid)) {
+                continue;
             }
             let index = vertices.len();
             vertices.push(FaceVertex {
@@ -546,9 +621,9 @@ pub(in crate::watertight_tessellation) fn refine_interior(
         // Each split adds about two triangles (one in each triangle sharing the edge). A face that
         // would pass the budget is refused by name rather than refined until memory runs out.
         let projected = triangles.len() + 2 * splits.len();
-        if projected > MAX_FACE_TRIANGLES {
+        if projected > triangle_limit {
             return Err(format!(
-                "tessellation budget: refining this face would take more than {MAX_FACE_TRIANGLES} triangles ({projected} after this pass)"
+                "tessellation budget: refining this face would take more than {triangle_limit} triangles ({projected} after this pass)"
             ));
         }
         let mut next_triangles = Vec::with_capacity(triangles.len() + splits.len() * 2);
@@ -610,15 +685,38 @@ pub(in crate::watertight_tessellation) fn refine_interior(
 /// Pass budget of the bounded scan refinement (twice the display's).
 const SCAN_REFINE_PASSES: usize = 2 * MAX_REFINE_PASSES;
 
-/// The soundness scan's refinement of an analytic face (`scan_mesh.rs`):
-/// unguarded Lawson flips of the ear-clip fan, then per pass every triangle's closed-form bound
-/// on its distance to the carrier; a triangle above the chord (plus the bound
-/// of its own unsplittable edges, which no interior split can lower) has its
-/// splittable edge of largest sag split at the surface point of the uv midpoint. True
-/// when a pass finds no such triangle: every triangle then meets that bound.
+#[derive(Clone, Copy)]
+pub(in crate::watertight_tessellation) enum BoundedCarrier<'a> {
+    Scan(&'a scan_mesh::FaceBound),
+    Torus(&'a torus_band::Band),
+    Spline(&'a scan_mesh::SplineBound),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::watertight_tessellation) fn refine_certified_interior(
+    bound: BoundedCarrier<'_>,
+    face: &FaceRecord,
+    vertices: &mut Vec<FaceVertex>,
+    triangles: &mut Vec<[usize; 3]>,
+    boundary_pairs: &rustc_hash::FxHashSet<(usize, usize)>,
+    chord: f64,
+    scale: [f64; 2],
+    periodic: bool,
+) -> Result<bool, String> {
+    // The display path has already triangulated, seeded and refined this
+    // polygon. Keep its diagonals until a certified pass needs a split.
+    refine_interior_bounded(
+        bound, face, vertices, triangles, boundary_pairs, chord, scale, periodic, true,
+    )
+}
+
+/// Bisect the splittable edge with the greatest sag of each over-chord
+/// triangle. The scan can allow for the deviation of a protected segment.
+/// The display certificate requires every protected segment and triangle
+/// to meet the requested chord.
 #[allow(clippy::too_many_arguments)]
 fn refine_interior_bounded(
-    bound: &crate::watertight_tessellation::scan_mesh::FaceBound,
+    carrier: BoundedCarrier<'_>,
     face: &FaceRecord,
     vertices: &mut Vec<FaceVertex>,
     triangles: &mut Vec<[usize; 3]>,
@@ -634,14 +732,17 @@ fn refine_interior_bounded(
     // apex bound (`triangle_bound_apex`), and a triangle over its bound with
     // no splittable edge sends the face back rather than standing.
     let mut apex_exempt = false;
-    if reaches_apex(bound, vertices.iter().map(|vertex| vertex.position), 4.0 * chord_tolerance) {
-        let exempt = apex_exempt_applies(face);
-        apex_census(face, bound, exempt);
-        if !exempt {
-            return Ok(false);
+    if let BoundedCarrier::Scan(bound) = carrier {
+        if reaches_apex(bound, vertices.iter().map(|vertex| vertex.position), 4.0 * chord_tolerance) {
+            let exempt = apex_exempt_applies(face);
+            apex_census(face, bound, exempt);
+            if !exempt {
+                return Ok(false);
+            }
+            apex_exempt = true;
         }
-        apex_exempt = true;
     }
+    let strict = !matches!(carrier, BoundedCarrier::Scan(_));
     if seed_fixed_point {
         report_seed_reuse(triangles.len());
     } else {
@@ -651,64 +752,42 @@ fn refine_interior_bounded(
     // A spline carrier's bound reads the corners' uv (`SplineBound`), plus
     // each corner's residual `|position − S(uv)|` (a shared edge sample is
     // not an evaluation at its uv), read once per vertex.
-    let mut residuals: Vec<Option<f64>> = Vec::new();
-    let mut bound_of = |vertices: &[FaceVertex], corners: [usize; 3]| -> Result<Option<f64>, String> {
-        use crate::watertight_tessellation::scan_mesh::FaceBound;
-        let FaceBound::Spline(spline) = bound else {
-            let t = corners.map(|index| vertices[index].position);
-            return Ok(if apex_exempt { triangle_bound_apex(bound, t) } else { triangle_bound(bound, t) });
-        };
-        if residuals.len() < vertices.len() {
-            residuals.resize(vertices.len(), None);
-        }
-        let mut residual = 0.0f64;
-        for &index in &corners {
-            let value = match residuals[index] {
-                Some(value) => value,
-                None => {
-                    let vertex = vertices[index];
-                    let value = match face.surface.evaluate(vertex.uv[0], vertex.uv[1]) {
-                        Ok(on) => on.sub(vertex.position).length(),
-                        Err(_) => return Ok(None),
-                    };
-                    residuals[index] = Some(value);
-                    value
-                }
-            };
-            residual = residual.max(value);
-        }
-        let Some(uv_bound) = spline.triangle(corners.map(|index| vertices[index].uv)) else {
-            return Ok(None);
-        };
-        let scale = corners
-            .iter()
-            .map(|&index| {
-                let p = vertices[index].position;
-                p.x.abs().max(p.y.abs()).max(p.z.abs())
-            })
-            .fold(1.0f64, f64::max);
-        let value = uv_bound + residual + 256.0 * f64::EPSILON * scale;
-        Ok(value.is_finite().then_some(value))
-    };
-    // A spline face reads its splits by the bound's metric and stops when a
-    // pass makes no headway (`BREP_SCAN_MESH_SPLINE`; every other bound
-    // keeps its rule): a face the passes cannot close falls back now rather
-    // than after the whole pass budget.
-    let spline = match bound {
-        crate::watertight_tessellation::scan_mesh::FaceBound::Spline(spline) => Some(spline.clone()),
+    let mut residuals = Vec::new();
+    let spline = match carrier {
+        BoundedCarrier::Scan(scan_mesh::FaceBound::Spline(spline)) => Some(spline.as_ref()),
+        BoundedCarrier::Spline(spline) => Some(spline),
         _ => None,
     };
+    let mut bound_of = |vertices: &[FaceVertex], corners: [usize; 3]| {
+        if let Some(spline) = spline {
+            return scan_mesh::spline_triangle_bound(
+                spline, face, vertices, corners, &mut residuals, strict.then_some(chord_tolerance),
+            );
+        }
+        let t = corners.map(|index| vertices[index].position);
+        match carrier {
+            BoundedCarrier::Torus(band) => {
+                let value = band.chord_bound(t, chord_tolerance);
+                value.is_finite().then_some(value)
+            }
+            BoundedCarrier::Scan(bound) if apex_exempt => triangle_bound_apex(bound, t),
+            BoundedCarrier::Scan(bound) => triangle_bound(bound, t),
+            BoundedCarrier::Spline(_) => unreachable!("spline handled above"),
+        }
+    };
+    // A spline face reads its splits by the bound's metric and stops when
+    // a pass makes no headway.
     // A boundary edge is shared with the neighbouring face and is never
     // split, so its own sag stays. A triangle that only touches its end
     // gets none of it as allowance, and refining toward the edge chases that
     // sag without end: the teapot body's seam edge (0.25 of v, bound
     // 2.9e-2 against a 4.95e-3 chord) held its corner fans at 1.29e-2 for
     // every pass. Such a face keeps the display refinement from the start.
-    if spline.is_some() {
+    if spline.is_some() || strict {
         let mut pairs: Vec<(usize, usize)> = boundary_pairs.iter().copied().collect();
         pairs.sort_unstable();
         for (a, b) in pairs {
-            match bound_of(vertices, [a, b, b])? {
+            match bound_of(vertices, [a, b, b]) {
                 Some(own) if own <= chord_tolerance => {}
                 _ => return Ok(false),
             }
@@ -730,7 +809,7 @@ fn refine_interior_bounded(
         let mut chosen: Vec<(usize, usize)> = Vec::new();
         let mut worst_over = 0.0f64;
         for triangle in triangles.iter() {
-            let Some(deviation) = bound_of(vertices, *triangle)? else {
+            let Some(deviation) = bound_of(vertices, *triangle) else {
                 return Ok(false);
             };
             if deviation <= chord_tolerance {
@@ -745,7 +824,7 @@ fn refine_interior_bounded(
                 let (a, b) = (triangle[corner], triangle[(corner + 1) % 3]);
                 let edge = (a.min(b), a.max(b));
                 let (pa, pb) = (vertices[a].position, vertices[b].position);
-                let Some(edge_bound) = bound_of(vertices, [a, b, b])? else {
+                let Some(edge_bound) = bound_of(vertices, [a, b, b]) else {
                     return Ok(false);
                 };
                 if splittable(&edge) {
@@ -764,13 +843,13 @@ fn refine_interior_bounded(
                     allowance = allowance.max(edge_bound);
                 }
             }
-            if deviation <= chord_tolerance + allowance {
+            if !strict && deviation <= chord_tolerance + allowance {
                 continue;
             }
             if let Some((_, edge)) = longest {
                 worst_over = worst_over.max(deviation);
                 chosen.push(edge);
-            } else if apex_exempt {
+            } else if apex_exempt || strict {
                 return Ok(false);
             }
         }

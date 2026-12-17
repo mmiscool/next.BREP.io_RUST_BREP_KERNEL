@@ -288,8 +288,7 @@ pub fn trim_polygons_tagged(face: &FaceRecord) -> Result<Vec<TrimPolygon>, Strin
     let surface = &face.surface;
     // This changes only the polygon work count. Every polynomial span keeps
     // its exact arc correction, including its endpoint and real joins.
-    let span_chords = switch!("BREP_MASS_TRIM_SPAN_CHORDS", true)
-        && switch!("BREP_MASS_EXACT_DOMAIN_COVER", true)
+    let span_chords = switch!("BREP_MASS_EXACT_DOMAIN_COVER", true)
         && surface.closed_directions()? == (false, false)
         && surface.degree_u <= 3 && surface.degree_v <= 3
         && surface.control_points.len() == surface.degree_u + 1
@@ -738,26 +737,86 @@ pub fn iso_rectangle_trim(face: &FaceRecord) -> Result<Option<[f64; 4]>, String>
     Ok(found.ok())
 }
 
-/// `BREP_MASS_ISO_RECT_TRIMMED` (default on since the brep-bench promotion;
-/// `=0` restores the old reading): the pole-side clip in
-/// [`iso_rectangle_trim_impl`], and the trimmed integrator reading an
-/// iso-rectangle face on the untrimmed sweep's rules
-/// (`trimmed::integrate_trimmed_multi_with`).
-pub(super) fn pole_side_clip_on() -> bool {
-    switch!("BREP_MASS_ISO_RECT_TRIMMED", true)
+fn iso_rectangle_trim_impl(face: &FaceRecord) -> Result<Result<[f64; 4], &'static str>, String> {
+    iso_rectangle_trim_impl_with_exact(face, switch!("BREP_MASS_EXACT_DOMAIN_COVER", true), Winding::CounterClockwise, false)
 }
 
-fn iso_rectangle_trim_impl(face: &FaceRecord) -> Result<Result<[f64; 4], &'static str>, String> {
-    iso_rectangle_trim_impl_with_exact(face, switch!("BREP_MASS_EXACT_DOMAIN_COVER", true), false)
+/// `BREP_MASS_ISO_RECT_ROUNDOFF` (default on; `=0` off; `=check` reads both
+/// routes and keeps the old one): the trimmed integrator also takes the
+/// iso-rectangle route on a face the exact recognizer declines only for
+/// round-off, and on a reversed face whose loop runs clockwise.
+///
+/// Cause (2026-12-16): the rational quarter-cylinder faces a fillet
+/// builds are four iso-line trims, yet about two thirds of them read on the
+/// chord-polygon route (about 63 000 stations, 3.4 ms a face, against 0.025 ms
+/// on the iso-rectangle route) because (a) a reversed face never tried the
+/// route, and (b) under `BREP_MASS_EXACT_DOMAIN_COVER` their pcurves' ends
+/// miss each other by 1e-17 to 1e-13 of the span, which the exact recognizer
+/// refuses. Volume plus area was half of every strict fillet case's scored
+/// time.
+///
+/// What the tolerance decides, and the bound: the recognizer only decides
+/// that the trim IS the rectangle, and the integral then runs over that exact
+/// rectangle. Each pcurve's controls (so, by the convex hull property, the
+/// whole pcurve) lie within `δ = 64 ε s` of their side, `s` the larger of the
+/// parameter domain's span and end magnitudes, and every corner within `δ` of
+/// its neighbour's. The authored region and the rectangle therefore differ
+/// only inside a band of half-width `δ` along the rectangle's boundary, so
+/// `|ΔA| ≤ 2(Δu δ_v + Δv δ_u)·J_max` against `A = Δu Δv J_mean` (`J` the
+/// surface's area element, `J_mean` its mean over the rectangle), and every
+/// other integrand's change is bounded the same way by its integrand's
+/// maximum. The route is admitted only when the parameter-space band
+/// `2(δ_u/Δu + δ_v/Δv)` is at most 1e-11, so the relative area change is at
+/// most `1e-11·J_max/J_mean`: 2e-11 on a face that runs into a pole (`J`
+/// rising linearly from 0), and four orders of magnitude under the 1e-7
+/// grading tolerance for any carrier whose area element peaks under 100 times
+/// its mean over the face. The check mode measures the actual difference on
+/// every admitted face against an independent quadrature. The 5e-8 and 5e-7 trims the exact
+/// recognizer was written to keep (`nearly_iso_rectangle_retains_its_oblique_
+/// boundary`, `nearly_whole_domain_retains_its_actual_trim_on_a_varying_
+/// metric`) miss by about 1e7 times the tolerance and still decline.
+///
+/// A reversed face (`same_sense = false`): its loop runs clockwise around the
+/// region it keeps, the material to the left of its traversal in the face's
+/// own orientation, so a clockwise iso-rectangle loop on a reversed face bounds
+/// the rectangle (a counter-clockwise one bounds the complement and keeps
+/// declining). The integrator applies the face's sign to every oriented
+/// integrand, so the reversed face reads the same rectangle with its volume and
+/// moment terms negated and its area unchanged, bit for bit.
+pub(crate) fn iso_rect_roundoff_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_MASS_ISO_RECT_ROUNDOFF", true)
+}
+
+
+/// The face's single loop as an iso-rectangle under the round-off rule of
+/// [`iso_rect_roundoff_mode`]: counter-clockwise on a face that keeps its
+/// carrier's orientation, clockwise on a reversed one. `None` keeps the
+/// trimmed route.
+pub(super) fn iso_rectangle_trim_roundoff(face: &FaceRecord) -> Result<Option<[f64; 4]>, String> {
+    let winding = if face.same_sense { Winding::CounterClockwise } else { Winding::Clockwise };
+    Ok(iso_rectangle_trim_impl_with_exact(face, switch!("BREP_MASS_EXACT_DOMAIN_COVER", true), winding, true)?.ok())
+}
+
+/// Which loop direction [`iso_rectangle_trim_impl_with_exact`] accepts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Winding {
+    CounterClockwise,
+    Clockwise,
+    Either,
 }
 
 /// A cost classifier only: the caller integrates the actual pcurves, never
 /// the approximate rectangle returned here.
 pub(super) fn near_rectangle_for_span_chords(face: &FaceRecord) -> Result<bool, String> {
-    Ok(iso_rectangle_trim_impl_with_exact(face, false, true)?.is_ok())
+    Ok(iso_rectangle_trim_impl_with_exact(face, false, Winding::Either, false)?.is_ok())
 }
 
-fn iso_rectangle_trim_impl_with_exact(face: &FaceRecord, exact: bool, either_orientation: bool) -> Result<Result<[f64; 4], &'static str>, String> {
+fn iso_rectangle_trim_impl_with_exact(
+    face: &FaceRecord,
+    exact: bool,
+    winding: Winding,
+    roundoff: bool,
+) -> Result<Result<[f64; 4], &'static str>, String> {
     if face.loops.len() != 1 {
         return Ok(Err("not one loop"));
     }
@@ -779,7 +838,14 @@ fn iso_rectangle_trim_impl_with_exact(face: &FaceRecord, exact: bool, either_ori
     // oblique trim by a rectangle. Exact coverage also requires this second
     // shortcut to preserve the boundary; uncertain fits take the trimmed
     // route, including its arc corrections and open-domain extension.
-    let (eps_u, eps_v) = if exact { (0.0, 0.0) } else { (1e-7 * span_u, 1e-7 * span_v) };
+    // Under `roundoff` ([`iso_rect_roundoff_mode`]) an exact reading admits
+    // 64 ulps of the parameter scale, and nothing wider.
+    let ulps = |lo: f64, hi: f64| 64.0 * f64::EPSILON * (hi - lo).abs().max(lo.abs()).max(hi.abs());
+    let (eps_u, eps_v) = match (exact, roundoff) {
+        (true, false) => (0.0, 0.0),
+        (true, true) => (ulps(u0, u1), ulps(v0, v1)),
+        (false, _) => (1e-7 * span_u, 1e-7 * span_v),
+    };
     let mut segments: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(4);
     for coedge in &face.loops[0].coedges {
         // A straight axis-parallel pcurve of ANY degree: every control point
@@ -818,33 +884,29 @@ fn iso_rectangle_trim_impl_with_exact(face: &FaceRecord, exact: bool, either_ori
         segments.push(([first.x, first.y], [last.x, last.y]));
     }
     let along_u = |segment: &([f64; 2], [f64; 2])| (segment.1[1] - segment.0[1]).abs() <= eps_v;
-    // `BREP_MASS_ISO_RECT_TRIMMED` (default on): a pcurve along u at a level
-    // where the carrier collapses to one point (a sphere's pole) is a
+    // A pcurve along u at a level where the carrier collapses to one point (a sphere's pole) is a
     // degenerate edge whose u range says nothing about the trim. Boolean
     // assembly can store it over the whole period (u 1 -> 0) on a face that
     // spans only part of it, so it does not meet its neighbours and the face
-    // left this route for the trimmed one, which read brep-bench
-    // tangent/half-balls-overlapping's kept quarter sphere (iso-rectangle
-    // [0.25, 0.75] x [0.5, 1]) 1.8e-5 large. Clipped to run from the previous
+    // left this route for the trimmed one, which read a kept quarter sphere
+    // (iso-rectangle [0.25, 0.75] x [0.5, 1]) 1.8e-5 large. Clipped to run from the previous
     // pcurve's end to the next one's start, it is the rectangle's pole side.
-    if pole_side_clip_on() {
-        for index in 0..4 {
-            let segment = segments[index];
-            if !along_u(&segment) {
-                continue;
-            }
-            let level = segment.0[1];
-            let probe = |u: f64| face.surface.evaluate(u, level);
-            let (a, b, c) = (probe(u0)?, probe(0.5 * (u0 + u1))?, probe(u1)?);
-            let scale = a.length().max(1.0) * 1e-12;
-            if a.sub(b).length() > scale || a.sub(c).length() > scale {
-                continue;
-            }
-            let previous = segments[(index + 3) % 4].1;
-            let next = segments[(index + 1) % 4].0;
-            if (previous[1] - level).abs() <= eps_v && (next[1] - level).abs() <= eps_v {
-                segments[index] = ([previous[0], level], [next[0], level]);
-            }
+    for index in 0..4 {
+        let segment = segments[index];
+        if !along_u(&segment) {
+            continue;
+        }
+        let level = segment.0[1];
+        let probe = |u: f64| face.surface.evaluate(u, level);
+        let (a, b, c) = (probe(u0)?, probe(0.5 * (u0 + u1))?, probe(u1)?);
+        let scale = a.length().max(1.0) * 1e-12;
+        if a.sub(b).length() > scale || a.sub(c).length() > scale {
+            continue;
+        }
+        let previous = segments[(index + 3) % 4].1;
+        let next = segments[(index + 1) % 4].0;
+        if (previous[1] - level).abs() <= eps_v && (next[1] - level).abs() <= eps_v {
+            segments[index] = ([previous[0], level], [next[0], level]);
         }
     }
     for index in 0..4 {
@@ -864,8 +926,14 @@ fn iso_rectangle_trim_impl_with_exact(face: &FaceRecord, exact: bool, either_ori
         }
     }
     let corners: Vec<[f64; 2]> = segments.iter().map(|segment| segment.0).collect();
-    if !(if either_orientation { polygon_signed_area(&corners).abs() } else { polygon_signed_area(&corners) } > 0.0) {
-        return Ok(Err("not wound counter-clockwise"));
+    let signed = polygon_signed_area(&corners);
+    let wound = match winding {
+        Winding::CounterClockwise => signed > 0.0,
+        Winding::Clockwise => signed < 0.0,
+        Winding::Either => signed.abs() > 0.0,
+    };
+    if !wound {
+        return Ok(Err(if winding == Winding::Clockwise { "not wound clockwise" } else { "not wound counter-clockwise" }));
     }
     let (mut u_lo, mut u_hi, mut v_lo, mut v_hi) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
     for corner in &corners {
@@ -876,13 +944,18 @@ fn iso_rectangle_trim_impl_with_exact(face: &FaceRecord, exact: bool, either_ori
     }
     // A corner outside the domain by more than round-off is not a sub-rectangle
     // of the knot grid; one inside it by round-off is clamped onto it.
-    let (slack_u, slack_v) = if exact { (0.0, 0.0) } else { (1e-6 * span_u, 1e-6 * span_v) };
+    let (slack_u, slack_v) = if exact { (eps_u, eps_v) } else { (1e-6 * span_u, 1e-6 * span_v) };
     if u_lo < u0 - slack_u || u_hi > u1 + slack_u || v_lo < v0 - slack_v || v_hi > v1 + slack_v {
         return Ok(Err("a corner outside the domain"));
     }
     let rectangle = [u_lo.max(u0), u_hi.min(u1), v_lo.max(v0), v_hi.min(v1)];
     if rectangle[1] - rectangle[0] <= eps_u || rectangle[3] - rectangle[2] <= eps_v {
         return Ok(Err("a collapsed rectangle"));
+    }
+    // The bound of [`iso_rect_roundoff_mode`]: the band the tolerance can
+    // move the boundary through stays under 1e-11 of the rectangle.
+    if exact && roundoff && 2.0 * (eps_u / (rectangle[1] - rectangle[0]) + eps_v / (rectangle[3] - rectangle[2])) > 1e-11 {
+        return Ok(Err("a rectangle too small for the round-off band"));
     }
     Ok(Ok(rectangle))
 }

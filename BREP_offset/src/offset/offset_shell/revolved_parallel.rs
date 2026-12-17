@@ -1,5 +1,4 @@
-//! `BREP_OFFSET_REVOLVED_PARALLEL` (default on; `=0` restores the refusal): the
-//! rounded GROWTH of a solid of revolution, built from its half-section.
+//! The rounded growth of a solid of revolution, built from its half-section.
 //!
 //! A solid of revolution's distance to a point is read in that point's
 //! meridian plane, so its parallel body `K ⊕ B_d` is the revolution of its full
@@ -29,12 +28,6 @@
 use super::*;
 use crate::{make_arc, make_line, parameter_point_in_face, project_point_to_surface, revolve_profile_brep_seamed};
 use crate::{AnalyticSurface, KernelRefusal, KernelStage, NurbsCurve, OrRefuse, PolygonClass, Vec2};
-
-/// The switch, default on (`=0` restores the pipeline's refusal).
-fn revolved_parallel_on() -> bool {
-    switch!("BREP_OFFSET_REVOLVED_PARALLEL", true)
-}
-
 
 /// A point of the meridian half-plane: distance from the axis, height along it.
 #[derive(Clone, Copy, Debug)]
@@ -179,9 +172,9 @@ impl Piece {
     }
 }
 
-/// The lane's answer, or `None` when it declines or the switch is off.
+/// The lane's answer, or `None` when it declines.
 pub(super) fn revolved_parallel(source: &BrepSolid, distance: f64) -> Option<OffsetShellResultRecord> {
-    if !revolved_parallel_on() || !(distance > 0.0) {
+    if !(distance > 0.0) {
         return None;
     }
     match revolved_parallel_impl(source, distance) {
@@ -268,18 +261,6 @@ fn on_face(face: &FaceRecord, axis: &Axis, p: P2, tolerance: f64) -> bool {
     parameter_point_in_face(face, Vec2 { x: hit.u, y: hit.v }, 1e-9).is_ok_and(|class| class == PolygonClass::Inside)
 }
 
-/// `BREP_OFFSET_REVOLVED_COLLAPSED_ARC` (default on; `=0` restores the
-/// refusal): a concave section arc grown by exactly its radius.
-fn collapsed_arc_enabled() -> bool {
-    switch!("BREP_OFFSET_REVOLVED_COLLAPSED_ARC", true)
-}
-
-/// `BREP_OFFSET_REVOLVED_HAIR_CONCAVE` (default on; `=0` restores the
-/// 1e-12 bar): see [`concave_turn`].
-fn hair_concave_enabled() -> bool {
-    switch!("BREP_OFFSET_REVOLVED_HAIR_CONCAVE", true)
-}
-
 /// Whether a corner turning by `turn` (the cross product of the outward
 /// normals either side) is concave. A join the faces leave a hair off tangent
 /// is not: grown by `distance` its two offsets overlap by about
@@ -291,17 +272,9 @@ fn hair_concave_enabled() -> bool {
 /// V-groove's floor), concave.
 fn concave_turn(n1: P2, n2: P2, distance: f64, tolerance: f64) -> bool {
     let turn = n1.cross(n2);
-    if !hair_concave_enabled() {
-        return turn < -1e-12;
-    }
+
     let same_way = n1.rho * n2.rho + n1.z * n2.z > 0.0;
     turn < -1e-12 && (!same_way || -turn * distance > tolerance.max(1e-7 * distance))
-}
-
-/// `BREP_OFFSET_REVOLVED_FITTED_TORUS` (default on; `=0` restores): see
-/// [`fitted_meridian_circle`].
-fn fitted_meridian_circle_enabled() -> bool {
-    switch!("BREP_OFFSET_REVOLVED_FITTED_TORUS", true)
 }
 
 /// The meridian circle (centre, radius) a face with no analytic reading lies
@@ -687,7 +660,7 @@ fn read_half_section(source: &BrepSolid, split_rims: bool, cone_apex: bool) -> R
             // meridian is straight (a revolved segment: a disk, an annulus, a
             // cylinder or cone) is a segment of the section.
             None | Some(AnalyticSurface::Revolution { .. }) if split_rims && meridian_is_straight(face, &axis, 1e-7 * scale)? => None,
-            None | Some(AnalyticSurface::Revolution { .. }) if fitted_meridian_circle_enabled() => match fitted_meridian_circle(face, &axis, 1e-7 * scale)? {
+            None | Some(AnalyticSurface::Revolution { .. }) => match fitted_meridian_circle(face, &axis, 1e-7 * scale)? {
                 Some(circle) => Some(circle),
                 None => return Ok(None),
             },
@@ -770,7 +743,7 @@ fn revolved_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<Br
     // trimmed lane reads those too (the eroders' reading).
     let read = match read_half_section(source, false, false)? {
         Some(read) => Some(read),
-        None if trimmed_growth_on() => read_half_section(source, true, false)?,
+        None => read_half_section(source, true, false)?,
         None => None,
     };
     let Some((axis, mut chain)) = read else { return Ok(None) };
@@ -796,7 +769,7 @@ fn revolved_parallel_impl(source: &BrepSolid, distance: f64) -> Result<Option<Br
 
     let grown = match walked_growth(&chain, touches_axis, distance, scale, tolerance) {
         Some(grown) => grown,
-        None if trimmed_growth_on() => match trimmed_growth(&chain, touches_axis, distance, scale, tolerance) {
+        None => match trimmed_growth(&chain, touches_axis, distance, scale, tolerance) {
             Some(grown) => grown,
             None => return Ok(None),
         },
@@ -855,8 +828,7 @@ fn walked_growth(chain: &[Piece], touches_axis: bool, distance: f64, scale: f64,
     let collapse = 1e-7 * scale;
     let mut after_collapse = false;
     // A concave arc grown PAST its radius vanishes: its neighbours' offsets
-    // cross and are cut at the crossing, a sharp concave crease
-    // (`BREP_OFFSET_REVOLVED_VANISHED_ARC`). The arc's centre picks the
+    // cross and are cut at a sharp concave crease. The arc's centre picks the
     // crossing; the check below that every grown piece lies the distance from
     // the section stands guard.
     let mut vanished: Option<P2> = None;
@@ -868,11 +840,11 @@ fn walked_growth(chain: &[Piece], touches_axis: bool, distance: f64, scale: f64,
             }
             Piece::Arc { center, radius, start, end, ccw } => {
                 let r = if ccw { radius + distance } else { radius - distance };
-                if !ccw && r.abs() <= collapse && collapsed_arc_enabled() && k > 0 && k + 1 < chain.len() {
+                if !ccw && r.abs() <= collapse && k > 0 && k + 1 < chain.len() {
                     after_collapse = true;
                     continue;
                 }
-                if !ccw && r < -collapse && vanished_arc_on() && vanished.is_none() && k > 0 && k + 1 < chain.len() {
+                if !ccw && r < -collapse && vanished.is_none() && k > 0 && k + 1 < chain.len() {
                     // Only a FILLET vanishes so: an arc tangent to both
                     // neighbours, the rolling disk between them. A concave arc
                     // meeting either at an angle is no closing, and extending
@@ -1032,24 +1004,6 @@ fn holds_the_distance(grown: &[Piece], chain: &[Piece], distance: f64, scale: f6
     }
     true
 }
-
-/// `BREP_OFFSET_REVOLVED_TRIMMED` (default on since the promotion of
-/// 2026-11-21; `=0` restores the walk alone): where the walk declines (a
-/// concave corner, or growths that meet across a gap, such as a groove
-/// narrower than twice the distance) or the rims are arcs, the grown
-/// half-section is read whole. It is the boundary of the section's points
-/// within `distance`, so it lies on the pieces moved out and the arcs of
-/// radius `distance` about the convex corners. Each candidate is cut wherever
-/// it crosses another or the axis, and a cut piece is kept when its middle is
-/// at least `distance` from every source piece but its own. The kept pieces
-/// must chain into one run between two axis ends, or one loop clear of the
-/// axis. A tie (a cut piece exactly `distance` from another source piece), an
-/// ambiguous join, a second loop (a sealed void) or two kept pieces that come
-/// close away from their join all decline.
-fn trimmed_growth_on() -> bool {
-    switch!("BREP_OFFSET_REVOLVED_TRIMMED", true)
-}
-
 
 /// The grown half-section read whole (see [`trimmed_growth_on`]); `None` where
 /// it declines. `chain` runs anticlockwise.
@@ -1344,13 +1298,6 @@ fn piece_gap(a: &Piece, b: &Piece) -> f64 {
     }
     gap
 }
-
-/// `BREP_OFFSET_REVOLVED_VANISHED_ARC` (default on; `=0` restores): a concave arc grown past
-/// its radius is dropped and its neighbours' offsets cut where they cross.
-fn vanished_arc_on() -> bool {
-    switch!("BREP_OFFSET_REVOLVED_VANISHED_ARC", true)
-}
-
 
 /// Where the carriers of `a` and `b` (a line or a circle each) cross, nearest
 /// `hub`; `None` when they do not cross.

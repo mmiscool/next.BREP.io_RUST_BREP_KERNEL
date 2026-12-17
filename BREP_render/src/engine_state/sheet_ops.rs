@@ -26,7 +26,7 @@ use crate::sheets::frame::{today_iso, FrameContext};
 use crate::sheets::dimension::{SheetAnchor, SheetDimension, ALIGNED, ALIGNMENTS, KINDS};
 use crate::sheets::ordinate::{SheetOrdinate, AXES};
 use crate::sheets::{DetailCircle, SectionCut, DETAIL_SCALE_FACTOR};
-use crate::sheets::project::{project_sheet_with, Deferred, LinesJob, LinesMode, Model, SheetDrawing};
+use crate::sheets::project::{project_sheet_staged, project_sheet_with, Deferred, LinesJob, LinesMode, Model, SheetDrawing};
 use crate::sheets::{
     PlacedView, Sheet, SheetState, DEFAULT_BORDER_INSET_MM, DEFAULT_SCALE, DEFAULT_SIZE,
     ORTHOGRAPHIC,
@@ -240,6 +240,7 @@ impl EngineState {
     fn open_sheet_object(&mut self, id: String) {
         if Self::is_sheet_child(&self.sheet_state(), &id) {
             self.sheet_selected_object = Some(id.clone());
+            self.sheet_weld_callout = None;
         }
         self.sheet_open_object = Some(id);
         self.sheet_object_opens = self.sheet_object_opens.wrapping_add(1);
@@ -271,12 +272,16 @@ impl EngineState {
             Some(_) => return false,
             None => self.sheet_selected_object = None,
         }
+        self.sheet_weld_callout = None;
         self.dirty = true;
         true
     }
 
     /// Show a different sheet (or, with `None`, the 3D model again).
     fn set_open_sheet(&mut self, id: Option<String>) {
+        if self.sheet_open != id {
+            self.sheet_weld_callout = None;
+        }
         self.sheet_open = id;
     }
 
@@ -311,8 +316,9 @@ impl EngineState {
         let open = serde_json::to_string(&self.sheet_open).unwrap_or_else(|_| "null".into());
         let object = serde_json::to_string(&self.sheet_open_object).unwrap_or_else(|_| "null".into());
         let selected = serde_json::to_string(&self.sheet_selected_object()).unwrap_or_else(|_| "null".into());
+        let weld_callout = serde_json::to_string(&self.sheet_selected_weld_callout()).unwrap_or_else(|_| "null".into());
         format!(
-            "{{\"sheets\":{sheets},\"idCounter\":{},\"openSheet\":{open},\"openObject\":{object},\"selectedObject\":{selected},\"drawing\":{drawing}}}",
+            "{{\"sheets\":{sheets},\"idCounter\":{},\"openSheet\":{open},\"openObject\":{object},\"selectedObject\":{selected},\"selectedWeldCallout\":{weld_callout},\"drawing\":{drawing}}}",
             state.id_counter
         )
     }
@@ -352,6 +358,7 @@ impl EngineState {
             // and moves the key. An inline runner answers inside the call.
             let env = self.sheet_env();
             let mut complete = true;
+            let stages = self.sheet_stages(&sheet);
             let (runner, work) = (&mut self.runner, &mut self.sheet_lines);
             let mut defer = |job: LinesJob| {
                 let answer = work.defer(runner.as_mut(), job);
@@ -359,13 +366,13 @@ impl EngineState {
                 answer
             };
             let model = Model { scene: &self.scene, unposed: &self.pmi_explode_originals, env: &env };
-            let mut drawing = project_sheet_with(
+            let mut drawing = project_sheet_staged(
                 &model,
                 &sheet,
                 &pmi.views,
                 self.pmi_report.as_ref(),
                 &context,
-                &mut LinesMode::Defer(&mut defer),
+                &mut LinesMode::Defer(&mut defer), &stages,
             );
             self.draw_sheet_bom(&sheet, &mut drawing);
             let drawing_json = serde_json::to_string(&drawing).unwrap_or_else(|_| "null".into());
@@ -494,13 +501,13 @@ impl EngineState {
             let pmi = self.pmi_state();
             let env = self.sheet_env();
             let model = Model { scene: &self.scene, unposed: &self.pmi_explode_originals, env: &env };
-            let mut drawing = project_sheet_with(
+            let mut drawing = project_sheet_staged(
                 &model,
                 sheet,
                 &pmi.views,
                 self.pmi_report.as_ref(),
                 &self.sheet_frame_context(),
-                &mut LinesMode::Compute,
+                &mut LinesMode::Compute, &self.sheet_stages(sheet),
             );
             self.draw_sheet_bom(&sheet, &mut drawing);
             let drawing_json = serde_json::to_string(&drawing).unwrap_or_else(|_| "null".into());
@@ -584,9 +591,9 @@ impl EngineState {
             let drawing = match self.sheet_drawing_cached(id).filter(|_| complete) {
                 Some(cached) => cached.clone(),
                 None => {
-                    let mut drawing = project_sheet_with(
+                    let mut drawing = project_sheet_staged(
                         &Model { scene: &self.scene, unposed: &self.pmi_explode_originals, env: &self.sheet_env() },
-                        sheet, &pmi.views, self.pmi_report.as_ref(), &context, &mut LinesMode::Compute,
+                        sheet, &pmi.views, self.pmi_report.as_ref(), &context, &mut LinesMode::Compute, &self.sheet_stages(sheet),
                     );
                     self.draw_sheet_bom(sheet, &mut drawing);
                     drawing
@@ -710,6 +717,8 @@ impl EngineState {
                 scale,
                 projection: ORTHOGRAPHIC.to_string(),
                 flatten_text: true,
+                stage: None,
+                stage_table: false,
                 three_d: false,
                 section: None,
                 detail: None,
@@ -863,10 +872,18 @@ impl EngineState {
     }
 
     fn draw_sheet_bom(&self, sheet: &Sheet, drawing: &mut SheetDrawing) {
+        super::sheet_stages::label_stages(sheet, drawing);
+        if self.history.sheets_block().and_then(|block|block.get("shop")).is_some() {
+            self.draw_shop_marks(sheet,drawing);
+        }
         let Some(table) = &sheet.bom_table else {
             return;
         };
         use crate::sheets::TableSource;
+        if table.source == TableSource::Bends {
+            Self::draw_schedule(table, drawing, &self.bend_schedule_table());
+            return;
+        }
         if table.source != TableSource::Parts {
             let (data,keys,headers) = if table.source == TableSource::Cuts {
                 (self.cut_list()["cuts"].take(),
@@ -1008,7 +1025,14 @@ impl EngineState {
         for (row, cells) in all.iter().enumerate() {
             for (col, cell) in cells.iter().enumerate() {
                 let available = ((width - 2.) / (2.5 * 0.65)).floor() as usize;
-                let text = if cell.chars().count() > available {
+                let mut cap_height: f64 = 2.5;
+                let text = if table.source == crate::sheets::TableSource::Bends {
+                    // Keep every digit. Some SVG renderers use wider sans-serif
+                    // digits and spacing than the PDF's Helvetica metrics.
+                    let ems = crate::sheets::pdf::text_width(cell).max(1.0);
+                    cap_height = cap_height.min((width - 2.) * crate::sheets::svg::CAP_PER_EM / (ems * 1.35));
+                    cell.clone()
+                } else if cell.chars().count() > available {
                     format!(
                         "{}…",
                         cell.chars()
@@ -1024,8 +1048,8 @@ impl EngineState {
                         x + (col as f64 + 0.5) * width,
                         y + (row as f64 + 0.5) * height,
                     ],
-                    [2.5, 0.],
-                    [0., -2.5],
+                    [cap_height, 0.],
+                    [0., -cap_height],
                 ));
             }
         }
@@ -1217,6 +1241,8 @@ impl EngineState {
             scale,
             projection: ORTHOGRAPHIC.to_string(),
             flatten_text: true,
+            stage: None,
+            stage_table: false,
             three_d: false,
             section: None,
             detail: None,
@@ -1680,6 +1706,8 @@ impl EngineState {
             scale,
             projection: ORTHOGRAPHIC.to_string(),
             flatten_text: true,
+            stage: None,
+            stage_table: false,
             three_d: false,
             section: Some(SectionCut {
                 source: source.to_string(),
@@ -1734,6 +1762,8 @@ impl EngineState {
             scale: DEFAULT_SCALE,
             projection: ORTHOGRAPHIC.to_string(),
             flatten_text: true,
+            stage: None,
+            stage_table: false,
             three_d: false,
             section: section.then(|| SectionCut {
                 source: String::new(),
@@ -2031,6 +2061,8 @@ impl EngineState {
             scale: scale.unwrap_or(parent_scale * DETAIL_SCALE_FACTOR),
             projection: ORTHOGRAPHIC.to_string(),
             flatten_text: true,
+            stage: None,
+            stage_table: false,
             three_d: false,
             section: None,
             detail: Some(DetailCircle {
@@ -2110,6 +2142,7 @@ impl EngineState {
         self.sheet_open = None;
         self.sheet_open_object = None;
         self.sheet_selected_object = None;
+        self.sheet_weld_callout = None;
         self.sheet_cache = None;
         self.sheet_lines.forget();
     }

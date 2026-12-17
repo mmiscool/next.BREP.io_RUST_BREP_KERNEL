@@ -162,14 +162,39 @@ impl Document {
     /// Run the electrical rule check. Errors first, then warnings, each in sheet
     /// order. A wiring diagram has no nets and so no findings.
     pub fn erc(&self) -> Vec<ErcFinding> {
+        if self.schematic_hierarchy_root().is_some() {
+            use crate::hierarchy::Page;
+            let mut findings = self.erc_on_page(Page::Root);
+            for child in self.schematic_children() {
+                findings.extend(self.erc_on_page(child.page));
+            }
+            findings.sort_by_key(|finding| (finding.severity, finding.at.y, finding.at.x));
+            findings.dedup();
+            return findings;
+        }
+        self.erc_scoped(None)
+    }
+
+    /// Findings anchored on a schematic page, using project-wide connectivity.
+    pub fn erc_on_page(&self, page: crate::hierarchy::Page) -> Vec<ErcFinding> {
+        self.erc_scoped(self.schematic_hierarchy_root().map(|_| page))
+    }
+
+    fn erc_scoped(&self, page: Option<crate::hierarchy::Page>) -> Vec<ErcFinding> {
         if self.kind == DocumentKind::Wiring {
             return vec![];
         }
         // A sub-board's parts, nets and markers are checked in its own document.
         if !self.zones.is_empty() {
-            return self.without_zones().erc();
+            return self.without_zones().erc_scoped(page);
         }
-        let netlist = self.netlist();
+        let netlist = page.map_or_else(|| self.netlist(), |page| self.netlist_on_page(page));
+        let repeated_no_connects = self.repeated_hierarchy.as_ref()
+            .map(|hierarchy| hierarchy.physical_markers(|child| &child.no_connects))
+            .unwrap_or_default();
+        let repeated_power_flags = self.repeated_hierarchy.as_ref()
+            .map(|hierarchy| hierarchy.physical_markers(|child| &child.power_flags))
+            .unwrap_or_default();
         let mut out = vec![];
         let tip = |component, pin: &str| {
             self.terminal_position(&Terminal {
@@ -180,6 +205,12 @@ impl Document {
         };
         let marked = |set: &[Terminal], component, pin: &str| {
             set.iter().any(|t| t.component == component && t.pin == pin)
+        };
+        let no_connect = |component, pin: &str| {
+            marked(&self.no_connects, component, pin) || marked(&repeated_no_connects, component, pin)
+        };
+        let power_flag = |component, pin: &str| {
+            marked(&self.power_flags, component, pin) || marked(&repeated_power_flags, component, pin)
         };
         // A pin of a gate that is not placed is on no sheet: KiCad checks it only
         // as a missing unit, below, and neither may this.
@@ -242,7 +273,7 @@ impl Document {
                     }
                     continue;
                 }
-                let is_marked = marked(&self.no_connects, p.component_id, &p.number);
+                let is_marked = no_connect(p.component_id, &p.number);
                 if is_marked {
                     if net.pins.len() > 1 {
                         out.push(ErcFinding {
@@ -280,7 +311,7 @@ impl Document {
             let mut by_type: BTreeMap<usize, Vec<String>> = BTreeMap::new();
             for p in &net.pins {
                 let kind = type_index(&p.electrical_type);
-                if kind != NO_CONNECT && !marked(&self.no_connects, p.component_id, &p.number) {
+                if kind != NO_CONNECT && !no_connect(p.component_id, &p.number) {
                     by_type.entry(kind).or_default().push(name(p));
                 }
             }
@@ -333,7 +364,7 @@ impl Document {
                 .filter(|p| p.electrical_type == "power_in")
                 .collect();
             let driven = net.pins.iter().any(|p| {
-                p.electrical_type == "power_out" || marked(&self.power_flags, p.component_id, &p.number)
+                p.electrical_type == "power_out" || power_flag(p.component_id, &p.number)
             });
             if let Some(first) = power_in.first()
                 && !driven
@@ -367,7 +398,7 @@ impl Document {
                 .pins
                 .iter()
                 .filter(|p| p.gate == gate && type_index(&p.electrical_type) != NO_CONNECT)
-                .filter(|p| !marked(&self.no_connects, component, &p.number))
+                .filter(|p| !no_connect(component, &p.number))
                 .collect();
             let whole_gate = gate > 0
                 && gate_pins.len() == pins.len()
@@ -459,7 +490,20 @@ impl Document {
                 });
             }
         }
-        out.extend(self.dangling_wire_ends());
+        if let Some(page) = page {
+            let names: BTreeSet<_> = self.components.iter()
+                .filter(|component| self.component_page(component.id) == page)
+                .flat_map(|component| component.symbol.pins.iter()
+                    .map(|pin| format!("{}.{}", component.reference, pin.number)))
+                .collect();
+            out.retain(|finding| finding.kind == ErcKind::ConflictingLabels
+                || finding.pins.first().is_none_or(|pin| names.contains(pin)));
+            if let Some(drawing) = self.schematic_page(page) {
+                out.extend(drawing.dangling_wire_ends());
+            }
+        } else {
+            out.extend(self.dangling_wire_ends());
+        }
         out.sort_by(|a, b| (a.severity, a.at.y, a.at.x).cmp(&(b.severity, b.at.y, b.at.x)));
         out
     }

@@ -1,5 +1,4 @@
-//! The offset BODY of a whole torus grown past its hole
-//! (`BREP_OFFSET_TORUS_APPLE`, default on; `=0` restores the refusal).
+//! The offset body of a whole torus grown past its hole.
 //!
 //! The points within `d` of a torus of major radius `R` and tube radius `r`
 //! are, in every meridian half-plane, the disc of radius `s = r + d` about
@@ -18,15 +17,10 @@
 //! the pipeline unchanged.
 use super::*;
 
-fn enabled() -> bool {
-    switch!("BREP_OFFSET_TORUS_APPLE", true)
-}
-
-
 /// The apple, or `None`. `distance` carries the pipeline's sign (negative
 /// grows).
 pub(super) fn torus_apple(source: &BrepSolid, distance: f64) -> Option<OffsetShellResultRecord> {
-    if !enabled() || distance >= 0.0 {
+    if distance >= 0.0 {
         return None;
     }
     match build(source, -distance) {

@@ -322,8 +322,12 @@ pub fn shared_buttons() -> &'static [WorkbenchButton] {
 /// placed parts and the user asked for "the same one": inserting a component
 /// is one action wherever it is reached from, and a second declaration would
 /// be two ids for it.
-pub static BORROWED: &[(&str, &[&WorkbenchButton])] =
-    &[("welding", &[cam::WELD_PATH]), ("schematic", &[assembly::ADD_COMPONENT]), ("pcb", &[assembly::ADD_COMPONENT])];
+pub static BORROWED: &[(&str, &[&WorkbenchButton])] = &[
+    ("modeling", &[assembly::REFERENCE_SETS]),
+    ("welding", &[cam::WELD_PATH]),
+    ("schematic", &[assembly::ADD_COMPONENT]),
+    ("pcb", &[assembly::ADD_COMPONENT]),
+];
 
 /// The buttons workbench `id` BORROWS ([`BORROWED`]) — empty for a workbench
 /// that borrows none, and for `"all"`, whose union already carries every

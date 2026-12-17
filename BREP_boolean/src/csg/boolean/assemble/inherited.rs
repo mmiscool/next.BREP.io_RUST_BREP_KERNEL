@@ -239,7 +239,7 @@ fn edge_point_at(edge: &crate::topology::EdgeRecord, forward: bool) -> impl Fn(f
 pub fn clean_tracking_cached(face: &crate::FaceRecord, edge: &crate::topology::EdgeRecord, coedge: &crate::topology::CoedgeRecord, bar: f64) -> bool {
     let key = crate::mass_properties::coedge_use_identity(&face.surface, &coedge.pcurve, edge, coedge.forward);
     let within = |reading| matches!(crate::reading_memo::lookup(reading, key), Some(Some(value)) if value.is_finite() && value <= bar);
-    within(crate::reading_memo::Reading::OldTracking) || (self_bound_enabled() && within(crate::reading_memo::Reading::OldTrackingBound))
+    within(crate::reading_memo::Reading::OldTracking) || within(crate::reading_memo::Reading::OldTrackingBound)
 }
 
 /// Reuse the fragmentation proof, with the other operand's full certified
@@ -265,7 +265,7 @@ pub fn separated_faces(solid: &BrepSolid, solids: &HashMap<u8, &BrepSolid>, orig
 fn old_tracking(face: &crate::FaceRecord, edge: &crate::topology::EdgeRecord, coedge: &crate::topology::CoedgeRecord, offer: f64) -> Option<(NurbsCurve, f64)> {
     let old = on_unit_domain(&coedge.pcurve)?;
     let key = crate::mass_properties::coedge_use_identity(&face.surface, &coedge.pcurve, edge, coedge.forward);
-    if self_bound_enabled() && crate::reading_memo::lookup(crate::reading_memo::Reading::OldTracking, key).is_none() {
+    if crate::reading_memo::lookup(crate::reading_memo::Reading::OldTracking, key).is_none() {
         // The bound and the seeded tracking read the same seeded feet, so a
         // fresh bound read also yields the seeded tracking (one projection
         // per probe, not two); a memoised bound leaves it to be read below.
@@ -279,20 +279,17 @@ fn old_tracking(face: &crate::FaceRecord, edge: &crate::topology::EdgeRecord, co
         if let Some(bound) = bound.filter(|bound| *bound <= offer) {
             return Some((old, bound));
         }
-        // SEEDED TRACKING (`BREP_INHERITED_SEEDED_TRACKING`, default on): a
-        // use whose seeded-foot tracking is within the offer reads clean
-        // without the global foot. This is a local reading: it answers
-        // differently only where the carrier holds a nearer sheet than the
-        // trim's own foot. Never memoised.
-        if seeded_tracking_enabled() {
-            let seeded = seeded_read.unwrap_or_else(|| {
-                use_probes(&[&old], edge, coedge.forward).and_then(|probes| {
-                    crate::pcurve::self_tracking_seeded(&face.surface, &edge_point_at(edge, coedge.forward), &old, &probes)
-                })
-            });
-            if let Some(seeded) = seeded.filter(|seeded| *seeded <= offer) {
-                return Some((old, seeded));
-            }
+        // SEEDED TRACKING: a use whose seeded-foot tracking is within the
+        // offer reads clean without the global foot. This is a local reading:
+        // it answers differently only where the carrier holds a nearer sheet
+        // than the trim's own foot. Never memoised.
+        let seeded = seeded_read.unwrap_or_else(|| {
+            use_probes(&[&old], edge, coedge.forward).and_then(|probes| {
+                crate::pcurve::self_tracking_seeded(&face.surface, &edge_point_at(edge, coedge.forward), &old, &probes)
+            })
+        });
+        if let Some(seeded) = seeded.filter(|seeded| *seeded <= offer) {
+            return Some((old, seeded));
         }
     }
     // A pure function of this use's content, served from the reading memo
@@ -378,9 +375,9 @@ pub fn read_pair(
     read_pair_gated(faces, edge, coedges, bar, reuse_feet, || true).expect("an assenting read is never halted")
 }
 
-/// [`read_pair`], asking `proceed` before the first candidate fit (under
-/// `BREP_INHERITED_CLEAN_USE_FIRST`, before the far use's fit, after a clean
-/// first use's fit is admitted): when it answers false the read stops there
+/// [`read_pair`], asking `proceed` before the first candidate fit (with a
+/// clean first use, before the far use's fit, after the first use's fit is
+/// admitted): when it answers false the read stops there
 /// (`None`) and no further fit is made.
 pub fn read_pair_gated(
     faces: [&crate::FaceRecord; 2],
@@ -407,12 +404,11 @@ pub fn read_pair_gated(
     }
     let read_first = || candidate_memoized(faces[0], edge, coedges[0], &first, bar);
     let read_second = || candidate_memoized(faces[1], edge, coedges[1], &second, bar);
-    // CLEAN USE FIRST (`BREP_INHERITED_CLEAN_USE_FIRST`, default on, `=0`
-    // keeps the second-use-first order): when only the second use is over the
-    // offer, the first already tracks its edge within it, and its candidate
-    // must track strictly better to be admitted; on nist-ctc-02 such uses sat
-    // at 1e-16..6e-14 and every one was declined, after the far use's fit had
-    // been paid. Fit the clean use first and, declined, skip the other: the
+    // CLEAN USE FIRST: when only the second use is over the offer, the first
+    // already tracks its edge within it, and its candidate must track
+    // strictly better to be admitted; such uses typically sit at round-off
+    // and are declined, and reading the far use first would pay its fit for
+    // nothing. Fit the clean use first and, declined, skip the other: the
     // decision is the same (`edge_decision` needs both). The first use's own
     // feet are back in scope once the second's scope closes; the second use,
     // fitted only when the first is admitted, reads its feet afresh. The
@@ -420,7 +416,7 @@ pub fn read_pair_gated(
     // declined pair changes nothing whatever the body's scan reads, so the
     // caller's scan is not taken for it (nor can an unreadable scan halt the
     // pass before the far use's fit, the costly one, is made).
-    if reuse_feet && first_tracking <= offer && clean_use_first_enabled() {
+    if reuse_feet && first_tracking <= offer {
         drop(second_feet);
         let first = read_first();
         drop(first_feet);
@@ -459,6 +455,7 @@ pub fn read_pair_gated(
     Some(PairRead::Candidates(vec![first.0, second.0], usize::from(first.1) + usize::from(second.1)))
 }
 
+
 /// `BREP_INHERITED_REFIT_MARGIN` (default on, `0` off): a pair whose uses
 /// already track their edge within TWICE the bar is not offered for refit
 /// (off: within the bar). A trim a hair over the bar gains nothing a refit can
@@ -469,27 +466,6 @@ pub fn read_pair_gated(
 /// the pair's own tracking, so it is the same whatever ran before. Twice the
 /// bar stays four orders inside validation's own pcurve acceptance (its floor
 /// is 4e-3, `KernelTolerances::pcurve_acceptance`).
-/// `BREP_INHERITED_SELF_BOUND` (default on, `=0` reads every old trim's
-/// tracking in full): see [`old_tracking`]. The global projection is the
-/// tracking read's costliest foot and decides nothing on a pair whose seeded
-/// bound is already within the offer.
-fn self_bound_enabled() -> bool {
-    crate::switch!("BREP_INHERITED_SELF_BOUND", true)
-}
-
-/// `BREP_INHERITED_SEEDED_TRACKING` (default on, `=0` reads the global foot
-/// whenever the seeded bound exceeds the offer): see [`old_tracking`].
-/// Promoted 2026-11-29: the benchy STEP, the split census (140 rows) and the
-/// manifest census (98 cases, 352 bodies) read the same with it on and off.
-fn seeded_tracking_enabled() -> bool {
-    crate::switch!("BREP_INHERITED_SEEDED_TRACKING", true)
-}
-
-/// `BREP_INHERITED_CLEAN_USE_FIRST`: see [`read_pair_gated`].
-fn clean_use_first_enabled() -> bool {
-    crate::switch!("BREP_INHERITED_CLEAN_USE_FIRST", true)
-}
-
 fn refit_offer_margin() -> f64 {
     if crate::switch!(live "BREP_INHERITED_REFIT_MARGIN", true) { 2.0 } else { 1.0 }
 }
@@ -674,24 +650,15 @@ fn volume_reference_trace(before: &Option<HashMap<u64, ShellTraceRead>>, after: 
 
 /// Distant edges may reuse a clean content reading, but an unseen or changed
 /// imported trim must still be challenged. Distance alone certifies no repair.
-/// `BREP_INHERITED_READ_BEFORE_FITS` (default on): see
-/// [`challenge_inherited_trims_scoped`]'s early body read.
-/// `BREP_INHERITED_SCAN_AFTER_FITS` (default on, `=0` scans before the
-/// first fresh fit as before): the pass makes up to eight fresh candidate
-/// fits (memo-served readings do not count) before it asks for the body's
+/// The body is read early (see [`challenge_inherited_trims_scoped`]), and
+/// the pass makes up to eight fresh candidate fits (memo-served readings do not count) before it asks for the body's
 /// closure scan. The pass writes nothing to the body before its end, which
 /// reads the scan when it has not been taken, so only the cost moves: a pass
 /// whose fits are all declined or refused at the loop gate never scans (on
 /// nist-ctc-02 1.0 s of 1.1 s of such scans, on benchy 0.74 s, a 1368-face
 /// body scanned 0.45 s for one pair), and an unreadable body, which halts at
 /// the scan, wastes at most eight fits (the helmet fitted 113, 23.5 s).
-fn inherited_scan_fit_budget() -> usize {
-    if crate::switch!("BREP_INHERITED_SCAN_AFTER_FITS", true) { 8 } else { 0 }
-}
-
-fn inherited_read_before_fits_enabled() -> bool {
-    crate::switch!("BREP_INHERITED_READ_BEFORE_FITS", true)
-}
+const INHERITED_SCAN_FIT_BUDGET: usize = 8;
 
 pub fn challenge_inherited_trims_scoped(
     solid: &mut BrepSolid,
@@ -743,19 +710,12 @@ pub fn challenge_inherited_trims_scoped(
         report.unreadable.is_empty().then(|| report.shells.iter().filter(|shell| shell.closed).map(|shell| shell.trim_residual.length()).collect())
     };
     let mut before: Option<Option<Vec<f64>>> = None;
-    // Taking that reading early costs a scan the pass skips when no move is
-    // accepted, so only a body whose trims hold enough knot spans to near the
-    // scan's budget is read early (the result is the same either way).
-    // INHERITED READ BEFORE FITS (`BREP_INHERITED_READ_BEFORE_FITS`, default
-    // on, `=0` keeps the span gate alone): every body is read before its first
+    // INHERITED READ BEFORE FITS: every body is read before its first
     // fit. The read is still lazy (taken only when a pair asks for a fit), and
     // it costs one scan where fits are declined on a readable body. A helmet
     // whose scan is unreadable fitted 113 pairs (23.5 s of a 53 s subtract),
     // admitted 80 and sent every one back at the body gate; read first, the
     // pass halts before any fit and the result is the same bytes.
-    let read_early = inherited_read_before_fits_enabled()
-        || crate::heal::trim_knot_spans(solid) >= crate::soundness::VECTOR_AREA_SPAN_BUDGET / 4;
-    let scan_fit_budget = inherited_scan_fit_budget();
     let mut halted = false;
     for edge in edges {
         if edge.degenerate || !(edge.t1 != edge.t0) || constructed.contains(&edge.id) {
@@ -797,9 +757,9 @@ pub fn challenge_inherited_trims_scoped(
             &pair_faces[1].loops[edge_uses[1].1].coedges[edge_uses[1].2],
         ];
         // SCAN AFTER FITS: the first few fresh fits are made without the
-        // scan (`inherited_scan_fit_budget`); past them, as before.
+        // scan (`INHERITED_SCAN_FIT_BUDGET`); past them, as before.
         let fresh_fits = candidates - fits_served;
-        let proceed = || !read_early || fresh_fits < scan_fit_budget
+        let proceed = || fresh_fits < INHERITED_SCAN_FIT_BUDGET
             || before.get_or_insert_with(|| closed_residuals(solid)).is_some();
         let read_started = clock();
         let read = read_pair_gated(pair_faces, edge, pair_coedges, bar, true, proceed);

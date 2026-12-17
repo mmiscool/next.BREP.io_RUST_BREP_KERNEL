@@ -22,29 +22,10 @@ use crate::{KernelRefusal, KernelStage, NurbsSurface, OrRefuse};
 use super::*;
 use super::rim_welds::fit_rim_circle;
 
-/// `BREP_OFFSET_SURVIVING_RIM_TUBE` (default on; `=0` restores): the rim
-/// tube (`planar_rim_tube`) also for a round whose radius is over the
-/// distance, as the quarter from its offset's end to the mouth, and for a
-/// straight rim (`planar_line_rim_tube`), collapsed or surviving.
-///
-/// Cause (probe of rounded top rims shelled through the top): a puck r 6 with
-/// its top rim rounded 2, shelled 1, and a box 10 x 8 x 6 with a top edge
-/// rounded 1, shelled 0.5 or 1.5, all refused: the round's offset ended
-/// tangentially `d` under the rim with nothing taking it to the opening (or,
-/// collapsed, no tube about a straight rim at all).
-pub(super) fn surviving_rim_tube_enabled() -> bool {
-    switch!("BREP_OFFSET_SURVIVING_RIM_TUBE", true)
-}
-
 pub(super) fn tangent_rim_round_enabled() -> bool {
     switch!("BREP_OFFSET_TANGENT_RIM_ROUND", false)
 }
 
-
-/// `BREP_OFFSET_COLLAPSED_RIM_TUBE` (default on; `=0` restores): see [`planar_rim_tube`].
-pub(super) fn collapsed_rim_tube_enabled() -> bool {
-    switch!("BREP_OFFSET_COLLAPSED_RIM_TUBE", true)
-}
 
 /// The wall where a COLLAPSED round meets a PLANAR opening tangentially along
 /// a circle: the round's radius is under the shell's distance, so it has no
@@ -128,9 +109,8 @@ pub(super) fn planar_rim_tube(
     let surface = crate::make_revolution(circle.center, axis, &section, std::f64::consts::TAU).or_refuse(KernelStage::Refine, "make_revolution")?;
     // The opening must lie inside the circle (the mouth runs inward): read just
     // inside the rim at several stations, so a hole in the opening at one of
-    // them cannot veto the tube. Only with the surviving-tube switch on (it
-    // was not asked before).
-    if surviving_rim_tube_enabled() {
+    // them cannot veto the tube.
+    {
         let mut inside = false;
         for index in 0..8 {
             let t = rim.t0 + (rim.t1 - rim.t0) * (index as f64 + 0.5) / 8.0;

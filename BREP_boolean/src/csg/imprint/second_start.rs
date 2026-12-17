@@ -1,4 +1,4 @@
-//! SECOND START (`BREP_SSI_SECOND_START`, default on; =0 restores the march alone): a face pair the march found nothing for,
+//! SECOND START: a face pair the march found nothing for,
 //! that provably overlaps, is marched again from a seed on its section, below the start gate.
 //!
 //! The march starts a trace only where the two surfaces cross at more than
@@ -48,11 +48,6 @@
 //! `<dir>/second-start-<pid>.txt`: the outcome and the microseconds it took.
 use super::*;
 use crate::{KernelRefusal, KernelStage, OrRefuse};
-
-/// `BREP_SSI_SECOND_START`: off by default; `=1` marches a provably overlapping pair again.
-pub(super) fn second_start_enabled() -> bool {
-    crate::switch!("BREP_SSI_SECOND_START", true)
-}
 
 /// The overlap must be deeper than this many tolerances to be seeded.
 const DEPTH_BAR: f64 = 4.0;
@@ -328,3 +323,4 @@ pub(super) fn second_start(
     }
     Ok(branches)
 }
+

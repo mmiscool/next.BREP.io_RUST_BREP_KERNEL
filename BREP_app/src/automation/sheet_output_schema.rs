@@ -12,15 +12,16 @@ pub(super) fn sheet_state_schema() -> Value {
     let mut defs=json!({});
     defs["SectionCut"]=closed_object_optional(json!({"source":text,"from":text,"to":text,"label":text,"flip":boolean}), &[]);
     defs["DetailCircle"]=closed_object_optional(json!({"source":text,"centre":text,"rim":text,"label":text}), &[]);
-    defs["PlacedView"]=closed_object_optional(json!({"id":text,"view":text,"position":v2,"scale":number,"projection":text,"flattenText":boolean,"threeD":boolean,
-        "section":reference("SectionCut"),"detail":reference("DetailCircle")}), &["threeD","section","detail"]);
+    let stage = json!({"type":"string","enum":["AS_STOCK","PREPARED","AS_WELDED","AS_MACHINED"]});
+    defs["PlacedView"]=closed_object_optional(json!({"id":text,"view":text,"position":v2,"scale":number,"projection":text,"flattenText":boolean,"threeD":boolean,"stage":stage,"stageTable":boolean,
+        "section":reference("SectionCut"),"detail":reference("DetailCircle")}), &["threeD","stage","stageTable","section","detail"]);
     // `angleDeg`: a radial or diametral dimension's leader angle; absent on every other kind and on one written before it was stored.
     let mut dimension=toleranced(json!({"id":text,"kind":text,"alignment":text,"anchors":strings,"offsetMm":number,"precision":precision}));
     dimension["properties"]["angleDeg"]=number.clone();
     defs["Dimension"]=dimension;
     defs["Ordinate"]=toleranced(json!({"id":text,"axis":text,"datum":text,"members":strings,"offsetMm":number,"precision":precision}));
     defs["Revision"]=closed_object_optional(json!({"rev":text,"date":text,"description":text}), &[]);
-    defs["BomTable"]=closed_object_optional(json!({"position":v2,"columnWidthMm":number,"columns":strings,"source":{"type":"string","enum":["parts","cuts","welds"]}}), &["source"]);
+    defs["BomTable"]=closed_object_optional(json!({"position":v2,"columnWidthMm":number,"columns":strings,"source":{"type":"string","enum":["parts","cuts","welds","bends"]}}), &["source"]);
     defs["Sheet"]=closed_object_optional(json!({"id":text,"name":text,"size":text,"widthMm":number,"heightMm":number,"border":boolean,"borderInsetMm":number,
         "titleBlock":boolean,"notes":text,"views":array(reference("PlacedView")),"dimensions":array(reference("Dimension")),
         "ordinates":array(reference("Ordinate")),"revisions":array(reference("Revision")),"bomTable":reference("BomTable")}), &["revisions","bomTable"]);
@@ -33,10 +34,11 @@ pub(super) fn sheet_state_schema() -> Value {
     defs["AnnotationDrawing"]=closed_object_optional(json!({"id":text,"type":text,"text":text,"lines":lines,"texts":texts,"note":text}), &["note"]);
     defs["Anchor"]=closed_object_optional(json!({"ref":text,"kind":text,"at":v2,"model":vector(3),"dir":v2,"radius":number,"u":v2,"v":v2,"sweep":number}), &["dir","radius","u","v","sweep"]);
     defs["ViewDrawing"]=closed_object_optional(json!({"id":text,"view":text,"name":text,"position":v2,"scale":number,"error":text,"solids":strings,
+        "stage":stage,"stageVolumes":{"type":"object","additionalProperties":number},
         "edges":lines,"highlighted":lines,"annotations":array(reference("AnnotationDrawing")),"undrawn":array(reference("UndrawnAnnotation")),"anchors":array(reference("Anchor")),"textMm":number,
         "section":reference("SectionDrawing"),"sectionMarks":array(reference("SectionMark")),"detail":reference("DetailDrawing"),
         "detailMarks":array(reference("DetailMark")),"bounds":vector(4),"hiddenLine":text}),
-        &["error","solids","highlighted","undrawn","section","sectionMarks","detail","detailMarks","hiddenLine"]);
+        &["error","solids","stage","stageVolumes","highlighted","undrawn","section","sectionMarks","detail","detailMarks","hiddenLine"]);
     defs["UndrawnAnnotation"]=closed_object_optional(json!({"id":text,"message":text}), &[]);
     // serde_json writes non-finite f64 values as null: unresolved measurements retain their rows.
     let measured=json!({"type":["number","null"]});
@@ -51,6 +53,6 @@ pub(super) fn sheet_state_schema() -> Value {
         "dimensions":array(reference("DimensionDrawing")),"ordinates":array(reference("OrdinateDrawing")),"frame":reference("FrameDrawing")}), &["frame"]);
     let nullable_text=json!({"type":["string","null"]});
     let mut result=closed_object_optional(json!({"sheets":array(reference("Sheet")),"idCounter":uint,"openSheet":nullable_text,"openObject":nullable_text,
-        "selectedObject":nullable_text,"drawing":{"anyOf":[reference("Drawing"),{"type":"null"}]}}), &[]);
+        "selectedObject":nullable_text,"selectedWeldCallout":nullable_text,"drawing":{"anyOf":[reference("Drawing"),{"type":"null"}]}}), &[]);
     result["$defs"]=defs; result
 }

@@ -34,6 +34,9 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, FeatureRefusal> {
 }
 
 fn build_with_rim(ctx: &FeatureContext, rim: crate::FilletRim) -> Result<FeatureResult, FeatureRefusal> {
+    // The blend notes before any build of this fillet: an adaptive build takes back what the
+    // builds that refused recorded.
+    let notes_mark = brep_blend::blend::blend_notes_mark();
     let selection = common::resolve_blend_selection(ctx)?;
     let mut result = FeatureResult::empty(ctx.id.clone(), ctx.feature_type.clone());
     result.unresolved = selection.unresolved;
@@ -267,7 +270,38 @@ fn build_with_rim(ctx: &FeatureContext, rim: crate::FilletRim) -> Result<Feature
             } else {
                 along()
             };
-            let Some((blended, extended)) = rerun else { return Err(refusal.into()) };
+            let Some((blended, extended)) = rerun else {
+                // "Adaptive radius": the selection is built anyway, with the
+                // radius reduced (or the edge left sharp) where it must be,
+                // each reduction a note on the feature. Only a constant
+                // radius, and never for a caller error.
+                if adaptive_radius(ctx) && taper.is_none() && crate::fillet_adaptive::answers(&refusal) {
+                    let round = |base: &crate::BrepSolid, points: &[crate::Vec3], names: Option<&[String]>, r: f64| {
+                        let plain = || crate::fillet_edges_with_options(
+                            base,
+                            points,
+                            names,
+                            r,
+                            crate::FilletOptions { follow_tangent_chains: false, refuse_pinch: false, rim, ..Default::default() },
+                            Some(&blend_base),
+                        );
+                        if mitre { brep_blend::blend::with_mitre_sharp_corners(plain) } else { plain() }
+                    };
+                    let adapted = crate::with_registered_solid_typed(target.handle, |solid| {
+                        Ok::<_, crate::KernelRefusal>(crate::fillet_adaptive::adaptive_round(solid, &target.edge_points, Some(&blend_names), Some(&target.edge_names), radius, notes_mark, &refusal, &round))
+                    });
+                    match adapted {
+                        Ok(Some(Ok(blended))) => {
+                            result.added.push(common::register_added(blended, &target.name));
+                            result.removed.push(target.name);
+                            return Ok(result);
+                        }
+                        Ok(Some(Err(unbuilt))) => return Err(unbuilt.into()),
+                        _ => {}
+                    }
+                }
+                return Err(refusal.into());
+            };
             let requested = common::reference_names(ctx.param("edges"));
             let fulfilment = result.fulfilment.get_or_insert_with(|| crate::feature_pipeline::Fulfilment {
                 applied: requested.clone(),
@@ -282,6 +316,13 @@ fn build_with_rim(ctx: &FeatureContext, rim: crate::FilletRim) -> Result<Feature
     result.added.push(common::register_added(blended, &target.name));
     result.removed.push(target.name);
     Ok(result)
+}
+
+/// The `adaptiveRadius` input: on unless explicitly `false`, so a fillet
+/// saved before the option builds with it on too. It acts only after the
+/// fillet has refused, so a fillet that builds is unchanged.
+fn adaptive_radius(ctx: &FeatureContext) -> bool {
+    ctx.param("adaptiveRadius").and_then(|value| value.as_bool()).unwrap_or(true)
 }
 
 /// The `wrapCorners` input: only an explicit `true` turns it on.
@@ -587,6 +628,12 @@ pub fn schema() -> serde_json::Value {
             "label": "Follow tangent",
             "hint": "Grow each selected edge, and each edge of a selected face, to its whole tangent (G1) chain: pick one edge of a rounded rectangle and the fillet runs around the whole loop. An edge along which the faces meet smoothly is not added. A chain stops at a sharp corner and at a vertex where more than one edge continues it tangentially. The added edges are listed on the feature. New fillets start with it on; a fillet saved before the option existed reads as off, and in one saved before December 2026 a selected face's edges are not grown."
         },
+        "adaptiveRadius": {
+            "type": "boolean",
+            "default_value": true,
+            "label": "Adaptive radius (never fail)",
+            "hint": "Where the fillet cannot be built at its radius, build it anyway: the edges (joined runs of edges) that cannot take the radius are rounded at a smaller one, or left sharp where no smaller radius builds, and the feature lists each reduction; where no edge takes any radius, the feature fails. A fillet that builds at its radius is unchanged. Constant radius only; a variable (tapered) fillet still fails. Off: the fillet fails where its radius does not fit."
+        },
         "faceTangentChains": {
             "type": "boolean",
             "default_value": true,
@@ -607,7 +654,7 @@ pub fn schema() -> serde_json::Value {
             ],
             "default_value": "ROLLED",
             "label": "Corners",
-            "hint": "How two selected fillets close where they meet over an unselected sharp edge of the other kind: the foot of a boss with corners, the rim of a pocket with corners. ROLLED (the default) rolls the ball round that edge, a smooth corner tangent to both fillets (on a curved face only with Wrap sharp corners on). MITRE runs the two fillets on until they meet in a sharp seam down to the edge, as most CAD systems do; it overrides Wrap sharp corners, and a corner that cannot be mitred fails the fillet rather than being rolled. The two differ only inside the corner."
+            "hint": "How two selected fillets close where they meet over an unselected sharp edge of the other kind: the foot of a boss with corners, the rim of a pocket with corners. ROLLED (the default) rolls the ball round that edge, a smooth corner tangent to both fillets (on a curved face only with Wrap sharp corners on). MITRE runs the two fillets on until they meet in a sharp seam down to the edge, as most CAD systems do; it overrides Wrap sharp corners, and a corner that cannot be mitred fails the fillet rather than being rolled (with Adaptive radius on, the fillet is then built at a smaller radius). The two differ only inside the corner."
         },
         "rim": {
             "type": "options",

@@ -1,6 +1,4 @@
-//! A BALL and a CYLINDER TANGENT INSIDE IT meet in Viviani's curve, exactly:
-//! `BREP_SPHERE_CYLINDER_TANGENT_SECTION` (default on; `=0` leaves the pair to
-//! the marcher).
+//! A BALL and a CYLINDER TANGENT INSIDE IT meet in Viviani's curve, exactly.
 //!
 //! With the ball's centre `O` and radius `R`, the cylinder's axis direction
 //! `d`, its radius `r` and its axis at distance `a` from `O` with `a + r = R`
@@ -25,17 +23,9 @@
 use super::*;
 use crate::Vec4;
 
-/// `BREP_SPHERE_CYLINDER_TANGENT_SECTION`: on by default; `=0` marches the pair.
-fn sphere_cylinder_tangent_section_enabled() -> bool {
-    crate::switch!("BREP_SPHERE_CYLINDER_TANGENT_SECTION", true)
-}
-
 /// The two lobes of Viviani's curve where `first` and `second` are a ball and
 /// a cylinder tangent inside it, or `None`.
 pub(super) fn intersect_sphere_cylinder_tangent(first: &NurbsSurface, second: &NurbsSurface, tolerance: f64) -> Option<Vec<NurbsCurve>> {
-    if !sphere_cylinder_tangent_section_enabled() {
-        return None;
-    }
     let debug = crate::env_read::var_os("BREP_DEBUG_VIVIANI").is_some();
     if debug {
         let kind = |s: &NurbsSurface| s.analytic().map(|a| format!("{a:?}").chars().take(14).collect::<String>()).unwrap_or_else(|| "none".into());

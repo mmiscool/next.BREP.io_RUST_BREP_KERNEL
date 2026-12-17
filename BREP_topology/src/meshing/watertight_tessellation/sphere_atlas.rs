@@ -37,6 +37,7 @@
 //! a chart mesh that fails its own manifold check.
 
 use super::*;
+use super::triangulate::BoundaryIndex;
 use crate::sphere_chart::{
     chart_grid_divisions, chart_grid_parameters, cube_edge_divisions, cube_edge_parameters,
     ChartSide, SphereAtlas, SphericalRegion, CHART_COUNT, CUBE_CORNER_COUNT, CUBE_EDGE_COUNT,
@@ -55,10 +56,16 @@ const ON_EDGE_TOLERANCE: f64 = 1e-9;
 /// Interior grid points closer than this fraction of the local grid spacing to a
 /// constraint are dropped: they would only produce slivers against it.
 const CONSTRAINT_CLEARANCE: f64 = 0.35;
+const REFINE_CONSTRAINT_CLEARANCE: f64 = 1e-9;
+
+/// Small charts can scan their constraints without building an index.
+const CONSTRAINT_INDEX_MIN_TESTS: usize = 100_000;
 
 /// Refinement passes that may add interior points to hold the chord tolerance in
 /// a chart the trim left coarse.
 const MAX_REFINE_PASSES: usize = 3;
+const CERTIFIED_REFINE_PASSES: usize = 10;
+const CERTIFIED_FACE_POINTS: usize = 6_000_000;
 
 /// Refinement passes inside a small material cap ([`small_material_cap`]) whose
 /// trim lies within one chart grid step of its axis, while
@@ -129,12 +136,134 @@ pub(super) fn tessellate_spherical_face_watertight(
     face_id: u32,
     mesh: &mut Mesh,
 ) -> Result<bool, String> {
+    let mode = sphere_certificate::mode();
+    if mode == crate::env_read::Mode::Off || env_read!("BREP_NO_SPHERE_CHARTS").is_some() {
+        return tessellate_spherical_face(face, samples, chord_tolerance, face_id, mesh, None);
+    }
+    let Some(atlas) = SphereAtlas::of_surface(&face.surface) else {
+        return Ok(false);
+    };
+    let Some(certificate) = sphere_certificate::Certificate::recognize(&face.surface, atlas) else {
+        if mode == crate::env_read::Mode::Check || env_read!("BREP_DEBUG_SPHERE_CHARTS").is_some() {
+            eprintln!("SPHERE_ATLAS_CERTIFIED_CHORD id={} carrier reconstruction declined", face.id);
+        }
+        return tessellate_spherical_face(face, samples, chord_tolerance, face_id, mesh, None);
+    };
+    let chord = export_chord_for_radius(chord_tolerance, atlas.radius);
+    let fits_legacy_grid = certificate
+        .divisions(chord)
+        .is_some_and(|(seam, grid)| seam <= 80 && grid <= 96);
+    let start = MeshEnd::at(mesh);
+    if mode == crate::env_read::Mode::Check {
+        let result = tessellate_spherical_face(face, samples, chord_tolerance, face_id, mesh, None);
+        report_certificate(face, "legacy", mesh, start.indices, chord, certificate, &result);
+        if fits_legacy_grid && result == Ok(true) && certificate.accepts_mesh(mesh, start.indices, chord) {
+            report_certificate(face, "candidate_reused", mesh, start.indices, chord, certificate, &result);
+        } else {
+            let mut trial = Mesh::default();
+            let proposed = tessellate_spherical_face(face, samples, chord_tolerance, face_id, &mut trial, Some(certificate));
+            report_certificate(face, "candidate", &trial, 0, chord, certificate, &proposed);
+        }
+        return result;
+    }
+    // Keep already certified meshes at ordinary resolutions. At fine chords
+    // the legacy station caps would cause an expensive uncertified trial.
+    if fits_legacy_grid {
+        let result = tessellate_spherical_face(face, samples, chord_tolerance, face_id, mesh, None);
+        if result == Ok(true) && certificate.accepts_mesh(mesh, start.indices, chord) {
+            return result;
+        }
+        start.restore(mesh);
+    }
+    if tessellate_spherical_face(face, samples, chord_tolerance, face_id, mesh, Some(certificate)) == Ok(true) {
+        return Ok(true);
+    }
+    start.restore(mesh);
+    tessellate_spherical_face(face, samples, chord_tolerance, face_id, mesh, None)
+}
+
+pub(super) fn metric_interior_mode() -> crate::env_read::Mode {
+    crate::mode_switch!("BREP_SPHERE_ATLAS_METRIC_INTERIOR", true)
+}
+
+#[derive(Clone, Copy)]
+enum InteriorGrid {
+    EqualAngle,
+    Metric,
+}
+
+fn report_certificate(
+    face: &FaceRecord,
+    label: &str,
+    mesh: &Mesh,
+    first: usize,
+    chord: f64,
+    certificate: sphere_certificate::Certificate,
+    outcome: &Result<bool, String>,
+) {
+    let (count, outside, max, mean) = certificate.mesh_stats(mesh, first, chord);
+    eprintln!(
+        "SPHERE_ATLAS_CERTIFIED_CHORD id={} {label} chord={chord:.9e} triangles={count} over={outside} max_bound={max:.9e} mean_bound={mean:.9e} result={outcome:?}",
+        face.id,
+    );
+}
+
+fn certify_chart_seam(
+    atlas: &SphereAtlas,
+    edge: usize,
+    mut points: Vec<EdgePoint>,
+    trim_spans: &[(f64, f64)],
+    vertices: &mut AtlasVertices,
+    certificate: sphere_certificate::Certificate,
+    chord: f64,
+) -> Result<Option<Vec<EdgePoint>>, String> {
+    for _ in 0..8 {
+        let mut next = Vec::with_capacity(points.len() * 2);
+        for pair in points.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            next.push(*a);
+            let p = vertices.positions[a.vertex];
+            let r = vertices.positions[b.vertex];
+            if certificate.triangle([p, r, r]) <= chord {
+                continue;
+            }
+            let q = 0.5 * (a.q + b.q);
+            if trim_spans.iter().any(|&(low, high)| (low..=high).contains(&q))
+                || certificate.triangle([p; 3]) >= chord
+                || certificate.triangle([r; 3]) >= chord
+            {
+                return Ok(None);
+            }
+            next.push(EdgePoint { q, vertex: vertices.push(atlas.edge_point(edge, q)?) });
+        }
+        if next.len() + 1 == points.len() {
+            return Ok(Some(points));
+        }
+        let last = points.last().expect("cube edge ends");
+        next.push(EdgePoint { q: last.q, vertex: last.vertex });
+        if next.len() > 8192 {
+            return Ok(None);
+        }
+        points = next;
+    }
+    Ok(None)
+}
+
+fn tessellate_spherical_face(
+    face: &FaceRecord,
+    samples: &HashMap<u64, EdgeSamples>,
+    chord_tolerance: f64,
+    face_id: u32,
+    mesh: &mut Mesh,
+    certificate: Option<sphere_certificate::Certificate>,
+) -> Result<bool, String> {
     if env_read!("BREP_NO_SPHERE_CHARTS").is_some() {
         return Ok(false);
     }
     let Some(atlas) = SphereAtlas::of_surface(&face.surface) else {
         return Ok(false);
     };
+    let chord_tolerance = export_chord_for_radius(chord_tolerance, atlas.radius);
     // Which way the surface's OWN parameterization faces.  The loop convention
     // (material to the left) is stated against `Su x Sv`, and a reflected sphere
     // has it pointing inward, so this cannot be assumed.
@@ -186,13 +315,9 @@ pub(super) fn tessellate_spherical_face_watertight(
         return decline(face_id, "no seed: the region could not be classified");
     }
 
-    // SMALL CAP (`BREP_SPHERE_ATLAS_SMALL_CAP`): the material lies in a cap the trim
-    // bounds, so refinement outside it only builds triangles step 7 throws away.
-    let material_cap = if small_cap_enabled() {
-        small_material_cap(&atlas, &boundary, &region, chord_tolerance)
-    } else {
-        None
-    };
+    // SMALL CAP: the material lies in a cap the trim bounds, so refinement
+    // outside it only builds triangles step 7 throws away.
+    let material_cap = small_material_cap(&atlas, &boundary, &region, chord_tolerance, certificate.is_some());
 
     // 2. Cut every trim segment at the chart boundaries.  Pieces come back
     //    already assigned to one chart each; a crossing point is a function of
@@ -201,6 +326,11 @@ pub(super) fn tessellate_spherical_face_watertight(
     let mut segments = Vec::new();
     for &(a, b) in &boundary {
         segments.extend(atlas.split_segment(a, b)?);
+    }
+    if let Some(certificate) = certificate {
+        if segments.iter().any(|piece| certificate.triangle([piece.start, piece.end, piece.end]) > chord_tolerance) {
+            return decline(face_id, "an authored trim segment exceeds the certified sphere chord");
+        }
     }
 
     // 3. Name every trim vertex once, and file the ones that landed on a cube
@@ -254,7 +384,18 @@ pub(super) fn tessellate_spherical_face_watertight(
     //    points into the shared parameter list.  A generated point that collides
     //    with a pinned one is dropped: the pinned point is the one the trim (and
     //    therefore the neighbouring face) already holds.
-    let divisions = cube_edge_divisions(atlas.radius, chord_tolerance);
+    let layout = if let Some(certificate) = certificate {
+        let Some((seam, grid)) = certificate.divisions(chord_tolerance) else {
+            return decline(face_id, "certified sphere station budget");
+        };
+        Some((certificate, seam, grid))
+    } else {
+        None
+    };
+    let divisions = layout.map_or_else(
+        || cube_edge_divisions(atlas.radius, chord_tolerance),
+        |(_, seam, _)| seam,
+    );
     let base = cube_edge_parameters(divisions);
     let spacing = 2.0 / divisions as f64;
     let mut edge_points: Vec<Vec<EdgePoint>> = Vec::with_capacity(CUBE_EDGE_COUNT);
@@ -309,6 +450,14 @@ pub(super) fn tessellate_spherical_face_watertight(
         }
         list.sort_by(|a, b| a.q.total_cmp(&b.q));
         list.dedup_by(|a, b| a.vertex == b.vertex);
+        if let Some((certificate, _, _)) = layout {
+            let Some(repaired) = certify_chart_seam(
+                &atlas, edge, list, &edge_spans[edge], &mut vertices, certificate, chord_tolerance,
+            )? else {
+                return decline(face_id, "a cube seam could not meet the certified sphere chord");
+            };
+            list = repaired;
+        }
         edge_points.push(list);
     }
 
@@ -346,100 +495,352 @@ pub(super) fn tessellate_spherical_face_watertight(
         });
     }
 
-    // 6. Mesh each chart, then weld: shared global indices mean the charts are
-    //    already one mesh, with no seam to stitch and nothing to snap.
-    let mut triangles: Vec<[usize; 3]> = Vec::new();
-    for chart in 0..CHART_COUNT {
-        let Some(chart_triangles) = mesh_chart(
-            face_id,
-            &atlas,
-            chart,
-            &edge_points,
-            &chains[chart],
-            &mut vertices,
-            chord_tolerance,
-            material_cap,
-        )?
-        else {
-            return decline(face_id, &format!("chart {chart} could not be triangulated"));
-        };
-        triangles.extend(chart_triangles);
-    }
-    if triangles.is_empty() {
-        return decline(face_id, "no triangles");
+    let charts = FaceCharts {
+        face_id,
+        atlas: &atlas,
+        edge_points: &edge_points,
+        chains: &chains,
+        chord_tolerance,
+        material_cap,
+        blocking: &blocking,
+        region: &region,
+        outward,
+        same_sense: face.same_sense,
+        boundary_count: boundary.len(),
+        segment_count: segments.len(),
+        certified: layout.map(|(certificate, _, grid)| (certificate, grid)),
+    };
+    let exterior_mode = crate::mode_switch!("BREP_SPHERE_ATLAS_EXTERIOR_CHARTS", true);
+    let exterior = if exterior_mode == crate::env_read::Mode::Off && certificate.is_none() {
+        [false; CHART_COUNT]
+    } else {
+        std::array::from_fn(|chart| {
+            chains[chart].is_empty()
+                && ChartSide::ALL.iter().all(|side| edge_pinned[side.edge(chart).0].is_empty())
+                && exterior_chart(&atlas, &region, chart)
+        })
+    };
+    let build = |vertices: &mut AtlasVertices, mesh: &mut Mesh, grid| {
+        build_face_charts(&charts, vertices, exterior, exterior_mode, grid, mesh)
+    };
+    let Some((certificate, _)) = charts.certified else {
+        return build(&mut vertices, mesh, InteriorGrid::EqualAngle);
+    };
+    let metric_mode = metric_interior_mode();
+    if metric_mode == crate::env_read::Mode::Off {
+        return build(&mut vertices, mesh, InteriorGrid::EqualAngle);
     }
 
-    // 7. Keep the material triangles.  Flood across mesh edges that are not the
-    //    trim, so each connected region is classified once, by the same
-    //    solid-angle test the trim query uses.
-    let keep = material_regions(&triangles, &blocking, &vertices, &atlas, &region);
-
-    if brep_geometry::env_read::var("BREP_DEBUG_SPHERE_CHARTS").is_ok() {
-        let kept = keep.iter().filter(|value| **value).count();
+    // Both layouts consume the same trim and cube-edge station table. Only
+    // their free interior vertices are discarded between attempts.
+    let start = MeshEnd::at(mesh);
+    let prior_vertices = vertices.positions.len();
+    if metric_mode == crate::env_read::Mode::Check {
+        let mut trial = Mesh::default();
+        let proposed = build(&mut vertices, &mut trial, InteriorGrid::Metric);
+        vertices.positions.truncate(prior_vertices);
+        let reference = build(&mut vertices, mesh, InteriorGrid::EqualAngle);
+        let (reference_count, reference_over, reference_max, reference_mean) =
+            certificate.mesh_stats(mesh, start.indices, chord_tolerance);
+        let (trial_count, trial_over, trial_max, trial_mean) =
+            certificate.mesh_stats(&trial, 0, chord_tolerance);
         eprintln!(
-            "[sphere-atlas] face {face_id}: boundary={} segments={} whole={} triangles={} kept={} outward={outward} same_sense={}",
-            boundary.len(),
-            segments.len(),
-            region.is_whole_sphere(),
-            triangles.len(),
-            kept,
-            face.same_sense,
+            "SPHERE_ATLAS_METRIC_INTERIOR id={} chord={chord_tolerance:.9e} reference={reference:?} reference_triangles={reference_count} reference_over={reference_over} reference_max={reference_max:.9e} reference_mean={reference_mean:.9e} trial={proposed:?} trial_triangles={trial_count} trial_over={trial_over} trial_max={trial_max:.9e} trial_mean={trial_mean:.9e}",
+            face.id,
         );
+        return reference;
     }
-    // 8. Emit.  A chart is oriented so `∂p/∂s x ∂p/∂t` points out of the sphere,
-    //    so a chart-counter-clockwise triangle faces outward; the face wants that
-    //    winding exactly when its own sense and its parameterization agree.
-    let ccw = face.same_sense == outward;
-    let base_index = (mesh.positions.len() / 3) as u32;
-    let mut emitted: HashMap<usize, u32> = HashMap::new();
-    let mut used: Vec<u32> = Vec::new();
-    for (index, triangle) in triangles.iter().enumerate() {
-        if !keep[index] {
-            continue;
+    if build(&mut vertices, mesh, InteriorGrid::Metric) == Ok(true) {
+        return Ok(true);
+    }
+    start.restore(mesh);
+    vertices.positions.truncate(prior_vertices);
+    build(&mut vertices, mesh, InteriorGrid::EqualAngle)
+}
+
+fn build_face_charts(
+    charts: &FaceCharts<'_>,
+    vertices: &mut AtlasVertices,
+    exterior: [bool; CHART_COUNT],
+    exterior_mode: crate::env_read::Mode,
+    grid: InteriorGrid,
+    mesh: &mut Mesh,
+) -> Result<bool, String> {
+    let face_id = charts.face_id;
+    let full = [false; CHART_COUNT];
+    let start = MeshEnd::at(mesh);
+    let mut ends = [start; CHART_COUNT + 1];
+    if !exterior.contains(&true) {
+        return charts.mesh(vertices, full, grid, mesh, &mut ends)
+            .map(|built| built && !mesh.indices.is_empty());
+    }
+
+    // Charts only append to the shared table. Both draws start with the same
+    // trim vertices and cube-edge lists.
+    let prior_vertices = vertices.positions.len();
+    if exterior_mode == crate::env_read::Mode::Check {
+        let mut trial = Mesh::default();
+        let mut trial_ends = [MeshEnd::default(); CHART_COUNT + 1];
+        let proposed = charts.mesh(vertices, exterior, grid, &mut trial, &mut trial_ends);
+        vertices.positions.truncate(prior_vertices);
+        let reference = charts.mesh(vertices, full, grid, mesh, &mut ends);
+        check_exterior_chart_output(
+            face_id, exterior, mesh, &ends, &reference, &trial, &trial_ends, &proposed,
+        );
+        return reference.map(|built| built && !mesh.indices.is_empty());
+    }
+
+    let result = charts.mesh(vertices, exterior, grid, mesh, &mut ends);
+    if result == Ok(true)
+        && exterior.iter().enumerate().all(|(chart, &skip)| {
+            !skip || ends[chart] == ends[chart + 1]
+        })
+    {
+        return Ok(!mesh.indices.is_empty());
+    }
+    // A ring that fails to triangulate, or that the material flood wants to
+    // emit, leaves the entire face to the ordinary chart build.
+    start.restore(mesh);
+    vertices.positions.truncate(prior_vertices);
+    charts.mesh(vertices, full, grid, mesh, &mut ends)
+        .map(|built| built && !mesh.indices.is_empty())
+}
+
+/// Prove every trim arc misses the closed cube chart. The short arc is the
+/// normalized positive span of its endpoints, so one separating side plane
+/// suffices for both ends. Material is constant inside a chart with no trim.
+fn exterior_chart(atlas: &SphereAtlas, region: &SphericalRegion, index: usize) -> bool {
+    if region.is_whole_sphere() {
+        return false;
+    }
+    let chart = atlas.chart(index);
+    let planes = [
+        chart.normal.add(chart.tangent_s),
+        chart.normal.sub(chart.tangent_s),
+        chart.normal.add(chart.tangent_t),
+        chart.normal.sub(chart.tangent_t),
+    ];
+    let margin = 2.0 * ON_EDGE_TOLERANCE;
+    if !region.arcs.iter().all(|arc| {
+        arc.start.dot(arc.end) > -1.0 + margin
+            && arc.normal.dot(arc.normal) > 0.0
+            && planes.iter().any(|plane| {
+                plane.dot(arc.start) < -margin && plane.dot(arc.end) < -margin
+            })
+    }) {
+        return false;
+    }
+    [(0.0, 0.0), (-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)]
+        .into_iter()
+        .all(|(s, t)| atlas.point(index, s, t).is_ok_and(|point| {
+            region.clear_of_boundary(atlas.centre, point, ON_EDGE_TOLERANCE)
+                && !region.contains(atlas.centre, point)
+        }))
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+struct MeshEnd {
+    positions: usize,
+    normals: usize,
+    indices: usize,
+    face_ids: usize,
+}
+
+impl MeshEnd {
+    fn at(mesh: &Mesh) -> Self {
+        Self {
+            positions: mesh.positions.len(),
+            normals: mesh.normals.len(),
+            indices: mesh.indices.len(),
+            face_ids: mesh.face_ids.len(),
         }
-        let mut corners = [0u32; 3];
-        for (slot, &vertex) in triangle.iter().enumerate() {
-            corners[slot] = match emitted.get(&vertex) {
-                Some(&existing) => existing,
-                None => {
-                    let position = vertices.positions[vertex];
-                    let mut normal = position.sub(atlas.centre).normalized()?;
-                    if !ccw {
-                        normal = normal.scale(-1.0);
-                    }
-                    mesh.positions.extend([position.x, position.y, position.z]);
-                    mesh.normals.extend([normal.x, normal.y, normal.z]);
-                    let new = base_index + used.len() as u32;
-                    used.push(new);
-                    emitted.insert(vertex, new);
-                    new
-                }
+    }
+
+    fn restore(self, mesh: &mut Mesh) {
+        mesh.positions.truncate(self.positions);
+        mesh.normals.truncate(self.normals);
+        mesh.indices.truncate(self.indices);
+        mesh.face_ids.truncate(self.face_ids);
+    }
+}
+
+type ChartEnds = [MeshEnd; CHART_COUNT + 1];
+
+fn check_exterior_chart_output(
+    face_id: u32,
+    exterior: [bool; CHART_COUNT],
+    reference: &Mesh,
+    reference_ends: &ChartEnds,
+    reference_result: &Result<bool, String>,
+    trial: &Mesh,
+    trial_ends: &ChartEnds,
+    trial_result: &Result<bool, String>,
+) {
+    let pruned = exterior.into_iter().filter(|&skip| skip).count();
+    if reference_result != trial_result {
+        eprintln!(
+            "[sphere-exterior] DIFFERENCE face {face_id} exterior={exterior:?}:              full={reference_result:?} reduced={trial_result:?}",
+        );
+        return;
+    }
+    if reference_result != &Ok(true) {
+        eprintln!("[sphere-exterior] face {face_id} same outcome {reference_result:?} pruned={pruned}");
+        return;
+    }
+    let same_bits = |a: &[f64], b: &[f64]| {
+        a.iter().map(|v| v.to_bits()).eq(b.iter().map(|v| v.to_bits()))
+    };
+    let base = (reference_ends[0].positions / 3) as u32;
+    let mut differences = 0;
+    for chart in 0..CHART_COUNT {
+        let (a, b) = (reference_ends[chart], reference_ends[chart + 1]);
+        let (c, d) = (trial_ends[chart], trial_ends[chart + 1]);
+        if !same_bits(&reference.positions[a.positions..b.positions], &trial.positions[c.positions..d.positions])
+            || !same_bits(&reference.normals[a.normals..b.normals], &trial.normals[c.normals..d.normals])
+            || !reference.indices[a.indices..b.indices].iter()
+                .map(|&index| index.wrapping_sub(base))
+                .eq(trial.indices[c.indices..d.indices].iter().copied())
+            || reference.face_ids[a.face_ids..b.face_ids] != trial.face_ids[c.face_ids..d.face_ids]
+        {
+            differences += 1;
+            eprintln!("[sphere-exterior] DIFFERENCE face {face_id} chart {chart}");
+        }
+    }
+    eprintln!("[sphere-exterior] face {face_id} compared={CHART_COUNT} pruned={pruned} differences={differences}");
+}
+
+struct FaceCharts<'a> {
+    face_id: u32,
+    atlas: &'a SphereAtlas,
+    edge_points: &'a [Vec<EdgePoint>],
+    chains: &'a [Vec<ChartChain>],
+    chord_tolerance: f64,
+    material_cap: Option<(Vec3, f64, Option<f64>)>,
+    blocking: &'a rustc_hash::FxHashSet<(usize, usize)>,
+    region: &'a SphericalRegion,
+    outward: bool,
+    same_sense: bool,
+    boundary_count: usize,
+    segment_count: usize,
+    certified: Option<(sphere_certificate::Certificate, usize)>,
+}
+
+impl FaceCharts<'_> {
+    fn mesh(
+        &self,
+        vertices: &mut AtlasVertices,
+        ring_only: [bool; CHART_COUNT],
+        grid: InteriorGrid,
+        mesh: &mut Mesh,
+        output: &mut ChartEnds,
+    ) -> Result<bool, String> {
+        let Self {
+            face_id, atlas, edge_points, chains, chord_tolerance, material_cap,
+            blocking, region, outward, same_sense, boundary_count, segment_count, certified,
+        } = *self;
+        let ccw = same_sense == outward;
+        // 6. Mesh each chart, then weld: shared global indices mean the charts are
+        //    already one mesh, with no seam to stitch and nothing to snap.
+        let mut triangles: Vec<[usize; 3]> = Vec::new();
+        let mut chart_ends = [0; CHART_COUNT];
+        for chart in 0..CHART_COUNT {
+            let Some(chart_triangles) = mesh_chart(
+                face_id,
+                atlas,
+                chart,
+                edge_points,
+                &chains[chart],
+                vertices,
+                chord_tolerance,
+                material_cap,
+                ring_only[chart],
+                certified,
+                grid,
+            )?
+            else {
+                return decline(face_id, &format!("chart {chart} could not be triangulated"));
             };
+            triangles.extend(chart_triangles);
+            chart_ends[chart] = triangles.len();
         }
-        if corners[0] == corners[1] || corners[1] == corners[2] || corners[2] == corners[0] {
-            continue;
+        if triangles.is_empty() {
+            return decline(face_id, "no triangles");
         }
-        if ccw {
-            mesh.indices.extend(corners);
-        } else {
-            mesh.indices.extend([corners[0], corners[2], corners[1]]);
+
+        // 7. Keep the material triangles.  Flood across mesh edges that are not the
+        //    trim, so each connected region is classified once, by the same
+        //    solid-angle test the trim query uses.
+        let keep = material_regions(&triangles, blocking, vertices, atlas, region);
+        if let Some((certificate, _)) = certified {
+            for (triangle, keep) in triangles.iter().zip(&keep) {
+                if *keep {
+                    let bound = certificate.triangle(triangle.map(|i| vertices.positions[i]));
+                    if bound > chord_tolerance {
+                        return decline(face_id, &format!("material triangle bound {bound:.9e} exceeds chord {chord_tolerance:.9e}"));
+                    }
+                }
+            }
         }
-        mesh.face_ids.push(face_id);
+
+        if brep_geometry::env_read::var("BREP_DEBUG_SPHERE_CHARTS").is_ok() {
+            let kept = keep.iter().filter(|value| **value).count();
+            eprintln!(
+                "[sphere-atlas] face {face_id}: boundary={} segments={} whole={} triangles={} kept={} outward={outward} same_sense={}",
+                boundary_count,
+                segment_count,
+                region.is_whole_sphere(),
+                triangles.len(),
+                kept,
+                same_sense,
+            );
+        }
+        // 8. Emit.  A chart is oriented so `∂p/∂s x ∂p/∂t` points out of the sphere,
+        //    so a chart-counter-clockwise triangle faces outward; the face wants that
+        //    winding exactly when its own sense and its parameterization agree.
+        let base_index = (mesh.positions.len() / 3) as u32;
+        let mut emitted: HashMap<usize, u32> = HashMap::new();
+        let mut used: Vec<u32> = Vec::new();
+        let mut first = 0;
+        for (chart, end) in chart_ends.into_iter().enumerate() {
+            for (triangle, keep) in triangles[first..end].iter().zip(&keep[first..end]) {
+                if !keep {
+                    continue;
+                }
+                let mut corners = [0u32; 3];
+                for (slot, &vertex) in triangle.iter().enumerate() {
+                    corners[slot] = match emitted.get(&vertex) {
+                        Some(&existing) => existing,
+                        None => {
+                            let position = vertices.positions[vertex];
+                            let mut normal = position.sub(atlas.centre).normalized()?;
+                            if !ccw {
+                                normal = normal.scale(-1.0);
+                            }
+                            mesh.positions.extend([position.x, position.y, position.z]);
+                            mesh.normals.extend([normal.x, normal.y, normal.z]);
+                            let new = base_index + used.len() as u32;
+                            used.push(new);
+                            emitted.insert(vertex, new);
+                            new
+                        }
+                    };
+                }
+                if corners[0] == corners[1] || corners[1] == corners[2] || corners[2] == corners[0] {
+                    continue;
+                }
+                if ccw {
+                    mesh.indices.extend(corners);
+                } else {
+                    mesh.indices.extend([corners[0], corners[2], corners[1]]);
+                }
+                mesh.face_ids.push(face_id);
+            }
+            first = end;
+            output[chart + 1] = MeshEnd::at(mesh);
+        }
+        Ok(true)
     }
-    Ok(!mesh.indices.is_empty())
-}
 
-/// `BREP_SPHERE_ATLAS_SMALL_CAP` (default on, `=0` restores): see [`small_material_cap`].
-fn small_cap_enabled() -> bool {
-    crate::switch!("BREP_SPHERE_ATLAS_SMALL_CAP", true)
-}
-
-/// `BREP_SPHERE_ATLAS_SMALL_CAP_REFINE` (default on, `=0` restores three passes):
-/// inside a small material cap narrower than a grid step, refinement runs [`SMALL_CAP_REFINE_PASSES`] passes
-/// (or until no triangle is over the chord, or [`SMALL_CAP_REFINE_POINTS`] would be
-/// passed) instead of [`MAX_REFINE_PASSES`].
-fn small_cap_refine_enabled() -> bool {
-    crate::switch!("BREP_SPHERE_ATLAS_SMALL_CAP_REFINE", true)
 }
 
 /// The cap (unit axis, cosine of its half-angle, and when its trim lies within one grid
@@ -461,6 +862,7 @@ fn small_material_cap(
     boundary: &[(Vec3, Vec3)],
     region: &SphericalRegion,
     chord_tolerance: f64,
+    certified: bool,
 ) -> Option<(Vec3, f64, Option<f64>)> {
     if boundary.is_empty() || region.is_whole_sphere() {
         return None;
@@ -478,7 +880,7 @@ fn small_material_cap(
         .iter()
         .map(|direction| direction.dot(axis))
         .fold(1.0f64, f64::min);
-    if !(lowest > 0.5) {
+    if !(lowest > if certified { 0.0 } else { 0.5 }) {
         return None;
     }
     if region.contains(atlas.centre, atlas.centre.sub(axis.scale(atlas.radius))) {
@@ -590,6 +992,35 @@ fn chart_uv(atlas: &SphereAtlas, chart: usize, point: Vec3) -> Option<[f64; 2]> 
     Some([s.clamp(-1.0, 1.0), t.clamp(-1.0, 1.0)])
 }
 
+fn stereographic_stations(divisions: usize, seed: &mut impl FnMut([f64; 2])) {
+    use std::f64::consts::{FRAC_PI_2, SQRT_2};
+
+    let sqrt_3 = 3.0_f64.sqrt();
+    let chord_angle = 1.08 * SQRT_2 * FRAC_PI_2 / divisions as f64;
+    // The circumradius of an equilateral triangle is its edge divided by
+    // sqrt(3). Stereographic coordinates halve the scale at the chart centre.
+    let edge = 0.94 * sqrt_3 * chord_angle / 4.0;
+    let row_height = edge * sqrt_3 * 0.5;
+    let reach = SQRT_2 - 1.0;
+    let rows = (reach / row_height).ceil() as i32;
+    let columns = (reach / edge).ceil() as i32;
+    for row in -rows..=rows {
+        let y = row as f64 * row_height;
+        let offset = row.rem_euclid(2) as f64 * 0.5;
+        for column in -columns..=columns {
+            let x = (column as f64 + offset) * edge;
+            // Convert chart-centred stereographic coordinates to the cube
+            // chart used by the constrained Delaunay triangulation.
+            let scale = 2.0 / (1.0 - x * x - y * y);
+            let s = scale * x;
+            let t = scale * y;
+            if s.abs() < 1.0 && t.abs() < 1.0 {
+                seed([s, t]);
+            }
+        }
+    }
+}
+
 /// Triangulate one chart square: its four sides come from the shared cube-edge
 /// subdivisions, its interior from a grid, and the trim pieces inside it are
 /// constraints.  Returns `None` when the constrained triangulation could not
@@ -603,6 +1034,9 @@ fn mesh_chart(
     vertices: &mut AtlasVertices,
     chord_tolerance: f64,
     material_cap: Option<(Vec3, f64, Option<f64>)>,
+    ring_only: bool,
+    certified: Option<(sphere_certificate::Certificate, usize)>,
+    interior_grid: InteriorGrid,
 ) -> Result<Option<Vec<[usize; 3]>>, String> {
     use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
     let refuse = |why: &str, points: &[([f64; 2], usize)], ring: usize| -> Option<Vec<[usize; 3]>> {
@@ -683,30 +1117,6 @@ fn mesh_chart(
         }
     }
 
-    // Interior grid, on the same parameter list the sides use so the density
-    // matches across a chart boundary, minus anything that would only make a
-    // sliver against a constraint.
-    let divisions = chart_grid_divisions(atlas.radius, chord_tolerance);
-    let grid = chart_grid_parameters(divisions);
-    let clearance = CONSTRAINT_CLEARANCE * 2.0 / divisions as f64;
-    let segments: Vec<([f64; 2], [f64; 2])> = constraints
-        .iter()
-        .map(|&(a, b)| (points[a].0, points[b].0))
-        .collect();
-    let mut interior: Vec<[f64; 2]> = Vec::new();
-    for &s in &grid {
-        for &t in &grid {
-            let uv = [s, t];
-            if segments
-                .iter()
-                .any(|(a, b)| distance_to_segment(uv, *a, *b) < clearance)
-            {
-                continue;
-            }
-            interior.push(uv);
-        }
-    }
-
     let mut triangulation = ConstrainedDelaunayTriangulation::<AtlasPoint>::new();
     let mut handles = Vec::with_capacity(points.len());
     for (slot, (uv, _)) in points.iter().enumerate() {
@@ -748,60 +1158,161 @@ fn mesh_chart(
             ));
         }
     }
-    for uv in interior {
-        insert_free_point(&mut triangulation, atlas, chart, uv, &mut points, vertices)?;
-    }
-
-    // Refine until the chord sag of every triangle is under tolerance, or the
-    // pass budget runs out.  Only interior points are ever added, so no boundary
-    // and no constraint is touched.
-    // a cap narrower than a grid step refines only within 1.25 times its trim's reach:
-    // the trim's constrained loop encloses its triangles, which no point outside it moves
-    let narrow = material_cap.and_then(|(_, _, tight)| tight).filter(|_| small_cap_refine_enabled());
-    let narrow_cap = narrow.is_some();
-    let passes = if narrow_cap { SMALL_CAP_REFINE_PASSES } else { MAX_REFINE_PASSES };
-    let mut refined = 0usize;
-    for _ in 0..passes {
-        let mut additions: Vec<[f64; 2]> = Vec::new();
-        for face in triangulation.inner_faces() {
-            let slots = face.vertices().map(|vertex| vertex.data().authored);
-            let uv = slots.map(|slot| points[slot].0);
-            let corners: [Vec3; 3] = [
-                vertices.positions[points[slots[0]].1],
-                vertices.positions[points[slots[1]].1],
-                vertices.positions[points[slots[2]].1],
-            ];
-            if triangle_sag(atlas, corners) <= chord_tolerance {
-                continue;
+    if !ring_only {
+        // Both interior layouts use the chord-derived chart spacing and leave
+        // clearance around the shared constraints.
+        let divisions = certified.map_or_else(
+            || chart_grid_divisions(atlas.radius, chord_tolerance),
+            |(_, grid)| grid,
+        );
+        let grid = chart_grid_parameters(divisions);
+        let clearance = CONSTRAINT_CLEARANCE * 2.0 / divisions as f64;
+        let segments: Vec<([f64; 2], [f64; 2])> = constraints
+            .iter()
+            .map(|&(a, b)| (points[a].0, points[b].0))
+            .collect();
+        // A fine chart asks the same proximity question for many grid stations
+        // and refinement centroids. The bucket margin is twice the largest
+        // query distance to leave room for floating-point cell boundaries.
+        let max_clearance = clearance.max(REFINE_CONSTRAINT_CLEARANCE);
+        let grid_tests = (grid.len() * grid.len()).saturating_mul(segments.len());
+        let index = (grid_tests >= CONSTRAINT_INDEX_MIN_TESTS)
+            .then(|| BoundaryIndex::new(&segments, &[], [1.0; 2], 2.0 * max_clearance));
+        let near_constraint = |uv, margin| {
+            let near = |a, b| distance_to_segment(uv, a, b) < margin;
+            match &index {
+                Some(index) => index.near_segment_by(uv, near),
+                None => segments.iter().any(|&(a, b)| near(a, b)),
             }
-            if let Some((axis, cosine, _)) = material_cap {
-                let cosine = narrow.unwrap_or(cosine);
-                let direction = corners[0]
-                    .add(corners[1])
-                    .add(corners[2])
-                    .sub(atlas.centre.scale(3.0));
-                if direction.dot(axis) < cosine * direction.length() {
-                    continue;
+        };
+        let mut interior: Vec<[f64; 2]> = Vec::new();
+        let mut seed = |uv: [f64; 2]| {
+            if certified.is_some() && material_cap.is_some_and(|(axis, cosine, _)| {
+                let direction = atlas.direction(chart, uv[0], uv[1]);
+                direction.dot(axis) < cosine * direction.length()
+            }) {
+                return;
+            }
+            if !near_constraint(uv, clearance) {
+                interior.push(uv);
+            }
+        };
+        if matches!(interior_grid, InteriorGrid::Metric) {
+            stereographic_stations(divisions, &mut seed);
+        } else {
+            for &s in &grid {
+                for &t in &grid {
+                    seed([s, t]);
                 }
             }
-            let centre = [
-                (uv[0][0] + uv[1][0] + uv[2][0]) / 3.0,
-                (uv[0][1] + uv[1][1] + uv[2][1]) / 3.0,
-            ];
-            if segments
-                .iter()
-                .any(|(a, b)| distance_to_segment(centre, *a, *b) < 1e-9)
-            {
-                continue;
-            }
-            additions.push(centre);
         }
-        if additions.is_empty() || (narrow_cap && refined + additions.len() > SMALL_CAP_REFINE_POINTS) {
-            break;
+
+        if certified.is_some() && vertices.positions.len() + interior.len() > CERTIFIED_FACE_POINTS {
+            return Ok(refuse("certified sphere grid point budget", &[], 0));
         }
-        refined += additions.len();
-        for uv in additions {
+        for uv in interior {
             insert_free_point(&mut triangulation, atlas, chart, uv, &mut points, vertices)?;
+        }
+
+        // Refine until the chord sag of every triangle is under tolerance, or the
+        // pass budget runs out.  Only interior points are ever added, so no boundary
+        // and no constraint is touched.
+        // a cap narrower than a grid step refines only within 1.25 times its trim's reach:
+        // the trim's constrained loop encloses its triangles, which no point outside it moves;
+        // there refinement runs [`SMALL_CAP_REFINE_PASSES`] passes (or until no triangle is
+        // over the chord, or [`SMALL_CAP_REFINE_POINTS`] would be passed) instead of
+        // [`MAX_REFINE_PASSES`]
+        let narrow = material_cap.and_then(|(_, _, tight)| tight);
+        let narrow_cap = narrow.is_some();
+        let passes = if certified.is_some() {
+            CERTIFIED_REFINE_PASSES
+        } else if narrow_cap {
+            SMALL_CAP_REFINE_PASSES
+        } else {
+            MAX_REFINE_PASSES
+        };
+        let protected: rustc_hash::FxHashSet<_> = if certified.is_some() {
+            constraints.iter().map(|&(a, b)| ordered(a, b)).collect()
+        } else {
+            rustc_hash::FxHashSet::default()
+        };
+        let mut refined = 0usize;
+        for _ in 0..passes {
+            let mut additions: Vec<[f64; 2]> = Vec::new();
+            for face in triangulation.inner_faces() {
+                let slots = face.vertices().map(|vertex| vertex.data().authored);
+                let uv = slots.map(|slot| points[slot].0);
+                let corners: [Vec3; 3] = [
+                    vertices.positions[points[slots[0]].1],
+                    vertices.positions[points[slots[1]].1],
+                    vertices.positions[points[slots[2]].1],
+                ];
+                let sag = certified.map_or_else(
+                    || triangle_sag(atlas, corners),
+                    |(certificate, _)| certificate.triangle(corners),
+                );
+                if sag <= chord_tolerance {
+                    continue;
+                }
+                if let Some((axis, cosine, _)) = material_cap {
+                    let cosine = if certified.is_some() { cosine } else { narrow.unwrap_or(cosine) };
+                    let direction = corners[0]
+                        .add(corners[1])
+                        .add(corners[2])
+                        .sub(atlas.centre.scale(3.0));
+                    if direction.dot(axis) < cosine * direction.length() {
+                        continue;
+                    }
+                }
+                let mut centre = [
+                    (uv[0][0] + uv[1][0] + uv[2][0]) / 3.0,
+                    (uv[0][1] + uv[1][1] + uv[2][1]) / 3.0,
+                ];
+                if let Some((certificate, _)) = certified {
+                    let pairs = [(0, 1), (1, 2), (2, 0)];
+                    if let Some((_, a, b)) = pairs.into_iter()
+                        .filter(|&(a, b)| !protected.contains(&ordered(slots[a], slots[b])))
+                        .map(|(a, b)| (certificate.triangle([corners[a], corners[b], corners[b]]), a, b))
+                        .filter(|(sag, _, _)| *sag > chord_tolerance)
+                        .max_by(|a, b| a.0.total_cmp(&b.0))
+                    {
+                        centre = [(uv[a][0] + uv[b][0]) * 0.5, (uv[a][1] + uv[b][1]) * 0.5];
+                    }
+                }
+                let margin = if certified.is_some() { 1e-11 } else { REFINE_CONSTRAINT_CLEARANCE };
+                if near_constraint(centre, margin) {
+                    continue;
+                }
+                additions.push(centre);
+            }
+            if additions.is_empty()
+                || (certified.is_none() && narrow_cap && refined + additions.len() > SMALL_CAP_REFINE_POINTS)
+            {
+                break;
+            }
+            if certified.is_some() {
+                additions.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+                additions.dedup();
+                if vertices.positions.len() + additions.len() > CERTIFIED_FACE_POINTS {
+                    return Ok(refuse("certified sphere refinement point budget", &[], 0));
+                }
+            }
+            refined += additions.len();
+            let before = points.len();
+            for uv in additions {
+                if certified.is_some()
+                    && matches!(
+                        triangulation.locate(Point2::new(uv[0], uv[1])),
+                        spade::PositionInTriangulation::OnVertex(_)
+                    )
+                {
+                    continue;
+                }
+                insert_free_point(&mut triangulation, atlas, chart, uv, &mut points, vertices)?;
+            }
+            if certified.is_some() && points.len() == before {
+                break;
+            }
         }
     }
 
@@ -895,40 +1406,65 @@ fn distance_to_segment(point: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     ((point[0] - a[0] - t * dx).powi(2) + (point[1] - a[1] - t * dy).powi(2)).sqrt()
 }
 
-/// Which triangles are material.
-///
-/// Flooding first and classifying second means the solid-angle test runs a few
-/// times per REGION rather than once per triangle, and — more importantly — that
-/// the answer is constant across a region by construction, so a triangle whose
-/// centroid happens to sit close to a trim curve cannot come out different from
-/// its neighbours.  A region whose probes disagree is classified triangle by
-/// triangle instead of trusting a vote.
-fn material_regions(
+trait IncidentTriangles: Default {
+    fn push_triangle(&mut self, triangle: usize);
+    fn triangles(&self) -> &[usize];
+}
+
+impl IncidentTriangles for Vec<usize> {
+    fn push_triangle(&mut self, triangle: usize) {
+        self.push(triangle);
+    }
+
+    fn triangles(&self) -> &[usize] {
+        self
+    }
+}
+
+#[derive(Default)]
+enum InlineIncidence {
+    #[default]
+    Empty,
+    One(usize),
+    Two([usize; 2]),
+    // Preserve every incident triangle in insertion order on a multi-use edge.
+    Many(Vec<usize>),
+}
+
+impl IncidentTriangles for InlineIncidence {
+    fn push_triangle(&mut self, triangle: usize) {
+        match self {
+            Self::Empty => *self = Self::One(triangle),
+            Self::One(first) => *self = Self::Two([*first, triangle]),
+            Self::Two([first, second]) => *self = Self::Many(vec![*first, *second, triangle]),
+            Self::Many(incidence) => incidence.push(triangle),
+        }
+    }
+
+    fn triangles(&self) -> &[usize] {
+        match self {
+            Self::Empty => &[],
+            Self::One(triangle) => std::slice::from_ref(triangle),
+            Self::Two(triangles) => triangles,
+            Self::Many(triangles) => triangles,
+        }
+    }
+}
+
+fn flood_material_regions<I: IncidentTriangles>(
     triangles: &[[usize; 3]],
     blocking: &rustc_hash::FxHashSet<(usize, usize)>,
-    vertices: &AtlasVertices,
-    atlas: &SphereAtlas,
-    region: &SphericalRegion,
-) -> Vec<bool> {
-    if region.is_whole_sphere() {
-        return vec![true; triangles.len()];
-    }
-    let mut adjacency: rustc_hash::FxHashMap<(usize, usize), Vec<usize>> = rustc_hash::FxHashMap::default();
+) -> Vec<Vec<usize>> {
+    let mut adjacency = rustc_hash::FxHashMap::<(usize, usize), I>::default();
     for (index, triangle) in triangles.iter().enumerate() {
         for (a, b) in [(0, 1), (1, 2), (2, 0)] {
             let pair = ordered(triangle[a], triangle[b]);
             if blocking.contains(&pair) {
                 continue;
             }
-            adjacency.entry(pair).or_default().push(index);
+            adjacency.entry(pair).or_default().push_triangle(index);
         }
     }
-    let centroid = |triangle: &[usize; 3]| -> Vec3 {
-        vertices.positions[triangle[0]]
-            .add(vertices.positions[triangle[1]])
-            .add(vertices.positions[triangle[2]])
-            .scale(1.0 / 3.0)
-    };
     let mut label = vec![usize::MAX; triangles.len()];
     let mut regions: Vec<Vec<usize>> = Vec::new();
     for seed in 0..triangles.len() {
@@ -946,7 +1482,7 @@ fn material_regions(
                 let Some(neighbours) = adjacency.get(&pair) else {
                     continue;
                 };
-                for &neighbour in neighbours {
+                for &neighbour in neighbours.triangles() {
                     if label[neighbour] == usize::MAX {
                         label[neighbour] = id;
                         queue.push(neighbour);
@@ -956,6 +1492,51 @@ fn material_regions(
         }
         regions.push(members);
     }
+    regions
+}
+
+/// Which triangles are material.
+///
+/// Flooding first and classifying second means the solid-angle test runs a few
+/// times per REGION rather than once per triangle, and — more importantly — that
+/// the answer is constant across a region by construction, so a triangle whose
+/// centroid happens to sit close to a trim curve cannot come out different from
+/// its neighbours.  A region whose probes disagree is classified triangle by
+/// triangle instead of trusting a vote.
+fn material_regions(
+    triangles: &[[usize; 3]],
+    blocking: &rustc_hash::FxHashSet<(usize, usize)>,
+    vertices: &AtlasVertices,
+    atlas: &SphereAtlas,
+    region: &SphericalRegion,
+) -> Vec<bool> {
+    use crate::env_read::Mode;
+
+    if region.is_whole_sphere() {
+        return vec![true; triangles.len()];
+    }
+    let mode = crate::mode_switch!("BREP_SPHERE_ATLAS_INLINE_INCIDENCE", true);
+    let regions = match mode {
+        Mode::Off => flood_material_regions::<Vec<usize>>(triangles, blocking),
+        Mode::On => flood_material_regions::<InlineIncidence>(triangles, blocking),
+        Mode::Check => {
+            let reference = flood_material_regions::<Vec<usize>>(triangles, blocking);
+            let candidate = flood_material_regions::<InlineIncidence>(triangles, blocking);
+            let same = reference == candidate;
+            eprintln!(
+                "SPHERE_ATLAS_INLINE_INCIDENCE triangles={} regions={} ordered_flood_equal={same}",
+                triangles.len(),
+                reference.len(),
+            );
+            reference
+        }
+    };
+    let centroid = |triangle: &[usize; 3]| -> Vec3 {
+        vertices.positions[triangle[0]]
+            .add(vertices.positions[triangle[1]])
+            .add(vertices.positions[triangle[2]])
+            .scale(1.0 / 3.0)
+    };
     if brep_geometry::env_read::var("BREP_DEBUG_SPHERE_CHARTS").is_ok() {
         let mut present: rustc_hash::FxHashSet<(usize, usize)> = rustc_hash::FxHashSet::default();
         for triangle in triangles {
@@ -1028,3 +1609,5 @@ fn material_regions(
     }
     keep
 }
+
+

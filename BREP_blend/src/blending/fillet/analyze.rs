@@ -130,7 +130,7 @@ pub fn into_face_direction(
 /// for the ordinary probe. Square corners keep their existing rollover probe
 /// and diagnostic paths.
 fn skew_planar_probe_on(first: &FaceRecord, second: &FaceRecord) -> bool {
-    if !switch!("BREP_FILLET_NARROW_PLANAR_PROBE", false) {
+    if !switch!("BREP_FILLET_NARROW_PLANAR_PROBE", true) {
         return false;
     }
     let normal = |face: &FaceRecord| match face.surface.analytic() {
@@ -1745,7 +1745,7 @@ fn support_extent_pass(
     // a convex edge's overrun has its own admission below, and its cusped
     // ends keep the free end when no taper is planned (the network refuses a
     // concave one instead, `blend/network.rs`).
-    if !cross.convex && crate::blend::taper_runout::taper_runout_on() && crate::blend::relief::relief_enabled() {
+    if !cross.convex && crate::blend::taper_runout::taper_runout_switch() && crate::blend::relief::relief_switch() {
         if let Some(edge) = solid.edges.iter().find(|edge| edge.id == edge_id) {
             let tapered = (0..=SAMPLES).all(|step| {
                 let bits = overrun_faces[step];
@@ -2018,7 +2018,12 @@ fn revolution_interference_certificate(
 /// on, `=0`/`off` off; ON by default since lane N's promotion (2026-10-28).
 const BAND_CERT_DEFAULT: bool = true;
 
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn interference_band_cert_on() -> bool {
+    interference_band_cert_switch()
+}
+
+pub(crate) fn interference_band_cert_switch() -> bool {
     switch!("BREP_INTERFERENCE_BAND_CERT", BAND_CERT_DEFAULT)
 }
 
@@ -3011,7 +3016,7 @@ fn check_blend_interference_uncached(
     // Lane N row 1: bands that are arc extrusions, partial revolutions or
     // corner patches, each in a convex region every original face is cleared
     // of exactly (`band_interference_certificate`); anything else samples.
-    if interference_band_cert_on() {
+    if interference_band_cert_switch() {
         let cert_timing = crate::blend::BlendTimer::start("timing.interference.band_cert_ms");
         let band = policy.pcurve_consistency.min(policy.intersection_fit) / 10.0;
         let fresh_ids: Vec<u64> = fresh.iter().map(|edge| edge.id).collect();
@@ -4183,9 +4188,27 @@ impl PlanarRegion {
     /// The first boundary edge other than `except` that the segment
     /// `from → to` crosses, nearest `from`: where a contact run from the
     /// blended edge leaves the face.
+    ///
+    /// A segment through a shared sample point between two of the polygon's
+    /// segments can round to just past the end of each. With
+    /// [`crossing_at_sample_on`] a crossing within a hair of either end of a
+    /// segment counts.
     pub(super) fn first_crossing(&self, from: Vec3, to: Vec3, except: u64) -> Option<u64> {
         let (a, b) = (self.flat(from), self.flat(to));
         let r = (b.0 - a.0, b.1 - a.1);
+        let slack = if crossing_at_sample_on() { 1e-9 } else { 0.0 };
+        let found = self.crossing_within(a, r, except, slack);
+        if slack > 0.0 && brep_geometry::env_read::var_os("BREP_DEBUG_CROSSING_AT_SAMPLE").is_some() {
+            let strict = self.crossing_within(a, r, except, 0.0);
+            if strict != found {
+                // `BREP_DEBUG_CROSSING_AT_SAMPLE=1` reports each crossing the slack alone finds.
+                eprintln!("crossing at sample: from {from:?} to {to:?}: {strict:?} -> {found:?}");
+            }
+        }
+        found
+    }
+
+    fn crossing_within(&self, a: (f64, f64), r: (f64, f64), except: u64, slack: f64) -> Option<u64> {
         self.segments
             .iter()
             .filter(|segment| segment.2 != except)
@@ -4198,11 +4221,19 @@ impl PlanarRegion {
                 let (ex, ey) = (cx - a.0, cy - a.1);
                 let lambda = (ex * s.1 - ey * s.0) / denominator;
                 let mu = (ex * r.1 - ey * r.0) / denominator;
-                ((0.0..=1.0).contains(&lambda) && (0.0..=1.0).contains(&mu)).then_some((lambda, edge))
+                ((0.0..=1.0).contains(&lambda) && (-slack..=1.0 + slack).contains(&mu)).then_some((lambda, edge))
             })
             .min_by(|x, y| x.0.total_cmp(&y.0))
             .map(|(_, edge)| edge)
     }
+}
+
+/// `BREP_FILLET_CROSSING_AT_SAMPLE` (default on): [`PlanarRegion::first_crossing`]
+/// counts a crossing within a hair of a segment's end, so a run through a
+/// shared sample point of the boundary polygon (a station half way round a
+/// turned rim) still finds the edge it leaves the face across.
+pub(super) fn crossing_at_sample_on() -> bool {
+    switch!("BREP_FILLET_CROSSING_AT_SAMPLE", true)
 }
 
 /// `BREP_FILLET_ROLLOVER_BUILD`: the rollover row's second

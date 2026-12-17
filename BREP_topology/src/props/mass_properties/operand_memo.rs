@@ -4,8 +4,6 @@
 use super::{face_set_identity, BrepSolid, FaceSetIdentity, MassProperties};
 use crate::env_read::Mode;
 
-pub(super) const SWITCH: &str = "BREP_BOOLEAN_OPERAND_MASS_MEMO";
-
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Reading {
     identity: FaceSetIdentity,
@@ -14,9 +12,8 @@ pub(super) struct Reading {
 }
 
 fn policy(solid: &BrepSolid) -> Option<Mode> {
-    if !switch!("BREP_BOOLEAN_OPERAND_MASS_MEMO", true)
-        || solid.kind != crate::BodyKind::Solid
-        || !super::solid_props::mass_memo_policy_is_stable(Some(SWITCH))
+    if solid.kind != crate::BodyKind::Solid
+        || !super::solid_props::mass_memo_policy_is_stable(None)
         || crate::profile::profile_enabled()
         // These diagnostics compare a fresh reading with another route.
         || super::solid_props::full_one_read_mode() == Mode::Check

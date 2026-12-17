@@ -27,7 +27,7 @@ pub mod stations;
 #[path = "sweep_topology/rib.rs"]
 pub mod rib;
 
-pub use extrude::extrude_profile_brep;
+pub use extrude::{extrude_profile_brep, extrude_profile_brep_per_curve};
 pub use crate::curve::{curve_to_plane_parameters, parameter_line};
 pub use extrude::profile_area;
 
@@ -44,6 +44,7 @@ pub use sweep::{
     sweep_profile_along_chain_with_stations, sweep_profile_along_chain_with_stations_reported,
     sweep_profile_along_path, sweep_profile_along_path_anchored,
     sweep_profile_helix, sweep_profile_twisted, sweep_profile_twisted_anchored, sweep_profile_twisted_within,
+    sweep_profile_twisted_with_smooth_side,
     sweep_profile_twisted_scaled, BendStation,
     ProfileAnchor, SectionPlacement, SweepClosure, SweptChain, SWEEP_TIGHT_BEND_REFUSAL,
 };

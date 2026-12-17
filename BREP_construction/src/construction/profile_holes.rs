@@ -63,12 +63,12 @@ fn inside(point: [f64; 2], polygon: &[[f64; 2]]) -> bool {
     crossings % 2 == 1
 }
 
-/// `BREP_PROFILE_HOLE_TOUCHING` (default off; `=1` builds it): a hole that touches the outer loop at isolated
+/// `BREP_PROFILE_HOLE_TOUCHING` (default on; `=0` off): a hole that touches the outer loop at isolated
 /// points without crossing it (suite `constructions/curved-profile-touching-itself`: a square with a round hole
 /// touching its side) is taken, not refused as outside; the solid touches itself along a line (extruded) or round
 /// a circle (revolved), and the hole is cut from the outer loop's solid by a boolean.
 fn hole_touching_enabled() -> bool {
-    crate::switch!("BREP_PROFILE_HOLE_TOUCHING", false)
+    crate::switch!("BREP_PROFILE_HOLE_TOUCHING", true)
 }
 
 /// Check the loops (each closed, end to start, within `tolerance`), find their common plane (Newell's normal of

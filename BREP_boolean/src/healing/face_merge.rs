@@ -782,9 +782,8 @@ fn coextrusion_pair(
         }
         return Ok(None);
     }
-    let certified_on = crate::switch!("BREP_COEXTRUSION_CERTIFIED_APART", true);
     let certified_check = crate::switch!("BREP_COEXTRUSION_CERTIFIED_APART_CHECK", false);
-    if (certified_on || certified_check) && profile_a.degree > 1 && profile_b.degree > 1 {
+    if profile_a.degree > 1 && profile_b.degree > 1 {
         // A finite complete profile-crossing cover excludes a shared arc.
         // The sampling band can call two shallowly crossing profiles equal;
         // merging them would replace distinct wall patches by one carrier.
@@ -794,10 +793,10 @@ fn coextrusion_pair(
         };
         if let Some(crossings) = crossings {
             if certified_check {
-                eprintln!("COEXTRUSION_CERTIFIED_APART faces={}x{} crossings={} applied={certified_on}",
+                eprintln!("COEXTRUSION_CERTIFIED_APART faces={}x{} crossings={} applied=true",
                     older.id, newer.id, crossings.len());
             }
-            if certified_on { return Ok(None); }
+            return Ok(None);
         }
     }
     let union = [
@@ -890,7 +889,7 @@ pub fn transfer_affine_planar_pcurve(
     let vv = target.dv.dot(target.dv);
     let determinant = uu * vv - uv * uv;
     let mut transferred = curve.clone();
-    for control in &mut transferred.control_points {
+    for control in transferred.control_points_mut() {
         if !control.w.is_finite() || control.w.abs() <= 1e-300 { return None; }
         let point = source.origin
             .add(source.du.scale(control.x / control.w - source.u0))
@@ -1010,7 +1009,7 @@ fn stitch_cone_apex(
         } else {
             point.y = from.y;
         }
-        pcurve.control_points[slot] = Vec4::from_point(point, weight);
+        pcurve.control_points_mut()[slot] = Vec4::from_point(point, weight);
         Ok(point)
     };
     let arriving = snapped(&mut coedges[index].pcurve, true)?;
@@ -1045,7 +1044,12 @@ impl SharedParameterSpace<'_> {
     }
 }
 
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn shared_trim_certificate_enabled() -> bool {
+    shared_trim_certificate_enabled_switch()
+}
+
+pub(crate) fn shared_trim_certificate_enabled_switch() -> bool {
     switch!(live "BREP_FACE_MERGE_TRIM_CERT", true)
 }
 
@@ -1061,7 +1065,12 @@ pub fn shared_trim_certificate_enabled() -> bool {
 /// wall under a rim fillet closes on fewer turns of the cylinder than it
 /// does on the split wall (the offset shell's own sensitivity to where the
 /// rim blend's carrier starts; it already fails some turns of the split one).
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn seam_reseam_enabled() -> bool {
+    seam_reseam_enabled_switch()
+}
+
+pub(crate) fn seam_reseam_enabled_switch() -> bool {
     switch!(live "BREP_FACE_MERGE_RESEAM", true)
 }
 
@@ -1565,7 +1574,7 @@ pub fn try_merge_pair_lanes(
                         // proved periodic seam. An interior partition stays
                         // between faces; retaining it here creates a slit.
                         let proved = periodic_shared_trim(space, first, second);
-                        if shared_trim_certificate_enabled() && !proved
+                        if shared_trim_certificate_enabled_switch() && !proved
                         { decline!(older, newer); }
                         if proved {
                             seam_pairs.push((first.id, second.id, first.edge_id));
@@ -1574,7 +1583,7 @@ pub fn try_merge_pair_lanes(
                         }
                         continue;
                     }
-                } else if shared_trim_certificate_enabled() {
+                } else if shared_trim_certificate_enabled_switch() {
                     decline!(older, newer);
                 }
             }
@@ -2266,7 +2275,7 @@ fn turn_carrier_into_gap(
             let [t0, t1] = coedge.pcurve.domain().ok()?;
             let mid = coedge.pcurve.evaluate((t0 + t1) / 2.0).ok()?.x;
             let shift = if mid >= seam { u_domain[0] - seam } else { u_domain[1] - seam };
-            for point in &mut coedge.pcurve.control_points {
+            for point in coedge.pcurve.control_points_mut() {
                 point.x += shift * point.w;
             }
         }
@@ -3088,14 +3097,6 @@ pub fn boundary_area_checks() -> (usize, usize) {
     BOUNDARY_AREA_CHECKS.with(|counts| counts.get())
 }
 
-/// `BREP_MERGE_AREA_BOUNDARY` (default on; `=0` restores the surface integration): the partial-turn lane's area
-/// check reads the three areas as boundary integrals first
-/// ([`translational_boundary_area`]) and integrates over the surfaces only
-/// when that reading cannot admit the merge.
-fn boundary_area_check_on() -> bool {
-    switch!("BREP_MERGE_AREA_BOUNDARY", true)
-}
-
 /// How far below the area check's 5e-3 the boundary reading must find the
 /// merged face's area from the two parts' before it admits the merge unread
 /// by the surface integration: a tenth of the bar. The boundary reading is
@@ -3109,11 +3110,11 @@ const BOUNDARY_AREA_SETTLED: f64 = 1e-7;
 /// Whether the boundary reading admits `merged` as the two parts' combined
 /// area: all three faces read, and the merged area within
 /// [`BOUNDARY_AREA_ADMIT`] of the sum. `false` decides nothing; the caller
-/// then integrates as it always did, so a merge is never declined here.
+/// then integrates as it always did, so a merge is never declined here. The
+/// partial-turn lane's area check reads the three areas this way first
+/// ([`translational_boundary_area`]) and integrates over the surfaces only
+/// when that reading cannot admit the merge.
 fn boundary_areas_agree(older: &FaceRecord, newer: &FaceRecord, merged: &FaceRecord) -> bool {
-    if !boundary_area_check_on() {
-        return false;
-    }
     let agreed = (|| {
         let expected = translational_boundary_area(older)? + translational_boundary_area(newer)?;
         let actual = translational_boundary_area(merged)?;
@@ -3159,7 +3160,9 @@ fn translational_boundary_area(face: &FaceRecord) -> Option<f64> {
         return None;
     }
     let closed = surface.closed_directions().ok()?;
-    if closed != (false, false) && !(boundary_area_closed_on() && loops_close_in_the_chart(face)?) {
+    // A face on a carrier closed in u (a full cylinder) is read when every
+    // one of its loops closes in the carrier's own chart.
+    if closed != (false, false) && !loops_close_in_the_chart(face)? {
         return None;
     }
     // One sweep vector, equal weights across each row, and along u weights
@@ -3275,15 +3278,6 @@ fn translational_boundary_area(face: &FaceRecord) -> Option<f64> {
     ((fine - coarse).abs() <= fine.abs() * BOUNDARY_AREA_SETTLED && fine.is_finite()).then_some(fine)
 }
 
-/// `BREP_MERGE_AREA_BOUNDARY_CLOSED` (default on since 2026-11-19; `=0` leaves
-/// every closed carrier to the surface integration): [`translational_boundary_area`]
-/// also reads a face on a carrier closed in u (a full cylinder) when every
-/// one of its loops closes in the carrier's own chart
-/// ([`loops_close_in_the_chart`]).
-fn boundary_area_closed_on() -> bool {
-    switch!("BREP_MERGE_AREA_BOUNDARY_CLOSED", true)
-}
-
 /// Whether every loop of `face` closes in its carrier's parameter chart:
 /// each coedge's pcurve ends within a billionth of the chart's width of
 /// where the next one starts, in both parameters.
@@ -3319,16 +3313,15 @@ fn loops_close_in_the_chart(face: &FaceRecord) -> Option<bool> {
     Some(true)
 }
 
-/// `BREP_MERGE_DECLINE_MEMO` (default on, `0` off): a pair whose content was declined
-/// before is declined unread. Off under the reading memo's hatch
-/// (`BREP_READING_MEMO=0`) and the merge's own trace (`BREP_DEBUG_MERGE`).
 /// The most coedges a pair may hold, both faces together, for the decline
 /// memo to read its identity.
 const DECLINE_MEMO_COEDGES: usize = 32;
 
+/// A pair whose content was declined before is declined unread. Off under the
+/// reading memo's hatch (`BREP_READING_MEMO=0`) and the merge's own trace
+/// (`BREP_DEBUG_MERGE`).
 fn decline_memo_on() -> bool {
-    switch!("BREP_MERGE_DECLINE_MEMO", true)
-        && crate::reading_memo::memo_on()
+    crate::reading_memo::memo_on()
         && brep_geometry::env_read::var_os("BREP_DEBUG_MERGE").is_none()
 }
 
@@ -3402,10 +3395,11 @@ fn pair_identity(
     lane.f64(tolerance);
     lane.f64(same_carrier_area_tolerance_ratio);
     // The two process switches the pair test reads: a decline stored under
-    // one setting is not the reading under the other.
-    lane.bool(shared_trim_certificate_enabled());
+    // one setting is not the reading under the other. The boundary area
+    // check is always on; its bit stays so the keys keep their values.
+    lane.bool(shared_trim_certificate_enabled_switch());
     lane.bool(brep_geometry::env_read::var("BREP_FULL_TURN_MERGE").as_deref() == Ok("0"));
-    lane.bool(boundary_area_check_on());
+    lane.bool(true);
     for coedge in uses() {
         let edge = edges[&coedge.edge_id];
         lane.usize(rank(&coedge_ids, coedge.id));
@@ -4068,7 +4062,7 @@ pub fn merge_faces_within(
     if joints.is_empty() {
         return Ok((result, carried_by));
     }
-    let result = crate::coalesce::merge_curve_continuation_edges_at(&result, tolerance, &joints)?;
+    let result = crate::coalesce::merge_curve_continuation_edges_owned(result, tolerance, Some(&joints))?;
     Ok((result, carried_by))
 }
 

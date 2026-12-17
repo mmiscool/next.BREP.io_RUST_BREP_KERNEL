@@ -1260,7 +1260,7 @@ fn chain_pieces(
             .unit_tangent(t1, t0, t1)
             .map_err(|error| format!("tube: path piece {index}: {error}"))?;
         if end_tangent.sub(tangent).length() <= 1e-9 {
-            pieces.push(extrude_profile_brep(&section, tangent, end.sub(start).length())?);
+            pieces.push(crate::extrude_profile_brep_per_curve(&section, tangent, end.sub(start).length())?);
             continue;
         }
         // A bend: revolve the section about the arc's own axis, through the
@@ -1309,7 +1309,7 @@ fn stitch_pieces(pieces: &[BrepSolid], joints: &[Vec3], radius: f64) -> BrepSoli
 /// Concatenate `pieces` into ONE shell, leaving out every face `dropped` names,
 /// so the rims those faces bounded become one-use edges for [`sew_solid`] to
 /// pair. Ids are offset per piece so nothing collides.
-fn stitch_faces(pieces: &[BrepSolid], dropped: &dyn Fn(&BrepSolid, &crate::FaceRecord) -> bool) -> BrepSolid {
+pub(super) fn stitch_faces(pieces: &[BrepSolid], dropped: &dyn Fn(&BrepSolid, &crate::FaceRecord) -> bool) -> BrepSolid {
     let interior = |solid: &BrepSolid, face: &crate::FaceRecord| -> bool { dropped(solid, face) };
     let mut out = pieces[0].clone();
     out.vertices.clear();

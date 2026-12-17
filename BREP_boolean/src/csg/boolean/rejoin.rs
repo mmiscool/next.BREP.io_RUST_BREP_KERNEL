@@ -24,7 +24,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 /// later reference would read the joined body differently.
 pub(super) fn rejoin_unless_referenced(merged: BrepSolid, options: &BooleanOptions, tolerance: f64) -> BrepSolid {
     let Some(later) = &options.seam_rejoin_later_references else { return merged };
-    if merged.kind == crate::BodyKind::Cellular || !crate::face_merge::seam_reseam_enabled() {
+    if merged.kind == crate::BodyKind::Cellular || !crate::face_merge::seam_reseam_enabled_switch() {
         return merged;
     }
     let Ok(Some((joined, joins))) =
@@ -32,7 +32,7 @@ pub(super) fn rejoin_unless_referenced(merged: BrepSolid, options: &BooleanOptio
     else {
         return merged;
     };
-    let Ok(joined) = crate::merge_curve_continuation_edges(&joined, tolerance) else { return merged };
+    let Ok(joined) = crate::coalesce::merge_curve_continuation_edges_owned(joined, tolerance, None) else { return merged };
     if !joined.validate().is_empty() {
         return merged;
     }

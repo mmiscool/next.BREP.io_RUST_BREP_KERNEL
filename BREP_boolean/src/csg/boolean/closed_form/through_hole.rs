@@ -166,6 +166,7 @@ fn control_points(controls: impl Iterator<Item = Vec4>, into: &mut Vec<Vec3>) ->
 /// an untouched parallel cylinder beside the new wall ends without meshing,
 /// so the rule answers those calls too; without it they are left to the
 /// pipeline (see `crossings`).
+#[allow(deprecated)] // calls a reader deprecated in 0.40.0 until it is removed
 fn carriers_apart_certificate() -> bool {
     crate::soundness::analytic_body::carriers_apart_enabled()
 }

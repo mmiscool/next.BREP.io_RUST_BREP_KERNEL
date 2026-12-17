@@ -7,6 +7,24 @@ const MAX_RUNNER_RESTARTS: u32 = 1;
 // --- Scene feed (R10) -------------------------------------------------
 
 impl EngineState {
+    pub fn weldment_state(&self) -> brep_kernel::feature_pipeline::weldment::State {
+        self.history.document_block("weldment").cloned()
+            .and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+    }
+
+    pub fn set_weldment_state(&mut self, state: brep_kernel::feature_pipeline::weldment::State) -> Result<(), String> {
+        if let Some(reason) = self.history.locked() { return Err(reason.to_owned()); }
+        let features: Vec<_> = (0..self.history_len()).map(|i|
+            (self.feature_id_at(i).unwrap_or_default(), self.feature_type_at(i).unwrap_or_default())).collect();
+        state.boundary(features.iter().map(|(id, kind)| (id.as_str(), kind.as_str())))?;
+        if self.weldment_state() != state {
+            let block = (state != Default::default()).then(|| serde_json::json!(state));
+            self.history.set_document_block("weldment", block, None);
+            self.rerun_history();
+        }
+        Ok(())
+    }
+
     /// Run a whole history and reconcile the display scene (R10 incremental):
     /// reused solids keep their buffers, the rest re-tessellate. Returns the build
     /// report JSON (`{featureErrors, unresolved, displayErrors}`). Marks dirty.
@@ -863,6 +881,8 @@ impl EngineState {
         // open chain — the reported single line) still has something to draw.
         self.sketch_paths = report.paths.clone();
         self.member_cuts = report.member_cuts.clone();
+        self.identify_drilled_feet();
+        self.member_bends = report.member_bends.clone();
         self.weld_records = report.weld_records.clone();
         self.weld_path_limits = report.weld_path_limits.clone();
         self.groove_fills = if report.feature_errors.is_empty() && report.unresolved.is_empty() {
@@ -1767,6 +1787,10 @@ impl EngineState {
     /// address.
     pub fn delete_feature_at(&mut self, index: usize) -> String {
         if index < self.history.len() {
+            if let Some(refusal) = self.repeated_sheet_removal_refusal(index) {
+                self.push_notice(refusal);
+                return self.history_report_json();
+            }
             self.history.remove_feature(index);
             let step = self
                 .history
@@ -1775,6 +1799,17 @@ impl EngineState {
             self.history.set_rollback(step);
         }
         self.rerun_history()
+    }
+
+    fn repeated_sheet_removal_refusal(&self, index: usize) -> Option<String> {
+        let block = self.history.pcb_block()?;
+        block.get("repeated_hierarchy")?;
+        let id = self.feature_id_at(index)?;
+        let board = brep_ecad_core::Document::from_value(block.clone()).ok()?;
+        let component = board.components.iter().find(|component| {
+            component.part.as_ref().and_then(|part| part.instance.as_deref()) == Some(id.as_str())
+        })?;
+        board.repeated_component_removal_refusal(component.id)
     }
 
     /// Move feature `index` one slot up/down (reorder), keeping it selected.

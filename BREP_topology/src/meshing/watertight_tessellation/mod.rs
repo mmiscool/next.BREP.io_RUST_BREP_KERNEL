@@ -22,13 +22,28 @@ mod profile;
 pub mod triangulate;
 mod periodic;
 mod edge_sampling;
+mod display_cylinder;
+mod display_cylinder_memo;
+pub use display_cylinder::{
+    partial_cylinder_display, partial_revolution_display, tessellate_native_viewport,
+    tessellate_with_revolution_viewport,
+    PartialCylinderDisplay, PartialRevolutionDisplay, ViewportTessellation,
+};
 pub mod chord_budget;
+pub mod chord_audit;
+mod spline_chord_audit;
 pub use chord_budget::{sample_edge_polyline_checked, EdgeChordError, EdgeChordFailure, TessellationError};
 mod face_tess;
 mod cone;
 mod ruled_band;
+mod torus_band;
+mod trimmed_torus;
+mod rational_trim;
+mod skew_cone_trim;
+mod certified_trim;
 mod orient;
 mod sphere_atlas;
+mod sphere_certificate;
 pub mod pole_patch;
 pub mod rectangle;
 mod stride_encode;
@@ -56,7 +71,12 @@ use rectangle::*;
 /// - [`orient`]: two faces that emit the same triangle (the tip of a sliver between
 ///   two surfaces tangent at a pinch, spanned by the same three shared samples) are a
 ///   zero-thickness slab, and both copies are dropped before orientation.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn pinch_cusp_enabled() -> bool {
+    pinch_cusp_switch()
+}
+
+pub(crate) fn pinch_cusp_switch() -> bool {
     crate::switch!("BREP_TESS_PINCH_CUSP", true)
 }
 
@@ -69,14 +89,25 @@ pub fn pinch_cusp_enabled() -> bool {
 /// [`orient`] moves one vertex of each such pair a few float spacings along its tangent
 /// plane, never one an edge sample shares, never by more than a tenth of its triangles'
 /// heights.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn single_precision_twins_enabled() -> bool {
+    single_precision_twins_switch()
+}
+
+pub(crate) fn single_precision_twins_switch() -> bool {
     crate::switch!("BREP_TESS_SINGLE_PRECISION_TWINS", true)
 }
 
 pub use face_tess::triangulate_planar_region;
-pub use orient::{tessellate_brep_watertight, tessellate_brep_watertight_checked};
+pub use orient::{
+    tessellate_brep_for_export, tessellate_brep_watertight, tessellate_brep_watertight_checked,
+    MAX_EXPORT_MESH_TRIANGLES,
+};
 pub use face_memo::clear as clear_face_memo;
+// `scan_mesh_enabled` is deprecated (always on) and still re-exported until 0.41.0.
+#[allow(deprecated)]
 pub use scan_mesh::{enabled as scan_mesh_enabled, take_counts as take_scan_mesh_counts, ScanMeshScope};
+pub(crate) use scan_mesh::scan_mesh_switch;
 pub use stride_encode::tessellate_brep_watertight_face_stride_keyed;
 pub use stride_encode::{
     sample_edge_polylines, sample_edges_encoded, tessellate_brep_watertight_face_stride,

@@ -72,7 +72,7 @@
 
 use crate::feature_pipeline::features::common;
 use crate::feature_pipeline::{FeatureContext, FeatureRefusal, FeatureResult};
-use crate::{extrude_profile_brep, make_arc, make_line, revolve_profile_brep_named_seamed, sew_solid, BrepSolid, NurbsCurve, Vec3};
+use crate::{make_arc, make_line, revolve_profile_brep_named_seamed, sew_solid, BrepSolid, NurbsCurve, Vec3};
 
 /// The section option that selects this lane.
 pub(super) const SECTION_RECTANGLE: &str = "Rectangle";
@@ -930,7 +930,7 @@ fn piece_solid(piece: &Piece, index: usize, normal: Vec3, s: &Section, prefix: &
                 let (r0, r1) = (corner(s.a_min, *head), corner(s.a_min, *tail));
                 let (l0, l1) = (corner(s.a_max, *head), corner(s.a_max, *tail));
                 let profile = vec![make_line(r0, r1)?, make_line(r1, l1)?, make_line(l1, l0)?, make_line(l0, r0)?];
-                let mut solid = extrude_profile_brep(&profile, normal, s.b_max - s.b_min)?;
+                let mut solid = crate::extrude_profile_brep_per_curve(&profile, normal, s.b_max - s.b_min)?;
                 let names = [side(label, "Right"), cap(1), side(label, "Left"), cap(0), side(label, "Bottom"), side(label, "Top")];
                 super::name_faces(&mut solid, &names);
                 Ok(solid)
@@ -938,7 +938,7 @@ fn piece_solid(piece: &Piece, index: usize, normal: Vec3, s: &Section, prefix: &
                 let start = origin.add(tangent.scale(station(*origin, *tangent, left, 0.0, *head)));
                 let length = station(*origin, *tangent, left, 0.0, *tail) - station(*origin, *tangent, left, 0.0, *head);
                 let (curves, roles) = section_curves(start, left, normal, s)?;
-                let mut solid = extrude_profile_brep(&curves, *tangent, length)?;
+                let mut solid = crate::extrude_profile_brep_per_curve(&curves, *tangent, length)?;
                 let mut names: Vec<String> = roles.iter().map(|role| side(label, role)).collect();
                 names.push(cap(0));
                 names.push(cap(1));
@@ -969,7 +969,7 @@ fn piece_solid(piece: &Piece, index: usize, normal: Vec3, s: &Section, prefix: &
                 let (left_wall, l1) = wall(s.a_max)?;
                 let (r0, l0) = (at(s.a_min), at(s.a_max));
                 let profile = vec![right, make_line(r1, l1)?, left_wall.reversed()?, make_line(l0, r0)?];
-                let mut solid = extrude_profile_brep(&profile, normal, s.b_max - s.b_min)?;
+                let mut solid = crate::extrude_profile_brep_per_curve(&profile, normal, s.b_max - s.b_min)?;
                 let names = [side(label, "Right"), cap(1), side(label, "Left"), cap(0), side(label, "Bottom"), side(label, "Top")];
                 super::name_faces(&mut solid, &names);
                 return Ok(solid);

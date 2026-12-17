@@ -150,6 +150,14 @@ mod intersect;
 mod sphere_cylinder_tangent;
 #[path = "analytic_surface/revolution.rs"]
 mod revolution;
+#[path = "analytic_surface/partial_cylinder.rs"]
+mod partial_cylinder;
+pub use partial_cylinder::{partial_cylinder_output_mode, recognize_partial_cylinder, PartialCylinder};
+#[path = "analytic_surface/partial_cone_torus.rs"]
+mod partial_cone_torus;
+pub use partial_cone_torus::{
+    PartialConeTorus, PartialConeTorusKind, partial_cone_torus_output_mode, recognize_partial_cone_torus,
+};
 
 pub use intersect::{intersect_analytic_pair, plane_ruled_section_arc};
 pub use intersect::{intersect_analytic_pair_with, ruled_gate, ruled_gate_census, RuledGate};
@@ -161,16 +169,6 @@ pub(crate) use extrusion::ReducedProfile;
 pub use revolution::{revolution_structure, RevolutionStructure};
 pub use revolution::circumcenter;
 pub use recognition::generatrix_is_meridional_half_ray;
-
-/// `BREP_REVOLUTION_HELD_GENERATRIX` (default on; `=0` reads the generatrix
-/// afresh every call): a general revolution's closed form projects onto the
-/// generatrix held on its surface ([`NurbsSurface::held_revolution_generatrix`])
-/// with its seed samples, for the same answer, bit for bit, as projecting onto
-/// the bare curve, which hashes the curve's content into the seed cache on
-/// every call. The meridional test the closed form needs is held with it.
-fn held_generatrix_enabled() -> bool {
-    crate::switch!("BREP_REVOLUTION_HELD_GENERATRIX", true)
-}
 
 /// `BREP_REVOLUTION_FOOT_POLISH` (default OFF): every projection onto a
 /// general revolution takes its foot on to the stationary point
@@ -331,7 +329,7 @@ impl AnalyticSurface {
             } => {
                 // The surface's own revolution projects through its held generatrix:
                 // the same seed samples, read without hashing the curve on every call.
-                let held = if held_generatrix_enabled() { surface.held_revolution_generatrix(self) } else { None };
+                let held = surface.held_revolution_generatrix(self);
                 let held = match held {
                     Some(held) => Some(held?),
                     None if !generatrix_is_meridional_half_ray(generatrix, frame) => return None,

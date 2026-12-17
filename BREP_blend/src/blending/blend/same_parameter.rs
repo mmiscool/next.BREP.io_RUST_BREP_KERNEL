@@ -129,7 +129,10 @@ fn same_parameter_trims_unread(input: &BrepSolid, result: &mut BrepSolid) -> usi
         .iter()
         .map(|edge| (edge.id, (edge.curve.clone(), edge.t0, edge.t1, edge.degenerate)))
         .collect();
-    if brep_geometry::env_read::var_os("BREP_DEBUG_SAME_PARAMETER").is_some() {
+    // Read once per call, not per trim (a measurable share of a blend's
+    // same-parameter pass, 2026-12-15).
+    let debug = brep_geometry::env_read::var_os("BREP_DEBUG_SAME_PARAMETER").is_some();
+    if debug {
         eprintln!("SAME_PARAMETER call: {} faces, diagonal {diagonal:.3}, target {target:.3e}", result.shells.iter().map(|s| s.faces.len()).sum::<usize>());
     }
     let mut rebuilt = 0;
@@ -153,6 +156,12 @@ fn same_parameter_trims_unread(input: &BrepSolid, result: &mut BrepSolid) -> usi
                 if *degenerate {
                     continue;
                 }
+                // Only an iso-line trim is ever rebuilt below, so without the
+                // debug report a trim off its row needs neither read: same
+                // result, a fifth of the pass's gap reads saved.
+                if !debug && iso_line(&coedge.pcurve).is_none() {
+                    continue;
+                }
                 // Read at two counts with no common station but the ends: a
                 // trim interpolated at even fractions (the kept rim of an
                 // edge-preserving blend, at its march's 64) meets the edge at
@@ -160,7 +169,6 @@ fn same_parameter_trims_unread(input: &BrepSolid, result: &mut BrepSolid) -> usi
                 // only between them.
                 let Some(old) = matched_gap(&surface, &coedge.pcurve, curve, *t0, *t1, coedge.forward, 64) else { continue };
                 let Some(old) = matched_gap(&surface, &coedge.pcurve, curve, *t0, *t1, coedge.forward, 97).map(|odd| old.max(odd)) else { continue };
-                let debug = brep_geometry::env_read::var_os("BREP_DEBUG_SAME_PARAMETER").is_some();
                 if debug && old > 2e-7 && iso_line(&coedge.pcurve).is_none() {
                     eprintln!(
                         "SAME_PARAMETER edge {} face {} surface ({}, {}) {}x{} edge degree {} controls {} pcurve degree {} controls {} old {old:.3e} geometric {:.3e} not an iso line",

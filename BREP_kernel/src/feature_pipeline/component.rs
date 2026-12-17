@@ -629,6 +629,7 @@ pub fn enforce_reference_fence(
             | "WAYPOINT"
             | "SP"
             | "SPLINE"
+            | "WELDMENT.CUT"
     ) || super::features::weld::is_weld_type(feature_type)
     {
         return Ok(());

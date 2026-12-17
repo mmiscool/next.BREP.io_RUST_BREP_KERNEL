@@ -44,7 +44,7 @@ pub fn with_exact_sections<T>(action: impl FnOnce() -> T) -> T {
 
 pub(crate) fn exact_sections() -> bool {
     // (off by the switch, the default path reads only that cached flag)
-    super::dedicated::dedicated_booleans_on() && EXACT_SECTIONS.with(std::cell::Cell::get)
+    super::dedicated::dedicated_booleans_on_switch() && EXACT_SECTIONS.with(std::cell::Cell::get)
 }
 pub use refusal_welds::refresh_derived_genus;
 pub use inherited::clear_candidate_memo;

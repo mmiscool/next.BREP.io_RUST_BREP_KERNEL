@@ -75,13 +75,51 @@ pub fn linked_part(docs: &mut Documents, name: &str, sources: &[Source]) -> Resu
 #[derive(serde::Deserialize,serde::Serialize)]
 #[cfg_attr(feature="automation",derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields,rename_all="camelCase")]
+pub struct MemberSection {
+    pub profile:String,
+    pub width:Option<f64>,
+    /// Embedded version 1 JSON for a COMPANY section.
+    pub section_data:Option<String>,
+    /// Center, Centroid or a named company datum.
+    pub insertion:Option<String>,
+    pub height:Option<f64>,
+    pub wall:Option<f64>,
+    pub roll:Option<f64>,
+    pub offset_x:Option<f64>,
+    pub offset_y:Option<f64>,
+}
+
+#[derive(serde::Deserialize,serde::Serialize)]
+#[cfg_attr(feature="automation",derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields,rename_all="camelCase")]
+pub struct NodeRule {
+    pub line:String,
+    /// START or END on the named sketch segment.
+    pub end:String,
+    /// PRIORITY, MITER or SQUARE.
+    pub corner:String,
+    pub through:Option<String>,
+    pub gap:Option<f64>,
+}
+
+#[derive(serde::Deserialize,serde::Serialize)]
+#[cfg_attr(feature="automation",derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields,rename_all="camelCase")]
 pub struct Members {
+    /// Replacement section by selected sketch line.
+    pub sections:Option<std::collections::BTreeMap<String,MemberSection>>,
+    /// One rule per meeting node. The layout gap is inherited when omitted.
+    pub corners:Option<Vec<NodeRule>>,
     /// Prefix for generated part names.
     pub name:String,
     /// Local sketch segment names, in butt priority order.
     pub lines:Vec<String>,
     pub profile:String,
-    pub width:f64,
+    pub width:Option<f64>,
+    /// Embedded version 1 JSON for a COMPANY section.
+    pub section_data:Option<String>,
+    /// Center, Centroid or a named company datum.
+    pub insertion:Option<String>,
     pub height:Option<f64>,
     pub wall:Option<f64>,
     pub roll:Option<f64>,
@@ -99,10 +137,34 @@ pub fn create_members(docs:&mut Documents,args:Members) -> Result<Vec<String>,St
     let mut ids = vec![staged.next_feature_id("FL")];
     ids.extend(args.lines.iter().map(|_|staged.next_feature_id("ACOMP")));
     let mut doc = engine.history.request_value();
-    let params = json!({"lines":args.lines,"corner":args.corner,"gap":args.gap.unwrap_or_default(),
-        "section":{"profile":args.profile,"width":args.width,"height":args.height.unwrap_or(20.),
+    let mut params = json!({"lines":args.lines,"corner":args.corner,"gap":args.gap.unwrap_or_default(),
+        "section":{"profile":args.profile,"width":args.width.unwrap_or(40.),"height":args.height.unwrap_or(20.),
         "wall":args.wall.unwrap_or(2.),"roll":args.roll.unwrap_or_default(),
         "offsetX":args.offset_x.unwrap_or_default(),"offsetY":args.offset_y.unwrap_or_default()}});
+    if args.profile=="COMPANY" {
+        params["section"]["sectionData"]=json!(args.section_data.unwrap_or_default());
+        params["section"]["insertion"]=json!(args.insertion.unwrap_or_else(||"Center".into()));
+    }
+    if let Some(sections)=args.sections {
+        for (line,s) in sections {
+            let mut value=json!(s);
+            value.as_object_mut().unwrap().retain(|_,v| !v.is_null());
+            params["sections"][line]=value;
+        }
+    }
+    if let Some(rules)=args.corners.filter(|r| !r.is_empty()) {
+        let mut values=Vec::new();
+        for rule in rules {
+            if !matches!(rule.corner.as_str(),"PRIORITY"|"MITER"|"SQUARE") ||
+                (rule.through.is_some() && rule.corner!="PRIORITY") {
+                return Err("Choose Priority for a through member, Miter for a pair or Square for uncut ends".into());
+            }
+            let mut value=json!(rule);
+            value.as_object_mut().unwrap().retain(|_,v| !v.is_null());
+            values.push(value);
+        }
+        params["corners"]=json!(values);
+    }
     links::members::create(&mut doc,&context,&args.name,&ids,&params)?;
     engine.next_feature_id("FL");
     for _ in &args.lines { engine.next_feature_id("ACOMP"); }
@@ -441,20 +503,87 @@ impl Window {
                 }
             }
         });
-        let number = |key:&str,label:&str,min:f64| FormField { path:vec![key.into()],label:label.into(),
-            group:"Parameters".into(),kind:FieldKind::Number{min,max:1e6,step:1.} };
-        let mut fields = vec![choice("profile","Profile",["TUBE","PIPE","ANGLE","CHANNEL","I_BEAM","FLAT"].map(String::from).to_vec()),
-            number("width","Width or diameter",0.)];
-        if self.values["profile"]!="PIPE" { fields.push(number("height","Height",0.)); }
-        if self.values["profile"]!="FLAT" { fields.push(number("wall","Wall",0.)); }
-        fields.extend([number("roll","Roll (degrees)",-1e6),number("offsetX","Width offset",-1e6),number("offsetY","Height offset",-1e6),
-            choice("corner","Corners",["MITER","BUTT FIRST","BUTT SECOND","SQUARE"].map(String::from).to_vec())]);
-        if self.values["corner"]!="SQUARE" { fields.push(number("gap","Gap",0.)); } else { self.values["gap"]=json!(0); }
-        let spec = FormViewSpec { title:"Member section",subtitle:None,fields:&fields,hidden:None,help:None,banner:None,
-            trailing:None,exit_label:"Cancel",extra:None,rollback:false,hits_prefix:"members:",read_only:engine.history.locked(),picking:None };
-        if form_view(ui,&spec,&mut self.values,None).exit_clicked { self.mode.clear(); return false; }
+        if !Self::section_form(ui,engine,&mut self.values,true) { self.mode.clear(); return false; }
+        self.overrides(ui,engine);
         ui.label("Matching members share a part. Save the assembly to write the part files.");
         ui.add(Button::primary("Create members")).clicked()
+    }
+
+    fn section_form(ui:&mut egui::Ui,engine:&EngineState,values:&mut Value,default:bool) -> bool {
+        let number = |key:&str,label:&str,min:f64| FormField { path:vec![key.into()],label:label.into(),
+            group:"Parameters".into(),kind:FieldKind::Number{min,max:1e6,step:1.} };
+        let mut fields = vec![choice("profile","Profile",["TUBE","PIPE","ANGLE","CHANNEL","I_BEAM","FLAT","COMPANY"].map(String::from).to_vec()),
+            number("width","Width or diameter",0.)];
+        if values["profile"]!="PIPE" { fields.push(number("height","Height",0.)); }
+        if values["profile"]!="FLAT" { fields.push(number("wall","Wall",0.)); }
+        if values["profile"]=="COMPANY" {
+            fields.truncate(1);
+            if !values["insertion"].is_string() { values["insertion"]="Center".into(); }
+            fields.push(choice("insertion","Insertion datum",vec![]));
+            super::stock::editor(ui,engine,values,&mut fields,"create-members");
+        }
+        fields.extend([number("roll","Roll (degrees)",-1e6),number("offsetX","Width offset",-1e6),number("offsetY","Height offset",-1e6)]);
+        if default {
+            fields.push(choice("corner","Corners",["MITER","BUTT FIRST","BUTT SECOND","SQUARE","PRIORITY"].map(String::from).to_vec()));
+            if values["corner"]!="SQUARE" { fields.push(number("gap","Gap",0.)); } else { values["gap"]=json!(0); }
+        }
+        let spec = FormViewSpec { title:"Member section",subtitle:None,fields:&fields,hidden:None,help:None,banner:None,
+            trailing:None,exit_label:if default {"Cancel"} else {"Use default"},extra:None,rollback:false,hits_prefix:"members:",read_only:engine.history.locked(),picking:None };
+        !form_view(ui,&spec,values,None).exit_clicked
+    }
+
+    fn overrides(&mut self,ui:&mut egui::Ui,engine:&EngineState) {
+        let lines=&self.lines;
+        let mut sections=self.values["sections"].take().as_object().cloned().unwrap_or_default();
+        let mut rules=self.values["corners"].take().as_array().cloned().unwrap_or_default();
+        sections.retain(|line,_|lines.contains(line));
+        rules.retain(|rule|lines.iter().any(|l|rule["line"]==l.as_str()) &&
+            (rule["through"].is_null() || lines.iter().any(|l|rule["through"]==l.as_str())));
+        ui.collapsing("Line sections and end rules",|ui| {
+            ui.label("Set one rule per meeting. A continuous rail runs through a T.");
+            for line in lines {
+                ui.collapsing(line,|ui| {
+                    let mut own=sections.contains_key(line);
+                    if ui_kit::checkbox(ui,&mut own,"Override section").changed() && own {
+                        let mut section=self.values.clone();
+                        section.as_object_mut().unwrap().retain(|k,_|!matches!(k.as_str(),"corner"|"gap"|"sections"|"corners"));
+                        sections.insert(line.clone(),section);
+                    }
+                    if !own || sections.get_mut(line).is_some_and(|s|!Self::section_form(ui,engine,s,false)) {
+                        sections.remove(line);
+                    }
+                    for end in ["START","END"] {
+                        ui.push_id(end,|ui| {
+                            let at=rules.iter().position(|v|v["line"]==line.as_str() && v["end"]==end);
+                            let mut active=at.is_some();
+                            if ui_kit::checkbox(ui,&mut active,&format!("Override {end}")).changed() {
+                                if let Some(i)=at { rules.remove(i); }
+                                else { rules.push(json!({"line":line,"end":end,"corner":"PRIORITY","gap":self.values["gap"]})); }
+                            }
+                            if !active { return; }
+                            let i=at.unwrap_or(rules.len()-1);
+                            let rule=&mut rules[i];
+                            egui::ComboBox::from_label("Treatment").selected_text(rule["corner"].as_str().unwrap_or("")).show_ui(ui,|ui| {
+                                for mode in ["PRIORITY","MITER","SQUARE"] { ui.selectable_value(&mut rule["corner"],json!(mode),mode); }
+                            });
+                            if rule["corner"]=="PRIORITY" {
+                                egui::ComboBox::from_label("Through").selected_text(rule["through"].as_str().unwrap_or("Automatic")).show_ui(ui,|ui| {
+                                    ui.selectable_value(&mut rule["through"],Value::Null,"Automatic");
+                                    for l in lines { ui.selectable_value(&mut rule["through"],json!(l),l.as_str()); }
+                                });
+                            } else { rule["through"]=Value::Null; }
+                            let mut gap=rule["gap"].as_f64().unwrap_or_default();
+                            if rule["corner"]!="SQUARE" {
+                                ui.add(egui::DragValue::new(&mut gap).speed(0.1).range(0.0..=1e6).prefix("Gap ").suffix(" mm"));
+                            } else { gap=0.; }
+                            rule["gap"]=json!(gap);
+                        });
+                    }
+                });
+            }
+        });
+        self.values["sections"]=Value::Object(sections);
+        self.values["corners"]=Value::Array(rules);
     }
 
     fn current_source(&self) -> Source {

@@ -66,7 +66,7 @@ pub(super) fn extend_ruled_carrier(
         .iter_mut()
         .flat_map(|loop_record| &mut loop_record.coedges)
     {
-        for control in &mut coedge.pcurve.control_points {
+        for control in coedge.pcurve.control_points_mut() {
             control.y = control.y * v_scale + control.w * v_offset;
         }
     }

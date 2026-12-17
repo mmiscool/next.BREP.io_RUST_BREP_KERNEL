@@ -41,14 +41,24 @@ pub fn torus_tube_on() -> bool {
 /// `BREP_SWEEP_TORUS_TUBE_RESCUE` (on unless =0): a ring's tumbled sweep that
 /// every other route refuses is tried by the tube route before the refusal
 /// is returned.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn torus_tube_rescue_on() -> bool {
+    torus_tube_rescue_on_switch()
+}
+
+pub(crate) fn torus_tube_rescue_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_TORUS_TUBE_RESCUE", true)
 }
 
 /// `BREP_SWEEP_TORUS_TUBE_GRAZING` (on unless =0): a ring the lofted walls
 /// refuse because its grazing curves turn too fast goes to the tube route
 /// before the ring's trim route.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn torus_tube_grazing_on() -> bool {
+    torus_tube_grazing_on_switch()
+}
+
+pub(crate) fn torus_tube_grazing_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_TORUS_TUBE_GRAZING", true)
 }
 

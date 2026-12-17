@@ -88,6 +88,16 @@ pub(crate) struct EmittedFrame {
     /// azimuth run the OTHER way from the stored u parameter, which the
     /// periodic-branch anchor below has to know.
     pub azimuth_sign: f64,
+    pub sector: Option<StoredSector>,
+}
+
+/// Approximate angular branches of a finite source chart. Period lifting uses
+/// these intervals, then the pcurve verifier reads the actual emitted chart.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StoredSector {
+    pub angular_is_u: bool,
+    pub angular_end: f64,
+    pub meridian: Option<(f64, f64)>,
 }
 
 impl EmittedFrame {
@@ -145,6 +155,13 @@ pub(crate) enum EmittedSurface {
     /// A translated spline profile. Emitted v is signed physical distance;
     /// stored chart swaps, offset and scale are transferred to each pcurve.
     Extrusion { profile: NurbsCurve, direction: Vec3, profile_is_u: bool, sweep_start: f64, magnitude: f64 },
+    /// ISO 10303-42's angle about the axis and the original spline parameter.
+    SplineRevolution {
+        frame: brep_geometry::RevolutionFrame,
+        profile: NurbsCurve,
+        angular_range: [f64; 2],
+        angular_is_u: bool,
+    },
 }
 
 impl EmittedSurface {
@@ -196,12 +213,24 @@ impl EmittedSurface {
             ),
             EmittedSurface::Spline => return stored.evaluate_extended(u, v),
             EmittedSurface::Extrusion { profile,direction,.. } => profile.evaluate_extended(u)?.add(direction.scale(v)),
+            EmittedSurface::SplineRevolution { frame, profile, angular_range: [u0, u1], .. } => {
+                let [v0, v1] = profile.domain()?;
+                let v_slack = (v1 - v0) * 1e-8;
+                if !(u0 - 1e-7..=u1 + 1e-7).contains(&u)
+                    || !(v0 - v_slack..=v1 + v_slack).contains(&v)
+                {
+                    return Err("export_step: pcurve left the proved spline-revolution sector".into());
+                }
+                let offset = profile.evaluate(v.clamp(v0, v1))?.sub(frame.origin);
+                frame.origin.add(offset.rotate_about(frame.axis, u))
+            }
         })
     }
 
     fn frame(&self) -> Option<&EmittedFrame> {
         match self {
-            EmittedSurface::Plane { .. } | EmittedSurface::Spline | EmittedSurface::Extrusion { .. } => None,
+            EmittedSurface::Plane { .. } | EmittedSurface::Spline | EmittedSurface::Extrusion { .. }
+            | EmittedSurface::SplineRevolution { .. } => None,
             EmittedSurface::Cylinder { frame, .. }
             | EmittedSurface::Cone { frame, .. }
             | EmittedSurface::Sphere { frame, .. }
@@ -247,7 +276,8 @@ impl EmittedSurface {
                     offset.dot(frame.axis).atan2(rho - major_radius),
                 ))
             }
-            EmittedSurface::Spline | EmittedSurface::Extrusion { .. } => None,
+            EmittedSurface::Spline | EmittedSurface::Extrusion { .. }
+            | EmittedSurface::SplineRevolution { .. } => None,
         }
     }
 
@@ -259,7 +289,8 @@ impl EmittedSurface {
             EmittedSurface::Plane { .. } | EmittedSurface::Spline | EmittedSurface::Extrusion { .. } => (None, None),
             EmittedSurface::Cylinder { .. }
             | EmittedSurface::Cone { .. }
-            | EmittedSurface::Sphere { .. } => (Some(TAU), None),
+            | EmittedSurface::Sphere { .. }
+            | EmittedSurface::SplineRevolution { .. } => (Some(TAU), None),
             EmittedSurface::Torus { .. } => (Some(TAU), Some(TAU)),
         }
     }
@@ -660,6 +691,32 @@ fn sample_uv(
     pcurve: &NurbsCurve,
     parameters: &[f64],
 ) -> Result<Option<Vec<(f64, f64)>>, String> {
+    if let EmittedSurface::SplineRevolution { frame, profile, angular_range: [u0, u1], angular_is_u } = emitted_surface {
+        let [start, end] = if *angular_is_u { stored_surface.domain_u()? } else { stored_surface.domain_v()? };
+        let [v0, v1] = profile.domain()?;
+        let [q0, q1] = pcurve.domain()?;
+        let v_slack = (v1 - v0) * 1e-8;
+        let mut points = Vec::with_capacity(parameters.len());
+        for &parameter in parameters {
+            let fraction = emitted_curve.fraction_at(parameter)?;
+            let uv = pcurve.evaluate(q0 + (q1 - q0) * fraction)?;
+            let (angular, meridian) = if *angular_is_u { (uv.x, uv.y) } else { (uv.y, uv.x) };
+            let reference = u0 + (u1 - u0) * (angular - start) / (end - start);
+            let offset = emitted_curve.evaluate(parameter)?.sub(frame.origin);
+            let angle = offset.dot(frame.y_axis).atan2(offset.dot(frame.x_axis));
+            // The linear estimate only selects the branch. The angle itself
+            // comes from the exact 3D edge in the emitted curve parameter.
+            let lifted = angle + TAU * ((reference - angle) / TAU).round();
+            if !(u0 - 1e-7..=u1 + 1e-7).contains(&lifted)
+                || !(v0 - v_slack..=v1 + v_slack).contains(&meridian)
+                || (lifted - reference).abs() > 0.1
+            {
+                return Ok(None);
+            }
+            points.push((lifted.clamp(*u0, *u1), meridian.clamp(v0, v1)));
+        }
+        return Ok(Some(points));
+    }
     if matches!(emitted_surface, EmittedSurface::Spline | EmittedSurface::Extrusion { .. }) {
         // Emitted UV IS stored UV here, so there is nothing to invert: read the
         // stored pcurve at the fraction that matches each emitted parameter.
@@ -755,10 +812,9 @@ fn anchor_to_stored(
     if u_period.is_none() && v_period.is_none() {
         return Ok(());
     }
-    let sign = emitted_surface
-        .frame()
-        .map(|frame| frame.azimuth_sign)
-        .unwrap_or(1.0);
+    let frame = emitted_surface.frame();
+    let sign = frame.map_or(1.0, |frame| frame.azimuth_sign);
+    let sector = frame.and_then(|frame| frame.sector);
     let [stored_u0, stored_u1] = stored_surface.domain_u()?;
     let [stored_v0, stored_v1] = stored_surface.domain_v()?;
     let [q0, q1] = pcurve.domain()?;
@@ -768,11 +824,26 @@ fn anchor_to_stored(
         // Fraction-of-domain is the kernel's own edge/pcurve synchronisation.
         let fraction = emitted_curve.fraction_at(parameter)?;
         let stored = pcurve.evaluate(q0 + (q1 - q0) * fraction)?;
-        if let Some(period) = u_period {
-            u_offset += sign * period * (stored.x - stored_u0) / (stored_u1 - stored_u0) - us[index];
-        }
-        if let Some(period) = v_period {
-            v_offset += period * (stored.y - stored_v0) / (stored_v1 - stored_v0) - vs[index];
+        let u_fraction = (stored.x - stored_u0) / (stored_u1 - stored_u0);
+        let v_fraction = (stored.y - stored_v0) / (stored_v1 - stored_v0);
+        if let Some(sector) = sector {
+            let (angular, meridian) = if sector.angular_is_u {
+                (u_fraction, v_fraction)
+            } else {
+                (v_fraction, u_fraction)
+            };
+            u_offset += sector.angular_end * angular - us[index];
+            if let Some((start, sweep)) = sector.meridian {
+                v_offset += start + sweep * meridian - vs[index];
+            }
+        } else {
+            // Keep the existing multiplication and division order on legacy charts.
+            if let Some(period) = u_period {
+                u_offset += sign * period * (stored.x - stored_u0) / (stored_u1 - stored_u0) - us[index];
+            }
+            if let Some(period) = v_period {
+                v_offset += period * (stored.y - stored_v0) / (stored_v1 - stored_v0) - vs[index];
+            }
         }
     }
     let count = parameters.len().max(1) as f64;
@@ -1113,6 +1184,17 @@ fn verify_until(
     limit: Option<f64>,
 ) -> Result<(f64, bool), String> {
     let mut worst: f64 = 0.0;
+    if matches!(emitted_surface, EmittedSurface::SplineRevolution { .. }) {
+        for parameter in [s0, s1] {
+            let (u, v) = candidate.evaluate(parameter)?;
+            let on_surface = emitted_surface.evaluate(stored_surface, u, v)?;
+            let on_curve = emitted_curve.evaluate(parameter)?;
+            worst = worst.max(on_surface.sub(on_curve).length());
+        }
+        if limit.is_some_and(|limit| worst > limit) {
+            return Ok((worst, false));
+        }
+    }
     for index in 0..VERIFY_SAMPLES {
         // Offset off the endpoints and off the builder's own sample grid, so a
         // candidate is graded where it was NOT pinned.

@@ -22,13 +22,18 @@ pub fn register_dedicated_boolean(route: DedicatedBoolean) {
 /// The switch every dedicated route runs under (`BREP_SWEEP_TUBE_BOOLEAN`,
 /// on unless =0). Off, a boolean reads only this cached flag here: the
 /// registry is not read and the exact-sections scope is not consulted.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn dedicated_booleans_on() -> bool {
+    dedicated_booleans_on_switch()
+}
+
+pub(crate) fn dedicated_booleans_on_switch() -> bool {
     crate::switch!("BREP_SWEEP_TUBE_BOOLEAN", true)
 }
 
 /// The first registered route's answer for this pair, if any recognises it.
 pub(super) fn dedicated(first: &BrepSolid, second: &BrepSolid, operation: BooleanOperation) -> Option<Result<BrepSolid, KernelRefusal>> {
-    if !dedicated_booleans_on() {
+    if !dedicated_booleans_on_switch() {
         return None;
     }
     let routes: Vec<DedicatedBoolean> = ROUTES.read().ok()?.clone();

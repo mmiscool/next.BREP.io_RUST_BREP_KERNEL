@@ -266,15 +266,6 @@ fn component(d: Vec3, n: Vec3, axis: usize) -> (f64, f64) {
 /// Stations per direction in a fixed tensor Gauss block.
 pub const GAUSS_COUNT: usize = GAUSS_X.len();
 
-/// The tensor-block station evaluator is on unless `BREP_MASS_TENSOR_BLOCK=0`
-/// turns it off. It is bit-identical to the per-station path by construction
-/// (`NurbsSurface::deriv1_tensor_each`), so the switch buys nothing but a
-/// paired A/B timing of the two in ONE binary under ONE load — which is the
-/// only honest way to quote a speed-up on a box that runs eight agents.
-pub(super) fn tensor_blocks_on() -> bool {
-    switch!("BREP_MASS_TENSOR_BLOCK", true)
-}
-
 /// Accumulate every `kind` over ONE parameter cell by tensor Gauss–Legendre,
 /// with every station's weight scaled — the trimmed path's full cells carry
 /// their winding and the sweep's orientation there. `scale` multiplies FIRST,
@@ -300,7 +291,7 @@ pub fn integrate_cell_scaled(
     // own weights ask for (`rule`); a polynomial one keeps ONE base-order
     // block over the whole cell.
     let (u_panels, v_panels) = rules.panels(&face.surface, cell)?;
-    let area_slot = if area_adaptive_on() {
+    let area_slot = if area_adaptive_switch() {
         kinds.iter().position(|kind| matches!(kind, Integrand::Area))
     } else {
         None
@@ -318,6 +309,15 @@ pub fn integrate_cell_scaled(
         // rule reads it exactly, polynomial carrier or not, so the cell's
         // AREA alone is re-read adaptively and every other integrand keeps
         // the reading above bit for bit.
+        let alternate = if scale == 1.0 && rules.ruled_area_mode != crate::env_read::Mode::Off {
+            rules.ruled_area.area(&face.surface, cell)
+        } else {
+            None
+        };
+        if let (Some(area), crate::env_read::Mode::On) = (alternate, rules.ruled_area_mode) {
+            totals[slot] = before + scale * area;
+            return Ok(stations);
+        }
         let area = match rules.take_local_area_face(face) {
             // `BREP_MASS_AREA_LOCAL_FRAME`: the same cell of the carrier
             // translated to its own poles, read afresh there (the station
@@ -334,6 +334,9 @@ pub fn integrate_cell_scaled(
                 adaptive_cell_area(face, cell, coarse, rules, identity, AREA_ADAPTIVE_DEPTH, &mut stations)?
             }
         };
+        if let Some(candidate) = alternate {
+            rules.ruled_area.compare(candidate, area);
+        }
         totals[slot] = before + scale * area;
     }
     Ok(stations)
@@ -356,7 +359,12 @@ pub fn integrate_cell_scaled(
 /// met at the origin. The bar itself is unchanged. Only the area is read
 /// there: every other integrand (volume, moments) depends on the frame and
 /// keeps its reading bit for bit.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn area_local_frame_on() -> bool {
+    area_local_frame_switch()
+}
+
+pub(crate) fn area_local_frame_switch() -> bool {
     switch!("BREP_MASS_AREA_LOCAL_FRAME", true)
 }
 
@@ -489,7 +497,12 @@ fn cell_area_reading(
 /// the twisted sweep's degree 1×3 blade faces (`loft/twisted-thin-blade`)
 /// 1.7e-5 large, while their volumes were exact to round-off; refined, they
 /// read 1.6e-9 and 1.4e-7 of the closed forms.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn area_adaptive_on() -> bool {
+    area_adaptive_switch()
+}
+
+pub(crate) fn area_adaptive_switch() -> bool {
     switch!("BREP_MASS_AREA_ADAPTIVE", true)
 }
 
@@ -576,7 +589,7 @@ fn integrate_block(
     // import (measured 2026-09-15). Every polynomial carrier is on this path,
     // and it is the arithmetic the one-block rule always did.
     let base_rule = u_x.len() == GAUSS_COUNT && v_x.len() == GAUSS_COUNT;
-    if base_rule && tensor_blocks_on() && face.surface.deriv1_tensor_supported() {
+    if base_rule && face.surface.deriv1_tensor_supported() {
         let mut u_stations = [0.0f64; GAUSS_COUNT];
         let mut v_stations = [0.0f64; GAUSS_COUNT];
         for index in 0..GAUSS_COUNT {
@@ -615,7 +628,7 @@ fn integrate_block(
         }
         return Ok(());
     }
-    if tensor_blocks_on() && face.surface.deriv1_tensor_supported() {
+    if face.surface.deriv1_tensor_supported() {
         let mut u_stations = [0.0f64; rule::MAX_ORDER];
         let mut v_stations = [0.0f64; rule::MAX_ORDER];
         for index in 0..u_x.len() {
@@ -1043,16 +1056,13 @@ pub(super) fn biperiodic_band_integral(
     face: &FaceRecord,
     kinds: &[Integrand],
 ) -> Result<Option<Vec<f64>>, String> {
-    if face.loops.len() > 2 && switch!("BREP_MASS_BAND_HOLES", true) {
+    if face.loops.len() > 2 {
         if let Some(values) = band_with_holes_integral(face, kinds)? {
             return Ok(Some(values));
         }
     }
     let Some(band) = biperiodic_band_range(face)? else {
-        if switch!("BREP_MASS_TORUS_LIFT", true) {
-            return super::torus::lifted_band_integral(face, kinds);
-        }
-        return Ok(None);
+        return super::torus::lifted_band_integral(face, kinds);
     };
     let [u0, u1] = face.surface.domain_u()?;
     let [v0, v1] = face.surface.domain_v()?;

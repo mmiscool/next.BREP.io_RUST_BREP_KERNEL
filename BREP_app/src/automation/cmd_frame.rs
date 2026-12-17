@@ -33,6 +33,10 @@ pub struct PendingWork {
     /// from the Settings PLM tab, a document prefetch, a mirror. Always false
     /// with no PLM.
     pub plm_requests: bool,
+    /// The viewed document's PCB board is running a job a step a frame: an
+    /// autoroute or a design rule check. Its findings or copper land when it
+    /// ends.
+    pub board_jobs: bool,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
@@ -88,6 +92,7 @@ fn frame_info_except(ctx: &Ctx<'_>, others: &[&str]) -> FrameInfo {
             // returning mid-save reads `saving: true` (plm-member-edit).
             || ctx.app.plm_save_as_pending()
             || ctx.app.plm.busy() || ctx.app.toolbar.inbox().busy(),
+        board_jobs: ctx.app.docs.view().ecad.pcb.routing(),
     };
     let idle = !(pending.run
         || pending.queries
@@ -96,7 +101,8 @@ fn frame_info_except(ctx: &Ctx<'_>, others: &[&str]) -> FrameInfo {
         || pending.topology
         || pending.projection
         || pending.store_writes
-        || pending.plm_requests);
+        || pending.plm_requests
+        || pending.board_jobs);
     let rect = ctx.egui.content_rect();
     FrameInfo {
         frame: ctx.egui.cumulative_frame_nr(),
@@ -278,6 +284,7 @@ fn pending_names(pending: &PendingWork) -> String {
         ("projection", pending.projection),
         ("store_writes", pending.store_writes),
         ("plm_requests", pending.plm_requests),
+        ("board_jobs", pending.board_jobs),
     ];
     let names: Vec<&str> = flags.iter().filter(|(_, set)| *set).map(|(name, _)| *name).collect();
     if names.is_empty() { "nothing, but the app had not been idle long enough".to_string() } else { names.join(", ") }

@@ -111,7 +111,12 @@ fn planar_support(surface: &NurbsSurface, tolerance: f64) -> Result<Option<(Vec3
 /// more than `band` on each side of the other's plane (a degree-1 patch lies
 /// in its control hull, so the crossing line passes through it). A pair
 /// within the band on one side keeps the parallel reading.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn plane_pair_straddle_enabled() -> bool {
+    plane_pair_straddle_switch()
+}
+
+pub(crate) fn plane_pair_straddle_switch() -> bool {
     crate::switch!("BREP_PLANE_PAIR_STRADDLE", true)
 }
 
@@ -274,7 +279,7 @@ pub fn classify_surface_pair_cached(
     {
         let normal_cross = first_normal.cross(second_normal).length();
         let crossing = normal_cross <= angular_tolerance
-            && plane_pair_straddle_enabled()
+            && plane_pair_straddle_switch()
             && planar_patches_straddle(first, first_origin, first_normal, second, second_origin, second_normal, contact);
         if normal_cross <= angular_tolerance && !crossing {
             let separation = second_origin.sub(first_origin).dot(first_normal).abs();
@@ -297,7 +302,7 @@ pub fn classify_surface_pair_cached(
         });
     }
 
-    let cull = classify_sample_cull_enabled();
+    let cull = classify_sample_cull_switch();
     let reading = sampled_classification(first, first_data, second, second_data, hull_separation, contact, angular_tolerance, cull);
     if cull && classify_sample_cull_check() {
         let fresh = sampled_classification(first, first_data, second, second_data, hull_separation, contact, angular_tolerance, false);
@@ -335,7 +340,7 @@ fn sampled_classification(
     let mut singular_close_sample = false;
     for (source_data, target, target_bounds) in [(first_data, second, second_data.bounds), (second_data, first, first_data.bounds)] {
         let hull_holds = cull && controls_bound_the_surface(target);
-        let spans = if hull_holds && classify_span_cull_enabled() { target.span_boxes() } else { None };
+        let spans = if hull_holds && classify_span_cull_switch() { target.span_boxes() } else { None };
         for &(_, _, point, source_normal) in &source_data.samples {
             if hull_holds {
                 if let Some(reach) = provably_beyond(point, target_bounds, contact) {
@@ -414,7 +419,12 @@ fn provably_beyond(point: Vec3, bounds: Bounds, contact: f64) -> Option<f64> {
 /// `BREP_CLASSIFY_SAMPLE_CULL` (default on; =0 projects every sample): the pair classifier does not
 /// project a sample its box bound already places beyond the contact band
 /// ([`sampled_classification`]); every field the kernel reads is the same.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn classify_sample_cull_enabled() -> bool {
+    classify_sample_cull_switch()
+}
+
+fn classify_sample_cull_switch() -> bool {
     crate::switch!("BREP_CLASSIFY_SAMPLE_CULL", true)
 }
 
@@ -426,7 +436,12 @@ pub fn classify_sample_cull_enabled() -> bool {
 /// hug the surface. Culled samples are beyond the contact band, so, as with
 /// the whole box, only a `Candidate` pair's `minimum_separation` can read
 /// lower; a pair with a close sample reads the same.
+#[deprecated(since = "0.40.0", note = "always on; removed in 0.41.0")]
 pub fn classify_span_cull_enabled() -> bool {
+    classify_span_cull_switch()
+}
+
+fn classify_span_cull_switch() -> bool {
     crate::switch!("BREP_CLASSIFY_SPAN_CULL", true)
 }
 

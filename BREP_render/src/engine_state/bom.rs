@@ -69,7 +69,7 @@ const BOM_CSV_HEADER: &str =
 /// Quote a CSV field only when it needs it (comma / quote / CR / LF),
 /// doubling embedded quotes — minimal RFC-4180 so a part name or store path
 /// with a comma can never shear a row.
-fn csv_field(text: &str) -> String {
+pub(super) fn csv_field(text: &str) -> String {
     if text.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", text.replace('"', "\"\""))
     } else {

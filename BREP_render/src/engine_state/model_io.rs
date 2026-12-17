@@ -1,4 +1,7 @@
 use super::*;
+use super::mesh_export::ExportMeshBody;
+
+type StlFacet = ([f32; 3], [[f32; 3]; 3]);
 
 // ===========================================================================
 // Import / export — the file-interchange lane (the ONE platform exception).
@@ -731,7 +734,11 @@ impl EngineState {
     /// scene has no triangles. The Export dialog's default STL is the BINARY
     /// file ([`Self::export_stl_bytes`]); this is its "STL ASCII" choice.
     pub fn export_stl_text(&self) -> Result<String, String> {
-        Ok(brep_kernel::write_ascii_stl("brep", self.stl_facets()?))
+        self.export_stl_text_with_quality(MeshExportQuality::Current)
+    }
+
+    pub fn export_stl_text_with_quality(&self, quality: MeshExportQuality) -> Result<String, String> {
+        Ok(brep_kernel::write_ascii_stl("brep", self.stl_facets(quality)?))
     }
 
     /// Export the CURRENT display scene as BINARY STL: the same triangles, in
@@ -742,7 +749,14 @@ impl EngineState {
     /// Errs when the scene has no
     /// triangles.
     pub fn export_stl_bytes(&self) -> Result<Vec<u8>, String> {
-        let facets = self.stl_facets()?;
+        self.export_stl_bytes_with_quality(MeshExportQuality::Current)
+    }
+
+    pub fn export_stl_bytes_with_quality(&self, quality: MeshExportQuality) -> Result<Vec<u8>, String> {
+        Self::binary_stl_from_facets(self.stl_facets(quality)?)
+    }
+
+    fn binary_stl_from_facets(facets: Vec<StlFacet>) -> Result<Vec<u8>, String> {
         let mut mesh = brep_kernel::Mesh::default();
         for (_, corners) in &facets {
             for corner in corners {
@@ -756,19 +770,40 @@ impl EngineState {
 
     /// Every displayed triangle as `(normal, corners)`, the facets both STL
     /// encodings write. Errs when the scene has no triangles.
-    fn stl_facets(&self) -> Result<Vec<([f32; 3], [[f32; 3]; 3])>, String> {
-        self.plugin_export_ready()?;
+    fn stl_facets(&self, quality: MeshExportQuality) -> Result<Vec<StlFacet>, String> {
+        if quality != MeshExportQuality::Current {
+            return Self::stl_facets_from_bodies(self.mesh_export_bodies(quality)?);
+        }
         let mut facets = Vec::new();
+        self.plugin_export_ready()?;
         let tools = self.tool_bodies();
         for solid in self.scene.solids().iter().filter(|s| !tools.contains(&s.name)) {
-            let positions = &solid.mesh.positions;
-            for tri in solid.mesh.indices.chunks_exact(3) {
-                let a = positions[tri[0] as usize];
-                let b = positions[tri[1] as usize];
-                let c = positions[tri[2] as usize];
-                facets.push((triangle_normal(a, b, c), [a, b, c]));
-            }
+            Self::append_stl_facets(&mut facets, &solid.mesh.indices, &|i| solid.mesh.positions[i]);
         }
+        Self::nonempty_stl_facets(facets)
+    }
+
+    fn stl_facets_from_bodies(bodies: Vec<ExportMeshBody<'_>>) -> Result<Vec<StlFacet>, String> {
+        let mut facets = Vec::new();
+        for body in bodies {
+            Self::append_stl_facets(&mut facets, &body.mesh.indices, &|i| {
+                let k = i * 3;
+                std::array::from_fn(|j| body.mesh.positions[k + j] as f32)
+            });
+        }
+        Self::nonempty_stl_facets(facets)
+    }
+
+    fn append_stl_facets(facets: &mut Vec<StlFacet>, indices: &[u32], point: &dyn Fn(usize) -> [f32; 3]) {
+        for tri in indices.chunks_exact(3) {
+            let a = point(tri[0] as usize);
+            let b = point(tri[1] as usize);
+            let c = point(tri[2] as usize);
+            facets.push((triangle_normal(a, b, c), [a, b, c]));
+        }
+    }
+
+    fn nonempty_stl_facets(facets: Vec<StlFacet>) -> Result<Vec<StlFacet>, String> {
         if facets.is_empty() {
             return Err("nothing to export: the scene has no triangles".into());
         }
@@ -781,16 +816,20 @@ impl EngineState {
     /// [`brep_kernel::write_obj`]. Millimetres, like every other export lane.
     /// Errs when the scene has no triangles.
     pub fn export_obj_text(&self) -> Result<String, String> {
-        self.plugin_export_ready()?;
+        self.export_obj_text_with_quality(MeshExportQuality::Current)
+    }
+
+    pub fn export_obj_text_with_quality(&self, quality: MeshExportQuality) -> Result<String, String> {
+        Self::obj_from_bodies(self.mesh_export_bodies(quality)?)
+    }
+
+    fn obj_from_bodies(bodies: Vec<ExportMeshBody<'_>>) -> Result<String, String> {
         let mut mesh = brep_kernel::Mesh::default();
-        let tools = self.tool_bodies();
-        for solid in self.scene.solids().iter().filter(|s| !tools.contains(&s.name)) {
+        for body in bodies {
             let base = (mesh.positions.len() / 3) as u32;
-            for (position, normal) in solid.mesh.positions.iter().zip(&solid.mesh.normals) {
-                mesh.positions.extend(position.iter().map(|value| f64::from(*value)));
-                mesh.normals.extend(normal.iter().map(|value| f64::from(*value)));
-            }
-            mesh.indices.extend(solid.mesh.indices.iter().map(|index| base + index));
+            mesh.positions.extend(body.mesh.positions);
+            mesh.normals.extend(body.mesh.normals);
+            mesh.indices.extend(body.mesh.indices.into_iter().map(|index| base + index));
         }
         if mesh.indices.is_empty() {
             return Err("nothing to export: the scene has no triangles".into());
@@ -874,42 +913,36 @@ impl EngineState {
     ///
     /// Errs when the scene has no triangles.
     pub fn export_glb_bytes(&self, document_name: &str) -> Result<Vec<u8>, String> {
-        self.plugin_export_ready()?;
+        self.export_glb_bytes_with_quality(document_name, MeshExportQuality::Current)
+    }
+
+    pub fn export_glb_bytes_with_quality(
+        &self,
+        document_name: &str,
+        quality: MeshExportQuality,
+    ) -> Result<Vec<u8>, String> {
+        self.glb_from_bodies(document_name, self.mesh_export_bodies(quality)?)
+    }
+
+    fn glb_from_bodies(
+        &self,
+        document_name: &str,
+        bodies: Vec<ExportMeshBody<'_>>,
+    ) -> Result<Vec<u8>, String> {
         let colors: std::collections::BTreeMap<String, [u8; 3]> =
             self.export_colors().into_iter().collect();
-        let tools = self.tool_bodies();
-        let solids: Vec<brep_kernel::GlbSolid> = self
-            .scene
-            .solids()
-            .iter()
-            .filter(|s| !tools.contains(&s.name))
+        let solids: Vec<brep_kernel::GlbSolid> = bodies
+            .into_iter()
             .map(|solid| {
-                let mut mesh = brep_kernel::Mesh::default();
-                for (position, normal) in solid.mesh.positions.iter().zip(&solid.mesh.normals) {
-                    mesh.positions.extend(position.iter().map(|value| f64::from(*value)));
-                    mesh.normals.extend(normal.iter().map(|value| f64::from(*value)));
-                }
-                mesh.indices = solid.mesh.indices.clone();
-                // The kernel writer groups by the per-TRIANGLE face id, which is
-                // an index into this solid's own `faces` — the same numbering
-                // `face_colors` is keyed by below.
-                mesh.face_ids = solid.mesh.face_ids.clone();
-                let face_colors = solid
-                    .faces
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, face)| {
-                        colors.get(&face.name).map(|rgb| (index as u32, *rgb))
-                    })
-                    .collect();
+                let face_colors = solid.face_names.iter().enumerate().filter_map(|(index, name)| {
+                    colors.get(name).map(|rgb| (index as u32, *rgb))
+                }).collect();
                 brep_kernel::GlbSolid {
-                    name: solid.name.clone(),
-                    mesh,
+                    name: solid.name.to_owned(),
+                    mesh: solid.mesh,
                     color: Some(
-                        colors
-                            .get(&solid.name)
-                            .copied()
-                            .unwrap_or_else(|| self.display_body_color(&solid.name)),
+                        colors.get(solid.name).copied()
+                            .unwrap_or_else(|| self.display_body_color(solid.name)),
                     ),
                     face_colors,
                 }
@@ -941,8 +974,15 @@ impl EngineState {
     ///
     /// Errs when the scene has no triangles.
     pub fn export_3mf_bytes(&self, document_name: &str) -> Result<Vec<u8>, String> {
-        self.plugin_export_ready()?;
-        brep_kernel::write_3mf(&self.three_mf_solids(), document_name).map(|(bytes, _report)| bytes)
+        self.export_3mf_bytes_with_quality(document_name, MeshExportQuality::Current)
+    }
+
+    pub fn export_3mf_bytes_with_quality(
+        &self,
+        document_name: &str,
+        quality: MeshExportQuality,
+    ) -> Result<Vec<u8>, String> {
+        brep_kernel::write_3mf(&self.three_mf_solids(quality)?, document_name).map(|(bytes, _report)| bytes)
     }
 
     /// The same scene as [`Self::export_3mf_bytes`], shaped for Bambu Studio
@@ -953,43 +993,66 @@ impl EngineState {
     /// that assignment can be edited in the slicer's part list. Same colours,
     /// same triangles.
     pub fn export_3mf_bambu_bytes(&self, document_name: &str) -> Result<Vec<u8>, String> {
-        self.plugin_export_ready()?;
-        brep_kernel::write_3mf_bambu(&self.three_mf_solids(), document_name).map(|(bytes, _report)| bytes)
+        self.export_3mf_bambu_bytes_with_quality(document_name, MeshExportQuality::Current)
+    }
+
+    pub fn export_3mf_bambu_bytes_with_quality(
+        &self,
+        document_name: &str,
+        quality: MeshExportQuality,
+    ) -> Result<Vec<u8>, String> {
+        brep_kernel::write_3mf_bambu(&self.three_mf_solids(quality)?, document_name).map(|(bytes, _report)| bytes)
     }
 
     /// The scene's solids as the 3MF writers take them, coloured by the rule
     /// [`Self::export_3mf_bytes`] documents.
-    fn three_mf_solids(&self) -> Vec<brep_kernel::ThreeMfSolid> {
+    fn three_mf_solids(&self, quality: MeshExportQuality) -> Result<Vec<brep_kernel::ThreeMfSolid>, String> {
+        Ok(self.three_mf_from_bodies(self.mesh_export_bodies(quality)?))
+    }
+
+    fn three_mf_from_bodies(&self, bodies: Vec<ExportMeshBody<'_>>) -> Vec<brep_kernel::ThreeMfSolid> {
         let colors: std::collections::BTreeMap<String, [u8; 3]> =
             self.export_colors().into_iter().collect();
         let hashed = self.settings.face_color_mode == crate::style::FaceColorMode::HashedBySolid;
-        let tools = self.tool_bodies();
-        self.scene
-            .solids()
-            .iter()
-            .filter(|s| !tools.contains(&s.name))
-            .map(|solid| {
-                let mut mesh = brep_kernel::Mesh::default();
-                for (position, normal) in solid.mesh.positions.iter().zip(&solid.mesh.normals) {
-                    mesh.positions.extend(position.iter().map(|value| f64::from(*value)));
-                    mesh.normals.extend(normal.iter().map(|value| f64::from(*value)));
-                }
-                mesh.indices = solid.mesh.indices.clone();
-                mesh.face_ids = solid.mesh.face_ids.clone();
-                let face_colors = solid
-                    .faces
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, face)| {
-                        colors.get(&face.name).map(|rgb| (index as u32, *rgb))
-                    })
-                    .collect();
-                let color = colors.get(&solid.name).copied().or_else(|| {
-                    hashed.then(|| srgb_bytes(crate::color::solid_color_srgb(&solid.name)))
-                });
-                brep_kernel::ThreeMfSolid { name: solid.name.clone(), mesh, color, face_colors }
-            })
-            .collect()
+        bodies.into_iter().map(|solid| {
+            let face_colors = solid.face_names.iter().enumerate().filter_map(|(index, name)| {
+                colors.get(name).map(|rgb| (index as u32, *rgb))
+            }).collect();
+            let color = colors.get(solid.name).copied().or_else(|| {
+                hashed.then(|| srgb_bytes(crate::color::solid_color_srgb(solid.name)))
+            });
+            brep_kernel::ThreeMfSolid { name: solid.name.to_owned(), mesh: solid.mesh, color, face_colors }
+        }).collect()
+    }
+
+    /// Audit the prepared facets and then pass those same facets to the writer.
+    pub fn export_mesh_with_accuracy(
+        &self,
+        kind: MeshExportKind,
+        document_name: &str,
+        quality: MeshExportQuality,
+    ) -> Result<(MeshExportPayload, MeshExportAccuracy), String> {
+        let (bodies, report) = self.audited_mesh_export_bodies(quality)?;
+        use MeshExportPayload::{Bytes, Text};
+        let payload = match kind {
+            MeshExportKind::Stl => Bytes(Self::binary_stl_from_facets(
+                Self::stl_facets_from_bodies(bodies)?,
+            )?),
+            MeshExportKind::StlAscii => Text(brep_kernel::write_ascii_stl(
+                "brep", Self::stl_facets_from_bodies(bodies)?,
+            )),
+            MeshExportKind::Obj => Text(Self::obj_from_bodies(bodies)?),
+            MeshExportKind::Glb => Bytes(self.glb_from_bodies(document_name, bodies)?),
+            MeshExportKind::ThreeMf => {
+                let (bytes, _) = brep_kernel::write_3mf(&self.three_mf_from_bodies(bodies), document_name)?;
+                Bytes(bytes)
+            }
+            MeshExportKind::ThreeMfBambu => {
+                let (bytes, _) = brep_kernel::write_3mf_bambu(&self.three_mf_from_bodies(bodies), document_name)?;
+                Bytes(bytes)
+            }
+        };
+        Ok((payload, report))
     }
 
     /// The solids a 3D PDF shows ([`crate::sheets::pdf3d::Body`]): every

@@ -128,14 +128,6 @@ fn to_segment_squared(q: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     dot2(r, r)
 }
 
-/// Whether a bar's nearest-chord scan takes roots only near the least
-/// squared distance, and its even-odd count passes blocks of chords wholly
-/// above or below the point (on unless BREP_SWEEP_CHORD_SQUARES=0; the same
-/// chord, distance and count bit for bit).
-fn chord_squares_on() -> bool {
-    crate::switch!("BREP_SWEEP_CHORD_SQUARES", true)
-}
-
 impl Bar {
     /// The bar on `section` (curves end to end round a closed loop, in the
     /// plane through `origin` square to `normal`), from height `from` to `to`
@@ -476,14 +468,13 @@ impl Bar {
             (a[1] > q[1]) != (b[1] > q[1]) && a[0] + (q[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) > q[0]
         };
         let mut crossings = 0usize;
-        let blocks = chord_squares_on();
         for piece in &self.pieces {
             let chords = piece.samples.len() - 1;
             for block in 0..chords.div_ceil(BLOCK) {
                 // A block wholly above q, or wholly at or below it (by its
                 // samples' own heights), holds no crossing.
                 let (low, high) = piece.blocks[block];
-                if blocks && (high[1] <= q[1] || low[1] > q[1]) {
+                if high[1] <= q[1] || low[1] > q[1] {
                     continue;
                 }
                 for k in block * BLOCK..((block + 1) * BLOCK).min(chords) {
@@ -535,44 +526,35 @@ impl Bar {
                 continue;
             }
             let mut own = (f64::INFINITY, 0usize, 0.0f64);
-            if chord_squares_on() {
-                // The chord the root scan picks is within rounding of the
-                // least distance, so only chords that near (in blocks whose
-                // box is that near) need the root, taken in order. `slack`
-                // outweighs any rounding in a nearest point or its distance
-                // (a few ulps of the coordinates), however near q is.
-                let scale = q[0].abs().max(q[1].abs()).max(piece.low[0].abs()).max(piece.low[1].abs()).max(piece.high[0].abs()).max(piece.high[1].abs());
-                let slack = 1e-12 * scale + 1e-300;
-                let chords = piece.samples.len() - 1;
-                let floor = |b: usize| (box_squared(q, piece.blocks[b].0, piece.blocks[b].1).sqrt() - slack).max(0.0);
-                let mut least = f64::INFINITY;
-                for b in 0..piece.blocks.len() {
-                    if floor(b) * floor(b) > least {
+            // The chord the root scan picks is within rounding of the
+            // least distance, so only chords that near (in blocks whose
+            // box is that near) need the root, taken in order. `slack`
+            // outweighs any rounding in a nearest point or its distance
+            // (a few ulps of the coordinates), however near q is.
+            let scale = q[0].abs().max(q[1].abs()).max(piece.low[0].abs()).max(piece.low[1].abs()).max(piece.high[0].abs()).max(piece.high[1].abs());
+            let slack = 1e-12 * scale + 1e-300;
+            let chords = piece.samples.len() - 1;
+            let floor = |b: usize| (box_squared(q, piece.blocks[b].0, piece.blocks[b].1).sqrt() - slack).max(0.0);
+            let mut squared = f64::INFINITY;
+            for b in 0..piece.blocks.len() {
+                if floor(b) * floor(b) > squared {
+                    continue;
+                }
+                for k in b * BLOCK..((b + 1) * BLOCK).min(chords) {
+                    squared = squared.min(to_segment_squared(q, piece.samples[k], piece.samples[k + 1]));
+                }
+            }
+            let near = squared.sqrt() + slack;
+            for b in 0..piece.blocks.len() {
+                if floor(b) > near {
+                    continue;
+                }
+                for k in b * BLOCK..((b + 1) * BLOCK).min(chords) {
+                    let (a, c) = (piece.samples[k], piece.samples[k + 1]);
+                    if to_segment_squared(q, a, c).sqrt() > near + slack {
                         continue;
                     }
-                    for k in b * BLOCK..((b + 1) * BLOCK).min(chords) {
-                        least = least.min(to_segment_squared(q, piece.samples[k], piece.samples[k + 1]));
-                    }
-                }
-                let near = least.sqrt() + slack;
-                for b in 0..piece.blocks.len() {
-                    if floor(b) > near {
-                        continue;
-                    }
-                    for k in b * BLOCK..((b + 1) * BLOCK).min(chords) {
-                        let (a, c) = (piece.samples[k], piece.samples[k + 1]);
-                        if to_segment_squared(q, a, c).sqrt() > near + slack {
-                            continue;
-                        }
-                        let (d, w) = to_segment(q, a, c);
-                        if d < own.0 {
-                            own = (d, k, w);
-                        }
-                    }
-                }
-            } else {
-                for (k, pair) in piece.samples.windows(2).enumerate() {
-                    let (d, w) = to_segment(q, pair[0], pair[1]);
+                    let (d, w) = to_segment(q, a, c);
                     if d < own.0 {
                         own = (d, k, w);
                     }

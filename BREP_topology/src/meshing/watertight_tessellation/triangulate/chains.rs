@@ -49,8 +49,7 @@ pub(in crate::watertight_tessellation) fn loop_chain_offset(
     Ok(chain)
 }
 
-/// `BREP_TESS_SEAM_SIDE` (default on, `=0` restores): per-coedge whole-period offsets that put a
-/// coedge lying ON a periodic seam line (its pcurve held at one end of a closed direction) on the
+/// Per-coedge whole-period offsets that put a coedge lying ON a periodic seam line (its pcurve held at one end of a closed direction) on the
 /// side its two neighbours meet it from. A seam line is both ends of the domain at once, so either
 /// copy is a valid pcurve; a writer that hands the other copy leaves the loop jumping a whole
 /// period at both ends of that coedge, and the loop comes out self-crossing in the chart (the
@@ -61,7 +60,7 @@ pub fn seam_side_offsets(
     domain: [f64; 4],
 ) -> Result<Vec<[f64; 2]>, String> {
     let mut offsets = vec![[0.0f64, 0.0f64]; coedges.len()];
-    if !crate::switch!("BREP_TESS_SEAM_SIDE", true) || coedges.len() < 2 || !(closed[0] || closed[1]) {
+    if coedges.len() < 2 || !(closed[0] || closed[1]) {
         return Ok(offsets);
     }
     let n = coedges.len();

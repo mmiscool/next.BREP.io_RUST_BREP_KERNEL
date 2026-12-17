@@ -80,6 +80,13 @@ pub struct RunOptions {
     /// `test-mcp` gate — still records and encodes, but writes the GIF into the
     /// run's own output directory only: the gate cannot touch `docs/`.
     pub video_root: Option<PathBuf>,
+    /// PLAY ONLY, the walkthrough GATE (`test-mcp` plays `tests/videos` this
+    /// way): every step runs with all its expectations, and every `frame`
+    /// still goes through `annotate`, so a renamed highlight key or an entity
+    /// no longer on screen fails by name, but nothing is captured, no drag is
+    /// filmed and no GIF is encoded or written. Recording the GIFs is
+    /// `./build.sh docs-videos`.
+    pub play_only: bool,
     /// The script's PLM server, when it declares one: `plm_request` steps are
     /// answered from it, and `${plm:NAME}` resolves in every step's strings.
     pub plm: Option<std::sync::Arc<crate::plm_fixture::PlmFixture>>,
@@ -143,12 +150,14 @@ pub async fn run(script: &Script, tools: &ToolSet, opts: &RunOptions) -> RunResu
         let motion = script
             .video
             .as_ref()
+            .filter(|_| !opts.play_only)
             .and(step.frame.as_ref())
             .and_then(|f| f.motion.as_ref());
         let mut capture_args = None;
         if let (Some(video), Some(frame)) = (&script.video, &step.frame) {
             framed += 1;
             let recorded = match motion {
+                None if opts.play_only => resolve_frame(tools, video, frame, framed, total_frames).await,
                 None => capture_frame(tools, video, frame, framed, total_frames)
                     .await
                     .map(|shot| shots.push(shot)),
@@ -248,7 +257,7 @@ pub async fn run(script: &Script, tools: &ToolSet, opts: &RunOptions) -> RunResu
         _ => eprintln!("stale-frame check: {} unavailable", script.name),
     }
     let mut video = None;
-    if let Some(spec) = &script.video {
+    if let Some(spec) = script.video.as_ref().filter(|_| !opts.play_only) {
         if !recording_failed {
             match write_video(spec, &shots, opts) {
                 Ok(v) => video = Some(v),
@@ -323,6 +332,22 @@ async fn capture_frame(
     let annotate = tools.get("annotate").ok_or("no `annotate` tool in this session")?;
     (annotate.handler)(json!({})).await?;
     Ok(image::GifFrame { image, hold_ms: frame.hold_ms })
+}
+
+/// Resolve ONE walkthrough frame without recording it (`RunOptions::play_only`):
+/// the annotation is set, which refuses a highlight key that is not published
+/// and an entity that is not visible, and cleared again at once.
+async fn resolve_frame(
+    tools: &ToolSet,
+    video: &crate::script::Video,
+    frame: &Frame,
+    n: usize,
+    total: usize,
+) -> Result<(), String> {
+    set_annotation(tools, video, frame, n, total).await?;
+    let annotate = tools.get("annotate").ok_or("no `annotate` tool in this session")?;
+    (annotate.handler)(json!({})).await?;
+    Ok(())
 }
 
 /// Set the overlay the host paints over the app's next frames — the caption

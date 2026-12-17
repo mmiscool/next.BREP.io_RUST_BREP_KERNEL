@@ -209,6 +209,9 @@ fn build(ctx: &FeatureContext) -> Result<FeatureResult, String> {
         ..BooleanOptions::default()
     };
     let solid = subtract_cutters(target_handle, cutters, &options)?;
+    if sketch_name.ends_with(":Mount") && ctx.scene.points.contains_key(&format!("{sketch_name}:Limit")) {
+        super::frame_plate::check_drill(ctx, &sketch_name, &target_name, &solid)?;
+    }
 
     // Names already propagated by `boolean_operation` — collect, do NOT re-stamp.
     let face_names = common::collect_face_names(&solid);

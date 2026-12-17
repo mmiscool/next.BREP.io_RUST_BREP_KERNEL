@@ -335,17 +335,27 @@ fn casteljau<T: Linear>(points: &[T], t: f64) -> T {
     work[0]
 }
 
+/// `binomial(n, k)` for `k = 0..=n`, each the same value [`binomial`] returns.
+fn binomial_row(n: usize) -> Vec<f64> {
+    (0..=n).map(|k| binomial(n, k)).collect()
+}
+
 /// The Bernstein product of two grids, combining coefficients by `combine`.
+///
+/// The binomials come from rows filled once by [`binomial`] (recomputing them
+/// in the innermost loop was 60% of a fill patch's normal:
+/// 2026-12-15); the factor keeps the same operands in the same order, so
+/// every coefficient is the same bits as before.
 fn product<A: Linear, B: Linear, C: Linear>(a: &Grid<A>, b: &Grid<B>, combine: impl Fn(A, B) -> C) -> Grid<C> {
     let (m, n) = (a.m + b.m, a.n + b.n);
+    let (am, bm, mm) = (binomial_row(a.m), binomial_row(b.m), binomial_row(m));
+    let (an, bn, nn) = (binomial_row(a.n), binomial_row(b.n), binomial_row(n));
     let mut c = vec![C::zero(); (m + 1) * (n + 1)];
     for i in 0..=a.m {
         for j in 0..=a.n {
             for k in 0..=b.m {
                 for l in 0..=b.n {
-                    let factor = binomial(a.m, i) * binomial(b.m, k) / binomial(m, i + k) * binomial(a.n, j)
-                        * binomial(b.n, l)
-                        / binomial(n, j + l);
+                    let factor = am[i] * bm[k] / mm[i + k] * an[j] * bn[l] / nn[j + l];
                     let slot = &mut c[(i + k) * (n + 1) + j + l];
                     *slot = slot.plus(combine(a.at(i, j), b.at(k, l)).times(factor));
                 }

@@ -15,12 +15,6 @@
 use super::*;
 use crate::{KernelRefusal, KernelStage, NurbsSurface, OrRefuse, Vec4};
 
-/// `BREP_OFFSET_FULL_TURN_REVOLUTIONS` (default on since the 2026-11-18
-/// promotion; `=0` keeps every partial turn's own carrier and never retries).
-pub(super) fn full_turn_revolutions_on() -> bool {
-    switch!("BREP_OFFSET_FULL_TURN_REVOLUTIONS", true)
-}
-
 /// `source` with every partial-turn ruled revolution face re-carried on its
 /// full turn, or `None` when it has none (or one cannot be re-carried
 /// exactly, which leaves the source as it was).
@@ -33,11 +27,10 @@ pub(super) fn full_turn_revolution_source(source: &BrepSolid) -> Result<Option<B
         for face in &mut shell.faces {
             let full = match full_turn_carrier(&face.surface, scale)? {
                 Some(full) => full,
-                None if reseat_full_turn_seams_on() => match reseated_full_turn(face, &edges, scale)? {
+                None => match reseated_full_turn(face, &edges, scale)? {
                     Some(full) => full,
                     None => continue,
                 },
-                None => continue,
             };
             let mut loops = face.loops.clone();
             let mut exact = true;
@@ -122,7 +115,7 @@ fn turned_full_turn(surface: &NurbsSurface, structure: &crate::RevolutionStructu
             .add(frame.y_axis.scale(x * sin + y * cos))
     };
     let mut turned = generatrix.clone();
-    for control in &mut turned.control_points {
+    for control in turned.control_points_mut() {
         let point = control.point().or_refuse(KernelStage::Refine, "point")?;
         *control = Vec4::from_point(rotate(point), control.w);
     }
@@ -154,15 +147,6 @@ fn turned_full_turn(surface: &NurbsSurface, structure: &crate::RevolutionStructu
         return Ok(None);
     }
     Ok(Some(full))
-}
-
-/// `BREP_OFFSET_RESEAT_FULL_TURN_SEAMS` (default on since the 2026-11-18
-/// promotion; `=0` keeps the face's own turn): a face on a FULL turn
-/// of a straight generatrix whose seam lies inside the face's angular gap near
-/// either end (within its outer quarters, not on the face's own boundary) is
-/// re-carried on the same turn seamed in the middle of that gap.
-pub(super) fn reseat_full_turn_seams_on() -> bool {
-    switch!("BREP_OFFSET_RESEAT_FULL_TURN_SEAMS", true)
 }
 
 /// The full turn `face` lies on, seamed in the middle of the face's own
@@ -449,7 +433,7 @@ fn join_revolution_pieces(
     };
     let (cos, sin) = (start.cos(), start.sin());
     let mut turned = structure.generatrix.clone();
-    for control in &mut turned.control_points {
+    for control in turned.control_points_mut() {
         let along = control.point().or_refuse(KernelStage::Refine, "point")?.sub(frame.origin);
         let height = along.dot(frame.axis);
         let (x, y) = (along.dot(frame.x_axis), along.dot(frame.y_axis));

@@ -26,9 +26,7 @@ pub const SEAT_TOLERANCE: i32 = 50;
 /// Half the height of the slab a surface-mount pin is read in, about the top
 /// copper (z = 0), in micrometres.
 pub const TOP_SLAB: i32 = 50;
-/// The board thickness a through-hole pin is read through: the one the 3D
-/// board is built with ([`SUBSTRATE_THICKNESS`], 1.6 mm). There is no
-/// stack-up to read, so the pad check and the 3D board share this one number.
+/// The default thickness for a through-hole pin check without a board.
 pub use crate::board::SUBSTRATE_THICKNESS;
 
 /// What a pin's 3D model puts on the board, in footprint coordinates.
