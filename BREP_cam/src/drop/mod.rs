@@ -324,6 +324,21 @@ impl<'a> DropCutter<'a> {
         Ok(best.is_finite().then_some(best))
     }
 
+    /// `Some(R)` when the cutting profile is exactly a sphere of radius `R`
+    /// (a ball nose, or a ball offset by a stock allowance): the height at the
+    /// axis is 0, at `R` it is `R` and at `R/2` it is `R(1 - sqrt(3)/2)`.
+    /// No other profile in the crate satisfies all three, so the analytic edge
+    /// contact is used only where it is exact; everything else keeps the
+    /// ternary search.
+    fn spherical_radius(&self) -> Option<f64> {
+        let r = self.cutter.radius();
+        let at0 = self.cutter.height_at_radius(0.0)?;
+        let ath = self.cutter.height_at_radius(0.5 * r)?;
+        let atr = self.cutter.height_at_radius(r)?;
+        let mid = r * (1.0 - 0.75f64.sqrt());
+        (at0 == 0.0 && (atr - r).abs() <= 1e-12 * r && (ath - mid).abs() <= 1e-12 * r).then_some(r)
+    }
+
     /// Conservative maximum on an edge clipped to the cutter disc. A bracket
     /// upper bound is returned, so termination cannot under-estimate a contact.
     fn edge(&self, x: f64, y: f64, a: Point3, b: Point3) -> Result<Option<(Point3, f64)>, CamError> {
@@ -352,11 +367,22 @@ impl<'a> DropCutter<'a> {
             let r = p.distance_xy(Point3::new(x, y, 0.)).min(radius);
             p.z - self.cutter.height_at_radius(r).unwrap()
         };
-        for _ in 0..96 {
-            let l = lo + (hi-lo)/3.;
-            let r = hi - (hi-lo)/3.;
-            if l == lo || r == hi { break; }
-            if value(l) < value(r) { lo = l; } else { hi = r; }
+        if let Some(sphere_radius) = self.spherical_radius() {
+            // A ball nose's edge contact is analytic: the interior maximum of
+            // `z(t) - R + sqrt(R^2 - r^2(t))` is the root of a quadratic, so no
+            // search is needed (this used to be 96 ternary steps, 192 profile
+            // evaluations, per edge). Collapsing the bracket onto the exact
+            // maximum makes the bound below the exact contact height.
+            let t = ball_edge_argmax(a, b, x, y, lo, hi, sphere_radius);
+            lo = t;
+            hi = t;
+        } else {
+            for _ in 0..96 {
+                let l = lo + (hi-lo)/3.;
+                let r = hi - (hi-lo)/3.;
+                if l == lo || r == hi { break; }
+                if value(l) < value(r) { lo = l; } else { hi = r; }
+            }
         }
         let mid = (lo+hi)*0.5;
         let p = a.lerp(b, mid);
@@ -388,8 +414,58 @@ impl<'a> DropCutter<'a> {
     }
 }
 
-fn inside_xy(t: &Triangle, x: f64, y: f64) -> bool {
-    let cross = |a: Point3, b: Point3| (b.x-a.x)*(y-a.y) - (b.y-a.y)*(x-a.x);
+/// Exact argmax over `[lo, hi]` of the sphere contact height along edge `a`-`b`
+/// for a tool centre at `(x, y)`: `f(t) = z(t) - R + sqrt(R^2 - r^2(t))`.
+///
+/// With `r^2(t) = q t^2 + B t + C` and `z(t) = a.z + t dz`,
+/// `f'(t) = 0` is `2 dz sqrt(R^2 - r^2) = 2 q t + B`; squaring gives the
+/// quadratic `q L2 t^2 + B L2 t + B^2/4 - dz^2 (R^2 - C) = 0` with
+/// `L2 = q + dz^2 = |b - a|^2`. Squaring can add a spurious root, so every
+/// candidate (both roots and both interval ends) is evaluated and the true
+/// maximum is kept; `dz = 0` degenerates to the double root `t = -B/2q`, the
+/// closest approach. A vertical edge (`q = 0`) never reaches here (`edge`
+/// returns at `q == 0`), and a degenerate edge (`a == b`) too.
+fn ball_edge_argmax(a: Point3, b: Point3, x: f64, y: f64, lo: f64, hi: f64, radius: f64) -> f64 {
+    let d = b.sub(a);
+    let q = d.x * d.x + d.y * d.y;
+    let bcoef = 2.0 * ((a.x - x) * d.x + (a.y - y) * d.y);
+    let c = (a.x - x) * (a.x - x) + (a.y - y) * (a.y - y);
+    let dz = d.z;
+    let value = |t: f64| {
+        let r = a.lerp(b, t).distance_xy(Point3::new(x, y, 0.)).min(radius);
+        a.z + t * dz - (radius - (radius * radius - r * r).max(0.0).sqrt())
+    };
+    let mut best_t = lo;
+    let mut best = value(lo);
+    let v_hi = value(hi);
+    if v_hi > best {
+        best = v_hi;
+        best_t = hi;
+    }
+    let l2 = q + dz * dz;
+    let a2 = q * l2;
+    let b2 = bcoef * l2;
+    let c2 = bcoef * bcoef / 4.0 - dz * dz * (radius * radius - c);
+    if a2 > 0.0 {
+        let disc = b2 * b2 - 4.0 * a2 * c2;
+        if disc >= 0.0 {
+            let root = disc.sqrt();
+            let inv = 0.5 / a2;
+            for t in [(-b2 - root) * inv, (-b2 + root) * inv] {
+                if t > lo && t < hi {
+                    let v = value(t);
+                    if v > best {
+                        best = v;
+                        best_t = t;
+                    }
+                }
+            }
+        }
+    }
+    best_t
+}
+
+fn inside_xy(t: &Triangle, x: f64, y: f64) -> bool {    let cross = |a: Point3, b: Point3| (b.x-a.x)*(y-a.y) - (b.y-a.y)*(x-a.x);
     let a = cross(t.a,t.b); let b = cross(t.b,t.c); let c = cross(t.c,t.a);
     (a >= 0. && b >= 0. && c >= 0.) || (a <= 0. && b <= 0. && c <= 0.)
 }
